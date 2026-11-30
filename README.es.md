@@ -20,7 +20,7 @@ artefactos y el despliegue. Una alternativa independiente a GitHub Actions y Git
 con una arquitectura distribuida, runners autónomos y una interfaz profesional.
 
 El proyecto está en diseño (fase 01 de 12). **Este repositorio contiene su sitio de
-presentación**: qué es RUNIX, sus veinticinco módulos, su laboratorio de simulación, su arquitectura y su hoja de ruta.
+presentación**: qué es RUNIX, sus veintinueve módulos, su laboratorio de simulación, su arquitectura y su hoja de ruta.
 
 ## El sitio
 
@@ -40,7 +40,7 @@ Escrito únicamente en Rust, con [Paquets](https://github.com/maxlestage/Paquets
 |---|---|
 | `/` | lleva a `/en/`, `/fr/` o `/es/` (el idioma del navegador) |
 | `/{lang}/` | presentación: visión, pipeline en directo, workflows, runners, sandbox, caché, seguridad, funciones estrella, CLI, despliegue |
-| `/{lang}/platform/` | los veinticinco módulos |
+| `/{lang}/platform/` | los veintinueve módulos |
 | `/{lang}/lab/` | RUNIX LAB: toda una infraestructura de CI en un ordenador, contenedores Linux reales y máquinas simuladas, con un parque en directo que romper |
 | `/{lang}/apple/` | el pipeline de Apple: tres motores de ejecución, lo que se ejecuta de verdad en Linux, y lo que exige un Mac |
 | `/{lang}/mac/` | el Mac Native Runner: un agente nativo convierte tu Mac en una máquina de build real, con sus pools y su seguridad |

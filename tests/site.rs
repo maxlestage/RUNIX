@@ -102,7 +102,10 @@ async fn the_home_page_says_the_same_thing_in_three_languages() {
 async fn the_platform_page_lists_every_module() {
     let client = client().await;
     let html = client.get("/fr/platform/").await.text();
-    assert_eq!(html.matches("<article class=\"module spot\"").count(), 25);
+    assert_eq!(html.matches("<article class=\"module spot\"").count(), 29);
+    for id in ["mac-runner", "apple-analyzer", "apple-simulation", "lab"] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+    }
     for id in ["engine", "sandbox", "registry", "security", "selfhosted"] {
         assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
     }
@@ -239,6 +242,37 @@ async fn the_mac_page_presents_the_native_agent_and_its_security() {
         assert!(html.contains("href=\"/en/mac/\""), "{page}");
         assert!(!html.contains("Optional, later"), "{page}");
         assert!(!html.contains("Remote Mac Executor"), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn the_roadmap_shows_the_phases_the_plan_and_the_mac_priorities() {
+    let client = client().await;
+    for lang in Lang::ALL {
+        let html = client
+            .get(&format!("/{}/roadmap/", lang.code()))
+            .await
+            .text();
+        assert_eq!(html.matches("<li class=\"phase").count(), 12, "{lang:?}");
+        // Thirty steps, and one filter per kind with the number of its steps.
+        let plan = html.split("id=\"zero-budget\"").nth(1).unwrap();
+        let plan = plan.split("id=\"mac-first\"").next().unwrap();
+        assert_eq!(plan.matches("class=\"plan__num\"").count(), 30, "{lang:?}");
+        assert_eq!(plan.matches("name=\"plan-filter\"").count(), 5, "{lang:?}");
+        for kind in ["real", "docker", "sim", "mixed"] {
+            assert!(
+                plan.contains(&format!("id=\"pf-{kind}\"")),
+                "{lang:?}: {kind}"
+            );
+        }
+        assert!(plan.contains("<small>30</small>"), "{lang:?}");
+        // The fourteen priorities of the Mac agent.
+        let mac = html.split("id=\"mac-first\"").nth(1).unwrap();
+        assert_eq!(mac.matches("class=\"plan__num\"").count(), 14, "{lang:?}");
+        assert!(
+            mac.contains(&format!("href=\"/{}/mac/\"", lang.code())),
+            "{lang:?}"
+        );
     }
 }
 

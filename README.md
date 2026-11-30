@@ -20,7 +20,7 @@ artifacts and the deployment. An independent alternative to GitHub Actions and G
 CI, with a distributed architecture, autonomous runners and a professional interface.
 
 The project is in design (phase 01 of 12). **This repository holds its presentation
-website**: what RUNIX is, its twenty-five modules, its simulation lab, its architecture and its roadmap.
+website**: what RUNIX is, its twenty-nine modules, its simulation lab, its architecture and its roadmap.
 
 ## The website
 
@@ -40,7 +40,7 @@ Written in Rust only, with [Paquets](https://github.com/maxlestage/Paquets):
 |---|---|
 | `/` | goes to `/en/`, `/fr/` or `/es/` (the language of the browser) |
 | `/{lang}/` | overview: vision, live pipeline, workflows, runners, sandbox, cache, security, signature features, CLI, deployment |
-| `/{lang}/platform/` | the twenty-five modules |
+| `/{lang}/platform/` | the twenty-nine modules |
 | `/{lang}/lab/` | RUNIX LAB: a whole CI infrastructure on one computer, real Linux containers and simulated machines, with a live fleet to break |
 | `/{lang}/apple/` | the Apple pipeline: three execution engines, what really runs on Linux, and what needs a Mac |
 | `/{lang}/mac/` | the Mac Native Runner: a native agent turns your Mac into a real build machine, with its pools and its security |

@@ -20,7 +20,7 @@ artefacts et au déploiement. Une alternative indépendante à GitHub Actions et
 avec une architecture distribuée, des runners autonomes et une interface professionnelle.
 
 Le projet est en conception (phase 01 sur 12). **Ce dépôt contient son site de
-présentation** : ce qu'est RUNIX, ses vingt-cinq modules, son laboratoire de simulation, son architecture et sa feuille
+présentation** : ce qu'est RUNIX, ses vingt-neuf modules, son laboratoire de simulation, son architecture et sa feuille
 de route.
 
 ## Le site
@@ -41,7 +41,7 @@ de route.
 |---|---|
 | `/` | renvoie vers `/en/`, `/fr/` ou `/es/` (la langue du navigateur) |
 | `/{lang}/` | présentation : vision, pipeline en direct, workflows, runners, sandbox, cache, sécurité, fonctionnalités phares, CLI, déploiement |
-| `/{lang}/platform/` | les vingt-cinq modules |
+| `/{lang}/platform/` | les vingt-neuf modules |
 | `/{lang}/lab/` | RUNIX LAB : toute une infrastructure CI sur un ordinateur, de vrais conteneurs Linux et des machines simulées, avec un parc en direct à casser |
 | `/{lang}/apple/` | le pipeline Apple : trois moteurs d'exécution, ce qui tourne réellement sous Linux, et ce qui exige un Mac |
 | `/{lang}/mac/` | le Mac Native Runner : un agent natif fait de votre Mac une vraie machine de build, avec ses pools et sa sécurité |
