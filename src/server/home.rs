@@ -887,14 +887,14 @@ fn lab(ctx: &Ctx<'_>) -> Element {
                 "12",
                 same("RUNIX LAB · Apple").get(ctx.lang()),
                 t(L(
-                    "A real platform, a simulated fleet, an Apple pipeline ready for the day a Mac arrives",
-                    "Une vraie plateforme, un parc simulé, un pipeline Apple prêt pour le jour où un Mac arrive",
-                    "Una plataforma real, un parque simulado, un pipeline de Apple listo para el día que llegue un Mac",
+                    "A real platform, a simulated fleet, and your own Mac for the real Apple builds",
+                    "Une vraie plateforme, un parc simulé, et votre propre Mac pour les vrais builds Apple",
+                    "Una plataforma real, un parque simulado, y tu propio Mac para los builds reales de Apple",
                 )),
                 t(L(
-                    "RUNIX is meant to really build, test, sign and deploy, iOS apps included, without a fleet of Macs to buy first. Docker really runs the Linux jobs, the Swift tools that work on Linux are real, and only what is impossible without macOS is simulated, until a remote Mac is plugged in.",
-                    "RUNIX doit réellement compiler, tester, signer et déployer, applications iOS comprises, sans parc de Mac à acheter d'abord. Docker exécute réellement les jobs Linux, les outils Swift compatibles Linux sont réels, et seul ce qui est impossible sans macOS est simulé, jusqu'à ce qu'un Mac distant soit branché.",
-                    "RUNIX debe compilar, probar, firmar y desplegar de verdad, aplicaciones iOS incluidas, sin un parque de Mac que comprar primero. Docker ejecuta de verdad los jobs Linux, las herramientas de Swift compatibles con Linux son reales, y solo se simula lo que es imposible sin macOS, hasta que se conecte un Mac remoto.",
+                    "RUNIX is meant to really build, test, sign and deploy, iOS apps included, without a fleet of Macs to buy first. Docker really runs the Linux jobs, the Swift tools that work on Linux are real, and what is impossible without macOS runs on your own Mac, connected as a native RUNIX agent. Only the fleet you do not have is simulated.",
+                    "RUNIX doit réellement compiler, tester, signer et déployer, applications iOS comprises, sans parc de Mac à acheter d'abord. Docker exécute réellement les jobs Linux, les outils Swift compatibles Linux sont réels, et ce qui est impossible sans macOS tourne sur votre propre Mac, connecté comme un agent RUNIX natif. Seul le parc que vous n'avez pas est simulé.",
+                    "RUNIX debe compilar, probar, firmar y desplegar de verdad, aplicaciones iOS incluidas, sin un parque de Mac que comprar primero. Docker ejecuta de verdad los jobs Linux, las herramientas de Swift compatibles con Linux son reales, y lo que es imposible sin macOS corre en tu propio Mac, conectado como un agente nativo de RUNIX. Solo se simula el parque que no tienes.",
                 )),
             ))
             .child(super::lab::motto())
@@ -914,6 +914,14 @@ fn lab(ctx: &Ctx<'_>) -> Element {
                                     "Abrir el laboratorio",
                                 )))
                                 .into(),
+                            icon("arrow").into(),
+                        ],
+                    ))
+                    .child(button_link(
+                        ctx.page(PageKind::Mac).href(),
+                        "btn--ghost",
+                        vec![
+                            span().text("Mac Native Runner").into(),
                             icon("arrow").into(),
                         ],
                     ))

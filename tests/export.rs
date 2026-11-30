@@ -58,6 +58,7 @@ async fn exports_every_page_behind_the_base_path() {
         "fr/platform/index.html",
         "en/lab/index.html",
         "es/apple/index.html",
+        "fr/mac/index.html",
         "es/architecture/index.html",
         "fr/roadmap/index.html",
         "es/404/index.html",

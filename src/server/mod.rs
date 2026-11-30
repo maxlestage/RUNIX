@@ -9,6 +9,8 @@ pub mod export;
 pub mod home;
 pub mod lab;
 pub mod lab_content;
+pub mod mac;
+pub mod mac_content;
 pub mod pages;
 pub mod style;
 pub mod yaml;

@@ -41,7 +41,7 @@ pub fn motto() -> Element {
 }
 
 /// A plain warning: what the lab does not do.
-fn callout(text: &'static str) -> Element {
+pub fn callout(text: &'static str) -> Element {
     p().class("callout")
         .attr("data-reveal", "")
         .child(icon("lock"))
@@ -49,7 +49,7 @@ fn callout(text: &'static str) -> Element {
 }
 
 /// A window of commands, each with its copy button.
-fn command_window(ctx: &Ctx<'_>, title: &'static str, commands: &[&'static str]) -> Element {
+pub fn command_window(ctx: &Ctx<'_>, title: &'static str, commands: &[&'static str]) -> Element {
     div()
         .class("window")
         .attr("data-reveal", "right")
@@ -80,7 +80,7 @@ fn command_window(ctx: &Ctx<'_>, title: &'static str, commands: &[&'static str])
 }
 
 /// A window showing a highlighted YAML file.
-fn yaml_window(file: &'static str, source: &str) -> Element {
+pub fn yaml_window(file: &'static str, source: &str) -> Element {
     div()
         .class("window")
         .attr("data-reveal", "right")
@@ -167,9 +167,9 @@ pub fn lab(ctx: &Ctx<'_>) -> Page {
                                 )),
                             ]))
                             .child(callout(t(L(
-                                "The important limit: a Linux container is not macOS. Real Xcode builds, iOS simulators and Apple signing will have to be validated later, on macOS hardware.",
-                                "La limite importante : un conteneur Linux ne reproduit pas macOS. Les vrais builds Xcode, les simulateurs iOS et la signature Apple devront être validés plus tard, sur du matériel macOS.",
-                                "El límite importante: un contenedor Linux no es macOS. Los builds reales de Xcode, los simuladores de iOS y la firma de Apple tendrán que validarse más adelante, en hardware macOS.",
+                                "The important limit: a Linux container is not macOS. Real Xcode builds, iOS simulators and Apple signing run on a real Mac: yours, through the RUNIX Mac agent.",
+                                "La limite importante : un conteneur Linux ne reproduit pas macOS. Les vrais builds Xcode, les simulateurs iOS et la signature Apple tournent sur un vrai Mac : le vôtre, par l'agent Mac de RUNIX.",
+                                "El límite importante: un contenedor Linux no es macOS. Los builds reales de Xcode, los simuladores de iOS y la firma de Apple corren en un Mac real: el tuyo, mediante el agente Mac de RUNIX.",
                             )))),
                     ),
             ),
@@ -407,9 +407,9 @@ pub fn lab(ctx: &Ctx<'_>) -> Page {
                 p().class("lead lead--sm")
                     .attr("data-reveal", "")
                     .text(t(L(
-                        "The workflows will not need to be rewritten when real hardware is added.",
-                        "Les workflows n'auront pas besoin d'être réécrits lors de l'ajout du matériel réel.",
-                        "Los workflows no tendrán que reescribirse cuando se añada hardware real.",
+                        "The workflows do not need to be rewritten to move from the simulated Mac to the real one.",
+                        "Les workflows n'ont pas besoin d'être réécrits pour passer du Mac simulé au Mac réel.",
+                        "Los workflows no necesitan reescribirse para pasar del Mac simulado al Mac real.",
                     ))),
             )
             .child(

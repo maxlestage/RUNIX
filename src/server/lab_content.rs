@@ -561,9 +561,9 @@ pub const MAC_MODES: [(L, L, &[L]); 2] = [
     (
         L("Mac Native", "Mac Native", "Mac Native"),
         L(
-            "Later, on real macOS hardware",
-            "Plus tard, sur du vrai matériel macOS",
-            "Más adelante, en hardware macOS real",
+            "On your own Mac, through the native agent",
+            "Sur votre propre Mac, par l'agent natif",
+            "En tu propio Mac, mediante el agente nativo",
         ),
         &[
             L("Real macOS agent", "Agent macOS réel", "Agente macOS real"),

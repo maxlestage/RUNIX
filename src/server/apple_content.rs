@@ -1,6 +1,6 @@
 //! What the site says about the Apple pipeline: the three execution engines, what really
 //! runs on Linux and what needs a Mac, the project analyzer, the build simulator and the
-//! remote Mac executor, in English, French and Spanish.
+//! Mac native runner, in English, French and Spanish.
 
 use crate::i18n::{L, same};
 
@@ -15,8 +15,10 @@ pub enum Need {
     Mac,
     /// Needs the real Apple chain (macOS, Apple tools and accounts).
     AppleChain,
-    /// Optional, plugged in later.
-    Later,
+    /// Really runs on a Mac connected through its native agent.
+    MacNative,
+    /// Depends on the machine, the target or the configuration.
+    Depends,
 }
 
 impl Need {
@@ -25,7 +27,8 @@ impl Need {
             Need::Linux => "real",
             Need::Simulation => "sim",
             Need::Mac | Need::AppleChain => "mac",
-            Need::Later => "mixed",
+            Need::MacNative => "native",
+            Need::Depends => "mixed",
         }
     }
 
@@ -39,10 +42,11 @@ impl Need {
                 "Chaîne Apple réelle requise",
                 "Cadena Apple real necesaria",
             ),
-            Need::Later => L(
-                "Optional, later",
-                "Optionnel, plus tard",
-                "Opcional, más adelante",
+            Need::MacNative => L("Real on your Mac", "Réel sur votre Mac", "Real en tu Mac"),
+            Need::Depends => L(
+                "It depends",
+                "Selon la configuration",
+                "Según la configuración",
             ),
         }
     }
@@ -80,18 +84,18 @@ pub const ENGINES: [(&str, &str, Need, L, L, L); 3] = [
         ),
     ),
     (
-        "Remote Mac Executor",
+        "Mac Native Runner",
         "deploy",
-        Need::Later,
+        Need::MacNative,
         L(
-            "Real Xcode builds, on a Mac plugged in later",
-            "Builds Xcode réels, sur un Mac branché plus tard",
-            "Builds reales de Xcode, en un Mac conectado más adelante",
+            "Real Xcode builds, on your own Mac, through a native agent",
+            "Builds Xcode réels, sur votre propre Mac, par un agent natif",
+            "Builds reales de Xcode, en tu propio Mac, mediante un agente nativo",
         ),
         L(
-            "Optional, later",
-            "Optionnel, ultérieur",
-            "Opcional, posterior",
+            "Your own Mac, no fleet",
+            "Votre propre Mac, sans parc",
+            "Tu propio Mac, sin parque",
         ),
         L(
             "Real Xcode builds",
@@ -404,7 +408,7 @@ pub const BUILD_CHAIN: [(L, bool); 9] = [
 
 /// The real chain, once a Mac is connected.
 pub const MAC_CHAIN: [&str; 6] = [
-    "Remote Mac Agent",
+    "RUNIX Mac Agent",
     "Xcode",
     "iOS build",
     "Signing",
@@ -412,9 +416,9 @@ pub const MAC_CHAIN: [&str; 6] = [
     "App Store Connect",
 ];
 
-/// The Macs RUNIX could connect later.
+/// The Macs RUNIX can connect: yours first, others later.
 pub const REMOTE_MACS: [L; 5] = [
-    L("A personal Mac", "Un Mac personnel", "Un Mac personal"),
+    L("Your own Mac", "Votre propre Mac", "Tu propio Mac"),
     L("A borrowed Mac", "Un Mac prêté", "Un Mac prestado"),
     L("A remote Mac", "Un Mac distant", "Un Mac remoto"),
     L(
@@ -429,7 +433,7 @@ pub const REMOTE_MACS: [L; 5] = [
     ),
 ];
 
-/// What makes the remote Mac executor a standard executor.
+/// What makes the Mac runner a standard executor.
 pub const EXECUTOR: [L; 5] = [
     L("Authentication", "Authentification", "Autenticación"),
     L("Capabilities", "Capacités", "Capacidades"),
@@ -473,7 +477,7 @@ pub const WITHOUT_MAC: [(L, Need, L); 20] = [
     (same("Mac Machine Manager"), Need::Simulation, same("")),
     (same("Xcode Build Simulator"), Need::Simulation, same("")),
     (
-        same("Remote Mac Protocol"),
+        same("RUNIX Agent Protocol"),
         Need::Linux,
         L(
             "Developed and tested on the Linux side",
@@ -534,7 +538,8 @@ mod tests {
             Need::Simulation,
             Need::Mac,
             Need::AppleChain,
-            Need::Later,
+            Need::MacNative,
+            Need::Depends,
         ] {
             texts.push(need.label());
             assert!(!need.key().is_empty());

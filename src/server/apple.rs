@@ -1,6 +1,6 @@
 //! The Apple page: how RUNIX gets to real iOS builds without owning a fleet of Macs.
-//! What Linux can run is real, what needs macOS is simulated and said so, and a remote
-//! Mac plugs in later without changing the heart of the CI.
+//! What Linux can run is real, what needs macOS is simulated and said so until a Mac is
+//! there, and the Mac plugs in as a native agent without changing the heart of the CI.
 
 use paquets::prelude::*;
 
@@ -38,7 +38,7 @@ fn callout(text: &'static str) -> Element {
 }
 
 /// A grid of rows: what, a badge, a detail.
-fn need_table(ctx: &Ctx<'_>, rows: &[(L, Need, L)]) -> Element {
+pub fn need_table(ctx: &Ctx<'_>, rows: &[(L, Need, L)]) -> Element {
     dl().class("reality")
         .children(rows.iter().enumerate().map(|(i, (what, need, detail))| {
             let detail = ctx.t(*detail);
@@ -95,9 +95,9 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
         "Builds reales de iOS, sin comprar un parque de Mac",
     ));
     let lead = t(L(
-        "RUNIX is meant to really build, test, sign and deploy iOS apps. It can be developed without a single Mac, but Linux in Docker does not replace a Mac for Apple's toolchain. So RUNIX works without a Mac while it is being built, and is designed for a Mac to be plugged in later without changing the heart of the CI.",
-        "RUNIX doit réellement compiler, tester, signer et déployer des applications iOS. Il peut être développé sans un seul Mac, mais Linux dans Docker ne remplace pas un Mac pour la chaîne Apple. RUNIX fonctionne donc sans Mac pendant son développement, et il est conçu pour qu'on y branche un Mac plus tard, sans modifier le cœur de la CI.",
-        "RUNIX debe compilar, probar, firmar y desplegar de verdad aplicaciones iOS. Puede desarrollarse sin un solo Mac, pero Linux en Docker no sustituye a un Mac para la cadena de Apple. Por eso RUNIX funciona sin Mac durante su desarrollo, y está diseñado para conectarle un Mac más adelante sin modificar el corazón de la CI.",
+        "RUNIX is meant to really build, test, sign and deploy iOS apps. It can be developed without a single Mac, but Linux in Docker does not replace a Mac for Apple's toolchain. So RUNIX works without a Mac while it is being built, and your own Mac plugs in as a native agent, without changing the heart of the CI.",
+        "RUNIX doit réellement compiler, tester, signer et déployer des applications iOS. Il peut être développé sans un seul Mac, mais Linux dans Docker ne remplace pas un Mac pour la chaîne Apple. RUNIX fonctionne donc sans Mac pendant son développement, et votre propre Mac s'y branche comme un agent natif, sans modifier le cœur de la CI.",
+        "RUNIX debe compilar, probar, firmar y desplegar de verdad aplicaciones iOS. Puede desarrollarse sin un solo Mac, pero Linux en Docker no sustituye a un Mac para la cadena de Apple. Por eso RUNIX funciona sin Mac durante su desarrollo, y tu propio Mac se conecta como un agente nativo, sin modificar el corazón de la CI.",
     ));
 
     let live = section().class("section").id("pipeline").child(
@@ -112,9 +112,9 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
                     "Conecta un Mac: nada más cambia",
                 )),
                 t(L(
-                    "Run this iOS pipeline without a Mac: what Linux can do really runs, the Apple steps are simulated and marked as such, and there is nothing to publish. Then connect a remote Mac: the same workflow becomes real, from Xcode to App Store Connect.",
-                    "Lancez ce pipeline iOS sans Mac : ce que Linux sait faire tourne réellement, les étapes Apple sont simulées et marquées comme telles, et il n'y a rien à publier. Branchez ensuite un Mac distant : le même workflow devient réel, de Xcode à App Store Connect.",
-                    "Ejecuta este pipeline de iOS sin Mac: lo que Linux sabe hacer se ejecuta de verdad, los pasos de Apple se simulan y se marcan como tales, y no hay nada que publicar. Luego conecta un Mac remoto: el mismo workflow se vuelve real, de Xcode a App Store Connect.",
+                    "Run this iOS pipeline without a Mac: what Linux can do really runs, the Apple steps are simulated and marked as such, and there is nothing to publish. Then connect your Mac: the same workflow becomes real, from Xcode to App Store Connect.",
+                    "Lancez ce pipeline iOS sans Mac : ce que Linux sait faire tourne réellement, les étapes Apple sont simulées et marquées comme telles, et il n'y a rien à publier. Branchez ensuite votre Mac : le même workflow devient réel, de Xcode à App Store Connect.",
+                    "Ejecuta este pipeline de iOS sin Mac: lo que Linux sabe hacer se ejecuta de verdad, los pasos de Apple se simulan y se marcan como tales, y no hay nada que publicar. Luego conecta tu Mac: el mismo workflow se vuelve real, de Xcode a App Store Connect.",
                 )),
             ))
             .child(
@@ -181,9 +181,9 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
                     "Un scheduler, tres formas de ejecutar un job",
                 )),
                 t(L(
-                    "The remote Mac engine is planned from the start, even with no Mac at all: the results of the three engines meet in the same pipeline.",
-                    "Le moteur Remote Mac est prévu dès le départ, même sans aucun Mac : les résultats des trois moteurs se rejoignent dans le même pipeline.",
-                    "El motor Remote Mac está previsto desde el principio, aun sin ningún Mac: los resultados de los tres motores confluyen en el mismo pipeline.",
+                    "The Mac engine is an official part of RUNIX from the first phases, not a feature added at the end: the results of the three engines meet in the same pipeline.",
+                    "Le moteur Mac est un composant officiel de RUNIX dès les premières phases, pas une fonctionnalité ajoutée à la fin : les résultats des trois moteurs se rejoignent dans le même pipeline.",
+                    "El motor Mac es un componente oficial de RUNIX desde las primeras fases, no una función añadida al final: los resultados de los tres motores confluyen en el mismo pipeline.",
                 )),
             ))
             .child(
@@ -327,21 +327,21 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
             ))),
     );
 
-    let remote = section().class("section section--alt").id("remote-mac").child(
+    let remote = section().class("section section--alt").id("mac-runner").child(
         div()
             .class("wrap")
             .child(head(
                 "06",
-                "Remote Mac Executor",
+                "Mac Native Runner",
                 t(L(
-                    "The day you want to really publish an iOS app",
-                    "Le jour où vous voudrez vraiment publier une application iOS",
-                    "El día que quieras publicar de verdad una aplicación iOS",
+                    "The real Apple chain runs on your own Mac",
+                    "La vraie chaîne Apple tourne sur votre propre Mac",
+                    "La cadena real de Apple corre en tu propio Mac",
                 )),
                 t(L(
-                    "RUNIX is already ready to receive a remote Mac. The fleet of Macs is no longer a prerequisite to develop RUNIX: it becomes an external capacity RUNIX knows how to use when it is there.",
-                    "RUNIX est déjà prêt à recevoir un Mac distant. Le parc Mac n'est plus un prérequis au développement de RUNIX : il devient une capacité externe que RUNIX sait exploiter lorsqu'elle est disponible.",
-                    "RUNIX ya está listo para recibir un Mac remoto. El parque de Mac deja de ser un requisito para desarrollar RUNIX: se convierte en una capacidad externa que RUNIX sabe aprovechar cuando está disponible.",
+                    "A native agent turns your Mac into a RUNIX machine in its own right. A fleet of Macs is no longer a prerequisite: one Mac does the real builds, and the simulated fleet of the lab exercises everything else.",
+                    "Un agent natif fait de votre Mac une machine RUNIX à part entière. Un parc de Mac n'est plus un prérequis : un seul Mac fait les vrais builds, et le parc simulé du laboratoire fait travailler tout le reste.",
+                    "Un agente nativo convierte tu Mac en una máquina RUNIX de pleno derecho. Un parque de Mac deja de ser un requisito: un solo Mac hace los builds reales, y el parque simulado del laboratorio pone a prueba todo lo demás.",
                 )),
             ))
             .child(
@@ -403,7 +403,7 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
                                         span()
                                             .class("arch__node arch__node--mac")
                                             .child(icon("deploy"))
-                                            .child(span().text("Remote Mac Agent")),
+                                            .child(span().text("RUNIX Mac Agent")),
                                     ),
                             ),
                     )
@@ -441,9 +441,9 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
                                 h3().class("sub sub--first")
                                     .attr("data-reveal", "")
                                     .text(t(L(
-                                        "What RUNIX could connect later",
-                                        "Ce que RUNIX pourra connecter plus tard",
-                                        "Lo que RUNIX podrá conectar más adelante",
+                                        "The Macs RUNIX can connect",
+                                        "Les Mac que RUNIX peut connecter",
+                                        "Los Mac que RUNIX puede conectar",
                                     ))),
                             )
                             .child(chips("chips--wave", REMOTE_MACS.map(t)).attr("data-reveal", "")),
@@ -464,9 +464,9 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
                                 p().class("lead lead--sm")
                                     .attr("data-reveal", "")
                                     .text(t(L(
-                                        "Its protocol is developed and tested on the Linux side, before any Mac exists.",
-                                        "Son protocole est développé et testé côté Linux, avant même qu'un Mac existe.",
-                                        "Su protocolo se desarrolla y se prueba del lado Linux, antes de que exista ningún Mac.",
+                                        "Its protocol is developed and tested on the Linux side too, so the agent is not the only thing that proves it.",
+                                        "Son protocole est aussi développé et testé côté Linux : l'agent n'est pas le seul à le prouver.",
+                                        "Su protocolo también se desarrolla y se prueba del lado Linux: el agente no es el único que lo demuestra.",
                                     ))),
                             ),
                     ),
@@ -485,9 +485,9 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
                     "Desarrollado en local, sin parque de Mac",
                 )),
                 t(L(
-                    "Seventeen of these twenty parts can be built and tested today, on one computer. The last three wait for a real Mac, and RUNIX says so.",
-                    "Dix-sept de ces vingt parties peuvent être construites et testées dès aujourd'hui, sur un ordinateur. Les trois dernières attendent un vrai Mac, et RUNIX le dit.",
-                    "Diecisiete de estas veinte partes pueden construirse y probarse hoy, en un ordenador. Las tres últimas esperan un Mac real, y RUNIX lo dice.",
+                    "Seventeen of these twenty parts can be built and tested today, on one computer. The last three need a real Mac: yours, through the native agent.",
+                    "Dix-sept de ces vingt parties peuvent être construites et testées dès aujourd'hui, sur un ordinateur. Les trois dernières exigent un vrai Mac : le vôtre, par l'agent natif.",
+                    "Diecisiete de estas veinte partes pueden construirse y probarse hoy, en un ordenador. Las tres últimas exigen un Mac real: el tuyo, mediante el agente nativo.",
                 )),
             ))
             .child(need_table(ctx, &WITHOUT_MAC))
@@ -502,6 +502,14 @@ pub fn apple(ctx: &Ctx<'_>) -> Page {
                 div()
                     .class("more more--actions")
                     .attr("data-reveal", "")
+                    .child(button_link(
+                        ctx.page(PageKind::Mac).href(),
+                        "btn--primary",
+                        vec![
+                            span().text("Mac Native Runner").into(),
+                            icon("arrow").into(),
+                        ],
+                    ))
                     .child(button_link(
                         ctx.page(PageKind::Lab).href(),
                         "btn--ghost",
