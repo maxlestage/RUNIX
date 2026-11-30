@@ -866,7 +866,9 @@ pipeline:
       network: restricted
     retry:
       max: 2
-      on: [runner_lost, timeout]"#,
+      on: [runner_lost, timeout]
+    steps:
+      - run: cargo build --release"#,
     ),
 ];
 

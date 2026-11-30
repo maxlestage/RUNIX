@@ -19,8 +19,27 @@ piece of software: from the commit to the build, the tests, the security checks,
 artifacts and the deployment. An independent alternative to GitHub Actions and GitLab
 CI, with a distributed architecture, autonomous runners and a professional interface.
 
-The project is in design (phase 01 of 12). **This repository holds its presentation
-website**: what RUNIX is, its twenty-nine modules, its simulation lab, its architecture and its roadmap.
+The project is in development (phase 01 of 12). This repository holds **the platform**,
+one crate per component, and **its presentation website**: what RUNIX is, its twenty-nine modules, its simulation lab, its architecture and its roadmap.
+
+## The platform
+
+RUNIX is built phase by phase, following [its roadmap](https://maxlestage.github.io/RUNIX/en/roadmap/).
+What exists today:
+
+| Crate | Does |
+|---|---|
+| [`crates/runix-workflow`](crates/runix-workflow) | the workflow format (YAML), its checks (unknown jobs, cycles, matrices, resources, retries, `if:` conditions), and its plan: every job, matrices expanded, in stages of a DAG |
+| [`crates/runix-cli`](crates/runix-cli) | the `runix` command: `init`, `validate`, `pipeline inspect` (the plan of a pipeline before it runs, also in JSON) |
+
+```sh
+cargo run -p runix-cli -- init                       # .runix/pipeline.yml
+cargo run -p runix-cli -- validate                   # ✓ workflow valid · 3 jobs · 3 stages · DAG acyclic
+cargo run -p runix-cli -- pipeline inspect --branch dev
+```
+
+This repository describes its own pipeline in the RUNIX format, in
+[`.runix/pipeline.yml`](.runix/pipeline.yml), and the CI checks it with `runix validate`.
 
 ## The website
 

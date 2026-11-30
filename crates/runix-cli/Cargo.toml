@@ -1,0 +1,17 @@
+[package]
+name = "runix-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The runix command line tool."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[[bin]]
+name = "runix"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+runix-workflow = { path = "../runix-workflow" }
+serde_json = "1"

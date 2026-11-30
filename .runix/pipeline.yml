@@ -1,0 +1,58 @@
+# The pipeline of this repository, written in the RUNIX format. GitHub Actions still
+# runs it (.github/workflows/ci.yml) until RUNIX can; the CI already checks this file
+# with `runix validate`.
+version: 1
+project: runix
+pipeline:
+  name: main
+  trigger:
+    push:
+      branches: [dev, master]
+    pull_request: true
+  concurrency:
+    group: main
+    limit: 1
+  jobs:
+    format:
+      runner: linux
+      steps:
+        - checkout
+        - run: cargo fmt --all --check
+    clippy:
+      runner: linux
+      depends_on: [format]
+      matrix:
+        target: [native, wasm32]
+      steps:
+        - checkout
+        - run: cargo clippy --target ${{ matrix.target }} -- -D warnings
+    tests:
+      runner: linux
+      depends_on: [format]
+      resources:
+        cpu: 4
+        memory: 8GB
+        timeout: 30m
+        network: restricted
+      steps:
+        - checkout
+        - run: cargo test --workspace
+    export:
+      runner: linux
+      depends_on: [clippy, tests]
+      steps:
+        - checkout
+        - run: BASE_PATH=/RUNIX cargo run --release -- export dist
+        - artifact:
+            upload: dist
+            name: website
+    merge:
+      runner: linux
+      depends_on: [export]
+      if: branch != "master" && event == "push"
+      retry:
+        max: 2
+        on: [runner_lost]
+      steps:
+        - checkout
+        - run: git merge --no-ff dev && git push origin master

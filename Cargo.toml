@@ -19,6 +19,12 @@ crate-type = ["cdylib", "rlib"]
 name = "runix-site"
 path = "src/main.rs"
 
+# The RUNIX platform: one crate per component, as planned in the architecture.
+# The website (the package above) is a member too.
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 paquets = { git = "https://github.com/maxlestage/Paquets", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -53,6 +59,10 @@ web-sys = { version = "0.3", features = [
   "Storage",
   "Window",
 ] }
+
+# Every workflow the site shows is checked by the real parser of RUNIX.
+[dev-dependencies]
+runix-workflow = { path = "crates/runix-workflow" }
 
 [profile.release]
 lto = "thin"

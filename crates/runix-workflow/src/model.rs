@@ -1,0 +1,280 @@
+//! The YAML format of a RUNIX workflow, as it is written in `.runix/pipeline.yml`.
+//!
+//! Two layouts are accepted: the jobs under `pipeline:` (with its name, triggers and
+//! concurrency), or directly under `jobs:` at the top of the file. A job declares where
+//! it runs with `runner:` (a label, or an operating system) or with `machine:` (an
+//! operating system, a pool, and whether it really runs or is simulated).
+
+use std::fmt;
+
+use indexmap::IndexMap;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+
+/// The file as it is written, before it is checked.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    #[serde(default)]
+    pub version: Option<Scalar>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pipeline: Option<PipelineSection>,
+    #[serde(default)]
+    pub jobs: Option<IndexMap<String, Job>>,
+}
+
+/// `pipeline:`: the name, the triggers, the concurrency and the jobs.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineSection {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<Trigger>,
+    #[serde(default)]
+    pub concurrency: Option<Concurrency>,
+    #[serde(default)]
+    pub jobs: IndexMap<String, Job>,
+}
+
+/// What starts the pipeline.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Trigger {
+    #[serde(default)]
+    pub push: Option<Filter>,
+    #[serde(default)]
+    pub pull_request: Option<Switch>,
+    #[serde(default)]
+    pub merge_request: Option<Switch>,
+    #[serde(default)]
+    pub tag: Option<Switch>,
+    #[serde(default)]
+    pub release: Option<bool>,
+    #[serde(default)]
+    pub manual: Option<bool>,
+    #[serde(default)]
+    pub webhook: Option<bool>,
+    /// Cron schedules, e.g. `"0 3 * * *"`.
+    #[serde(default)]
+    pub cron: Vec<String>,
+}
+
+/// Branches, tags and paths that a trigger is limited to.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Filter {
+    #[serde(default)]
+    pub branches: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// `true`, `false`, or a filter.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Switch {
+    On(bool),
+    Filter(Filter),
+}
+
+/// At most `limit` pipelines of the same `group` at a time.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Concurrency {
+    pub group: String,
+    pub limit: u32,
+}
+
+/// A job, as it is written.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    #[serde(default)]
+    pub runner: Option<Runner>,
+    #[serde(default)]
+    pub machine: Option<Machine>,
+    /// The jobs that must succeed first. `needs:` is accepted too.
+    #[serde(default, alias = "needs")]
+    pub depends_on: Vec<String>,
+    /// A condition, e.g. `branch == "main"`.
+    #[serde(default, rename = "if")]
+    pub condition: Option<String>,
+    /// Waits for an approval before it runs.
+    #[serde(default)]
+    pub manual: bool,
+    /// One job per combination of the values of the axes.
+    #[serde(default)]
+    pub matrix: Option<IndexMap<String, Vec<Scalar>>>,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub resources: Option<Resources>,
+    #[serde(default)]
+    pub retry: Option<Retry>,
+    /// A duration, e.g. `30m`.
+    #[serde(default)]
+    pub timeout: Option<String>,
+}
+
+/// `runner: linux`, or `runner: { os: linux }`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Runner {
+    Label(String),
+    Spec(RunnerSpec),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerSpec {
+    pub os: String,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+/// `machine: { os: macos, execution: real, pool: mac-native }`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Machine {
+    pub os: String,
+    #[serde(default)]
+    pub execution: Execution,
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub architecture: Option<String>,
+}
+
+/// Whether a job really runs, or is simulated (on a machine that is not there, such
+/// as a Mac in the lab). A simulated result is never presented as a real one.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Execution {
+    #[default]
+    Real,
+    Simulated,
+}
+
+impl fmt::Display for Execution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Execution::Real => "real",
+            Execution::Simulated => "simulated",
+        })
+    }
+}
+
+/// A step of a job.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Step {
+    /// A built-in action, e.g. `checkout`.
+    Action(String),
+    /// `run: cargo test`, with optional parameters.
+    Run(RunStep),
+    /// `artifact: { upload: target/release, name: release-build }`.
+    Artifact(ArtifactStep),
+    /// Anything else: reported by the validation, with its keys.
+    Unknown(IndexMap<String, IgnoredAny>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RunStep {
+    pub run: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub with: IndexMap<String, Scalar>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactStep {
+    pub artifact: Artifact,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub upload: String,
+    pub name: String,
+}
+
+/// The resources a job is given, enforced by the runner.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    #[serde(default)]
+    pub cpu: Option<u32>,
+    /// A size, e.g. `8GB`.
+    #[serde(default)]
+    pub memory: Option<String>,
+    #[serde(default)]
+    pub disk: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub network: Option<Network>,
+}
+
+/// The network a job may reach.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    /// No network at all.
+    None,
+    /// Only what the policy allows.
+    Restricted,
+    /// Every host.
+    Full,
+}
+
+/// Runs a failed job again, for the reasons listed.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    pub max: u32,
+    #[serde(default)]
+    pub on: Vec<RetryReason>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryReason {
+    /// The runner disappeared during the job.
+    RunnerLost,
+    Timeout,
+    /// The job itself failed.
+    Failure,
+}
+
+/// A value of a matrix or of a parameter: text, a number or a boolean.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Scalar {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl fmt::Display for Scalar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scalar::Bool(b) => write!(f, "{b}"),
+            Scalar::Int(n) => write!(f, "{n}"),
+            Scalar::Float(x) => write!(f, "{x}"),
+            Scalar::Text(s) => f.write_str(s),
+        }
+    }
+}
