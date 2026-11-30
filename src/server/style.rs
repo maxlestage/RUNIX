@@ -12,7 +12,14 @@ pub fn css() -> &'static str {
     static CSS: OnceLock<String> = OnceLock::new();
     CSS.get_or_init(|| {
         let mut css = String::with_capacity(
-            BASE.len() + PARTS.len() + PAGES.len() + LAB.len() + APPLE.len() + MAC.len() + 4096,
+            BASE.len()
+                + PARTS.len()
+                + PAGES.len()
+                + LAB.len()
+                + APPLE.len()
+                + MAC.len()
+                + PLANF.len()
+                + 4096,
         );
         css.push_str(BASE);
         css.push_str(PARTS);
@@ -20,6 +27,7 @@ pub fn css() -> &'static str {
         css.push_str(LAB);
         css.push_str(APPLE);
         css.push_str(MAC);
+        css.push_str(PLANF);
         // The lines of a code sample appear one after the other.
         for line in 1..=34 {
             css.push_str(&format!(
@@ -783,6 +791,25 @@ const MAC: &str = r##"
 @media (min-width:640px){
 .agent__grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
+"##;
+
+const PLANF: &str = r##"
+/* The plan filter of the roadmap (radio buttons and :has, no script) */
+.planf__filters{position:relative;display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.planf__filters input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.planf__filters label{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:8px 14px;border:1px solid var(--line2);border-radius:12px;background:var(--panel);color:var(--muted);font:600 13px var(--mono);cursor:pointer;transition:border-color .25s,color .25s,background .25s}
+.planf__filters label small{padding:1px 7px;border-radius:999px;background:var(--line);color:var(--fg);font-size:11px}
+.planf__filters label:hover{border-color:var(--green)}
+.planf__filters input:checked+label{border-color:var(--green);background:rgba(0,255,157,.08);color:var(--green)}
+.planf__filters input:checked+label[data-kind="docker"]{border-color:var(--blue);background:rgba(90,169,255,.1);color:var(--blue)}
+.planf__filters input:checked+label[data-kind="sim"]{border-color:var(--violet);background:rgba(180,140,255,.1);color:var(--violet)}
+.planf__filters input:checked+label[data-kind="mixed"]{border-color:var(--amber);background:rgba(255,194,75,.1);color:var(--amber)}
+.planf__filters input:focus-visible+label{outline:2px solid var(--green);outline-offset:3px}
+.planf .plan li{animation:log-in .45s var(--ease) backwards;animation-delay:calc(var(--i)*35ms)}
+.planf:has(#pf-real:checked) .plan li:not([data-kind="real"]),
+.planf:has(#pf-docker:checked) .plan li:not([data-kind="docker"]),
+.planf:has(#pf-sim:checked) .plan li:not([data-kind="sim"]),
+.planf:has(#pf-mixed:checked) .plan li:not([data-kind="mixed"]){display:none}
 "##;
 
 const MOTION: &str = r##"

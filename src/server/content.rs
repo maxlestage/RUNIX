@@ -728,7 +728,7 @@ pub struct Group {
     pub modules: &'static [Module],
 }
 
-pub const GROUPS: [Group; 5] = [
+pub const GROUPS: [Group; 6] = [
     Group {
         id: "build",
         title: L(
@@ -1674,6 +1674,179 @@ pub const GROUPS: [Group; 5] = [
         ],
     },
     Group {
+        id: "apple",
+        title: L("Apple & Mac", "Apple et Mac", "Apple y Mac"),
+        lead: L(
+            "Real Apple builds on your own Mac, and a lab for the fleet you do not have.",
+            "De vrais builds Apple sur votre propre Mac, et un laboratoire pour le parc que vous n'avez pas.",
+            "Builds reales de Apple en tu propio Mac, y un laboratorio para el parque que no tienes.",
+        ),
+        modules: &[
+            Module {
+                id: "mac-runner",
+                icon: "deploy",
+                name: "Mac Native Runner",
+                tagline: L(
+                    "Your Mac becomes a real build machine, through a native agent.",
+                    "Votre Mac devient une vraie machine de build, par un agent natif.",
+                    "Tu Mac se convierte en una máquina de build real, mediante un agente nativo.",
+                ),
+                items: &[
+                    L(
+                        "Native macOS agent, in Rust",
+                        "Agent macOS natif, en Rust",
+                        "Agente macOS nativo, en Rust",
+                    ),
+                    L(
+                        "Detects Xcode, the SDKs, the simulators and signing",
+                        "Détecte Xcode, les SDK, les simulateurs et la signature",
+                        "Detecta Xcode, los SDK, los simuladores y la firma",
+                    ),
+                    same("Xcode · XCTest · XCUITest"),
+                    L(
+                        "Archives, IPA and App Store export",
+                        "Archives, IPA et export App Store",
+                        "Archivos, IPA y exportación App Store",
+                    ),
+                    L(
+                        "Notarization, with the Apple configuration it requires",
+                        "Notarisation, avec la configuration Apple requise",
+                        "Notarización, con la configuración de Apple necesaria",
+                    ),
+                    L(
+                        "Pools mac-native, mac-ios, mac-release",
+                        "Pools mac-native, mac-ios, mac-release",
+                        "Pools mac-native, mac-ios, mac-release",
+                    ),
+                    L(
+                        "Immediate stop and quarantine",
+                        "Arrêt immédiat et quarantaine",
+                        "Parada inmediata y cuarentena",
+                    ),
+                ],
+            },
+            Module {
+                id: "apple-analyzer",
+                icon: "audit",
+                name: "Apple Project Analyzer",
+                tagline: L(
+                    "Really reads Apple projects, on Linux.",
+                    "Lit réellement les projets Apple, sous Linux.",
+                    "Lee de verdad los proyectos de Apple, en Linux.",
+                ),
+                items: &[
+                    same(".xcodeproj · .xcworkspace · Package.swift"),
+                    same(".pbxproj · Info.plist · .entitlements"),
+                    L(
+                        "Targets, schemes and configurations",
+                        "Targets, schemes et configurations",
+                        "Targets, schemes y configuraciones",
+                    ),
+                    L(
+                        "Signing configuration and entitlements",
+                        "Configuration de signature et entitlements",
+                        "Configuración de firma y entitlements",
+                    ),
+                    L(
+                        "Assets, resources and missing files",
+                        "Assets, ressources et fichiers manquants",
+                        "Assets, recursos y archivos que faltan",
+                    ),
+                    L("Build settings", "Paramètres de build", "Ajustes de build"),
+                    L(
+                        "RUNIX's own checks, not a copy of Xcode",
+                        "Des contrôles propres à RUNIX, pas une copie de Xcode",
+                        "Controles propios de RUNIX, no una copia de Xcode",
+                    ),
+                ],
+            },
+            Module {
+                id: "apple-simulation",
+                icon: "layers",
+                name: "Apple Simulation Engine",
+                tagline: L(
+                    "Simulates only what cannot run without macOS, and says so.",
+                    "Ne simule que ce qui est impossible sans macOS, et le dit.",
+                    "Solo simula lo que es imposible sin macOS, y lo dice.",
+                ),
+                items: &[
+                    L(
+                        "Build, test, export and release simulation",
+                        "Simulation du build, des tests, de l'export et de la release",
+                        "Simulación del build, los tests, la exportación y la release",
+                    ),
+                    L(
+                        "Realistic logs, marked as simulated",
+                        "Des logs réalistes, marqués comme simulés",
+                        "Logs realistas, marcados como simulados",
+                    ),
+                    L(
+                        "Configurable failures and exit codes",
+                        "Échecs et exit codes configurables",
+                        "Fallos y códigos de salida configurables",
+                    ),
+                    L(
+                        "Swift tools that work on Linux really run",
+                        "Les outils Swift compatibles Linux tournent réellement",
+                        "Las herramientas de Swift compatibles con Linux se ejecutan de verdad",
+                    ),
+                    L(
+                        "Results marked real, simulated or hybrid",
+                        "Résultats marqués réels, simulés ou hybrides",
+                        "Resultados marcados como reales, simulados o híbridos",
+                    ),
+                    L(
+                        "The same workflow as on a real Mac",
+                        "Le même workflow que sur un vrai Mac",
+                        "El mismo workflow que en un Mac real",
+                    ),
+                ],
+            },
+            Module {
+                id: "lab",
+                icon: "dashboard",
+                name: "RUNIX LAB",
+                tagline: L(
+                    "A whole CI infrastructure on one computer.",
+                    "Toute une infrastructure CI sur un seul ordinateur.",
+                    "Toda una infraestructura de CI en un solo ordenador.",
+                ),
+                items: &[
+                    L(
+                        "Real Linux machines, in Docker",
+                        "Des machines Linux réelles, dans Docker",
+                        "Máquinas Linux reales, en Docker",
+                    ),
+                    L(
+                        "Simulated Mac and ARM machines",
+                        "Des machines Mac et ARM simulées",
+                        "Máquinas Mac y ARM simuladas",
+                    ),
+                    L(
+                        "Faults: machines, network, jobs, infrastructure",
+                        "Pannes : machines, réseau, jobs, infrastructure",
+                        "Fallos: máquinas, red, jobs, infraestructura",
+                    ),
+                    L(
+                        "Stress tests and benchmarks",
+                        "Tests de charge et benchmarks",
+                        "Tests de carga y benchmarks",
+                    ),
+                    L(
+                        "Virtual hardware profiles",
+                        "Profils matériels virtuels",
+                        "Perfiles de hardware virtuales",
+                    ),
+                    L(
+                        "From 1 to 100+ logical machines",
+                        "De 1 à plus de 100 machines logiques",
+                        "De 1 a más de 100 máquinas lógicas",
+                    ),
+                ],
+            },
+        ],
+    },
+    Group {
         id: "extend",
         title: L("Operate & extend", "Opérer et étendre", "Operar y ampliar"),
         lead: L(
@@ -1895,7 +2068,7 @@ pub const GROUPS: [Group; 5] = [
 // ----- Architecture ---------------------------------------------------------------------
 
 /// The proposed stack: component, technology.
-pub const STACK: [(L, &str); 20] = [
+pub const STACK: [(L, &str); 22] = [
     (L("Backend", "Backend", "Backend"), "Rust"),
     (same("API"), "Axum"),
     (
@@ -1949,6 +2122,14 @@ pub const STACK: [(L, &str); 20] = [
         "macOS APIs",
     ),
     (L("Containers", "Conteneurs", "Contenedores"), "OCI"),
+    (
+        L("macOS agent", "Agent macOS", "Agente macOS"),
+        "Rust · LaunchAgent",
+    ),
+    (
+        L("On the Mac", "Sur le Mac", "En el Mac"),
+        "Xcode · Swift · SwiftPM",
+    ),
     (same("Build"), "Cargo"),
 ];
 
@@ -2333,15 +2514,15 @@ mod tests {
     use crate::i18n::Lang;
 
     #[test]
-    fn the_platform_has_twenty_five_modules_with_unique_ids() {
+    fn the_platform_has_twenty_nine_modules_with_unique_ids() {
         let mut ids: Vec<&str> = GROUPS
             .iter()
             .flat_map(|g| g.modules.iter().map(|m| m.id))
             .collect();
-        assert_eq!(ids.len(), 25);
+        assert_eq!(ids.len(), 29);
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 25);
+        assert_eq!(ids.len(), 29);
     }
 
     #[test]

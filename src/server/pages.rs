@@ -702,9 +702,9 @@ fn principles(ctx: &Ctx<'_>) -> Element {
 
 pub fn platform(ctx: &Ctx<'_>) -> Page {
     let title = ctx.t(L(
-        "Twenty-five modules, one platform",
-        "Vingt-cinq modules, une plateforme",
-        "Veinticinco módulos, una plataforma",
+        "Twenty-nine modules, one platform",
+        "Vingt-neuf modules, une plateforme",
+        "Veintinueve módulos, una plataforma",
     ));
     let lead = ctx.t(L(
         "RUNIX automates the whole life of a piece of software. Here is everything it is designed to do, module by module.",
@@ -734,7 +734,7 @@ pub fn platform(ctx: &Ctx<'_>) -> Page {
                 div()
                     .class("wrap")
                     .child(head(
-                        ["01", "02", "03", "04", "05"][g],
+                        ["01", "02", "03", "04", "05", "06"][g],
                         ctx.t(group.title),
                         ctx.t(group.lead),
                         "",
@@ -869,10 +869,15 @@ pub fn architecture(ctx: &Ctx<'_>) -> Page {
                     ))
                     .child(layer_link())
                     .child(layer(
-                        t(L("Runner pool", "Pool de runners", "Pool de runners")),
+                        t(L(
+                            "Execution engines",
+                            "Moteurs d'exécution",
+                            "Motores de ejecución",
+                        )),
                         &[
-                            ("Linux Runner", "runner"),
-                            ("macOS Runner", "runner"),
+                            ("Linux Docker Engine", "runner"),
+                            ("Mac Native Runner", "deploy"),
+                            ("Apple Simulation Engine", "layers"),
                             ("Windows Runner", "runner"),
                         ],
                         4,
@@ -1046,16 +1051,169 @@ pub fn roadmap(ctx: &Ctx<'_>) -> Page {
         .child(page_hero(ctx, PageKind::Roadmap, title, lead))
         .child(
             section().class("section").id("phases").child(
-                div().class("wrap").child(
-                    ol().class("timeline")
-                        .attr("data-track", "")
-                        .child(li().class("timeline__line").attr("aria-hidden", "true"))
-                        .children(phases),
-                ),
+                div()
+                    .class("wrap")
+                    .child(head(
+                        "01",
+                        ctx.t(L("Twelve phases", "Douze phases", "Doce fases")),
+                        ctx.t(L(
+                            "The platform, block by block",
+                            "La plateforme, bloc par bloc",
+                            "La plataforma, bloque a bloque",
+                        )),
+                        "",
+                    ))
+                    .child(
+                        ol().class("timeline")
+                            .attr("data-track", "")
+                            .child(li().class("timeline__line").attr("aria-hidden", "true"))
+                            .children(phases),
+                    ),
             ),
         )
+        .child(zero_budget_plan(ctx))
+        .child(mac_priorities(ctx))
         .child(cta(ctx));
     layout(ctx, &format!("{title} — RUNIX"), lead, content)
+}
+
+/// The thirty steps of the plan without a budget, with a filter by kind made of radio
+/// buttons and CSS (`:has`): it works without any script.
+fn zero_budget_plan(ctx: &Ctx<'_>) -> Element {
+    use super::lab_content::{Kind, PLAN};
+    let t = |text: L| ctx.t(text);
+    let all = t(L("All", "Tout", "Todo"));
+    let mut filters = div()
+        .class("planf__filters")
+        .attr("role", "radiogroup")
+        .attr(
+            "aria-label",
+            t(L(
+                "Filter the steps",
+                "Filtrer les étapes",
+                "Filtrar los pasos",
+            )),
+        )
+        .child(
+            input()
+                .attr("type", "radio")
+                .attr("name", "plan-filter")
+                .id("pf-all")
+                .attr("checked", ""),
+        )
+        .child(
+            label()
+                .attr("for", "pf-all")
+                .child(span().text(all))
+                .child(small().text(PLAN.len().to_string())),
+        );
+    for kind in [Kind::Real, Kind::Docker, Kind::Simulated, Kind::Mixed] {
+        let count = PLAN.iter().filter(|(_, k)| *k == kind).count();
+        let id = format!("pf-{}", kind.key());
+        filters = filters
+            .child(
+                input()
+                    .attr("type", "radio")
+                    .attr("name", "plan-filter")
+                    .id(id.clone()),
+            )
+            .child(
+                label()
+                    .attr("for", id)
+                    .attr("data-kind", kind.key())
+                    .child(span().text(t(kind.label())))
+                    .child(small().text(count.to_string())),
+            );
+    }
+    section().class("section section--alt").id("zero-budget").child(
+        div()
+            .class("wrap")
+            .child(head(
+                "02",
+                t(L("Zero-budget plan", "Plan à zéro budget", "Plan de presupuesto cero")),
+                t(L(
+                    "Thirty steps, each one testable on one computer",
+                    "Trente étapes, toutes testables sur un seul ordinateur",
+                    "Treinta pasos, todos comprobables en un solo ordenador",
+                )),
+                t(L(
+                    "How the twelve phases are built without a fleet of machines: what really runs, what runs in Docker, and the little that is simulated.",
+                    "Comment les douze phases se construisent sans parc de machines : ce qui tourne réellement, ce qui tourne dans Docker, et le peu qui est simulé.",
+                    "Cómo se construyen las doce fases sin un parque de máquinas: lo que se ejecuta de verdad, lo que corre en Docker, y lo poco que se simula.",
+                )),
+            ))
+            .child(
+                div()
+                    .class("planf")
+                    .attr("data-reveal", "")
+                    .child(filters)
+                    .child(ol().class("plan").children(PLAN.iter().enumerate().map(
+                        |(i, (name, kind))| {
+                            li().attr("data-kind", kind.key())
+                                .style(format!("--i:{}", i % 10))
+                                .child(span().class("plan__num").text(format!("{:02}", i + 1)))
+                                .child(strong().text(t(*name)))
+                                .child(super::lab::kind_badge(ctx, *kind))
+                        },
+                    ))),
+            ),
+    )
+}
+
+/// The Mac agent is built from the first phases, not added at the end.
+fn mac_priorities(ctx: &Ctx<'_>) -> Element {
+    use super::mac_content::PRIORITIES;
+    let t = |text: L| ctx.t(text);
+    section().class("section").id("mac-first").child(
+        div()
+            .class("wrap")
+            .child(head(
+                "03",
+                "Mac Native Runner",
+                t(L(
+                    "The Mac agent, from the first phases",
+                    "L'agent Mac, dès les premières phases",
+                    "El agente Mac, desde las primeras fases",
+                )),
+                t(L(
+                    "Real Apple builds run on your own Mac through a native agent: it is an official part of RUNIX from the start, not a feature added at the end.",
+                    "Les vrais builds Apple tournent sur votre propre Mac par un agent natif : c'est un composant officiel de RUNIX dès le départ, pas une fonctionnalité ajoutée à la fin.",
+                    "Los builds reales de Apple corren en tu propio Mac mediante un agente nativo: es un componente oficial de RUNIX desde el principio, no una función añadida al final.",
+                )),
+            ))
+            .child(ol().class("plan").children(PRIORITIES.iter().enumerate().map(
+                |(i, (name, when))| {
+                    li().attr("data-reveal", "")
+                        .style(format!("--d:{}ms", (i % 3) * 50))
+                        .child(span().class("plan__num").text(format!("{:02}", i + 1)))
+                        .child(strong().text(t(*name)))
+                        .child(
+                            span()
+                                .class("kind")
+                                .attr("data-kind", when.key())
+                                .text(t(when.label())),
+                        )
+                },
+            )))
+            .child(
+                div()
+                    .class("more more--actions")
+                    .attr("data-reveal", "")
+                    .child(button_link(
+                        ctx.page(PageKind::Mac).href(),
+                        "btn--primary",
+                        vec![
+                            span().text("Mac Native Runner").into(),
+                            icon("arrow").into(),
+                        ],
+                    ))
+                    .child(button_link(
+                        ctx.page(PageKind::Lab).href(),
+                        "btn--ghost",
+                        vec![span().text("RUNIX LAB").into(), icon("arrow").into()],
+                    )),
+            ),
+    )
 }
 
 // ----- Not found, language picker -------------------------------------------------------

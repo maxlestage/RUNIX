@@ -117,7 +117,7 @@ fn hero(ctx: &Ctx<'_>) -> Element {
     let t = |text: L| ctx.t(text);
     let stats: [(&str, &str, &str); 4] = [
         ("100", "%", "Rust"),
-        ("25", "", t(L("modules", "modules", "módulos"))),
+        ("29", "", t(L("modules", "modules", "módulos"))),
         ("29", "", "crates"),
         ("12", "", t(L("phases", "phases", "fases"))),
     ];
@@ -326,9 +326,9 @@ fn bricks(ctx: &Ctx<'_>) -> Element {
                     a().class("link")
                         .href(ctx.page(PageKind::Platform).href())
                         .child(span().text(t(L(
-                            "See the twenty-five modules",
-                            "Voir les vingt-cinq modules",
-                            "Ver los veinticinco módulos",
+                            "See the twenty-nine modules",
+                            "Voir les vingt-neuf modules",
+                            "Ver los veintinueve módulos",
                         ))))
                         .child(icon("arrow")),
                 ),
