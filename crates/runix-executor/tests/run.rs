@@ -309,3 +309,46 @@ fn matrix_values_reach_the_commands() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn every_run_is_recorded_and_a_retry_reuses_what_passed() {
+    let dir = project("retry-run");
+    let fixed = dir.join("fixed");
+    let workflow = format!(
+        "jobs:\n  build:\n    runner: linux\n    steps: [{{ run: echo built }}]\n  test:\n    runner: linux\n    needs: [build]\n    steps: [{{ run: test -f {} }}]\n  deploy:\n    runner: linux\n    needs: [test]\n    steps: [{{ run: echo deployed }}]\n",
+        fixed.display()
+    );
+    let (first, _) = go(&dir, &workflow, |o| {
+        o.source = Some("kept as it was".into());
+        o.context = Context {
+            branch: Some("main".into()),
+            ..Context::default()
+        };
+    });
+    assert_eq!(first.outcome, Outcome::Failed);
+    // The record and the workflow of the run are kept.
+    let loaded = runix_executor::load(&dir, first.run).unwrap();
+    assert_eq!(loaded, first);
+    assert_eq!(loaded.branch.as_deref(), Some("main"));
+    assert_eq!(
+        std::fs::read_to_string(first.dir.join(runix_executor::WORKFLOW_FILE)).unwrap(),
+        "kept as it was"
+    );
+
+    std::fs::write(&fixed, "").unwrap();
+    let (retry, lines) = go(&dir, &workflow, |o| o.retry = Some(first.clone()));
+    assert_eq!(retry.outcome, Outcome::Passed);
+    assert_eq!(retry.retry_of, Some(1));
+    assert_eq!(*status(&retry, "build"), Status::Reused(1));
+    assert_eq!(*status(&retry, "test"), Status::Passed);
+    assert_eq!(*status(&retry, "deploy"), Status::Passed);
+    // The job that had passed did not run again.
+    assert!(!lines.iter().any(|(job, _)| job == "build"), "{lines:?}");
+
+    // A retry of the retry still points to the run where the job really passed.
+    let (again, _) = go(&dir, &workflow, |o| o.retry = Some(retry.clone()));
+    assert_eq!(*status(&again, "build"), Status::Reused(1));
+    assert_eq!(*status(&again, "test"), Status::Reused(2));
+    let history = runix_executor::history(&dir);
+    assert_eq!(history.iter().map(|r| r.run).collect::<Vec<_>>(), [3, 2, 1]);
+}

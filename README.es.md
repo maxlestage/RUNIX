@@ -31,7 +31,7 @@ Lo que existe hoy:
 |---|---|
 | [`crates/runix-workflow`](crates/runix-workflow) | el formato de los workflows (YAML), sus controles (jobs desconocidos, ciclos, matrices, recursos, reintentos, condiciones `if:`), y su plan: cada job, matrices desarrolladas, en etapas de un DAG |
 | [`crates/runix-executor`](crates/runix-executor) | ejecuta un pipeline en esta máquina: un job arranca en cuanto sus dependencias pasan, varios a la vez, cada intento en un nuevo directorio de trabajo (`checkout` copia en él el proyecto); logs, códigos de salida, timeouts, reintentos, aprobaciones, artefactos con su SHA-256. Los jobs simulados nunca se ejecutan, y un job que exige otro sistema operativo se indica como no disponible |
-| [`crates/runix-cli`](crates/runix-cli) | el comando `runix`: `init`, `validate`, `pipeline inspect` (el plan, también en JSON), `pipeline run` (código de salida 0 correcto o híbrido, 1 fallido, 3 en espera de aprobación) |
+| [`crates/runix-cli`](crates/runix-cli) | el comando `runix`: `init`, `validate`, `pipeline inspect` (el plan, también en JSON), `pipeline run` (código de salida 0 correcto o híbrido, 1 fallido, 3 en espera de aprobación), `pipeline list` (los runs, registrados en `.runix/runs/<n>/run.json`), `pipeline retry` (vuelve a ejecutar lo que no pasó, con el workflow tal como era, reutilizando los jobs correctos), `job logs` |
 
 ```sh
 cargo run -p runix-cli -- init                       # .runix/pipeline.yml

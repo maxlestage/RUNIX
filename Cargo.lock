@@ -1152,6 +1152,8 @@ name = "runix-executor"
 version = "0.1.0"
 dependencies = [
  "runix-workflow",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

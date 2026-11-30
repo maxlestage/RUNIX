@@ -129,6 +129,74 @@ fn runs_a_pipeline_on_this_machine() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn lists_the_runs_retries_the_failed_one_and_prints_logs() {
+    let dir = folder("retry");
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        "jobs:\n  build:\n    runner: linux\n    steps: [{ run: echo built }]\n  test:\n    runner: linux\n    needs: [build]\n    steps: [{ run: test -f ../../fixed || test -f \"$RUNIX_FIXED\" }]\n",
+    )
+    .unwrap();
+    let fixed = dir.join("fixed-marker");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_FIXED", &fixed)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        text(&run(&["pipeline", "list"]).stdout),
+        "no run yet: start one with `runix pipeline run`\n"
+    );
+    assert_eq!(
+        run(&["pipeline", "run", "--branch", "main"]).status.code(),
+        Some(1)
+    );
+
+    // The workflow changes after the run: the retry uses it as it was.
+    std::fs::write(dir.join(".runix/pipeline.yml"), "jobs: {}\n").unwrap();
+    std::fs::write(&fixed, "").unwrap();
+    let out = run(&["pipeline", "retry"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("↺ build reused: it passed in run #1"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("· 1 passed · 1 reused · retry of #1 ·"),
+        "{stdout}"
+    );
+    assert_eq!(
+        text(&run(&["pipeline", "retry"]).stdout),
+        "✓ nothing to retry: run #2 passed\n"
+    );
+
+    let list = text(&run(&["pipeline", "list"]).stdout);
+    let lines: Vec<&str> = list.lines().collect();
+    assert_eq!(lines.len(), 2, "{list}");
+    assert!(
+        lines[0].starts_with("#2    ✓ passed") && lines[0].ends_with("retry of #1"),
+        "{list}"
+    );
+    assert!(
+        lines[1].starts_with("#1    ✗ failed") && lines[1].contains("1 passed · 1 failed"),
+        "{list}"
+    );
+
+    let logs = text(&run(&["job", "logs", "build", "--run", "1"]).stdout);
+    assert!(logs.contains("  out | built"), "{logs}");
+    let out = run(&["job", "logs", "missing"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("jobs: build, test"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_invalid_workflow_lists_every_problem_and_fails() {
     let dir = folder("invalid");

@@ -5,6 +5,9 @@
 //! runix validate [FILE]           check a workflow
 //! runix pipeline inspect [FILE]   the plan of a pipeline: its jobs, in stages
 //! runix pipeline run [FILE]       run the pipeline on this machine
+//! runix pipeline list             the runs of the project
+//! runix pipeline retry [--run N]   run again what did not pass
+//! runix job logs JOB [--run N]     the log of a job
 //! ```
 
 use std::io::IsTerminal;
@@ -84,6 +87,23 @@ enum Command {
         #[command(subcommand)]
         command: PipelineCommand,
     },
+    /// Jobs of the runs.
+    Job {
+        #[command(subcommand)]
+        command: JobCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobCommand {
+    /// Print the log of a job (of the last run, by default).
+    Logs {
+        /// The job: its name, or its full id for a job of a matrix.
+        job: String,
+        /// The number of the run.
+        #[arg(long)]
+        run: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -132,6 +152,24 @@ enum PipelineCommand {
         #[arg(long)]
         keep: bool,
     },
+    /// The runs of the project, the latest first.
+    List,
+    /// Run again what did not pass in a run (the last one, by default), with the workflow
+    /// as it was then: the jobs that passed are reused, not run again.
+    Retry {
+        /// The number of the run to retry.
+        #[arg(long)]
+        run: Option<u32>,
+        /// Approve a manual job in advance (its name, or `all`). Repeatable.
+        #[arg(long)]
+        approve: Vec<String>,
+        /// Jobs that may run at the same time.
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Keep the working directories of the jobs.
+        #[arg(long)]
+        keep: bool,
+    },
 }
 
 /// Colours, only for a terminal, and never with NO_COLOR set.
@@ -173,6 +211,11 @@ fn plural(n: usize, word: &str) -> String {
 
 /// Reads and checks a workflow, or prints why it cannot.
 fn load(file: &Path, paint: &Paint) -> Result<Workflow, ExitCode> {
+    load_with_source(file, paint).map(|(workflow, _)| workflow)
+}
+
+/// The workflow, and the file as it is.
+fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), ExitCode> {
     let source = match std::fs::read_to_string(file) {
         Ok(source) => source,
         Err(e) => {
@@ -183,7 +226,7 @@ fn load(file: &Path, paint: &Paint) -> Result<Workflow, ExitCode> {
             return Err(ExitCode::FAILURE);
         }
     };
-    runix_workflow::parse(&source).map_err(|e| {
+    let workflow = runix_workflow::parse(&source).map_err(|e| {
         let problems = e.problems();
         eprintln!(
             "{} workflow invalid · {} · {}",
@@ -195,7 +238,8 @@ fn load(file: &Path, paint: &Paint) -> Result<Workflow, ExitCode> {
             eprintln!("  - {problem}");
         }
         ExitCode::FAILURE
-    })
+    })?;
+    Ok((workflow, source))
 }
 
 fn init(force: bool, paint: &Paint) -> ExitCode {
@@ -313,14 +357,26 @@ fn seconds(duration: Duration) -> String {
 }
 
 /// `runix pipeline run`.
+/// How a pipeline is started: what for, and whether it retries an earlier run.
+struct Start {
+    source: String,
+    context: Context,
+    retry: Option<runix_executor::Report>,
+}
+
 fn run_pipeline(
     workflow: &Workflow,
-    context: Context,
+    start: Start,
     approve: Vec<String>,
     jobs: Option<usize>,
     keep: bool,
     paint: &Paint,
 ) -> ExitCode {
+    let Start {
+        source,
+        context,
+        retry,
+    } = start;
     let plan = runix_workflow::plan(workflow, &context);
     let width = plan
         .jobs
@@ -386,6 +442,9 @@ fn run_pipeline(
                         "{} {id} waits for an approval: runix pipeline run --approve {id}",
                         paint.wrap("33", "‖")
                     ),
+                    Status::Reused(run) => {
+                        format!("{} {id} reused: it passed in run #{run}", paint.ok("↺"))
+                    }
                 };
                 println!("{line}");
             }
@@ -398,6 +457,9 @@ fn run_pipeline(
         options.parallel = jobs.max(1);
     }
     options.on_event = Arc::new(print);
+    options.context = context.clone();
+    options.source = Some(source);
+    options.retry = retry;
     let report = match runix_executor::run(&plan, &options) {
         Ok(report) => report,
         Err(e) => {
@@ -407,6 +469,7 @@ fn run_pipeline(
     };
     let count = |f: fn(&Status) -> bool| report.jobs.iter().filter(|j| f(&j.status)).count();
     let passed = count(|s| *s == Status::Passed);
+    let reused = count(|s| matches!(s, Status::Reused(_)));
     let simulated = count(|s| *s == Status::Simulated);
     let logs = report
         .dir
@@ -428,10 +491,16 @@ fn run_pipeline(
         "{mark} pipeline {word} · run #{} · {} passed",
         report.run, passed
     );
+    if reused > 0 {
+        summary.push_str(&format!(" · {reused} reused"));
+    }
     if simulated > 0 {
         summary.push_str(&format!(
             " · {simulated} simulated (nothing to publish from them)"
         ));
+    }
+    if let Some(run) = report.retry_of {
+        summary.push_str(&format!(" · retry of #{run}"));
     }
     summary.push_str(&format!(" · {} · logs in {logs}", seconds(report.duration)));
     println!("{summary}");
@@ -483,17 +552,199 @@ fn main() -> ExitCode {
                     keep,
                 },
         } => {
-            let Ok(workflow) = load(&file, &paint) else {
+            let Ok((workflow, source)) = load_with_source(&file, &paint) else {
                 return ExitCode::FAILURE;
             };
-            let context = Context {
-                branch: branch.or_else(git_branch),
-                tag,
-                event: Some(event),
+            let start = Start {
+                source,
+                context: Context {
+                    branch: branch.or_else(git_branch),
+                    tag,
+                    event: Some(event),
+                },
+                retry: None,
             };
-            run_pipeline(&workflow, context, approve, jobs, keep, &paint)
+            run_pipeline(&workflow, start, approve, jobs, keep, &paint)
+        }
+        Command::Pipeline {
+            command: PipelineCommand::List,
+        } => list_runs(&paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Retry {
+                    run,
+                    approve,
+                    jobs,
+                    keep,
+                },
+        } => {
+            let Some(previous) = find_run(run, &paint) else {
+                return ExitCode::FAILURE;
+            };
+            if matches!(previous.outcome, Outcome::Passed | Outcome::Hybrid) {
+                println!(
+                    "{} nothing to retry: run #{} passed",
+                    paint.ok("✓"),
+                    previous.run
+                );
+                return ExitCode::SUCCESS;
+            }
+            let file = previous.dir.join(runix_executor::WORKFLOW_FILE);
+            let Ok((workflow, source)) = load_with_source(&file, &paint) else {
+                return ExitCode::FAILURE;
+            };
+            let start = Start {
+                source,
+                context: Context {
+                    branch: previous.branch.clone(),
+                    tag: previous.tag.clone(),
+                    event: previous.event.clone(),
+                },
+                retry: Some(previous),
+            };
+            run_pipeline(&workflow, start, approve, jobs, keep, &paint)
+        }
+        Command::Job {
+            command: JobCommand::Logs { job, run },
+        } => job_logs(&job, run, &paint),
+    }
+}
+
+fn project() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// A recorded run: the one asked for, or the latest.
+fn find_run(run: Option<u32>, paint: &Paint) -> Option<runix_executor::Report> {
+    let project = project();
+    let found = match run {
+        Some(run) => runix_executor::load(&project, run).ok(),
+        None => runix_executor::history(&project).into_iter().next(),
+    };
+    if found.is_none() {
+        match run {
+            Some(run) => eprintln!("{} no record of run #{run}", paint.err("✗")),
+            None => eprintln!(
+                "{} no run yet: start one with `runix pipeline run`",
+                paint.err("✗")
+            ),
         }
     }
+    found
+}
+
+/// `12s ago`, `5 min ago`, `3 h ago`, `2 d ago`.
+fn ago(started_at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let s = now.saturating_sub(started_at);
+    match s {
+        0..60 => format!("{s}s ago"),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86400 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86400),
+    }
+}
+
+fn list_runs(paint: &Paint) -> ExitCode {
+    let runs = runix_executor::history(&project());
+    if runs.is_empty() {
+        println!("no run yet: start one with `runix pipeline run`");
+        return ExitCode::SUCCESS;
+    }
+    for report in runs {
+        let (mark, word) = match report.outcome {
+            Outcome::Passed => (paint.ok("✓"), "passed"),
+            Outcome::Hybrid => (paint.wrap("35", "◐"), "hybrid"),
+            Outcome::Failed => (paint.err("✗"), "failed"),
+            Outcome::Waiting => (paint.wrap("33", "‖"), "waiting"),
+        };
+        let count = |f: fn(&Status) -> bool| report.jobs.iter().filter(|j| f(&j.status)).count();
+        let mut jobs = vec![format!("{} passed", count(|s| *s == Status::Passed))];
+        for (n, label) in [
+            (
+                count(|s| matches!(s, Status::Failed { .. } | Status::TimedOut { .. })),
+                "failed",
+            ),
+            (count(|s| matches!(s, Status::Reused(_))), "reused"),
+            (count(|s| *s == Status::Simulated), "simulated"),
+            (
+                count(|s| matches!(s, Status::Unavailable(_))),
+                "unavailable",
+            ),
+        ] {
+            if n > 0 {
+                jobs.push(format!("{n} {label}"));
+            }
+        }
+        let mut line = format!(
+            "#{:<4} {mark} {word:<8} {:<12} {:<10} {:<34} {:>6}  {}",
+            report.run,
+            report.pipeline,
+            report.branch.as_deref().unwrap_or("-"),
+            jobs.join(" · "),
+            seconds(report.duration),
+            ago(report.started_at)
+        );
+        if let Some(run) = report.retry_of {
+            line.push_str(&format!("  retry of #{run}"));
+        }
+        println!("{}", line.trim_end());
+    }
+    ExitCode::SUCCESS
+}
+
+fn job_logs(job: &str, run: Option<u32>, paint: &Paint) -> ExitCode {
+    let Some(report) = find_run(run, paint) else {
+        return ExitCode::FAILURE;
+    };
+    // The job asked for, or every job of its matrix.
+    let exact: Vec<_> = report.jobs.iter().filter(|j| j.id == job).collect();
+    let found = if exact.is_empty() {
+        report
+            .jobs
+            .iter()
+            .filter(|j| j.id.starts_with(&format!("{job} (")))
+            .collect()
+    } else {
+        exact
+    };
+    if found.is_empty() {
+        let ids: Vec<&str> = report.jobs.iter().map(|j| j.id.as_str()).collect();
+        eprintln!(
+            "{} no job `{job}` in run #{} (jobs: {})",
+            paint.err("✗"),
+            report.run,
+            ids.join(", ")
+        );
+        return ExitCode::FAILURE;
+    }
+    for result in found {
+        match &result.log {
+            Some(log) => match std::fs::read_to_string(log) {
+                Ok(text) => {
+                    println!(
+                        "{}",
+                        paint.dim(&format!("── {} · run #{}", result.id, report.run))
+                    );
+                    print!("{text}");
+                }
+                Err(e) => {
+                    eprintln!("{} cannot read {}: {e}", paint.err("✗"), log.display());
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => println!(
+                "{}",
+                paint.dim(&format!(
+                    "── {} did not run in run #{}: {:?}",
+                    result.id, report.run, result.status
+                ))
+            ),
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
