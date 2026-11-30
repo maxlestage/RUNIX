@@ -11,7 +11,8 @@ use crate::routes::{Page as PageKind, Route};
 pub const REPO: &str = "https://github.com/maxlestage/RUNIX";
 
 /// Every island, registered under the name used by [`island`].
-pub const ISLANDS: [(&str, paquets::active::IslandFn); 4] = [
+pub const ISLANDS: [(&str, paquets::active::IslandFn); 5] = [
+    ("lab", lab),
     ("menu", menu),
     ("pipeline", pipeline),
     ("terminal", terminal),
@@ -27,6 +28,7 @@ pub fn page_label(page: PageKind) -> L {
     match page {
         PageKind::Home => L("Overview", "Présentation", "Presentación"),
         PageKind::Platform => L("Platform", "Plateforme", "Plataforma"),
+        PageKind::Lab => L("Lab", "Lab", "Lab"),
         PageKind::Architecture => L("Architecture", "Architecture", "Arquitectura"),
         PageKind::Roadmap => L("Roadmap", "Feuille de route", "Hoja de ruta"),
         PageKind::NotFound => L("Not found", "Introuvable", "No encontrada"),
@@ -37,6 +39,7 @@ fn page_key(page: PageKind) -> &'static str {
     match page {
         PageKind::Home => "home",
         PageKind::Platform => "platform",
+        PageKind::Lab => "lab",
         PageKind::Architecture => "architecture",
         PageKind::Roadmap => "roadmap",
         PageKind::NotFound => "404",
@@ -105,7 +108,7 @@ pub fn menu(props: &str) -> Node {
             .child(
                 div()
                     .class("drawer__foot")
-                    .style("--i:4")
+                    .style("--i:5")
                     .child(div().class("drawer__langs").children(Lang::ALL.map(|l| {
                         let page = PageKind::MAIN
                             .into_iter()
@@ -922,6 +925,577 @@ pub fn workflow(props: &str) -> Node {
         .into()
 }
 
+// ----- RUNIX LAB: a simulated fleet -----------------------------------------------------
+
+/// The pools of the lab. Linux machines are real containers; the others are simulated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fleet {
+    Linux,
+    Mac,
+    Arm,
+    MacIntel,
+}
+
+impl Fleet {
+    fn prefix(self) -> &'static str {
+        match self {
+            Fleet::Linux => "linux",
+            Fleet::Mac => "macos",
+            Fleet::Arm => "arm64",
+            Fleet::MacIntel => "macintel",
+        }
+    }
+
+    /// Jobs really run there (a Docker container), instead of being simulated.
+    pub fn real(self) -> bool {
+        self == Fleet::Linux
+    }
+
+    /// A job asking for `target` can be placed on a machine of this pool.
+    pub fn runs(self, target: Fleet) -> bool {
+        self == target || (target == Fleet::Mac && self == Fleet::MacIntel)
+    }
+}
+
+/// Machines the lab can show.
+pub const LAB_SLOTS: usize = 16;
+
+/// The machines of the lab, in the order they join it when it scales up.
+pub const LAB_MACHINES: [(Fleet, u8); LAB_SLOTS] = [
+    (Fleet::Linux, 1),
+    (Fleet::Mac, 1),
+    (Fleet::Linux, 2),
+    (Fleet::Linux, 3),
+    (Fleet::Mac, 2),
+    (Fleet::Arm, 1),
+    (Fleet::Linux, 4),
+    (Fleet::MacIntel, 1),
+    (Fleet::Linux, 5),
+    (Fleet::Linux, 6),
+    (Fleet::Mac, 3),
+    (Fleet::Linux, 7),
+    (Fleet::Arm, 2),
+    (Fleet::Mac, 4),
+    (Fleet::Linux, 8),
+    (Fleet::MacIntel, 2),
+];
+
+/// The sizes of the demo: name of the mode, machines.
+pub const LAB_SIZES: [(&str, usize); 3] = [("Tiny", 2), ("Developer", 8), ("Standard", 16)];
+
+/// `linux-03`, `macos-01`…
+pub fn machine_name(index: usize) -> String {
+    let (fleet, number) = LAB_MACHINES[index];
+    format!("{}-{number:02}", fleet.prefix())
+}
+
+/// A job waiting for, or running on, a machine of the lab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LabJob {
+    pub id: u32,
+    pub target: Fleet,
+    /// Duration, in ticks of 100 ms.
+    pub ticks: u32,
+}
+
+impl LabJob {
+    fn command(&self) -> &'static str {
+        match self.target {
+            Fleet::Linux => "cargo test",
+            Fleet::Mac | Fleet::MacIntel => "swift test",
+            Fleet::Arm => "cargo build",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MachineState {
+    Idle,
+    Busy { job: LabJob, left: u32 },
+    Offline { left: u32 },
+}
+
+/// The lab: a queue, a scheduler and a fleet of real and simulated machines, with
+/// faults to inject. Deterministic: the same clicks give the same run.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Lab {
+    /// Machines in the lab (the first ones of [`LAB_MACHINES`]).
+    pub size: usize,
+    pub machines: [MachineState; LAB_SLOTS],
+    pub queue: Vec<LabJob>,
+    pub clock: u32,
+    /// Jobs finished on real machines, and on simulated ones: never added up.
+    pub done_real: u32,
+    pub done_simulated: u32,
+    /// Jobs put back in the queue after their machine was lost.
+    pub requeued: u32,
+    /// Ticks of network latency left.
+    pub latency: u32,
+    next_id: u32,
+    seed: u32,
+    cursor: usize,
+}
+
+impl Default for Lab {
+    fn default() -> Self {
+        Lab::new()
+    }
+}
+
+impl Lab {
+    pub fn new() -> Lab {
+        Lab {
+            size: 8,
+            machines: [MachineState::Idle; LAB_SLOTS],
+            queue: Vec::new(),
+            clock: 0,
+            done_real: 0,
+            done_simulated: 0,
+            requeued: 0,
+            latency: 0,
+            next_id: 1,
+            seed: 0x2545_f491,
+            cursor: 0,
+        }
+    }
+
+    fn random(&mut self, below: u32) -> u32 {
+        self.seed = self
+            .seed
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        (self.seed >> 16) % below.max(1)
+    }
+
+    pub fn busy(&self) -> usize {
+        self.machines[..self.size]
+            .iter()
+            .filter(|m| matches!(m, MachineState::Busy { .. }))
+            .count()
+    }
+
+    /// Progress of the job of a machine, in percent.
+    pub fn progress(&self, index: usize) -> u32 {
+        match self.machines[index] {
+            MachineState::Busy { job, left } => 100 - left * 100 / job.ticks.max(1),
+            _ => 0,
+        }
+    }
+
+    /// Changes the number of machines; the jobs of those that leave go back to the queue.
+    pub fn scale(&mut self, size: usize) -> Vec<Log> {
+        let size = size.clamp(1, LAB_SLOTS);
+        for index in size..LAB_SLOTS {
+            if let MachineState::Busy { job, .. } = self.machines[index] {
+                self.queue.insert(0, job);
+                self.requeued += 1;
+            }
+            self.machines[index] = MachineState::Idle;
+        }
+        self.size = size;
+        // A job no machine of the lab can run would wait for ever.
+        let fleets: Vec<Fleet> = LAB_MACHINES[..size].iter().map(|m| m.0).collect();
+        self.queue
+            .retain(|job| fleets.iter().any(|fleet| fleet.runs(job.target)));
+        let mode = LAB_SIZES
+            .iter()
+            .find(|(_, machines)| *machines == size)
+            .map_or("custom", |(name, _)| name);
+        vec![(
+            self.clock,
+            "info",
+            format!(
+                "$ runix lab start --mode {} · {size} machines",
+                mode.to_lowercase()
+            ),
+        )]
+    }
+
+    /// One tick of 100 ms: machines work, a job may arrive, the scheduler places.
+    pub fn step(&mut self) -> Vec<Log> {
+        let mut logs = Vec::new();
+        self.clock += 1;
+        if self.latency > 0 {
+            self.latency -= 1;
+            if self.latency == 0 {
+                logs.push((
+                    self.clock,
+                    "ok",
+                    "network latency back to normal".to_owned(),
+                ));
+            }
+        }
+        // With latency, everything takes twice as long.
+        let slowed = self.latency > 0 && self.clock.is_multiple_of(2);
+        for index in 0..self.size {
+            match self.machines[index] {
+                MachineState::Offline { left } if left <= 1 => {
+                    self.machines[index] = MachineState::Idle;
+                    logs.push((
+                        self.clock,
+                        "ok",
+                        format!("{} is back online", machine_name(index)),
+                    ));
+                }
+                MachineState::Offline { left } => {
+                    self.machines[index] = MachineState::Offline { left: left - 1 };
+                }
+                MachineState::Busy { left, .. } if !slowed && left <= 1 => {
+                    self.machines[index] = MachineState::Idle;
+                    if LAB_MACHINES[index].0.real() {
+                        self.done_real += 1;
+                    } else {
+                        self.done_simulated += 1;
+                    }
+                }
+                MachineState::Busy { job, left } if !slowed => {
+                    self.machines[index] = MachineState::Busy {
+                        job,
+                        left: left - 1,
+                    };
+                }
+                _ => {}
+            }
+        }
+        // Jobs arrive at a pace the lab can follow, whatever its size.
+        let every = match self.size {
+            0..=3 => 20,
+            4..=11 => 5,
+            _ => 3,
+        };
+        if self.clock % every == 1 && self.queue.len() < 8 {
+            let machine = self.random(self.size as u32) as usize;
+            let target = match LAB_MACHINES[machine].0 {
+                Fleet::MacIntel => Fleet::Mac,
+                fleet => fleet,
+            };
+            let ticks = 18 + self.random(24);
+            self.queue.push(LabJob {
+                id: self.next_id,
+                target,
+                ticks,
+            });
+            self.next_id += 1;
+        }
+        self.schedule(&mut logs);
+        logs
+    }
+
+    /// Places every job that has a compatible, idle machine.
+    fn schedule(&mut self, logs: &mut Vec<Log>) {
+        let mut waiting = Vec::new();
+        for job in std::mem::take(&mut self.queue) {
+            let place = (0..self.size)
+                .map(|k| (self.cursor + k) % self.size)
+                .find(|&i| {
+                    self.machines[i] == MachineState::Idle && LAB_MACHINES[i].0.runs(job.target)
+                });
+            match place {
+                Some(index) => {
+                    self.machines[index] = MachineState::Busy {
+                        job,
+                        left: job.ticks,
+                    };
+                    self.cursor = (index + 1) % self.size;
+                    let real = LAB_MACHINES[index].0.real();
+                    logs.push((
+                        self.clock,
+                        if real { "run" } else { "sim" },
+                        format!(
+                            "#{} {} → {} · {}",
+                            job.id,
+                            job.command(),
+                            machine_name(index),
+                            if real { "real" } else { "simulated" }
+                        ),
+                    ));
+                }
+                None => waiting.push(job),
+            }
+        }
+        self.queue = waiting;
+    }
+
+    /// Takes a machine offline (a busy one first): its job goes back to the queue.
+    pub fn fault_offline(&mut self) -> Vec<Log> {
+        let order = || (0..self.size).map(|k| (self.cursor + k) % self.size);
+        let pick = order()
+            .find(|&i| matches!(self.machines[i], MachineState::Busy { .. }))
+            .or_else(|| order().find(|&i| self.machines[i] == MachineState::Idle));
+        let Some(index) = pick else {
+            return Vec::new();
+        };
+        let name = machine_name(index);
+        let mut logs = vec![(
+            self.clock,
+            "info",
+            format!("$ runix lab fault machine offline {name}"),
+        )];
+        if let MachineState::Busy { job, .. } = self.machines[index] {
+            self.queue.insert(0, job);
+            self.requeued += 1;
+            logs.push((
+                self.clock,
+                "err",
+                format!("{name} lost · job #{} goes back to the queue", job.id),
+            ));
+        }
+        self.machines[index] = MachineState::Offline { left: 60 };
+        self.cursor = (index + 1) % self.size;
+        logs
+    }
+
+    /// Slows the network down for a while.
+    pub fn fault_latency(&mut self) -> Vec<Log> {
+        self.latency = 80;
+        vec![(
+            self.clock,
+            "err",
+            "$ runix lab fault network latency --duration 8s".to_owned(),
+        )]
+    }
+
+    /// Clears every fault.
+    pub fn clear(&mut self) -> Vec<Log> {
+        for machine in &mut self.machines {
+            if matches!(machine, MachineState::Offline { .. }) {
+                *machine = MachineState::Idle;
+            }
+        }
+        self.latency = 0;
+        vec![(self.clock, "ok", "$ runix lab fault clear".to_owned())]
+    }
+
+    pub fn faulty(&self) -> bool {
+        self.latency > 0
+            || self.machines[..self.size]
+                .iter()
+                .any(|m| matches!(m, MachineState::Offline { .. }))
+    }
+}
+
+/// Applies a change to the lab and appends what it logged.
+fn lab_act(lab: State<Lab>, logs: State<Vec<Log>>, f: impl FnOnce(&mut Lab) -> Vec<Log>) {
+    let mut new = Vec::new();
+    lab.update(|l| new = f(l));
+    push_logs(logs, new);
+}
+
+/// RUNIX LAB in the browser: a fleet of real and simulated machines, a queue and the
+/// scheduler that places jobs, with machines to lose and a network to slow down.
+pub fn lab(props: &str) -> Node {
+    let lang = lang(props);
+    let lab = use_state(Lab::new());
+    let logs = use_state(Vec::<Log>::new());
+    let t = move |l: L| l.get(lang);
+    let real = t(L("REAL", "RÉEL", "REAL"));
+
+    let counter = move |label: &'static str, class: &'static str, value: fn(&Lab) -> u32| {
+        div()
+            .class("lab__stat")
+            .class(class)
+            .child(strong().text_dyn(move || lab.with(value).to_string()))
+            .child(span().text(label))
+    };
+    let machines = (0..LAB_SLOTS).map(|index| {
+        let (fleet, _) = LAB_MACHINES[index];
+        div()
+            .class("machine")
+            .attr("data-real", if fleet.real() { "true" } else { "false" })
+            .attr_dyn("data-state", move || {
+                match lab.with(|l| l.machines[index]) {
+                    MachineState::Idle => "idle",
+                    MachineState::Busy { .. } => "busy",
+                    MachineState::Offline { .. } => "offline",
+                }
+                .to_owned()
+            })
+            .bool_attr("hidden", move || lab.with(|l| index >= l.size))
+            .style_dyn("--p", move || {
+                format!("{}%", lab.with(|l| l.progress(index)))
+            })
+            .child(
+                span()
+                    .class("machine__kind")
+                    .text(if fleet.real() { real } else { "SIM" }),
+            )
+            .child(strong().text(machine_name(index)))
+            .child(
+                small().text_dyn(move || match lab.with(|l| l.machines[index]) {
+                    MachineState::Idle => t(L("idle", "libre", "libre")).to_owned(),
+                    MachineState::Busy { job, .. } => format!("#{} {}", job.id, job.command()),
+                    MachineState::Offline { .. } => {
+                        t(L("offline", "hors ligne", "sin conexión")).to_owned()
+                    }
+                }),
+            )
+            .child(span().class("machine__bar").attr("aria-hidden", "true"))
+    });
+
+    div()
+        .class("lab")
+        .attr_dyn("data-faulty", move || lab.with(Lab::faulty).to_string())
+        .on_mount(move |_el| {
+            #[cfg(target_arch = "wasm32")]
+            crate::client::lab::start(_el, lab, logs);
+        })
+        .child(
+            div()
+                .class("sim__bar")
+                .child(span().class("sim__led").attr("aria-hidden", "true"))
+                .child(strong().text("runix lab"))
+                .child(span().class("sim__branch").text_dyn(move || {
+                    let size = lab.with(|l| l.size);
+                    LAB_SIZES
+                        .iter()
+                        .find(|(_, machines)| *machines == size)
+                        .map_or("custom", |(name, _)| name)
+                        .to_lowercase()
+                }))
+                .child(span().class("sim__status").text_dyn(move || {
+                    if lab.with(|l| l.latency > 0) {
+                        t(L("network latency", "latence réseau", "latencia de red"))
+                    } else if lab.with(Lab::faulty) {
+                        t(L("machine lost", "machine perdue", "máquina perdida"))
+                    } else {
+                        t(L("healthy", "en bonne santé", "en buen estado"))
+                    }
+                    .to_owned()
+                }))
+                .child(
+                    span()
+                        .class("sim__time")
+                        .text_dyn(move || seconds(lab.with(|l| l.clock))),
+                ),
+        )
+        .child(
+            div()
+                .class("lab__sizes")
+                .attr("role", "group")
+                .attr(
+                    "aria-label",
+                    t(L(
+                        "Size of the lab",
+                        "Taille du laboratoire",
+                        "Tamaño del laboratorio",
+                    )),
+                )
+                .children(LAB_SIZES.map(|(name, size)| {
+                    button()
+                        .class("lab__size")
+                        .attr("type", "button")
+                        .attr_dyn("aria-pressed", move || {
+                            lab.with(|l| l.size == size).to_string()
+                        })
+                        .on_click(move |_| lab_act(lab, logs, |l| l.scale(size)))
+                        .child(strong().text(name))
+                        .child(small().text(format!("{size}")))
+                })),
+        )
+        .child(
+            div()
+                .class("lab__stats")
+                .child(counter(t(L("queued", "en attente", "en cola")), "", |l| {
+                    l.queue.len() as u32
+                }))
+                .child(counter(t(L("running", "en cours", "en curso")), "", |l| {
+                    l.busy() as u32
+                }))
+                .child(counter(
+                    t(L("done · real", "finis · réels", "hechos · reales")),
+                    "lab__stat--real",
+                    |l| l.done_real,
+                ))
+                .child(counter(
+                    t(L(
+                        "done · simulated",
+                        "finis · simulés",
+                        "hechos · simulados",
+                    )),
+                    "lab__stat--sim",
+                    |l| l.done_simulated,
+                ))
+                .child(counter(
+                    t(L("requeued", "remis en file", "reencolados")),
+                    "lab__stat--err",
+                    |l| l.requeued,
+                )),
+        )
+        .child(div().class("lab__fleet").children(machines))
+        .child(
+            div()
+                .class("sim__controls")
+                .child(
+                    button()
+                        .class("btn btn--ghost btn--sm")
+                        .attr("type", "button")
+                        .on_click(move |_| lab_act(lab, logs, Lab::fault_offline))
+                        .child(icon("bug"))
+                        .child(span().text(t(L(
+                            "Take a machine offline",
+                            "Couper une machine",
+                            "Desconectar una máquina",
+                        )))),
+                )
+                .child(
+                    button()
+                        .class("btn btn--ghost btn--sm")
+                        .attr("type", "button")
+                        .on_click(move |_| lab_act(lab, logs, Lab::fault_latency))
+                        .child(icon("observability"))
+                        .child(span().text(t(L(
+                            "Slow the network down",
+                            "Ralentir le réseau",
+                            "Ralentizar la red",
+                        )))),
+                )
+                .child(
+                    button()
+                        .class("btn btn--warn btn--sm")
+                        .attr("type", "button")
+                        .bool_attr("hidden", move || !lab.with(Lab::faulty))
+                        .on_click(move |_| lab_act(lab, logs, Lab::clear))
+                        .child(icon("check"))
+                        .child(span().text(t(L(
+                            "Clear the faults",
+                            "Effacer les pannes",
+                            "Borrar los fallos",
+                        )))),
+                ),
+        )
+        .child(
+            div()
+                .class("sim__logs")
+                .attr("role", "log")
+                .attr(
+                    "aria-label",
+                    t(L("Live logs", "Logs en direct", "Logs en directo")),
+                )
+                .children_dyn(move || {
+                    let lines =
+                        logs.with(|l| l.iter().rev().take(7).rev().cloned().collect::<Vec<Log>>());
+                    if lines.is_empty() {
+                        return vec![
+                            p().attr("data-kind", "info")
+                                .child(span().text("0.0s"))
+                                .child(span().text("$ runix lab start --mode developer"))
+                                .into(),
+                        ];
+                    }
+                    lines
+                        .into_iter()
+                        .map(|(clock, kind, text)| {
+                            p().attr("data-kind", kind)
+                                .child(span().text(seconds(clock)))
+                                .child(span().text(text))
+                                .into()
+                        })
+                        .collect()
+                }),
+        )
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,5 +1587,85 @@ mod tests {
         for (i, (_, text)) in SESSION.iter().enumerate() {
             assert_eq!(line_at(i, total).as_deref(), Some(*text));
         }
+    }
+
+    #[test]
+    fn the_lab_only_places_jobs_on_compatible_machines() {
+        let mut lab = Lab::new();
+        lab.scale(16);
+        for _ in 0..600 {
+            lab.step();
+            for (index, machine) in lab.machines.iter().enumerate() {
+                if let MachineState::Busy { job, .. } = machine {
+                    assert!(index < lab.size);
+                    assert!(LAB_MACHINES[index].0.runs(job.target), "{job:?} on {index}");
+                }
+            }
+        }
+        // Real and simulated results are counted apart, and both happen.
+        assert!(lab.done_real > 10, "{}", lab.done_real);
+        assert!(lab.done_simulated > 10, "{}", lab.done_simulated);
+        assert_eq!(lab.requeued, 0);
+    }
+
+    #[test]
+    fn a_lost_machine_gives_its_job_back_then_returns() {
+        let mut lab = Lab::new();
+        for _ in 0..40 {
+            lab.step();
+        }
+        assert!(lab.busy() > 0);
+        let logs = lab.fault_offline();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(lab.requeued, 1);
+        assert!(lab.faulty());
+        let offline = lab
+            .machines
+            .iter()
+            .position(|m| matches!(m, MachineState::Offline { .. }))
+            .unwrap();
+        for _ in 0..59 {
+            lab.step();
+            assert!(matches!(
+                lab.machines[offline],
+                MachineState::Offline { .. }
+            ));
+        }
+        lab.step();
+        assert!(!lab.faulty());
+        lab.fault_offline();
+        lab.fault_latency();
+        lab.clear();
+        assert!(!lab.faulty());
+    }
+
+    #[test]
+    fn latency_slows_jobs_down_and_scaling_keeps_them() {
+        let finished = |latency: bool| {
+            let mut lab = Lab::new();
+            for _ in 0..200 {
+                if latency && lab.latency == 0 {
+                    lab.fault_latency();
+                }
+                lab.step();
+            }
+            lab.done_real + lab.done_simulated
+        };
+        assert!(finished(true) < finished(false));
+
+        let mut lab = Lab::new();
+        lab.scale(16);
+        for _ in 0..60 {
+            lab.step();
+        }
+        let before = lab.busy() + lab.queue.len();
+        lab.scale(2);
+        assert_eq!(lab.size, 2);
+        assert!(lab.busy() <= 2);
+        // Only what a Linux and a Mac machine can run stays in the queue.
+        assert!(lab.queue.iter().all(|j| j.target != Fleet::Arm));
+        assert!(lab.busy() + lab.queue.len() <= before);
+        assert_eq!(machine_name(0), "linux-01");
+        assert_eq!(machine_name(15), "macintel-02");
     }
 }

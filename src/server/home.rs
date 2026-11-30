@@ -7,6 +7,7 @@ use super::content::{
     PREVIEW_STEPS, ROADMAP, RUNNER_TARGETS, SANDBOX_LAYERS, SANDBOX_POINTS, SCHEDULER_CRITERIA,
     SECURITY_CHECKS, SIGNATURES, STRATEGIES, TRIGGERS, WORKFLOW_WORDS,
 };
+use super::lab_content::MODES;
 use super::pages::{Ctx, button_link, checks, chips, cta, head, layout, marquee};
 use crate::i18n::L;
 use crate::icons::icon;
@@ -45,6 +46,7 @@ pub fn home(ctx: &Ctx<'_>) -> Page {
         .child(signature(ctx))
         .child(cli(ctx))
         .child(deploy(ctx))
+        .child(lab(ctx))
         .child(commitments(ctx))
         .child(roadmap(ctx))
         .child(cta(ctx));
@@ -875,6 +877,57 @@ fn deploy(ctx: &Ctx<'_>) -> Element {
     )
 }
 
+// ----- RUNIX LAB --------------------------------------------------------------------------
+
+fn lab(ctx: &Ctx<'_>) -> Element {
+    let t = |text: L| ctx.t(text);
+    section().class("section").id("lab").child(
+        div()
+            .class("wrap")
+            .child(head(
+                "12",
+                same("RUNIX LAB").get(ctx.lang()),
+                same("Build an entire CI infrastructure without owning it").get(ctx.lang()),
+                t(L(
+                    "A local laboratory, powered by Docker: real Linux containers run the jobs, simulated Mac and ARM machines exercise the scheduler, and faults are injected on purpose. Almost all of RUNIX can be developed on a single computer.",
+                    "Un laboratoire local, propulsé par Docker : de vrais conteneurs Linux exécutent les jobs, des machines Mac et ARM simulées font travailler le scheduler, et les pannes sont injectées exprès. Presque tout RUNIX peut être développé sur un seul ordinateur.",
+                    "Un laboratorio local, impulsado por Docker: contenedores Linux reales ejecutan los jobs, máquinas Mac y ARM simuladas ponen a prueba el scheduler, y los fallos se inyectan a propósito. Casi todo RUNIX puede desarrollarse en un solo ordenador.",
+                )),
+            ))
+            .child(super::lab::motto())
+            .child(div().class("grid grid--3 lab-modes").children(MODES.iter().enumerate().map(
+                |(i, (name, kind, what, _))| {
+                    div()
+                        .class("card card--line spot mode")
+                        .attr("data-reveal", "")
+                        .attr("data-kind", kind.key())
+                        .style(format!("--d:{}ms", i * 80))
+                        .child(span().class("mode__name").text(*name))
+                        .child(p().text(t(*what)))
+                },
+            )))
+            .child(
+                div()
+                    .class("more more--actions")
+                    .attr("data-reveal", "")
+                    .child(button_link(
+                        ctx.page(PageKind::Lab).href(),
+                        "btn--primary",
+                        vec![
+                            span()
+                                .text(t(L(
+                                    "Open the lab",
+                                    "Ouvrir le laboratoire",
+                                    "Abrir el laboratorio",
+                                )))
+                                .into(),
+                            icon("arrow").into(),
+                        ],
+                    )),
+            ),
+    )
+}
+
 // ----- Commitments ----------------------------------------------------------------------
 
 fn commitments(ctx: &Ctx<'_>) -> Element {
@@ -883,7 +936,7 @@ fn commitments(ctx: &Ctx<'_>) -> Element {
         div()
             .class("wrap")
             .child(head(
-                "12",
+                "13",
                 t(L("Engineering rules", "Règles d'ingénierie", "Reglas de ingeniería")),
                 t(L(
                     "Optimisations never get to lie",
@@ -918,7 +971,7 @@ fn roadmap(ctx: &Ctx<'_>) -> Element {
         div()
             .class("wrap")
             .child(head(
-                "13",
+                "14",
                 t(page_label(PageKind::Roadmap)),
                 t(L(
                     "Twelve phases, one verifiable block at a time",

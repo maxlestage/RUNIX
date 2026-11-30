@@ -1,5 +1,6 @@
-//! The URLs of the site: `/{lang}/`, `/{lang}/platform/`, `/{lang}/architecture/` and
-//! `/{lang}/roadmap/`, behind an optional base path (`/RUNIX` on GitHub Pages).
+//! The URLs of the site: `/{lang}/`, `/{lang}/platform/`, `/{lang}/lab/`,
+//! `/{lang}/architecture/` and `/{lang}/roadmap/`, behind an optional base path (`/RUNIX`
+//! on GitHub Pages).
 
 use std::sync::OnceLock;
 
@@ -37,6 +38,7 @@ pub fn link(path: &str) -> String {
 pub enum Page {
     Home,
     Platform,
+    Lab,
     Architecture,
     Roadmap,
     NotFound,
@@ -44,9 +46,10 @@ pub enum Page {
 
 impl Page {
     /// The pages of the menu, in order.
-    pub const MAIN: [Page; 4] = [
+    pub const MAIN: [Page; 5] = [
         Page::Home,
         Page::Platform,
+        Page::Lab,
         Page::Architecture,
         Page::Roadmap,
     ];
@@ -55,6 +58,7 @@ impl Page {
         match self {
             Page::Home => "",
             Page::Platform => "platform/",
+            Page::Lab => "lab/",
             Page::Architecture => "architecture/",
             Page::Roadmap => "roadmap/",
             Page::NotFound => "404/",
@@ -81,6 +85,7 @@ impl Route {
         let page = match parts[1..] {
             [] => Page::Home,
             ["platform"] => Page::Platform,
+            ["lab"] => Page::Lab,
             ["architecture"] => Page::Architecture,
             ["roadmap"] => Page::Roadmap,
             _ => Page::NotFound,
@@ -136,7 +141,8 @@ mod tests {
         assert_eq!(Route::parse("/en/nope/").unwrap().page, Page::NotFound);
         assert_eq!(Route::parse("/de/"), None);
         assert_eq!(Route::parse("/"), None);
-        assert_eq!(Route::all().len(), 12);
+        assert_eq!(Route::parse("/fr/lab/").unwrap().page, Page::Lab);
+        assert_eq!(Route::all().len(), 15);
     }
 
     #[test]

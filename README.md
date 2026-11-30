@@ -20,7 +20,7 @@ artifacts and the deployment. An independent alternative to GitHub Actions and G
 CI, with a distributed architecture, autonomous runners and a professional interface.
 
 The project is in design (phase 01 of 12). **This repository holds its presentation
-website**: what RUNIX is, its twenty-five modules, its architecture and its roadmap.
+website**: what RUNIX is, its twenty-five modules, its simulation lab, its architecture and its roadmap.
 
 ## The website
 
@@ -29,7 +29,7 @@ Written in Rust only, with [Paquets](https://github.com/maxlestage/Paquets):
 | | |
 |---|---|
 | Server | a `paquets::App`: pages rendered on the server, with their SEO tags and a strict Content-Security-Policy |
-| Browser | one WebAssembly bundle compiled from the same crate: islands (menu, live pipeline, workflow tabs, terminal) and the page motion |
+| Browser | one WebAssembly bundle compiled from the same crate: islands (menu, live pipeline, live lab, workflow tabs, terminal) and the page motion |
 | Styles | written in Rust too (`src/server/style.rs`), served at `/site.css` |
 | Languages | English, French and Spanish: a missing translation does not compile |
 | Mobile first | designed for a phone first; nothing ever scrolls sideways |
@@ -41,6 +41,7 @@ Written in Rust only, with [Paquets](https://github.com/maxlestage/Paquets):
 | `/` | goes to `/en/`, `/fr/` or `/es/` (the language of the browser) |
 | `/{lang}/` | overview: vision, live pipeline, workflows, runners, sandbox, cache, security, signature features, CLI, deployment |
 | `/{lang}/platform/` | the twenty-five modules |
+| `/{lang}/lab/` | RUNIX LAB: a whole CI infrastructure on one computer, real Linux containers and simulated machines, with a live fleet to break |
 | `/{lang}/architecture/` | services, stack, monorepo, principles |
 | `/{lang}/roadmap/` | the twelve phases |
 

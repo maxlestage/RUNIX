@@ -20,7 +20,7 @@ artefactos y el despliegue. Una alternativa independiente a GitHub Actions y Git
 con una arquitectura distribuida, runners autónomos y una interfaz profesional.
 
 El proyecto está en diseño (fase 01 de 12). **Este repositorio contiene su sitio de
-presentación**: qué es RUNIX, sus veinticinco módulos, su arquitectura y su hoja de ruta.
+presentación**: qué es RUNIX, sus veinticinco módulos, su laboratorio de simulación, su arquitectura y su hoja de ruta.
 
 ## El sitio
 
@@ -29,7 +29,7 @@ Escrito únicamente en Rust, con [Paquets](https://github.com/maxlestage/Paquets
 | | |
 |---|---|
 | Servidor | una `paquets::App`: páginas renderizadas por el servidor, con sus etiquetas SEO y una Content-Security-Policy estricta |
-| Navegador | un bundle WebAssembly compilado desde la misma crate: las islas (menú, pipeline en directo, pestañas de workflow, terminal) y las animaciones |
+| Navegador | un bundle WebAssembly compilado desde la misma crate: las islas (menú, pipeline en directo, laboratorio en directo, pestañas de workflow, terminal) y las animaciones |
 | Estilos | escritos también en Rust (`src/server/style.rs`), servidos en `/site.css` |
 | Idiomas | inglés, francés y español: una traducción que falta no compila |
 | Mobile first | diseñado primero para un teléfono; nada se desplaza nunca hacia los lados |
@@ -41,6 +41,7 @@ Escrito únicamente en Rust, con [Paquets](https://github.com/maxlestage/Paquets
 | `/` | lleva a `/en/`, `/fr/` o `/es/` (el idioma del navegador) |
 | `/{lang}/` | presentación: visión, pipeline en directo, workflows, runners, sandbox, caché, seguridad, funciones estrella, CLI, despliegue |
 | `/{lang}/platform/` | los veinticinco módulos |
+| `/{lang}/lab/` | RUNIX LAB: toda una infraestructura de CI en un ordenador, contenedores Linux reales y máquinas simuladas, con un parque en directo que romper |
 | `/{lang}/architecture/` | servicios, stack, monorepo, principios |
 | `/{lang}/roadmap/` | las doce fases |
 

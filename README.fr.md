@@ -20,7 +20,7 @@ artefacts et au déploiement. Une alternative indépendante à GitHub Actions et
 avec une architecture distribuée, des runners autonomes et une interface professionnelle.
 
 Le projet est en conception (phase 01 sur 12). **Ce dépôt contient son site de
-présentation** : ce qu'est RUNIX, ses vingt-cinq modules, son architecture et sa feuille
+présentation** : ce qu'est RUNIX, ses vingt-cinq modules, son laboratoire de simulation, son architecture et sa feuille
 de route.
 
 ## Le site
@@ -30,7 +30,7 @@ de route.
 | | |
 |---|---|
 | Serveur | une `paquets::App` : des pages rendues par le serveur, avec leurs balises SEO et une Content-Security-Policy stricte |
-| Navigateur | un bundle WebAssembly compilé depuis la même crate : les îlots (menu, pipeline en direct, onglets de workflow, terminal) et les animations |
+| Navigateur | un bundle WebAssembly compilé depuis la même crate : les îlots (menu, pipeline en direct, laboratoire en direct, onglets de workflow, terminal) et les animations |
 | Styles | écrits en Rust eux aussi (`src/server/style.rs`), servis sur `/site.css` |
 | Langues | anglais, français et espagnol : une traduction manquante ne compile pas |
 | Mobile first | conçu d'abord pour un téléphone ; rien ne défile jamais sur le côté |
@@ -42,6 +42,7 @@ de route.
 | `/` | renvoie vers `/en/`, `/fr/` ou `/es/` (la langue du navigateur) |
 | `/{lang}/` | présentation : vision, pipeline en direct, workflows, runners, sandbox, cache, sécurité, fonctionnalités phares, CLI, déploiement |
 | `/{lang}/platform/` | les vingt-cinq modules |
+| `/{lang}/lab/` | RUNIX LAB : toute une infrastructure CI sur un ordinateur, de vrais conteneurs Linux et des machines simulées, avec un parc en direct à casser |
 | `/{lang}/architecture/` | services, stack, monorepo, principes |
 | `/{lang}/roadmap/` | les douze phases |
 
