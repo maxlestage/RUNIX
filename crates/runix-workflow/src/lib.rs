@@ -29,8 +29,9 @@ use std::fmt;
 use indexmap::IndexMap;
 
 pub use condition::Context;
+pub use model::RetryReason;
 pub use model::{Execution, Job, Step};
-pub use plan::{Plan, PlannedJob, Skip, plan};
+pub use plan::{Action, Plan, PlannedJob, RetryPolicy, Skip, plan};
 
 /// The workflow format this version of RUNIX reads.
 pub const VERSION: u32 = 1;

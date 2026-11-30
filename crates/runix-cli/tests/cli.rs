@@ -35,6 +35,10 @@ fn init_then_validate_then_inspect() {
     assert!(out.status.success());
     assert_eq!(text(&out.stdout), "✓ created .runix/pipeline.yml\n");
     assert!(dir.join(".runix/pipeline.yml").is_file());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".runix/.gitignore")).unwrap(),
+        "runs/\nartifacts/\n"
+    );
     // A second init keeps the file, unless asked.
     assert!(!runix(&dir, &["init"]).status.success());
     assert!(runix(&dir, &["init", "--force"]).status.success());
@@ -63,6 +67,65 @@ fn init_then_validate_then_inspect() {
     let json = text(&out.stdout);
     assert!(json.contains("\"stages\""), "{json}");
     assert!(json.contains("\"skip\": null"), "{json}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn runs_a_pipeline_on_this_machine() {
+    let dir = folder("run");
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(dir.join("input.txt"), "42\n").unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        r#"jobs:
+  build:
+    runner: linux
+    steps:
+      - checkout
+      - run: mkdir out && cp input.txt out/ && echo built
+      - artifact: { upload: out, name: build }
+  macos:
+    machine: { os: macos, execution: simulated }
+    steps: [{ run: swift test }]
+  deploy:
+    runner: linux
+    manual: true
+    needs: [build, macos]
+    steps: [{ run: echo shipped }]
+"#,
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run", "--branch", "main"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stdout}");
+    assert!(stdout.contains("│ built"), "{stdout}");
+    assert!(stdout.contains("◇ macos simulated"), "{stdout}");
+    assert!(
+        stdout.contains("‖ deploy waits for an approval"),
+        "{stdout}"
+    );
+
+    let out = runix(&dir, &["pipeline", "run", "--approve", "deploy"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("│ shipped"), "{stdout}");
+    assert!(
+        stdout.contains("◐ pipeline hybrid · run #2 · 2 passed · 1 simulated"),
+        "{stdout}"
+    );
+    assert!(dir.join(".runix/runs/2/deploy.log").is_file());
+    let sums = std::fs::read_to_string(dir.join(".runix/artifacts/2/build/SHA256SUMS")).unwrap();
+    assert!(sums.ends_with("  input.txt\n"), "{sums}");
+
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        "jobs:\n  broken:\n    runner: linux\n    steps: [{ run: exit 7 }]\n",
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).contains("✗ broken failed at step 1 (exit code 7)"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

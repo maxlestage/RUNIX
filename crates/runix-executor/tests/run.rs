@@ -1,0 +1,311 @@
+//! Real pipelines, run on this machine with the shell.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runix_executor::{Event, Options, Outcome, Report, Status, Stream, run};
+use runix_workflow::{Context, parse, plan};
+
+/// A new project folder for one test.
+fn project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-exec-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Runs `workflow` in `dir`; returns the report and every line the jobs wrote.
+fn go(
+    dir: &Path,
+    workflow: &str,
+    configure: impl FnOnce(&mut Options),
+) -> (Report, Vec<(String, String)>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let mut options = Options::new(dir);
+    options.on_event = Arc::new(move |event| {
+        if let Event::Line { job, stream, text } = event
+            && *stream != Stream::Runix
+        {
+            sink.lock().unwrap().push((job.clone(), text.clone()));
+        }
+    });
+    configure(&mut options);
+    let workflow = parse(workflow).unwrap();
+    let report = run(&plan(&workflow, &Context::default()), &options).unwrap();
+    let lines = lines.lock().unwrap().clone();
+    (report, lines)
+}
+
+fn status<'a>(report: &'a Report, id: &str) -> &'a Status {
+    &report.jobs.iter().find(|j| j.id == id).unwrap().status
+}
+
+#[test]
+fn runs_the_steps_in_an_isolated_copy_of_the_project() {
+    let dir = project("checkout");
+    std::fs::write(dir.join("hello.txt"), "hello from the project\n").unwrap();
+    std::fs::create_dir_all(dir.join("target")).unwrap();
+    std::fs::write(dir.join("target/big.bin"), "never copied").unwrap();
+    let (report, lines) = go(
+        &dir,
+        r#"jobs:
+  read:
+    runner: linux
+    steps:
+      - checkout
+      - run: cat hello.txt && test ! -e target/big.bin && echo "job $RUNIX_JOB, run $RUNIX_RUN"
+      - run: touch written-here.txt
+"#,
+        |_| {},
+    );
+    assert_eq!(report.outcome, Outcome::Passed);
+    assert_eq!(report.run, 1);
+    assert!(
+        lines.contains(&("read".into(), "hello from the project".into())),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&("read".into(), "job read, run 1".into())),
+        "{lines:?}"
+    );
+    // The working directory is gone, and the project untouched.
+    assert!(!dir.join("written-here.txt").exists());
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/read.log")).unwrap();
+    assert!(log.contains("  out | hello from the project"), "{log}");
+    assert!(log.contains("runix | $ checkout"), "{log}");
+    // The next run gets the next number.
+    let (again, _) = go(
+        &dir,
+        "jobs:\n  a:\n    runner: linux\n    steps:\n      - run: 'true'\n",
+        |_| {},
+    );
+    assert_eq!(again.run, 2);
+}
+
+#[test]
+fn a_failure_stops_its_job_and_what_depends_on_it_but_not_the_others() {
+    let dir = project("failure");
+    let (report, lines) = go(
+        &dir,
+        r#"jobs:
+  build:
+    runner: linux
+    steps:
+      - run: echo compiling
+      - run: echo broken >&2; exit 3
+      - run: echo never
+  deploy:
+    runner: linux
+    needs: [build]
+    steps:
+      - run: echo deploying
+  docs:
+    runner: linux
+    steps:
+      - run: echo docs
+"#,
+        |_| {},
+    );
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert_eq!(
+        *status(&report, "build"),
+        Status::Failed {
+            step: 2,
+            code: Some(3)
+        }
+    );
+    assert_eq!(
+        *status(&report, "deploy"),
+        Status::Skipped("build did not pass".into())
+    );
+    assert_eq!(*status(&report, "docs"), Status::Passed);
+    assert!(lines.contains(&("build".into(), "broken".into())));
+    assert!(!lines.iter().any(|(_, t)| t == "never" || t == "deploying"));
+}
+
+#[test]
+fn independent_jobs_run_at_the_same_time() {
+    let dir = project("parallel");
+    let started = Instant::now();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  a: { runner: linux, steps: [{ run: sleep 1 }] }
+  b: { runner: linux, steps: [{ run: sleep 1 }] }
+  c: { runner: linux, steps: [{ run: sleep 1 }] }
+"#,
+        |o| o.parallel = 3,
+    );
+    assert_eq!(report.outcome, Outcome::Passed);
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_job_out_of_time_is_stopped() {
+    let dir = project("timeout");
+    let started = Instant::now();
+    let (report, _) = go(
+        &dir,
+        "jobs:\n  slow:\n    runner: linux\n    timeout: 1s\n    steps:\n      - run: sleep 30\n",
+        |_| {},
+    );
+    assert_eq!(*status(&report, "slow"), Status::TimedOut { step: 1 });
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_failed_job_runs_again_when_its_policy_allows_it() {
+    let dir = project("retry");
+    let counter = dir.join("attempts");
+    let workflow = format!(
+        r#"jobs:
+  flaky:
+    runner: linux
+    retry:
+      max: 2
+      on: [failure]
+    steps:
+      - run: echo x >> {path}; test $(wc -l < {path}) -ge 2
+"#,
+        path = counter.display()
+    );
+    let (report, _) = go(&dir, &workflow, |_| {});
+    let flaky = &report.jobs[0];
+    assert_eq!(flaky.status, Status::Passed);
+    assert_eq!(flaky.attempts, 2);
+}
+
+#[test]
+fn simulated_and_unavailable_jobs_are_never_run() {
+    let dir = project("simulated");
+    let marker = dir.join("ran");
+    let other = if cfg!(target_os = "macos") {
+        "linux"
+    } else {
+        "macos"
+    };
+    let workflow = format!(
+        r#"jobs:
+  real:
+    runner: linux
+    steps:
+      - run: 'true'
+  mac:
+    machine:
+      os: macos
+      execution: simulated
+    steps:
+      - run: touch {marker}
+  elsewhere:
+    machine:
+      os: {other}
+    steps:
+      - run: touch {marker}
+"#,
+        marker = marker.display()
+    );
+    let (report, _) = go(&dir, &workflow, |o| o.os = "linux".into());
+    assert_eq!(*status(&report, "mac"), Status::Simulated);
+    assert!(matches!(status(&report, "elsewhere"), Status::Unavailable(_)) || other == "linux");
+    assert!(!marker.exists(), "a simulated or unavailable job ran");
+    // Without the unavailable job, the pipeline is hybrid, never simply passed.
+    let (hybrid, _) = go(
+        &dir,
+        &format!(
+            "jobs:\n  mac:\n    machine: {{ os: macos, execution: simulated }}\n    steps: [{{ run: touch {} }}]\n  real:\n    runner: linux\n    steps: [{{ run: 'true' }}]\n",
+            marker.display()
+        ),
+        |o| o.os = "linux".into(),
+    );
+    assert_eq!(hybrid.outcome, Outcome::Hybrid);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_manual_job_waits_for_its_approval() {
+    let dir = project("manual");
+    let workflow = "jobs:\n  tests:\n    runner: linux\n    steps: [{ run: 'true' }]\n  deploy:\n    runner: linux\n    manual: true\n    needs: [tests]\n    steps: [{ run: echo deployed }]\n";
+    let (waiting, lines) = go(&dir, workflow, |_| {});
+    assert_eq!(waiting.outcome, Outcome::Waiting);
+    assert_eq!(*status(&waiting, "deploy"), Status::WaitingApproval);
+    assert!(!lines.iter().any(|(_, t)| t == "deployed"));
+    let (approved, lines) = go(&dir, workflow, |o| o.approve = vec!["deploy".into()]);
+    assert_eq!(approved.outcome, Outcome::Passed);
+    assert!(lines.contains(&("deploy".into(), "deployed".into())));
+}
+
+#[test]
+fn artifacts_are_kept_with_their_sha256() {
+    let dir = project("artifacts");
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  release:
+    runner: linux
+    steps:
+      - run: mkdir -p out/bin && printf hello > out/bin/app && printf notes > out/README
+      - artifact:
+          upload: out
+          name: release-build
+"#,
+        |_| {},
+    );
+    assert_eq!(report.outcome, Outcome::Passed);
+    let artifact = &report.jobs[0].artifacts[0];
+    assert_eq!(artifact.files.len(), 2);
+    let kept = dir.join(".runix/artifacts/1/release-build");
+    assert_eq!(
+        std::fs::read_to_string(kept.join("bin/app")).unwrap(),
+        "hello"
+    );
+    let sums = std::fs::read_to_string(kept.join("SHA256SUMS")).unwrap();
+    // sha256("hello")
+    assert!(
+        sums.contains("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  bin/app"),
+        "{sums}"
+    );
+}
+
+#[test]
+fn an_artifact_outside_the_working_directory_is_refused() {
+    let dir = project("escape");
+    let (report, _) = go(
+        &dir,
+        "jobs:\n  a:\n    runner: linux\n    steps:\n      - artifact: { upload: ../../etc, name: stolen }\n",
+        |_| {},
+    );
+    assert_eq!(
+        *status(&report, "a"),
+        Status::Failed {
+            step: 1,
+            code: None
+        }
+    );
+    assert!(!dir.join(".runix/artifacts/1/stolen").exists());
+}
+
+#[test]
+fn matrix_values_reach_the_commands() {
+    let dir = project("matrix");
+    let (report, lines) = go(
+        &dir,
+        "jobs:\n  t:\n    matrix: { rust: [stable, beta] }\n    runner: linux\n    steps:\n      - run: echo \"${{ matrix.rust }} $RUNIX_MATRIX_RUST\"\n",
+        |_| {},
+    );
+    assert_eq!(report.outcome, Outcome::Passed);
+    assert!(
+        lines.contains(&("t (stable)".into(), "stable stable".into())),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&("t (beta)".into(), "beta beta".into())),
+        "{lines:?}"
+    );
+}
