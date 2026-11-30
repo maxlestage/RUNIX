@@ -1,0 +1,71 @@
+[package]
+name = "runix-site"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The presentation website of RUNIX, the Rust-native CI/CD platform. Written in Rust with Paquets."
+repository = "https://github.com/maxlestage/RUNIX"
+default-run = "runix-site"
+
+# One crate, two targets: the server (src/main.rs, also the static export for GitHub
+# Pages) and, compiled to WebAssembly, the browser bundle of src/lib.rs (islands and
+# page motion).
+[lib]
+name = "runix_site"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "runix-site"
+path = "src/main.rs"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+paquets = { git = "https://github.com/maxlestage/Paquets", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+paquets = { git = "https://github.com/maxlestage/Paquets", default-features = false, features = ["client"] }
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+  "AddEventListenerOptions",
+  "CanvasRenderingContext2d",
+  "Clipboard",
+  "CssStyleDeclaration",
+  "Document",
+  "DomRect",
+  "DomStringMap",
+  "DomTokenList",
+  "Element",
+  "EventTarget",
+  "HtmlCanvasElement",
+  "HtmlElement",
+  "IntersectionObserver",
+  "IntersectionObserverEntry",
+  "IntersectionObserverInit",
+  "KeyboardEvent",
+  "Location",
+  "MediaQueryList",
+  "MouseEvent",
+  "Navigator",
+  "NodeList",
+  "PointerEvent",
+  "Storage",
+  "Window",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# The browser bundle: `cargo build --lib --target wasm32-unknown-unknown --profile wasm-release`.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+# Not `strip = true`: wasm-bindgen reads the `target_features` section, which stripping
+# removes. It drops the names and producers sections itself.
+strip = false
