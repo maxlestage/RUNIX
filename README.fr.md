@@ -30,7 +30,7 @@ de route.
 | | |
 |---|---|
 | Serveur | une `paquets::App` : des pages rendues par le serveur, avec leurs balises SEO et une Content-Security-Policy stricte |
-| Navigateur | un bundle WebAssembly compilé depuis la même crate : les îlots (menu, pipeline en direct, laboratoire en direct, onglets de workflow, terminal) et les animations |
+| Navigateur | un bundle WebAssembly compilé depuis la même crate : les îlots (menu, pipeline en direct, laboratoire en direct, pipeline Apple, onglets de workflow, terminal) et les animations |
 | Styles | écrits en Rust eux aussi (`src/server/style.rs`), servis sur `/site.css` |
 | Langues | anglais, français et espagnol : une traduction manquante ne compile pas |
 | Mobile first | conçu d'abord pour un téléphone ; rien ne défile jamais sur le côté |
@@ -43,6 +43,7 @@ de route.
 | `/{lang}/` | présentation : vision, pipeline en direct, workflows, runners, sandbox, cache, sécurité, fonctionnalités phares, CLI, déploiement |
 | `/{lang}/platform/` | les vingt-cinq modules |
 | `/{lang}/lab/` | RUNIX LAB : toute une infrastructure CI sur un ordinateur, de vrais conteneurs Linux et des machines simulées, avec un parc en direct à casser |
+| `/{lang}/apple/` | le pipeline Apple : trois moteurs d'exécution, ce qui tourne réellement sous Linux, ce qui exige un Mac, et l'exécuteur Mac distant |
 | `/{lang}/architecture/` | services, stack, monorepo, principes |
 | `/{lang}/roadmap/` | les douze phases |
 

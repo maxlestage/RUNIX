@@ -11,7 +11,8 @@ use crate::routes::{Page as PageKind, Route};
 pub const REPO: &str = "https://github.com/maxlestage/RUNIX";
 
 /// Every island, registered under the name used by [`island`].
-pub const ISLANDS: [(&str, paquets::active::IslandFn); 5] = [
+pub const ISLANDS: [(&str, paquets::active::IslandFn); 6] = [
+    ("apple", apple),
     ("lab", lab),
     ("menu", menu),
     ("pipeline", pipeline),
@@ -29,6 +30,7 @@ pub fn page_label(page: PageKind) -> L {
         PageKind::Home => L("Overview", "Présentation", "Presentación"),
         PageKind::Platform => L("Platform", "Plateforme", "Plataforma"),
         PageKind::Lab => L("Lab", "Lab", "Lab"),
+        PageKind::Apple => L("Apple", "Apple", "Apple"),
         PageKind::Architecture => L("Architecture", "Architecture", "Arquitectura"),
         PageKind::Roadmap => L("Roadmap", "Feuille de route", "Hoja de ruta"),
         PageKind::NotFound => L("Not found", "Introuvable", "No encontrada"),
@@ -40,6 +42,7 @@ fn page_key(page: PageKind) -> &'static str {
         PageKind::Home => "home",
         PageKind::Platform => "platform",
         PageKind::Lab => "lab",
+        PageKind::Apple => "apple",
         PageKind::Architecture => "architecture",
         PageKind::Roadmap => "roadmap",
         PageKind::NotFound => "404",
@@ -108,7 +111,7 @@ pub fn menu(props: &str) -> Node {
             .child(
                 div()
                     .class("drawer__foot")
-                    .style("--i:5")
+                    .style("--i:6")
                     .child(div().class("drawer__langs").children(Lang::ALL.map(|l| {
                         let page = PageKind::MAIN
                             .into_iter()
@@ -1496,6 +1499,409 @@ pub fn lab(props: &str) -> Node {
         .into()
 }
 
+// ----- The Apple pipeline: with and without a Mac ---------------------------------------
+
+/// A step of the Apple pipeline.
+pub struct AppleStep {
+    /// What it is called while no Mac is connected, and once one is.
+    pub name: &'static str,
+    pub with_mac: &'static str,
+    /// Without a Mac, the step can only be simulated; with one, it really runs there.
+    pub needs_mac: bool,
+    /// Duration, in ticks of 100 ms.
+    pub ticks: u32,
+}
+
+const fn apple_step(name: &'static str, ticks: u32) -> AppleStep {
+    AppleStep {
+        name,
+        with_mac: name,
+        needs_mac: false,
+        ticks,
+    }
+}
+
+const fn apple_mac_step(name: &'static str, with_mac: &'static str, ticks: u32) -> AppleStep {
+    AppleStep {
+        name,
+        with_mac,
+        needs_mac: true,
+        ticks,
+    }
+}
+
+pub const APPLE_STEPS: [AppleStep; 10] = [
+    apple_step("checkout", 5),
+    apple_step("project inspection", 9),
+    apple_step("dependency analysis", 8),
+    apple_step("build settings validation", 8),
+    apple_step("swift test · SwiftPM", 14),
+    apple_mac_step("build simulation", "xcodebuild archive", 18),
+    apple_mac_step("test simulation", "XCTest · iOS simulator", 16),
+    apple_step("signing validation", 7),
+    apple_mac_step("export simulation", "sign + export IPA", 10),
+    apple_mac_step("release simulation", "App Store Connect upload", 10),
+];
+
+/// The Apple pipeline of the demo: the same workflow, with or without a remote Mac.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ApplePipe {
+    /// A remote Mac is connected.
+    pub mac: bool,
+    /// The step that runs (all done when it reaches the number of steps).
+    pub step: usize,
+    pub spent: u32,
+    pub clock: u32,
+    pub active: bool,
+    pub started: bool,
+}
+
+impl Default for ApplePipe {
+    fn default() -> Self {
+        ApplePipe::new()
+    }
+}
+
+impl ApplePipe {
+    pub fn new() -> ApplePipe {
+        ApplePipe {
+            mac: false,
+            step: 0,
+            spent: 0,
+            clock: 0,
+            active: false,
+            started: false,
+        }
+    }
+
+    /// The step really runs (on Linux, or on the Mac when one is connected).
+    pub fn real(&self, index: usize) -> bool {
+        self.mac || !APPLE_STEPS[index].needs_mac
+    }
+
+    /// The machine a step runs on.
+    pub fn machine(&self, index: usize) -> &'static str {
+        match (APPLE_STEPS[index].needs_mac, self.mac) {
+            (false, _) => "linux-01",
+            (true, false) => "apple-sim",
+            (true, true) => "remote-mac-01",
+        }
+    }
+
+    pub fn name(&self, index: usize) -> &'static str {
+        if self.mac {
+            APPLE_STEPS[index].with_mac
+        } else {
+            APPLE_STEPS[index].name
+        }
+    }
+
+    pub fn status(&self, index: usize) -> Status {
+        if !self.started || index > self.step {
+            Status::Pending
+        } else if index == self.step {
+            Status::Running
+        } else {
+            Status::Success
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        self.started && self.step >= APPLE_STEPS.len()
+    }
+
+    /// Steps that really run, and steps that are simulated.
+    pub fn counts(&self) -> (usize, usize) {
+        let real = (0..APPLE_STEPS.len()).filter(|&i| self.real(i)).count();
+        (real, APPLE_STEPS.len() - real)
+    }
+
+    pub fn start(&mut self) -> Vec<Log> {
+        self.step = 0;
+        self.spent = 0;
+        self.clock = 0;
+        self.active = true;
+        self.started = true;
+        vec![(
+            0,
+            "info",
+            if self.mac {
+                "$ runix pipeline run ios · remote-mac-01 connected".to_owned()
+            } else {
+                "$ runix pipeline run ios · no Mac connected".to_owned()
+            },
+        )]
+    }
+
+    /// Connects or disconnects the remote Mac, and runs the same workflow again.
+    pub fn connect(&mut self, mac: bool) -> Vec<Log> {
+        self.mac = mac;
+        let mut logs = vec![(
+            self.clock,
+            if mac { "ok" } else { "info" },
+            if mac {
+                "remote-mac-01 registered · capabilities: xcode, ios, signing".to_owned()
+            } else {
+                "remote-mac-01 disconnected · Apple jobs go back to simulation".to_owned()
+            },
+        )];
+        logs.extend(self.start());
+        logs
+    }
+
+    /// One tick of 100 ms.
+    pub fn step(&mut self) -> Vec<Log> {
+        let mut logs = Vec::new();
+        if !self.active || self.done() {
+            return logs;
+        }
+        self.clock += 1;
+        self.spent += 1;
+        if self.spent < APPLE_STEPS[self.step].ticks {
+            return logs;
+        }
+        let index = self.step;
+        let real = self.real(index);
+        logs.push((
+            self.clock,
+            if real { "ok" } else { "sim" },
+            format!(
+                "{} · {} · {}",
+                self.name(index),
+                self.machine(index),
+                if real { "real" } else { "simulated" }
+            ),
+        ));
+        self.step += 1;
+        self.spent = 0;
+        if self.done() {
+            self.active = false;
+            let (real, simulated) = self.counts();
+            logs.push((
+                self.clock,
+                if simulated == 0 { "ok" } else { "info" },
+                if simulated == 0 {
+                    format!("result: real · {real} real steps · signed IPA uploaded")
+                } else {
+                    format!(
+                        "result: hybrid · {real} real, {simulated} simulated · nothing to publish"
+                    )
+                },
+            ));
+        }
+        logs
+    }
+}
+
+/// Applies a change to the Apple pipeline and appends what it logged.
+fn apple_act(
+    pipe: State<ApplePipe>,
+    logs: State<Vec<Log>>,
+    f: impl FnOnce(&mut ApplePipe) -> Vec<Log>,
+) {
+    let mut new = Vec::new();
+    pipe.update(|p| new = f(p));
+    push_logs(logs, new);
+    #[cfg(target_arch = "wasm32")]
+    crate::client::apple::run(pipe, logs);
+}
+
+/// One iOS workflow, run without a Mac (what Linux can do is real, the rest simulated)
+/// and with a remote Mac connected (everything real), without changing the workflow.
+pub fn apple(props: &str) -> Node {
+    let lang = lang(props);
+    let pipe = use_state(ApplePipe::new());
+    let logs = use_state(Vec::<Log>::new());
+    let t = move |l: L| l.get(lang);
+    let real = t(L("real", "réel", "real"));
+    let simulated = t(L("simulated", "simulé", "simulado"));
+
+    let steps = (0..APPLE_STEPS.len()).map(|index| {
+        div()
+            .class("job")
+            .attr_dyn("data-status", move || {
+                pipe.with(|p| p.status(index).key()).to_owned()
+            })
+            .attr_dyn("data-real", move || {
+                pipe.with(|p| p.real(index)).to_string()
+            })
+            .style_dyn("--p", move || {
+                let percent = pipe.with(|p| match p.status(index) {
+                    Status::Success => 100,
+                    Status::Running => p.spent * 100 / APPLE_STEPS[index].ticks,
+                    _ => 0,
+                });
+                format!("{percent}%")
+            })
+            .child(span().class("job__state").attr("aria-hidden", "true"))
+            .child(
+                span()
+                    .class("job__text")
+                    .child(strong().text_dyn(move || pipe.with(|p| p.name(index)).to_owned()))
+                    .child(small().text_dyn(move || {
+                        let (machine, is_real) = pipe.with(|p| (p.machine(index), p.real(index)));
+                        format!("{machine} · {}", if is_real { real } else { simulated })
+                    })),
+            )
+            .child(span().class("job__bar").attr("aria-hidden", "true"))
+    });
+
+    div()
+        .class("sim apipe")
+        .attr_dyn("data-mac", move || pipe.with(|p| p.mac).to_string())
+        .attr_dyn("data-state", move || {
+            pipe.with(|p| {
+                if p.done() {
+                    "success"
+                } else if p.active {
+                    "running"
+                } else {
+                    "idle"
+                }
+            })
+            .to_owned()
+        })
+        .on_mount(move |_el| {
+            #[cfg(target_arch = "wasm32")]
+            crate::client::apple::autostart(_el, pipe, logs);
+        })
+        .child(
+            div()
+                .class("sim__bar")
+                .child(span().class("sim__led").attr("aria-hidden", "true"))
+                .child(strong().text("ios · release"))
+                .child(span().class("sim__branch").text_dyn(move || {
+                    if pipe.with(|p| p.mac) {
+                        "remote-mac-01"
+                    } else {
+                        "no mac"
+                    }
+                    .to_owned()
+                }))
+                .child(
+                    span()
+                        .class("sim__time")
+                        .text_dyn(move || seconds(pipe.with(|p| p.clock))),
+                ),
+        )
+        .child(div().class("apipe__steps").children(steps))
+        .child(
+            p().class("apipe__verdict")
+                .attr_dyn("data-result", move || {
+                    pipe.with(|p| match (p.done(), p.mac) {
+                        (false, _) => "pending",
+                        (true, true) => "real",
+                        (true, false) => "hybrid",
+                    })
+                    .to_owned()
+                })
+                .text_dyn(move || {
+                    let (done, (real_steps, simulated_steps)) =
+                        pipe.with(|p| (p.done(), p.counts()));
+                    if !done {
+                        return t(L(
+                            "Same workflow, two ways to run it.",
+                            "Le même workflow, deux façons de l'exécuter.",
+                            "El mismo workflow, dos formas de ejecutarlo.",
+                        ))
+                        .to_owned();
+                    }
+                    if simulated_steps == 0 {
+                        t(L(
+                            "REAL · every step really ran: the app is built, signed and sent.",
+                            "RÉEL · chaque étape a réellement tourné : l'app est compilée, signée et envoyée.",
+                            "REAL · cada paso se ejecutó de verdad: la app está compilada, firmada y enviada.",
+                        ))
+                        .to_owned()
+                    } else {
+                        t(L(
+                            "HYBRID · {r} real steps, {s} simulated: validated, but nothing to publish.",
+                            "HYBRIDE · {r} étapes réelles, {s} simulées : validé, mais rien à publier.",
+                            "HÍBRIDO · {r} pasos reales, {s} simulados: validado, pero nada que publicar.",
+                        ))
+                        .replace("{r}", &real_steps.to_string())
+                        .replace("{s}", &simulated_steps.to_string())
+                    }
+                }),
+        )
+        .child(
+            div()
+                .class("sim__controls")
+                .child(
+                    button()
+                        .class("btn btn--ghost btn--sm btn--mac")
+                        .attr("type", "button")
+                        .attr_dyn("aria-pressed", move || pipe.with(|p| p.mac).to_string())
+                        .on_click(move |_| {
+                            apple_act(pipe, logs, |p| {
+                                let mac = !p.mac;
+                                p.connect(mac)
+                            });
+                        })
+                        .child(icon("runner"))
+                        .child(span().text_dyn(move || {
+                            if pipe.with(|p| p.mac) {
+                                t(L(
+                                    "Disconnect the remote Mac",
+                                    "Débrancher le Mac distant",
+                                    "Desconectar el Mac remoto",
+                                ))
+                            } else {
+                                t(L(
+                                    "Connect a remote Mac",
+                                    "Brancher un Mac distant",
+                                    "Conectar un Mac remoto",
+                                ))
+                            }
+                            .to_owned()
+                        })),
+                )
+                .child(
+                    button()
+                        .class("btn btn--primary btn--sm")
+                        .attr("type", "button")
+                        .bool_attr("disabled", move || pipe.with(|p| p.active))
+                        .on_click(move |_| apple_act(pipe, logs, ApplePipe::start))
+                        .child(icon("play"))
+                        .child(span().text(t(L("Run again", "Relancer", "Ejecutar de nuevo")))),
+                ),
+        )
+        .child(
+            div()
+                .class("sim__logs")
+                .attr("role", "log")
+                .attr("aria-label", t(L("Live logs", "Logs en direct", "Logs en directo")))
+                .children_dyn(move || {
+                    let lines = logs.with(|l| {
+                        l.iter()
+                            .rev()
+                            .take(7)
+                            .rev()
+                            .cloned()
+                            .collect::<Vec<Log>>()
+                    });
+                    if lines.is_empty() {
+                        return vec![
+                            p().attr("data-kind", "info")
+                                .child(span().text("0.0s"))
+                                .child(span().text("$ runix pipeline run ios"))
+                                .into(),
+                        ];
+                    }
+                    lines
+                        .into_iter()
+                        .map(|(clock, kind, text)| {
+                            p().attr("data-kind", kind)
+                                .child(span().text(seconds(clock)))
+                                .child(span().text(text))
+                                .into()
+                        })
+                        .collect()
+                }),
+        )
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1667,5 +2073,51 @@ mod tests {
         assert!(lab.busy() + lab.queue.len() <= before);
         assert_eq!(machine_name(0), "linux-01");
         assert_eq!(machine_name(15), "macintel-02");
+    }
+
+    #[test]
+    fn without_a_mac_the_apple_steps_are_simulated_and_said_so() {
+        let mut pipe = ApplePipe::new();
+        let mut logs = pipe.start();
+        for _ in 0..500 {
+            logs.extend(pipe.step());
+        }
+        assert!(pipe.done());
+        assert_eq!(pipe.counts(), (6, 4));
+        // What Linux can run is real, SwiftPM tests included.
+        assert!(pipe.real(4));
+        assert_eq!(pipe.machine(4), "linux-01");
+        assert!(!pipe.real(5));
+        assert_eq!(pipe.machine(5), "apple-sim");
+        assert_eq!(logs.iter().filter(|l| l.1 == "sim").count(), 4);
+        let last = &logs.last().unwrap().2;
+        assert!(
+            last.contains("hybrid") && last.contains("nothing to publish"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_remote_mac_makes_the_same_workflow_real() {
+        let mut pipe = ApplePipe::new();
+        let mut logs = pipe.connect(true);
+        assert!(pipe.active && pipe.mac);
+        for _ in 0..500 {
+            logs.extend(pipe.step());
+        }
+        assert!(pipe.done());
+        assert_eq!(pipe.counts(), (10, 0));
+        assert_eq!(pipe.name(5), "xcodebuild archive");
+        assert_eq!(pipe.machine(5), "remote-mac-01");
+        // The steps Linux runs stay on Linux.
+        assert_eq!(pipe.machine(1), "linux-01");
+        assert!(logs.iter().all(|l| l.1 != "sim"));
+        assert!(logs.last().unwrap().2.contains("result: real"));
+        // The same number of steps, with or without the Mac.
+        assert!(
+            APPLE_STEPS
+                .iter()
+                .all(|s| !s.name.is_empty() && !s.with_mac.is_empty())
+        );
     }
 }

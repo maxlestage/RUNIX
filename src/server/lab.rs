@@ -9,7 +9,7 @@ use super::lab_content::{
     MAC_SIMULATES, MACHINE_PROFILE, MODES, PLAN, PROFILES, REALITY, REPORT, RESOURCES, SCALES,
     SERVICES, STRESS, STRESS_TARGETS,
 };
-use super::pages::{Ctx, checks, chips, cta, head, layout, page_hero};
+use super::pages::{Ctx, button_link, checks, chips, cta, head, layout, page_hero};
 use super::yaml;
 use crate::i18n::L;
 use crate::icons::icon;
@@ -372,9 +372,9 @@ pub fn lab(ctx: &Ctx<'_>) -> Page {
                                     "Un parque de Mac, sin un solo Mac",
                                 )),
                                 t(L(
-                                    "RUNIX does not try to install macOS in Docker. It simulates the whole Mac machine layer: the scheduler sees a machine and its capabilities, and a job simulator plays the job.",
-                                    "RUNIX ne tente pas d'installer macOS dans Docker. Il simule toute la couche machine Mac : le scheduler voit une machine et ses capacités, et un simulateur de job joue le job.",
-                                    "RUNIX no intenta instalar macOS en Docker. Simula toda la capa de máquina Mac: el scheduler ve una máquina y sus capacidades, y un simulador de jobs reproduce el job.",
+                                    "RUNIX does not try to install macOS in Docker. It simulates the Mac machine layer: the scheduler sees a machine and its capabilities, and a job simulator plays what cannot run without macOS. Swift tools that work on Linux are not simulated: they really run.",
+                                    "RUNIX ne tente pas d'installer macOS dans Docker. Il simule la couche machine Mac : le scheduler voit une machine et ses capacités, et un simulateur de job joue ce qui est impossible sans macOS. Les outils Swift qui fonctionnent sous Linux ne sont pas simulés : ils tournent réellement.",
+                                    "RUNIX no intenta instalar macOS en Docker. Simula la capa de máquina Mac: el scheduler ve una máquina y sus capacidades, y un simulador de jobs reproduce lo que es imposible sin macOS. Las herramientas de Swift que funcionan en Linux no se simulan: se ejecutan de verdad.",
                                 )),
                             ))
                             .child(checks(MAC_JOB.map(t))),
@@ -411,6 +411,25 @@ pub fn lab(ctx: &Ctx<'_>) -> Page {
                         "Les workflows n'auront pas besoin d'être réécrits lors de l'ajout du matériel réel.",
                         "Los workflows no tendrán que reescribirse cuando se añada hardware real.",
                     ))),
+            )
+            .child(
+                div()
+                    .class("more more--actions")
+                    .attr("data-reveal", "")
+                    .child(button_link(
+                        ctx.page(PageKind::Apple).href(),
+                        "btn--primary",
+                        vec![
+                            span()
+                                .text(t(L(
+                                    "The Apple pipeline",
+                                    "Le pipeline Apple",
+                                    "El pipeline de Apple",
+                                )))
+                                .into(),
+                            icon("arrow").into(),
+                        ],
+                    )),
             ),
     );
 

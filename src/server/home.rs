@@ -7,7 +7,6 @@ use super::content::{
     PREVIEW_STEPS, ROADMAP, RUNNER_TARGETS, SANDBOX_LAYERS, SANDBOX_POINTS, SCHEDULER_CRITERIA,
     SECURITY_CHECKS, SIGNATURES, STRATEGIES, TRIGGERS, WORKFLOW_WORDS,
 };
-use super::lab_content::MODES;
 use super::pages::{Ctx, button_link, checks, chips, cta, head, layout, marquee};
 use crate::i18n::L;
 use crate::icons::icon;
@@ -877,7 +876,7 @@ fn deploy(ctx: &Ctx<'_>) -> Element {
     )
 }
 
-// ----- RUNIX LAB --------------------------------------------------------------------------
+// ----- RUNIX LAB and the Apple pipeline ---------------------------------------------------
 
 fn lab(ctx: &Ctx<'_>) -> Element {
     let t = |text: L| ctx.t(text);
@@ -886,26 +885,20 @@ fn lab(ctx: &Ctx<'_>) -> Element {
             .class("wrap")
             .child(head(
                 "12",
-                same("RUNIX LAB").get(ctx.lang()),
-                same("Build an entire CI infrastructure without owning it").get(ctx.lang()),
+                same("RUNIX LAB · Apple").get(ctx.lang()),
                 t(L(
-                    "A local laboratory, powered by Docker: real Linux containers run the jobs, simulated Mac and ARM machines exercise the scheduler, and faults are injected on purpose. Almost all of RUNIX can be developed on a single computer.",
-                    "Un laboratoire local, propulsé par Docker : de vrais conteneurs Linux exécutent les jobs, des machines Mac et ARM simulées font travailler le scheduler, et les pannes sont injectées exprès. Presque tout RUNIX peut être développé sur un seul ordinateur.",
-                    "Un laboratorio local, impulsado por Docker: contenedores Linux reales ejecutan los jobs, máquinas Mac y ARM simuladas ponen a prueba el scheduler, y los fallos se inyectan a propósito. Casi todo RUNIX puede desarrollarse en un solo ordenador.",
+                    "A real platform, a simulated fleet, an Apple pipeline ready for the day a Mac arrives",
+                    "Une vraie plateforme, un parc simulé, un pipeline Apple prêt pour le jour où un Mac arrive",
+                    "Una plataforma real, un parque simulado, un pipeline de Apple listo para el día que llegue un Mac",
+                )),
+                t(L(
+                    "RUNIX is meant to really build, test, sign and deploy, iOS apps included, without a fleet of Macs to buy first. Docker really runs the Linux jobs, the Swift tools that work on Linux are real, and only what is impossible without macOS is simulated, until a remote Mac is plugged in.",
+                    "RUNIX doit réellement compiler, tester, signer et déployer, applications iOS comprises, sans parc de Mac à acheter d'abord. Docker exécute réellement les jobs Linux, les outils Swift compatibles Linux sont réels, et seul ce qui est impossible sans macOS est simulé, jusqu'à ce qu'un Mac distant soit branché.",
+                    "RUNIX debe compilar, probar, firmar y desplegar de verdad, aplicaciones iOS incluidas, sin un parque de Mac que comprar primero. Docker ejecuta de verdad los jobs Linux, las herramientas de Swift compatibles con Linux son reales, y solo se simula lo que es imposible sin macOS, hasta que se conecte un Mac remoto.",
                 )),
             ))
             .child(super::lab::motto())
-            .child(div().class("grid grid--3 lab-modes").children(MODES.iter().enumerate().map(
-                |(i, (name, kind, what, _))| {
-                    div()
-                        .class("card card--line spot mode")
-                        .attr("data-reveal", "")
-                        .attr("data-kind", kind.key())
-                        .style(format!("--d:{}ms", i * 80))
-                        .child(span().class("mode__name").text(*name))
-                        .child(p().text(t(*what)))
-                },
-            )))
+            .child(div().class("lab-modes").child(super::apple::engines(ctx)))
             .child(
                 div()
                     .class("more more--actions")
@@ -919,6 +912,20 @@ fn lab(ctx: &Ctx<'_>) -> Element {
                                     "Open the lab",
                                     "Ouvrir le laboratoire",
                                     "Abrir el laboratorio",
+                                )))
+                                .into(),
+                            icon("arrow").into(),
+                        ],
+                    ))
+                    .child(button_link(
+                        ctx.page(PageKind::Apple).href(),
+                        "btn--ghost",
+                        vec![
+                            span()
+                                .text(t(L(
+                                    "The Apple pipeline",
+                                    "Le pipeline Apple",
+                                    "El pipeline de Apple",
                                 )))
                                 .into(),
                             icon("arrow").into(),
