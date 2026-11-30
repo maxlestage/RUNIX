@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use runix_workflow::{Action, Execution, Plan, PlannedJob, RetryReason, Skip};
+use runix_workflow::{Action, Context, Execution, Plan, PlannedJob, RetryReason, Skip};
 use sha2::{Digest, Sha256};
 
 /// Where the runs, their logs and their artifacts are kept, inside the project.
@@ -28,7 +28,7 @@ pub const RUNS_DIR: &str = ".runix/runs";
 pub const ARTIFACTS_DIR: &str = ".runix/artifacts";
 
 /// What happened to a job.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Passed,
     /// A step exited with an error (`code` is `None` when the process was killed by a
@@ -49,17 +49,19 @@ pub enum Status {
     Unavailable(String),
     /// Waits for an approval (`manual: true`).
     WaitingApproval,
+    /// Not run again: it passed in the run given, which this run retries.
+    Reused(u32),
 }
 
 impl Status {
     /// The jobs that depend on it may start.
     pub fn lets_through(&self) -> bool {
-        matches!(self, Status::Passed | Status::Simulated)
+        matches!(self, Status::Passed | Status::Simulated | Status::Reused(_))
     }
 }
 
 /// The files of an artifact, with their SHA-256.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Artifact {
     pub name: String,
     pub dir: PathBuf,
@@ -68,7 +70,7 @@ pub struct Artifact {
 }
 
 /// The result of a job.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JobResult {
     pub id: String,
     pub status: Status,
@@ -80,7 +82,7 @@ pub struct JobResult {
 }
 
 /// The result of the whole pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     /// Every job that had to run really ran and passed.
     Passed,
@@ -92,10 +94,18 @@ pub enum Outcome {
 }
 
 /// The report of a run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     /// The number of the run in this project: 1, 2, 3…
     pub run: u32,
+    pub pipeline: String,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
+    pub event: Option<String>,
+    /// When it started, in seconds since 1970.
+    pub started_at: u64,
+    /// The run this one retries.
+    pub retry_of: Option<u32>,
     /// `.runix/runs/<run>`: the logs.
     pub dir: PathBuf,
     pub jobs: Vec<JobResult>,
@@ -141,6 +151,12 @@ pub struct Options {
     pub os: String,
     /// Receives every event.
     pub on_event: Arc<dyn Fn(&Event) + Send + Sync>,
+    /// What the pipeline runs for, kept in the record of the run.
+    pub context: Context,
+    /// The workflow file as it was, kept with the run so that it can be retried as it ran.
+    pub source: Option<String>,
+    /// Retrying this run: its passing jobs are reused, not run again.
+    pub retry: Option<Report>,
 }
 
 impl Options {
@@ -152,6 +168,9 @@ impl Options {
             keep: false,
             os: std::env::consts::OS.to_owned(),
             on_event: Arc::new(|_| {}),
+            context: Context::default(),
+            source: None,
+            retry: None,
         }
     }
 
@@ -192,7 +211,13 @@ fn new_run(project: &Path) -> std::io::Result<(u32, PathBuf)> {
 /// Runs a pipeline and returns its report.
 pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
     let started = Instant::now();
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let (run, dir) = new_run(&options.project)?;
+    if let Some(source) = &options.source {
+        fs::write(dir.join(WORKFLOW_FILE), source)?;
+    }
     let emit = options.on_event.clone();
     let mut results: Vec<Option<JobResult>> = vec![None; plan.jobs.len()];
     // Jobs handed to a thread.
@@ -277,13 +302,52 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         })
         .collect();
     let outcome = outcome(&jobs);
-    Ok(Report {
+    let report = Report {
         run,
+        pipeline: plan.name.clone(),
+        branch: options.context.branch.clone(),
+        tag: options.context.tag.clone(),
+        event: options.context.event.clone(),
+        started_at,
+        retry_of: options.retry.as_ref().map(|r| r.run),
         dir,
         jobs,
         duration: started.elapsed(),
         outcome,
-    })
+    };
+    let record = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+    fs::write(report.dir.join(RECORD_FILE), record)?;
+    Ok(report)
+}
+
+/// The record of a run, written when it ends.
+pub const RECORD_FILE: &str = "run.json";
+/// The workflow as it was when the run started.
+pub const WORKFLOW_FILE: &str = "workflow.yml";
+
+/// The record of run `run` of the project.
+pub fn load(project: &Path, run: u32) -> std::io::Result<Report> {
+    let path = project
+        .join(RUNS_DIR)
+        .join(run.to_string())
+        .join(RECORD_FILE);
+    let text = fs::read_to_string(&path)?;
+    serde_json::from_str(&text).map_err(std::io::Error::other)
+}
+
+/// Every recorded run of the project, the latest first. A run still going, or stopped
+/// before its end, has no record and is left out.
+pub fn history(project: &Path) -> Vec<Report> {
+    let Ok(entries) = fs::read_dir(project.join(RUNS_DIR)) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<u32> = entries
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    runs.sort_unstable_by(|a, b| b.cmp(a));
+    runs.into_iter()
+        .filter_map(|run| load(project, run).ok())
+        .collect()
 }
 
 /// Every job it waits for has passed (or is simulated).
@@ -322,6 +386,15 @@ fn decide(
                     _ => format!("{other} did not pass"),
                 }));
             }
+        }
+    }
+    if let Some(previous) = &options.retry
+        && let Some(done) = previous.jobs.iter().find(|j| j.id == job.id)
+    {
+        match done.status {
+            Status::Passed => return Some(Status::Reused(previous.run)),
+            Status::Reused(run) => return Some(Status::Reused(run)),
+            _ => {}
         }
     }
     if job.execution == Execution::Simulated {
