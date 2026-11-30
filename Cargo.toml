@@ -62,7 +62,7 @@ strip = true
 # The browser bundle: `cargo build --lib --target wasm32-unknown-unknown --profile wasm-release`.
 [profile.wasm-release]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
