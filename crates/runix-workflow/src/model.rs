@@ -211,7 +211,7 @@ pub struct Artifact {
 }
 
 /// The resources a job is given, enforced by the runner.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resources {
     #[serde(default)]

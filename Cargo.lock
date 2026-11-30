@@ -1142,8 +1142,17 @@ name = "runix-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "runix-executor",
  "runix-workflow",
  "serde_json",
+]
+
+[[package]]
+name = "runix-executor"
+version = "0.1.0"
+dependencies = [
+ "runix-workflow",
+ "sha2",
 ]
 
 [[package]]

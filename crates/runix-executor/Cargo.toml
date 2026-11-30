@@ -1,0 +1,12 @@
+[package]
+name = "runix-executor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Runs the jobs of a RUNIX pipeline on this machine: isolated working directories, logs, exit codes, timeouts, retries and artifacts."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+runix-workflow = { path = "../runix-workflow" }
+sha2 = "0.11"

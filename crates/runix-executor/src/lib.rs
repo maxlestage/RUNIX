@@ -1,0 +1,696 @@
+//! Runs the jobs of a RUNIX pipeline on this machine.
+//!
+//! A job starts as soon as every job it depends on has passed, and several jobs run at
+//! once. Each attempt of a job gets a new, empty working directory, removed afterwards;
+//! `checkout` copies the project into it. Every line a step writes goes to the log of
+//! the job and to the caller, and every step ends with its exit code. Jobs are stopped
+//! when they run out of time, and run again when their retry policy allows it.
+//!
+//! What this machine cannot do is never pretended: a job marked `simulated` is not run
+//! and its result says so, a job that needs another operating system is reported as
+//! unavailable, and a job waiting for an approval waits.
+
+mod checkout;
+mod process;
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runix_workflow::{Action, Execution, Plan, PlannedJob, RetryReason, Skip};
+use sha2::{Digest, Sha256};
+
+/// Where the runs, their logs and their artifacts are kept, inside the project.
+pub const RUNS_DIR: &str = ".runix/runs";
+pub const ARTIFACTS_DIR: &str = ".runix/artifacts";
+
+/// What happened to a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Passed,
+    /// A step exited with an error (`code` is `None` when the process was killed by a
+    /// signal, or could not start).
+    Failed {
+        step: usize,
+        code: Option<i32>,
+    },
+    /// A step was stopped because the job ran out of time.
+    TimedOut {
+        step: usize,
+    },
+    /// Not run: the job is marked `simulated`. Never counted as a real success.
+    Simulated,
+    /// Not run, for the reason given.
+    Skipped(String),
+    /// This machine cannot run it, for the reason given.
+    Unavailable(String),
+    /// Waits for an approval (`manual: true`).
+    WaitingApproval,
+}
+
+impl Status {
+    /// The jobs that depend on it may start.
+    pub fn lets_through(&self) -> bool {
+        matches!(self, Status::Passed | Status::Simulated)
+    }
+}
+
+/// The files of an artifact, with their SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artifact {
+    pub name: String,
+    pub dir: PathBuf,
+    /// Path inside the artifact, and its SHA-256 in hexadecimal.
+    pub files: Vec<(String, String)>,
+}
+
+/// The result of a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobResult {
+    pub id: String,
+    pub status: Status,
+    /// How many times it ran (0 when it did not run).
+    pub attempts: u32,
+    pub duration: Duration,
+    pub log: Option<PathBuf>,
+    pub artifacts: Vec<Artifact>,
+}
+
+/// The result of the whole pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every job that had to run really ran and passed.
+    Passed,
+    /// Passed, but some results are simulated: nothing to publish from them.
+    Hybrid,
+    Failed,
+    /// Stopped at a job that waits for an approval.
+    Waiting,
+}
+
+/// The report of a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// The number of the run in this project: 1, 2, 3…
+    pub run: u32,
+    /// `.runix/runs/<run>`: the logs.
+    pub dir: PathBuf,
+    pub jobs: Vec<JobResult>,
+    pub duration: Duration,
+    pub outcome: Outcome,
+}
+
+/// Which output a line came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// What RUNIX itself says (`$ cargo test`, notes).
+    Runix,
+    Stdout,
+    Stderr,
+}
+
+/// What happens during a run, as it happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Started {
+        job: String,
+        attempt: u32,
+    },
+    Line {
+        job: String,
+        stream: Stream,
+        text: String,
+    },
+    Finished(JobResult),
+}
+
+/// How to run a pipeline.
+pub struct Options {
+    /// The project: what `checkout` copies, and where `.runix/` is.
+    pub project: PathBuf,
+    /// Jobs that may run at the same time.
+    pub parallel: usize,
+    /// Jobs approved in advance (`manual: true`), by name or id; `all` approves them all.
+    pub approve: Vec<String>,
+    /// Keep the working directories, to look at them afterwards.
+    pub keep: bool,
+    /// The operating system of this machine (`std::env::consts::OS`).
+    pub os: String,
+    /// Receives every event.
+    pub on_event: Arc<dyn Fn(&Event) + Send + Sync>,
+}
+
+impl Options {
+    pub fn new(project: impl Into<PathBuf>) -> Options {
+        Options {
+            project: project.into(),
+            parallel: std::thread::available_parallelism().map_or(2, |n| n.get()),
+            approve: Vec::new(),
+            keep: false,
+            os: std::env::consts::OS.to_owned(),
+            on_event: Arc::new(|_| {}),
+        }
+    }
+
+    fn approved(&self, job: &PlannedJob) -> bool {
+        self.approve
+            .iter()
+            .any(|a| a == "all" || *a == job.job || *a == job.id)
+    }
+}
+
+/// `test (linux, stable)` → `test-linux-stable`: a name for files.
+pub fn slug(id: &str) -> String {
+    let mut out = String::new();
+    for c in id.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+/// The next run number of the project, and its folder.
+fn new_run(project: &Path) -> std::io::Result<(u32, PathBuf)> {
+    let runs = project.join(RUNS_DIR);
+    fs::create_dir_all(&runs)?;
+    let last = fs::read_dir(&runs)?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    let run = last + 1;
+    let dir = runs.join(run.to_string());
+    fs::create_dir_all(&dir)?;
+    Ok((run, dir))
+}
+
+/// Runs a pipeline and returns its report.
+pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
+    let started = Instant::now();
+    let (run, dir) = new_run(&options.project)?;
+    let emit = options.on_event.clone();
+    let mut results: Vec<Option<JobResult>> = vec![None; plan.jobs.len()];
+    // Jobs handed to a thread.
+    let mut handed = vec![false; plan.jobs.len()];
+    let mut running = 0usize;
+    let (done_tx, done_rx) = mpsc::channel::<(usize, JobResult)>();
+    let context = Arc::new(RunContext {
+        run,
+        dir: dir.clone(),
+        pipeline: plan.name.clone(),
+        project: options.project.clone(),
+        keep: options.keep,
+        emit: emit.clone(),
+    });
+
+    loop {
+        // Every job whose fate is now known without running it.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, job) in plan.jobs.iter().enumerate() {
+                if results[i].is_some() || handed[i] {
+                    continue;
+                }
+                let decided = decide(job, &results, plan, options);
+                if let Some(status) = decided {
+                    let result = JobResult {
+                        id: job.id.clone(),
+                        status,
+                        attempts: 0,
+                        duration: Duration::ZERO,
+                        log: None,
+                        artifacts: Vec::new(),
+                    };
+                    emit(&Event::Finished(result.clone()));
+                    results[i] = Some(result);
+                    changed = true;
+                }
+            }
+        }
+        // Start what is ready, up to the limit.
+        for (i, job) in plan.jobs.iter().enumerate() {
+            if running >= options.parallel.max(1) {
+                break;
+            }
+            if results[i].is_some() || handed[i] || !ready(job, &results) {
+                continue;
+            }
+            handed[i] = true;
+            running += 1;
+            let job = job.clone();
+            let context = context.clone();
+            let tx = done_tx.clone();
+            std::thread::spawn(move || {
+                let result = run_job(&job, &context);
+                let _ = tx.send((i, result));
+            });
+        }
+        if running == 0 {
+            break;
+        }
+        let Ok((i, result)) = done_rx.recv() else {
+            break;
+        };
+        running -= 1;
+        emit(&Event::Finished(result.clone()));
+        results[i] = Some(result);
+    }
+
+    let jobs: Vec<JobResult> = results
+        .into_iter()
+        .zip(&plan.jobs)
+        .map(|(r, job)| {
+            r.unwrap_or_else(|| JobResult {
+                id: job.id.clone(),
+                status: Status::Skipped("never started".to_owned()),
+                attempts: 0,
+                duration: Duration::ZERO,
+                log: None,
+                artifacts: Vec::new(),
+            })
+        })
+        .collect();
+    let outcome = outcome(&jobs);
+    Ok(Report {
+        run,
+        dir,
+        jobs,
+        duration: started.elapsed(),
+        outcome,
+    })
+}
+
+/// Every job it waits for has passed (or is simulated).
+fn ready(job: &PlannedJob, results: &[Option<JobResult>]) -> bool {
+    job.skip.is_none()
+        && job
+            .needs
+            .iter()
+            .all(|&n| results[n].as_ref().is_some_and(|r| r.status.lets_through()))
+}
+
+/// The status of a job that will not run, once that is known.
+fn decide(
+    job: &PlannedJob,
+    results: &[Option<JobResult>],
+    plan: &Plan,
+    options: &Options,
+) -> Option<Status> {
+    match &job.skip {
+        Some(Skip::Condition(condition)) => {
+            return Some(Status::Skipped(format!("if {condition}")));
+        }
+        Some(Skip::Dependency(other)) => {
+            return Some(Status::Skipped(format!("{other} will not run")));
+        }
+        None => {}
+    }
+    for &n in &job.needs {
+        match &results[n] {
+            None => return None,
+            Some(r) if r.status.lets_through() => {}
+            Some(r) => {
+                let other = &plan.jobs[n].id;
+                return Some(Status::Skipped(match r.status {
+                    Status::WaitingApproval => format!("{other} waits for an approval"),
+                    _ => format!("{other} did not pass"),
+                }));
+            }
+        }
+    }
+    if job.execution == Execution::Simulated {
+        return Some(Status::Simulated);
+    }
+    if let Some(os) = &job.os
+        && *os != options.os
+    {
+        return Some(Status::Unavailable(format!(
+            "needs a {os} machine; this one runs {}",
+            options.os
+        )));
+    }
+    if job.manual && !options.approved(job) {
+        return Some(Status::WaitingApproval);
+    }
+    None
+}
+
+fn outcome(jobs: &[JobResult]) -> Outcome {
+    let any = |f: fn(&Status) -> bool| jobs.iter().any(|j| f(&j.status));
+    if any(|s| {
+        matches!(
+            s,
+            Status::Failed { .. } | Status::TimedOut { .. } | Status::Unavailable(_)
+        )
+    }) {
+        Outcome::Failed
+    } else if any(|s| *s == Status::WaitingApproval) {
+        Outcome::Waiting
+    } else if any(|s| *s == Status::Simulated) {
+        Outcome::Hybrid
+    } else {
+        Outcome::Passed
+    }
+}
+
+/// What every job of a run shares.
+struct RunContext {
+    run: u32,
+    dir: PathBuf,
+    pipeline: String,
+    project: PathBuf,
+    keep: bool,
+    emit: Arc<dyn Fn(&Event) + Send + Sync>,
+}
+
+/// Writes to the log of a job and tells the caller.
+struct Output {
+    job: String,
+    log: Mutex<File>,
+    emit: Arc<dyn Fn(&Event) + Send + Sync>,
+}
+
+impl Output {
+    fn line(&self, stream: Stream, text: &str) {
+        if let Ok(mut log) = self.log.lock() {
+            let mark = match stream {
+                Stream::Runix => "runix",
+                Stream::Stdout => "out",
+                Stream::Stderr => "err",
+            };
+            let _ = writeln!(log, "{mark:>5} | {text}");
+        }
+        (self.emit)(&Event::Line {
+            job: self.job.clone(),
+            stream,
+            text: text.to_owned(),
+        });
+    }
+}
+
+/// How an attempt ended.
+enum Attempt {
+    Passed(Vec<Artifact>),
+    Failed { step: usize, code: Option<i32> },
+    TimedOut { step: usize },
+}
+
+fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
+    let started = Instant::now();
+    let log_path = context.dir.join(format!("{}.log", slug(&job.id)));
+    let output = match File::create(&log_path) {
+        Ok(file) => Output {
+            job: job.id.clone(),
+            log: Mutex::new(file),
+            emit: context.emit.clone(),
+        },
+        Err(e) => {
+            (context.emit)(&Event::Line {
+                job: job.id.clone(),
+                stream: Stream::Runix,
+                text: format!("cannot write the log: {e}"),
+            });
+            return JobResult {
+                id: job.id.clone(),
+                status: Status::Failed {
+                    step: 0,
+                    code: None,
+                },
+                attempts: 0,
+                duration: started.elapsed(),
+                log: None,
+                artifacts: vec![],
+            };
+        }
+    };
+    if job.resources.is_some() {
+        output.line(
+            Stream::Runix,
+            "note: the resources of this job are not enforced by the local executor (that is the job of the sandbox)",
+        );
+    }
+    let max_attempts = 1 + job.retry.as_ref().map_or(0, |r| r.max);
+    let mut attempt = 0;
+    let status = loop {
+        attempt += 1;
+        (context.emit)(&Event::Started {
+            job: job.id.clone(),
+            attempt,
+        });
+        if attempt > 1 {
+            output.line(
+                Stream::Runix,
+                &format!("attempt {attempt} of {max_attempts}"),
+            );
+        }
+        let result = run_attempt(job, context, &output, attempt);
+        let reason = match &result {
+            Attempt::Passed(artifacts) => {
+                break (Status::Passed, artifacts.clone());
+            }
+            Attempt::Failed { .. } => RetryReason::Failure,
+            Attempt::TimedOut { .. } => RetryReason::Timeout,
+        };
+        let retry = job
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.on.is_empty() || r.on.contains(&reason));
+        if !retry || attempt >= max_attempts {
+            break match result {
+                Attempt::Failed { step, code } => (Status::Failed { step, code }, Vec::new()),
+                Attempt::TimedOut { step } => (Status::TimedOut { step }, Vec::new()),
+                Attempt::Passed(_) => unreachable!(),
+            };
+        }
+    };
+    JobResult {
+        id: job.id.clone(),
+        status: status.0,
+        attempts: attempt,
+        duration: started.elapsed(),
+        log: Some(log_path),
+        artifacts: status.1,
+    }
+}
+
+fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt: u32) -> Attempt {
+    let workdir = std::env::temp_dir().join(format!(
+        "runix-{}-run{}-{}-{attempt}",
+        std::process::id(),
+        context.run,
+        slug(&job.id)
+    ));
+    let _ = fs::remove_dir_all(&workdir);
+    if let Err(e) = fs::create_dir_all(&workdir) {
+        output.line(
+            Stream::Runix,
+            &format!("cannot create the working directory: {e}"),
+        );
+        return Attempt::Failed {
+            step: 0,
+            code: None,
+        };
+    }
+    let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
+    let mut env: Vec<(String, String)> = vec![
+        ("RUNIX".into(), "true".into()),
+        ("RUNIX_RUN".into(), context.run.to_string()),
+        ("RUNIX_PIPELINE".into(), context.pipeline.clone()),
+        ("RUNIX_JOB".into(), job.id.clone()),
+        ("RUNIX_WORKSPACE".into(), workdir.display().to_string()),
+    ];
+    for (axis, value) in &job.matrix {
+        env.push((format!("RUNIX_MATRIX_{}", variable(axis)), value.clone()));
+    }
+    let mut artifacts = Vec::new();
+    let mut result = None;
+    for (index, action) in job.actions.iter().enumerate() {
+        let step = index + 1;
+        match action {
+            Action::Builtin { name } if name == "checkout" => {
+                output.line(Stream::Runix, "$ checkout");
+                match checkout::copy_project(&context.project, &workdir) {
+                    Ok(count) => output.line(Stream::Runix, &format!("{count} files copied")),
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("checkout failed: {e}"));
+                        result = Some(Attempt::Failed { step, code: None });
+                        break;
+                    }
+                }
+            }
+            Action::Builtin { name } => {
+                output.line(Stream::Runix, &format!("unknown action `{name}`"));
+                result = Some(Attempt::Failed { step, code: None });
+                break;
+            }
+            Action::Run { command, with } => {
+                output.line(Stream::Runix, &format!("$ {command}"));
+                let mut step_env = env.clone();
+                for (key, value) in with {
+                    step_env.push((format!("RUNIX_WITH_{}", variable(key)), value.clone()));
+                }
+                match process::run(command, &workdir, &step_env, deadline, output) {
+                    process::End::Exited(0) => {}
+                    process::End::Exited(code) => {
+                        output.line(Stream::Runix, &format!("exit code {code}"));
+                        result = Some(Attempt::Failed {
+                            step,
+                            code: Some(code),
+                        });
+                        break;
+                    }
+                    process::End::Killed => {
+                        output.line(Stream::Runix, "stopped by a signal");
+                        result = Some(Attempt::Failed { step, code: None });
+                        break;
+                    }
+                    process::End::TimedOut => {
+                        output.line(Stream::Runix, "out of time: stopped");
+                        result = Some(Attempt::TimedOut { step });
+                        break;
+                    }
+                    process::End::Error(e) => {
+                        output.line(Stream::Runix, &format!("cannot start: {e}"));
+                        result = Some(Attempt::Failed { step, code: None });
+                        break;
+                    }
+                }
+            }
+            Action::Artifact { upload, name } => {
+                output.line(
+                    Stream::Runix,
+                    &format!("$ artifact upload {upload} as {name}"),
+                );
+                match keep_artifact(&workdir, upload, name, context) {
+                    Ok(artifact) => {
+                        output.line(
+                            Stream::Runix,
+                            &format!(
+                                "{} files kept in {}",
+                                artifact.files.len(),
+                                artifact.dir.display()
+                            ),
+                        );
+                        artifacts.push(artifact);
+                    }
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("artifact failed: {e}"));
+                        result = Some(Attempt::Failed { step, code: None });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if context.keep {
+        output.line(
+            Stream::Runix,
+            &format!("working directory kept: {}", workdir.display()),
+        );
+    } else {
+        let _ = fs::remove_dir_all(&workdir);
+    }
+    result.unwrap_or(Attempt::Passed(artifacts))
+}
+
+/// `destination` → `DESTINATION`, `dry-run` → `DRY_RUN`.
+fn variable(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Copies `upload` (a file or a folder of the working directory) to the artifacts of
+/// the run, with the SHA-256 of every file in `SHA256SUMS`.
+fn keep_artifact(
+    workdir: &Path,
+    upload: &str,
+    name: &str,
+    context: &RunContext,
+) -> Result<Artifact, String> {
+    let relative = Path::new(upload);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "`{upload}` must be a path inside the working directory"
+        ));
+    }
+    let source = workdir.join(relative);
+    if !source.exists() {
+        return Err(format!("`{upload}` does not exist"));
+    }
+    let dir = context
+        .project
+        .join(ARTIFACTS_DIR)
+        .join(context.run.to_string())
+        .join(slug(name));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    let base = if source.is_dir() {
+        source.clone()
+    } else {
+        source.parent().unwrap_or(workdir).to_path_buf()
+    };
+    let list = if source.is_dir() {
+        checkout::walk(&source)
+    } else {
+        vec![source.clone()]
+    };
+    for file in list {
+        let inside = file
+            .strip_prefix(&base)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let target = dir.join(&inside);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = fs::read(&file).map_err(|e| format!("{inside}: {e}"))?;
+        fs::write(&target, &bytes).map_err(|e| format!("{inside}: {e}"))?;
+        let hash: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        files.push((inside, hash));
+    }
+    files.sort();
+    let sums: String = files
+        .iter()
+        .map(|(path, hash)| format!("{hash}  {path}\n"))
+        .collect();
+    fs::write(dir.join("SHA256SUMS"), sums).map_err(|e| e.to_string())?;
+    Ok(Artifact {
+        name: name.to_owned(),
+        dir,
+        files,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_and_variables() {
+        assert_eq!(slug("test (linux, stable)"), "test-linux-stable");
+        assert_eq!(slug("ios_build"), "ios_build");
+        assert_eq!(variable("dry-run"), "DRY_RUN");
+    }
+}

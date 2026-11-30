@@ -4,19 +4,24 @@
 //! runix init                      create .runix/pipeline.yml
 //! runix validate [FILE]           check a workflow
 //! runix pipeline inspect [FILE]   the plan of a pipeline: its jobs, in stages
+//! runix pipeline run [FILE]       run the pipeline on this machine
 //! ```
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use runix_executor::{Event, Options, Outcome, Status, Stream};
 use runix_workflow::{Context, Execution, Plan, Skip, Workflow};
 
 /// Where a project keeps its workflow.
 const DEFAULT_FILE: &str = ".runix/pipeline.yml";
 
-/// The workflow `runix init` writes: the first example of the RUNIX specification.
+/// The workflow `runix init` writes: the first example of the RUNIX specification, with
+/// a `checkout` in each job so that `runix pipeline run` works on it as it is.
 const STARTER: &str = r#"version: 1
 project: my-project
 pipeline:
@@ -32,18 +37,21 @@ pipeline:
     lint:
       runner: linux
       steps:
+        - checkout
         - run: cargo fmt --check
         - run: cargo clippy -- -D warnings
     tests:
       runner: linux
       depends_on: [lint]
       steps:
+        - checkout
         - run: cargo test --all
     release:
       runner: linux
       depends_on: [tests]
       if: branch == "main"
       steps:
+        - checkout
         - run: cargo build --release
         - artifact:
             upload: target/release
@@ -98,6 +106,31 @@ enum PipelineCommand {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+    },
+    /// Run the pipeline on this machine: each job in its own working directory, logs in
+    /// .runix/runs/. Exit code: 0 passed (or hybrid), 1 failed, 3 waiting for an approval.
+    Run {
+        /// The workflow file.
+        #[arg(default_value = DEFAULT_FILE)]
+        file: PathBuf,
+        /// The branch the pipeline runs for (by default, the current Git branch).
+        #[arg(long)]
+        branch: Option<String>,
+        /// The tag the pipeline runs for.
+        #[arg(long)]
+        tag: Option<String>,
+        /// What started it (by default: manual).
+        #[arg(long, default_value = "manual")]
+        event: String,
+        /// Approve a manual job in advance (its name, or `all`). Repeatable.
+        #[arg(long)]
+        approve: Vec<String>,
+        /// Jobs that may run at the same time (by default, the number of CPUs).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Keep the working directories of the jobs.
+        #[arg(long)]
+        keep: bool,
     },
 }
 
@@ -174,10 +207,12 @@ fn init(force: bool, paint: &Paint) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // The runs and their artifacts stay out of Git.
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(path, STARTER));
+        .and_then(|()| std::fs::write(path, STARTER))
+        .and_then(|()| std::fs::write(".runix/.gitignore", "runs/\nartifacts/\n"));
     match written {
         Ok(()) => {
             println!("{} created {DEFAULT_FILE}", paint.ok("✓"));
@@ -263,6 +298,146 @@ fn print_plan(plan: &Plan, paint: &Paint) {
     }
 }
 
+/// The current Git branch of the folder, if any.
+fn git_branch() -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    let branch = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && !branch.is_empty() && branch != "HEAD").then_some(branch)
+}
+
+fn seconds(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
+
+/// `runix pipeline run`.
+fn run_pipeline(
+    workflow: &Workflow,
+    context: Context,
+    approve: Vec<String>,
+    jobs: Option<usize>,
+    keep: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let plan = runix_workflow::plan(workflow, &context);
+    let width = plan
+        .jobs
+        .iter()
+        .map(|j| j.id.chars().count())
+        .max()
+        .unwrap_or(0);
+    println!(
+        "pipeline {} · {} · branch {}",
+        plan.name,
+        plural(plan.jobs.len(), "job"),
+        context.branch.as_deref().unwrap_or("none")
+    );
+    let colour = paint.0;
+    let print = move |event: &Event| {
+        let paint = Paint(colour);
+        match event {
+            Event::Started { job, attempt } if *attempt == 1 => {
+                println!("{} {job}", paint.dim("▸"));
+            }
+            Event::Started { .. } => {}
+            Event::Line { job, stream, text } => {
+                let text = match stream {
+                    Stream::Runix => paint.dim(text),
+                    Stream::Stderr => paint.wrap("33", text),
+                    Stream::Stdout => text.clone(),
+                };
+                println!("{} {text}", paint.dim(&format!("{job:<width$} │")));
+            }
+            Event::Finished(result) => {
+                let id = &result.id;
+                let line = match &result.status {
+                    Status::Passed => {
+                        let tries = if result.attempts > 1 {
+                            format!(" after {} attempts", result.attempts)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{} {id} passed in {}{tries}",
+                            paint.ok("✓"),
+                            seconds(result.duration)
+                        )
+                    }
+                    Status::Failed { step, code } => format!(
+                        "{} {id} failed at step {step}{}",
+                        paint.err("✗"),
+                        code.map(|c| format!(" (exit code {c})"))
+                            .unwrap_or_default()
+                    ),
+                    Status::TimedOut { step } => {
+                        format!("{} {id} ran out of time at step {step}", paint.err("✗"))
+                    }
+                    Status::Simulated => format!(
+                        "{} {id} simulated: not run, its result is marked as simulated",
+                        paint.wrap("35", "◇")
+                    ),
+                    Status::Skipped(why) => format!("{} {id} skipped: {why}", paint.dim("○")),
+                    Status::Unavailable(why) => {
+                        format!("{} {id} unavailable: {why}", paint.err("⊘"))
+                    }
+                    Status::WaitingApproval => format!(
+                        "{} {id} waits for an approval: runix pipeline run --approve {id}",
+                        paint.wrap("33", "‖")
+                    ),
+                };
+                println!("{line}");
+            }
+        }
+    };
+    let mut options = Options::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    options.approve = approve;
+    options.keep = keep;
+    if let Some(jobs) = jobs {
+        options.parallel = jobs.max(1);
+    }
+    options.on_event = Arc::new(print);
+    let report = match runix_executor::run(&plan, &options) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("{} cannot run the pipeline: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let count = |f: fn(&Status) -> bool| report.jobs.iter().filter(|j| f(&j.status)).count();
+    let passed = count(|s| *s == Status::Passed);
+    let simulated = count(|s| *s == Status::Simulated);
+    let logs = report
+        .dir
+        .strip_prefix(&options.project)
+        .unwrap_or(&report.dir)
+        .display()
+        .to_string();
+    let (mark, word, code) = match report.outcome {
+        Outcome::Passed => (paint.ok("✓"), "passed", ExitCode::SUCCESS),
+        Outcome::Hybrid => (paint.wrap("35", "◐"), "hybrid", ExitCode::SUCCESS),
+        Outcome::Failed => (paint.err("✗"), "failed", ExitCode::FAILURE),
+        Outcome::Waiting => (
+            paint.wrap("33", "‖"),
+            "waiting for an approval",
+            ExitCode::from(3),
+        ),
+    };
+    let mut summary = format!(
+        "{mark} pipeline {word} · run #{} · {} passed",
+        report.run, passed
+    );
+    if simulated > 0 {
+        summary.push_str(&format!(
+            " · {simulated} simulated (nothing to publish from them)"
+        ));
+    }
+    summary.push_str(&format!(" · {} · logs in {logs}", seconds(report.duration)));
+    println!("{summary}");
+    code
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let paint = Paint::new();
@@ -295,6 +470,28 @@ fn main() -> ExitCode {
                 print_plan(&plan, &paint);
             }
             ExitCode::SUCCESS
+        }
+        Command::Pipeline {
+            command:
+                PipelineCommand::Run {
+                    file,
+                    branch,
+                    tag,
+                    event,
+                    approve,
+                    jobs,
+                    keep,
+                },
+        } => {
+            let Ok(workflow) = load(&file, &paint) else {
+                return ExitCode::FAILURE;
+            };
+            let context = Context {
+                branch: branch.or_else(git_branch),
+                tag,
+                event: Some(event),
+            };
+            run_pipeline(&workflow, context, approve, jobs, keep, &paint)
         }
     }
 }

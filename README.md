@@ -30,12 +30,14 @@ What exists today:
 | Crate | Does |
 |---|---|
 | [`crates/runix-workflow`](crates/runix-workflow) | the workflow format (YAML), its checks (unknown jobs, cycles, matrices, resources, retries, `if:` conditions), and its plan: every job, matrices expanded, in stages of a DAG |
-| [`crates/runix-cli`](crates/runix-cli) | the `runix` command: `init`, `validate`, `pipeline inspect` (the plan of a pipeline before it runs, also in JSON) |
+| [`crates/runix-executor`](crates/runix-executor) | runs a pipeline on this machine: a job starts as soon as its dependencies pass, several at once, each attempt in a new working directory (`checkout` copies the project); logs, exit codes, timeouts, retries, approvals, artifacts with their SHA-256. Simulated jobs are never run, and a job that needs another operating system is reported as unavailable |
+| [`crates/runix-cli`](crates/runix-cli) | the `runix` command: `init`, `validate`, `pipeline inspect` (the plan, also in JSON), `pipeline run` (exit code 0 passed or hybrid, 1 failed, 3 waiting for an approval) |
 
 ```sh
 cargo run -p runix-cli -- init                       # .runix/pipeline.yml
 cargo run -p runix-cli -- validate                   # ✓ workflow valid · 3 jobs · 3 stages · DAG acyclic
 cargo run -p runix-cli -- pipeline inspect --branch dev
+cargo run -p runix-cli -- pipeline run                 # logs in .runix/runs/, artifacts in .runix/artifacts/
 ```
 
 This repository describes its own pipeline in the RUNIX format, in

@@ -6,7 +6,8 @@ use indexmap::IndexMap;
 use serde::Serialize;
 
 use crate::condition::{self, Context};
-use crate::model::{Execution, Job, Runner, Scalar, Step};
+use crate::model::{Execution, Job, Resources, RetryReason, Runner, Scalar, Step};
+use crate::units;
 use crate::{Workflow, matrix_references};
 
 /// Why a job will not run.
@@ -17,6 +18,29 @@ pub enum Skip {
     Condition(String),
     /// A job it depends on will not run.
     Dependency(String),
+}
+
+/// A step of a job of the plan, with the matrix values filled in.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Action {
+    /// A built-in action, e.g. `checkout`.
+    Builtin { name: String },
+    /// A command, run by the shell of the machine.
+    Run {
+        command: String,
+        with: IndexMap<String, String>,
+    },
+    /// Files kept after the job, under a name.
+    Artifact { upload: String, name: String },
+}
+
+/// When a failed job runs again.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RetryPolicy {
+    /// Runs again at most this many times.
+    pub max: u32,
+    pub on: Vec<RetryReason>,
 }
 
 /// A job of the plan.
@@ -39,6 +63,14 @@ pub struct PlannedJob {
     pub manual: bool,
     /// The commands of its steps, with the matrix values filled in.
     pub steps: Vec<String>,
+    /// The same steps, as the executor runs them.
+    pub actions: Vec<Action>,
+    /// The operating system it needs, when it names one: `linux`, `macos`, `windows`.
+    pub os: Option<String>,
+    /// The longest it may run, in seconds.
+    pub timeout: Option<u64>,
+    pub retry: Option<RetryPolicy>,
+    pub resources: Option<Resources>,
     pub skip: Option<Skip>,
 }
 
@@ -123,6 +155,58 @@ fn target(job: &Job, values: &IndexMap<String, String>) -> (String, Execution) {
     }
 }
 
+fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
+    Some(match step {
+        Step::Action(name) => Action::Builtin { name: name.clone() },
+        Step::Run(run) => Action::Run {
+            command: fill(&run.run, values),
+            with: run
+                .with
+                .iter()
+                .map(|(k, v)| (k.clone(), fill(&v.to_string(), values)))
+                .collect(),
+        },
+        Step::Artifact(a) => Action::Artifact {
+            upload: fill(&a.artifact.upload, values),
+            name: fill(&a.artifact.name, values),
+        },
+        Step::Unknown(_) => return None,
+    })
+}
+
+/// The operating system a target names: `linux`, `macos` or `windows`.
+fn os_of(target: &str) -> Option<String> {
+    let first = target
+        .split(" · ")
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let first = first.split(['-', '_']).next().unwrap_or("");
+    match first {
+        "linux" | "ubuntu" | "debian" => Some("linux".to_owned()),
+        "macos" | "mac" | "darwin" | "osx" => Some("macos".to_owned()),
+        "windows" | "win" => Some("windows".to_owned()),
+        _ => None,
+    }
+}
+
+/// The shortest of the timeouts of a job (its own, and that of its resources).
+fn timeout_of(job: &Job) -> Option<u64> {
+    let own = job
+        .timeout
+        .as_deref()
+        .and_then(|t| units::parse_duration(t).ok());
+    let resources = job
+        .resources
+        .as_ref()
+        .and_then(|r| r.timeout.as_deref())
+        .and_then(|t| units::parse_duration(t).ok());
+    match (own, resources) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
     match step {
         Step::Action(action) => action.clone(),
@@ -164,6 +248,18 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 id,
                 job: name.clone(),
                 steps: job.steps.iter().map(|s| step_text(s, &values)).collect(),
+                actions: job
+                    .steps
+                    .iter()
+                    .filter_map(|s| action(s, &values))
+                    .collect(),
+                os: os_of(&target),
+                timeout: timeout_of(job),
+                retry: job.retry.as_ref().map(|r| RetryPolicy {
+                    max: r.max,
+                    on: r.on.clone(),
+                }),
+                resources: job.resources.clone(),
                 matrix: values,
                 needs: Vec::new(),
                 stage: 0,
