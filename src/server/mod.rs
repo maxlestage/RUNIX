@@ -5,6 +5,8 @@
 pub mod content;
 pub mod export;
 pub mod home;
+pub mod lab;
+pub mod lab_content;
 pub mod pages;
 pub mod style;
 pub mod yaml;

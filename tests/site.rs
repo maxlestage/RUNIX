@@ -15,7 +15,7 @@ async fn client() -> TestClient {
 async fn every_page_renders_in_every_language() {
     let client = client().await;
     let routes = Route::all();
-    assert_eq!(routes.len(), 12);
+    assert_eq!(routes.len(), 15);
     for route in routes {
         let path = route.path();
         let res = client.get(&path).header("host", "example.com").await;
@@ -109,6 +109,39 @@ async fn the_platform_page_lists_every_module() {
 }
 
 #[tokio::test]
+async fn the_lab_page_says_what_is_real_and_what_is_simulated() {
+    let client = client().await;
+    for (lang, simulated) in [
+        (Lang::En, "Simulated"),
+        (Lang::Fr, "Simulé"),
+        (Lang::Es, "Simulado"),
+    ] {
+        let html = client.get(&format!("/{}/lab/", lang.code())).await.text();
+        assert!(html.contains("data-island=\"lab\""), "{lang:?}");
+        assert!(html.contains("RUNIX LAB"), "{lang:?}");
+        // The fleet: sixteen machines, the real ones and the simulated ones marked.
+        assert_eq!(html.matches("class=\"machine\"").count(), 16, "{lang:?}");
+        assert_eq!(html.matches("data-real=\"true\"").count(), 8, "{lang:?}");
+        assert_eq!(html.matches("data-real=\"false\"").count(), 8, "{lang:?}");
+        assert_eq!(html.matches("class=\"reality__row\"").count(), 20);
+        assert!(
+            html.contains(&format!("data-kind=\"sim\">{simulated}<")),
+            "{lang:?}"
+        );
+        // The thirty steps of the plan.
+        assert_eq!(html.matches("class=\"plan__num\"").count(), 30, "{lang:?}");
+        for id in [
+            "live", "reality", "modes", "docker", "mac", "faults", "stress", "plan",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "{lang:?}: {id}");
+        }
+    }
+    // The home page leads to it.
+    let home = client.get("/fr/").await.text();
+    assert!(home.contains("href=\"/fr/lab/\""));
+}
+
+#[tokio::test]
 async fn the_root_goes_to_the_language_of_the_browser() {
     let client = client().await;
     for (accept, target) in [
@@ -162,7 +195,7 @@ async fn the_stylesheet_the_sitemap_and_the_robots_file_are_served() {
         .await;
     assert_eq!(sitemap.status(), 200);
     let xml = sitemap.text();
-    assert_eq!(xml.matches("<url>").count(), 12);
+    assert_eq!(xml.matches("<url>").count(), 15);
     assert!(xml.contains("<loc>http://example.com/es/architecture/</loc>"));
 
     let robots = client

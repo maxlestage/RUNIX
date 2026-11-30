@@ -56,6 +56,7 @@ async fn exports_every_page_behind_the_base_path() {
         "icons/icon-512.png",
         "en/index.html",
         "fr/platform/index.html",
+        "en/lab/index.html",
         "es/architecture/index.html",
         "fr/roadmap/index.html",
         "es/404/index.html",

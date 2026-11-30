@@ -305,6 +305,7 @@ fn foot_column(title: &'static str, links: Vec<(String, String)>) -> Element {
 fn site_footer(ctx: &Ctx<'_>) -> Element {
     let home = ctx.page(PageKind::Home);
     let platform = ctx.page(PageKind::Platform);
+    let lab = ctx.page(PageKind::Lab);
     let architecture = ctx.page(PageKind::Architecture);
     let roadmap = ctx.page(PageKind::Roadmap);
     let t = |text: L| ctx.t(text).to_owned();
@@ -351,6 +352,33 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
         (
             t(L("Deployment", "Déploiement", "Despliegue")),
             home.anchor("deploy"),
+        ),
+    ];
+    let laboratory = vec![
+        (same_text("RUNIX LAB"), lab.href()),
+        (
+            t(L(
+                "Live lab",
+                "Laboratoire en direct",
+                "Laboratorio en directo",
+            )),
+            lab.anchor("live"),
+        ),
+        (
+            t(L("Real or simulated", "Réel ou simulé", "Real o simulado")),
+            lab.anchor("reality"),
+        ),
+        (same_text("Docker Machine Engine"), lab.anchor("docker")),
+        (same_text("Mac Simulation Engine"), lab.anchor("mac")),
+        (same_text("Failure Simulator"), lab.anchor("faults")),
+        (same_text("Stress · Benchmark"), lab.anchor("stress")),
+        (
+            t(L(
+                "Zero-budget plan",
+                "Plan à zéro budget",
+                "Plan de presupuesto cero",
+            )),
+            lab.anchor("plan"),
         ),
     ];
     let modules = GROUPS
@@ -452,6 +480,7 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                         .class("foot__cols")
                         .child(foot_column(ctx.t(L("Overview", "Présentation", "Presentación")), product))
                         .child(foot_column(ctx.t(L("Platform", "Plateforme", "Plataforma")), modules))
+                        .child(foot_column("Lab", laboratory))
                         .child(foot_column(ctx.t(L("Project", "Projet", "Proyecto")), project))
                         .child(foot_column(
                             ctx.t(L("Same family", "Même famille", "Misma familia")),
@@ -516,7 +545,12 @@ fn same_text(text: &str) -> String {
 // ----- Shared sections ------------------------------------------------------------------
 
 /// The top of an inner page.
-fn page_hero(ctx: &Ctx<'_>, page: PageKind, title: &'static str, lead: &'static str) -> Element {
+pub fn page_hero(
+    ctx: &Ctx<'_>,
+    page: PageKind,
+    title: &'static str,
+    lead: &'static str,
+) -> Element {
     section()
         .class("phero")
         .child(div().class("phero__grid").attr("aria-hidden", "true"))
@@ -552,7 +586,8 @@ fn page_hero(ctx: &Ctx<'_>, page: PageKind, title: &'static str, lead: &'static 
 pub fn cta(ctx: &Ctx<'_>) -> Element {
     let next = match ctx.route.page {
         PageKind::Home | PageKind::NotFound => PageKind::Platform,
-        PageKind::Platform => PageKind::Architecture,
+        PageKind::Platform => PageKind::Lab,
+        PageKind::Lab => PageKind::Architecture,
         PageKind::Architecture => PageKind::Roadmap,
         PageKind::Roadmap => PageKind::Platform,
     };
@@ -1154,6 +1189,7 @@ pub fn render(ctx: &Ctx<'_>) -> Page {
     match ctx.route.page {
         PageKind::Home => super::home::home(ctx),
         PageKind::Platform => platform(ctx),
+        PageKind::Lab => super::lab::lab(ctx),
         PageKind::Architecture => architecture(ctx),
         PageKind::Roadmap => roadmap(ctx),
         PageKind::NotFound => not_found(ctx),
