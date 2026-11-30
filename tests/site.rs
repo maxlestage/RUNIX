@@ -15,7 +15,7 @@ async fn client() -> TestClient {
 async fn every_page_renders_in_every_language() {
     let client = client().await;
     let routes = Route::all();
-    assert_eq!(routes.len(), 18);
+    assert_eq!(routes.len(), 21);
     for route in routes {
         let path = route.path();
         let res = client.get(&path).header("host", "example.com").await;
@@ -175,7 +175,7 @@ async fn the_apple_page_says_what_linux_runs_and_what_needs_a_mac() {
             "linux",
             "analyzer",
             "simulator",
-            "remote-mac",
+            "mac-runner",
         ] {
             assert!(html.contains(&format!("id=\"{id}\"")), "{lang:?}: {id}");
         }
@@ -190,6 +190,55 @@ async fn the_apple_page_says_what_linux_runs_and_what_needs_a_mac() {
                 .contains("href=\"/fr/apple/\""),
             "{page}"
         );
+    }
+}
+
+#[tokio::test]
+async fn the_mac_page_presents_the_native_agent_and_its_security() {
+    let client = client().await;
+    for (lang, on_mac) in [
+        (Lang::En, "Real on your Mac"),
+        (Lang::Fr, "Réel sur votre Mac"),
+        (Lang::Es, "Real en tu Mac"),
+    ] {
+        let html = client.get(&format!("/{}/mac/", lang.code())).await.text();
+        assert!(html.contains("data-island=\"agent\""), "{lang:?}");
+        assert!(html.contains("Mac Native Runner"), "{lang:?}");
+        // What runs on the Mac, the seven pools, the fourteen rules and priorities.
+        assert_eq!(
+            html.matches("class=\"reality__row\"").count(),
+            15,
+            "{lang:?}"
+        );
+        assert!(
+            html.contains(&format!("data-kind=\"native\">{on_mac}<")),
+            "{lang:?}"
+        );
+        assert_eq!(html.matches("class=\"pools__text\"").count(), 7, "{lang:?}");
+        assert_eq!(html.matches("class=\"plan__num\"").count(), 14, "{lang:?}");
+        // The agent of the demo: five steps, on the Mac of the demo.
+        let demo = html.split("data-island=\"agent\"").nth(1).unwrap();
+        let demo = demo.split("</active-island>").next().unwrap();
+        assert_eq!(demo.matches("class=\"job\"").count(), 5, "{lang:?}");
+        assert!(demo.contains("mac-native-01"), "{lang:?}");
+        for id in [
+            "agent",
+            "real",
+            "architecture",
+            "install",
+            "jobs",
+            "pools",
+            "security",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "{lang:?}: {id}");
+        }
+    }
+    // The Apple page and the home page no longer call the Mac optional.
+    for page in ["/en/apple/", "/en/"] {
+        let html = client.get(page).await.text();
+        assert!(html.contains("href=\"/en/mac/\""), "{page}");
+        assert!(!html.contains("Optional, later"), "{page}");
+        assert!(!html.contains("Remote Mac Executor"), "{page}");
     }
 }
 
@@ -247,7 +296,7 @@ async fn the_stylesheet_the_sitemap_and_the_robots_file_are_served() {
         .await;
     assert_eq!(sitemap.status(), 200);
     let xml = sitemap.text();
-    assert_eq!(xml.matches("<url>").count(), 18);
+    assert_eq!(xml.matches("<url>").count(), 21);
     assert!(xml.contains("<loc>http://example.com/es/architecture/</loc>"));
 
     let robots = client

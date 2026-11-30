@@ -11,7 +11,8 @@ use crate::routes::{Page as PageKind, Route};
 pub const REPO: &str = "https://github.com/maxlestage/RUNIX";
 
 /// Every island, registered under the name used by [`island`].
-pub const ISLANDS: [(&str, paquets::active::IslandFn); 6] = [
+pub const ISLANDS: [(&str, paquets::active::IslandFn); 7] = [
+    ("agent", agent),
     ("apple", apple),
     ("lab", lab),
     ("menu", menu),
@@ -31,6 +32,7 @@ pub fn page_label(page: PageKind) -> L {
         PageKind::Platform => L("Platform", "Plateforme", "Plataforma"),
         PageKind::Lab => L("Lab", "Lab", "Lab"),
         PageKind::Apple => L("Apple", "Apple", "Apple"),
+        PageKind::Mac => L("Mac", "Mac", "Mac"),
         PageKind::Architecture => L("Architecture", "Architecture", "Arquitectura"),
         PageKind::Roadmap => L("Roadmap", "Feuille de route", "Hoja de ruta"),
         PageKind::NotFound => L("Not found", "Introuvable", "No encontrada"),
@@ -43,6 +45,7 @@ fn page_key(page: PageKind) -> &'static str {
         PageKind::Platform => "platform",
         PageKind::Lab => "lab",
         PageKind::Apple => "apple",
+        PageKind::Mac => "mac",
         PageKind::Architecture => "architecture",
         PageKind::Roadmap => "roadmap",
         PageKind::NotFound => "404",
@@ -111,7 +114,7 @@ pub fn menu(props: &str) -> Node {
             .child(
                 div()
                     .class("drawer__foot")
-                    .style("--i:6")
+                    .style("--i:7")
                     .child(div().class("drawer__langs").children(Lang::ALL.map(|l| {
                         let page = PageKind::MAIN
                             .into_iter()
@@ -1546,7 +1549,7 @@ pub const APPLE_STEPS: [AppleStep; 10] = [
 /// The Apple pipeline of the demo: the same workflow, with or without a remote Mac.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ApplePipe {
-    /// A remote Mac is connected.
+    /// A Mac is connected, through its native agent.
     pub mac: bool,
     /// The step that runs (all done when it reaches the number of steps).
     pub step: usize,
@@ -1584,7 +1587,7 @@ impl ApplePipe {
         match (APPLE_STEPS[index].needs_mac, self.mac) {
             (false, _) => "linux-01",
             (true, false) => "apple-sim",
-            (true, true) => "remote-mac-01",
+            (true, true) => "mac-native-01",
         }
     }
 
@@ -1626,7 +1629,7 @@ impl ApplePipe {
             0,
             "info",
             if self.mac {
-                "$ runix pipeline run ios · remote-mac-01 connected".to_owned()
+                "$ runix pipeline run ios · mac-native-01 connected".to_owned()
             } else {
                 "$ runix pipeline run ios · no Mac connected".to_owned()
             },
@@ -1640,9 +1643,10 @@ impl ApplePipe {
             self.clock,
             if mac { "ok" } else { "info" },
             if mac {
-                "remote-mac-01 registered · capabilities: xcode, ios, signing".to_owned()
+                "mac-native-01 registered · capabilities: xcode, ios_simulator, apple_signing"
+                    .to_owned()
             } else {
-                "remote-mac-01 disconnected · Apple jobs go back to simulation".to_owned()
+                "mac-native-01 disconnected · Apple jobs go back to simulation".to_owned()
             },
         )];
         logs.extend(self.start());
@@ -1772,7 +1776,7 @@ pub fn apple(props: &str) -> Node {
                 .child(strong().text("ios · release"))
                 .child(span().class("sim__branch").text_dyn(move || {
                     if pipe.with(|p| p.mac) {
-                        "remote-mac-01"
+                        "mac-native-01"
                     } else {
                         "no mac"
                     }
@@ -1842,15 +1846,15 @@ pub fn apple(props: &str) -> Node {
                         .child(span().text_dyn(move || {
                             if pipe.with(|p| p.mac) {
                                 t(L(
-                                    "Disconnect the remote Mac",
-                                    "Débrancher le Mac distant",
-                                    "Desconectar el Mac remoto",
+                                    "Disconnect your Mac",
+                                    "Débrancher votre Mac",
+                                    "Desconectar tu Mac",
                                 ))
                             } else {
                                 t(L(
-                                    "Connect a remote Mac",
-                                    "Brancher un Mac distant",
-                                    "Conectar un Mac remoto",
+                                    "Connect your Mac",
+                                    "Brancher votre Mac",
+                                    "Conectar tu Mac",
                                 ))
                             }
                             .to_owned()
@@ -1885,6 +1889,472 @@ pub fn apple(props: &str) -> Node {
                             p().attr("data-kind", "info")
                                 .child(span().text("0.0s"))
                                 .child(span().text("$ runix pipeline run ios"))
+                                .into(),
+                        ];
+                    }
+                    lines
+                        .into_iter()
+                        .map(|(clock, kind, text)| {
+                            p().attr("data-kind", kind)
+                                .child(span().text(seconds(clock)))
+                                .child(span().text(text))
+                                .into()
+                        })
+                        .collect()
+                }),
+        )
+        .into()
+}
+
+// ----- The Mac agent --------------------------------------------------------------------
+
+/// What the agent detects when it starts: what, and the value of the demo.
+pub const AGENT_PROBES: [(&str, &str); 10] = [
+    ("macOS", "15.5"),
+    ("architecture", "arm64 · Apple Silicon"),
+    ("cpu", "8 cores"),
+    ("memory", "16 GB"),
+    ("disk", "212 GB free"),
+    ("xcode", "16.4"),
+    ("swift", "6.2"),
+    ("simulators", "iPhone 17 · iPad"),
+    ("signing", "available · restricted"),
+    ("network", "online"),
+];
+
+/// The pools the Mac of the demo joins.
+pub const AGENT_POOLS: [&str; 3] = ["mac-native", "mac-ios", "mac-release"];
+
+/// The job the scheduler sends: step, duration in ticks of 100 ms.
+pub const AGENT_JOB: [(&str, u32); 5] = [
+    ("checkout", 5),
+    ("xcodebuild build", 16),
+    ("xcodebuild test · iPhone 17", 16),
+    ("xcodebuild archive", 12),
+    ("runix artifact upload", 6),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AgentPhase {
+    Stopped,
+    /// Detecting the capabilities of the Mac.
+    Detecting,
+    /// Registered, waiting for a job (ticks left before the scheduler sends one).
+    Waiting(u32),
+    Working,
+    Idle,
+    Quarantined,
+}
+
+impl AgentPhase {
+    fn key(self) -> &'static str {
+        match self {
+            AgentPhase::Stopped => "stopped",
+            AgentPhase::Detecting => "detecting",
+            AgentPhase::Waiting(_) => "waiting",
+            AgentPhase::Working => "working",
+            AgentPhase::Idle => "idle",
+            AgentPhase::Quarantined => "quarantined",
+        }
+    }
+
+    fn label(self) -> L {
+        match self {
+            AgentPhase::Stopped => L("stopped", "arrêté", "detenido"),
+            AgentPhase::Detecting => L("detecting", "détection", "detección"),
+            AgentPhase::Waiting(_) => L("registered", "enregistré", "registrado"),
+            AgentPhase::Working => L("building", "en build", "compilando"),
+            AgentPhase::Idle => L("ready", "prêt", "listo"),
+            AgentPhase::Quarantined => L("quarantined", "en quarantaine", "en cuarentena"),
+        }
+    }
+}
+
+/// The native agent of a Mac: it detects what the machine can do, registers with the
+/// scheduler, runs the job it receives, and can be stopped at once.
+#[derive(Clone, PartialEq, Debug)]
+pub struct MacAgent {
+    pub phase: AgentPhase,
+    /// Capabilities detected so far.
+    pub probed: usize,
+    /// The step of the job that runs.
+    pub step: usize,
+    pub spent: u32,
+    pub clock: u32,
+    pub jobs_done: u32,
+}
+
+impl Default for MacAgent {
+    fn default() -> Self {
+        MacAgent::new()
+    }
+}
+
+impl MacAgent {
+    pub fn new() -> MacAgent {
+        MacAgent {
+            phase: AgentPhase::Stopped,
+            probed: 0,
+            step: 0,
+            spent: 0,
+            clock: 0,
+            jobs_done: 0,
+        }
+    }
+
+    /// The clock has something to do.
+    pub fn active(&self) -> bool {
+        matches!(
+            self.phase,
+            AgentPhase::Detecting | AgentPhase::Waiting(_) | AgentPhase::Working
+        )
+    }
+
+    /// The scheduler knows the machine and its pools.
+    pub fn registered(&self) -> bool {
+        matches!(
+            self.phase,
+            AgentPhase::Waiting(_) | AgentPhase::Working | AgentPhase::Idle
+        )
+    }
+
+    pub fn status(&self, index: usize) -> Status {
+        match self.phase {
+            AgentPhase::Working if index == self.step => Status::Running,
+            AgentPhase::Working if index < self.step => Status::Success,
+            AgentPhase::Idle if self.jobs_done > 0 => Status::Success,
+            AgentPhase::Quarantined if index < self.step => Status::Success,
+            AgentPhase::Quarantined if index == self.step && self.spent > 0 => Status::Failed,
+            AgentPhase::Quarantined => Status::Skipped,
+            _ => Status::Pending,
+        }
+    }
+
+    pub fn start(&mut self) -> Vec<Log> {
+        *self = MacAgent {
+            phase: AgentPhase::Detecting,
+            jobs_done: self.jobs_done,
+            ..MacAgent::new()
+        };
+        vec![(0, "info", "$ runix agent start".to_owned())]
+    }
+
+    /// Asks the scheduler for another job.
+    pub fn run_job(&mut self) -> Vec<Log> {
+        if self.phase != AgentPhase::Idle {
+            return Vec::new();
+        }
+        self.phase = AgentPhase::Waiting(4);
+        self.step = 0;
+        self.spent = 0;
+        vec![(
+            self.clock,
+            "info",
+            "$ runix pipeline run ios · pool mac-native".to_owned(),
+        )]
+    }
+
+    /// Stops the job at once and takes the machine out of the pools.
+    pub fn quarantine(&mut self) -> Vec<Log> {
+        if matches!(self.phase, AgentPhase::Stopped | AgentPhase::Quarantined) {
+            return Vec::new();
+        }
+        let working = self.phase == AgentPhase::Working;
+        if !working {
+            self.step = 0;
+            self.spent = 0;
+        }
+        self.phase = AgentPhase::Quarantined;
+        let mut logs = vec![(
+            self.clock,
+            "err",
+            "$ runix machine quarantine mac-native-01".to_owned(),
+        )];
+        if working {
+            logs.push((
+                self.clock,
+                "err",
+                format!(
+                    "{} stopped at once · workspace wiped · no job accepted",
+                    AGENT_JOB[self.step].0
+                ),
+            ));
+        }
+        logs
+    }
+
+    /// Puts the machine back in its pools.
+    pub fn release(&mut self) -> Vec<Log> {
+        if self.phase != AgentPhase::Quarantined {
+            return Vec::new();
+        }
+        self.phase = AgentPhase::Idle;
+        self.step = 0;
+        self.spent = 0;
+        self.jobs_done = 0;
+        vec![(
+            self.clock,
+            "ok",
+            "mac-native-01 released · back in mac-native, mac-ios, mac-release".to_owned(),
+        )]
+    }
+
+    /// One tick of 100 ms.
+    pub fn step(&mut self) -> Vec<Log> {
+        let mut logs = Vec::new();
+        if !self.active() {
+            return logs;
+        }
+        self.clock += 1;
+        match self.phase {
+            AgentPhase::Detecting => {
+                if self.clock.is_multiple_of(3) {
+                    let (what, value) = AGENT_PROBES[self.probed];
+                    logs.push((self.clock, "ok", format!("detected {what}: {value}")));
+                    self.probed += 1;
+                }
+                if self.probed == AGENT_PROBES.len() {
+                    self.phase = AgentPhase::Waiting(10);
+                    logs.push((
+                        self.clock,
+                        "ok",
+                        format!(
+                            "registered as mac-native-01 · pools: {}",
+                            AGENT_POOLS.join(", ")
+                        ),
+                    ));
+                }
+            }
+            AgentPhase::Waiting(left) if left <= 1 => {
+                self.phase = AgentPhase::Working;
+                self.step = 0;
+                self.spent = 0;
+                logs.push((
+                    self.clock,
+                    "run",
+                    "job ios_build received from the scheduler · execution: real".to_owned(),
+                ));
+            }
+            AgentPhase::Waiting(left) => self.phase = AgentPhase::Waiting(left - 1),
+            AgentPhase::Working => {
+                self.spent += 1;
+                let (name, ticks) = AGENT_JOB[self.step];
+                if self.spent >= ticks {
+                    logs.push((
+                        self.clock,
+                        "ok",
+                        format!("{name} passed in {}", seconds(self.spent)),
+                    ));
+                    self.step += 1;
+                    self.spent = 0;
+                    if self.step == AGENT_JOB.len() {
+                        self.phase = AgentPhase::Idle;
+                        self.jobs_done += 1;
+                        logs.push((
+                            self.clock,
+                            "ok",
+                            "logs, test results and archive sent to the server · workspace cleaned"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        logs
+    }
+}
+
+/// Applies a change to the agent and appends what it logged.
+fn agent_act(
+    agent: State<MacAgent>,
+    logs: State<Vec<Log>>,
+    f: impl FnOnce(&mut MacAgent) -> Vec<Log>,
+) {
+    let mut new = Vec::new();
+    agent.update(|a| new = f(a));
+    push_logs(logs, new);
+    #[cfg(target_arch = "wasm32")]
+    crate::client::agent::run(agent, logs);
+}
+
+/// The native agent of a Mac, from its start to its first real job: it detects the
+/// machine, registers, builds, and can be quarantined at any moment.
+pub fn agent(props: &str) -> Node {
+    let lang = lang(props);
+    let agent = use_state(MacAgent::new());
+    let logs = use_state(Vec::<Log>::new());
+    let t = move |l: L| l.get(lang);
+    let phase = move || agent.with(|a| a.phase);
+
+    let probes = AGENT_PROBES
+        .iter()
+        .enumerate()
+        .map(|(index, (what, value))| {
+            li().class_if("is-on", move || agent.with(|a| index < a.probed))
+                .child(span().text(*what))
+                .child(span().text_dyn(move || {
+                    if agent.with(|a| index < a.probed) {
+                        (*value).to_owned()
+                    } else {
+                        "…".to_owned()
+                    }
+                }))
+        });
+    let pools = AGENT_POOLS.map(|pool| {
+        li().class_if("is-on", move || agent.with(MacAgent::registered))
+            .text(pool)
+    });
+    let steps =
+        AGENT_JOB.iter().enumerate().map(|(index, (name, ticks))| {
+            div()
+                .class("job")
+                .attr_dyn("data-status", move || {
+                    agent.with(|a| a.status(index).key()).to_owned()
+                })
+                .style_dyn("--p", move || {
+                    let percent = agent.with(|a| match a.status(index) {
+                        Status::Success => 100,
+                        Status::Running | Status::Failed => a.spent * 100 / ticks,
+                        _ => 0,
+                    });
+                    format!("{percent}%")
+                })
+                .child(span().class("job__state").attr("aria-hidden", "true"))
+                .child(span().class("job__text").child(strong().text(*name)).child(
+                    small().text_dyn(move || {
+                        let status = agent.with(|a| a.status(index));
+                        match status {
+                            Status::Failed => t(L("stopped", "arrêté", "detenido")).to_owned(),
+                            _ => format!("mac-native-01 · {}", status.label().get(lang)),
+                        }
+                    }),
+                ))
+                .child(span().class("job__bar").attr("aria-hidden", "true"))
+        });
+
+    div()
+        .class("sim agent")
+        .attr_dyn("data-phase", move || phase().key().to_owned())
+        .attr_dyn("data-state", move || {
+            match phase() {
+                AgentPhase::Stopped => "idle",
+                AgentPhase::Quarantined => "failed",
+                AgentPhase::Idle => "success",
+                _ => "running",
+            }
+            .to_owned()
+        })
+        .on_mount(move |_el| {
+            #[cfg(target_arch = "wasm32")]
+            crate::client::agent::autostart(_el, agent, logs);
+        })
+        .child(
+            div()
+                .class("sim__bar")
+                .child(span().class("sim__led").attr("aria-hidden", "true"))
+                .child(strong().text("mac-native-01"))
+                .child(
+                    span()
+                        .class("sim__branch")
+                        .text_dyn(move || phase().label().get(lang).to_owned()),
+                )
+                .child(
+                    span()
+                        .class("sim__time")
+                        .text_dyn(move || seconds(agent.with(|a| a.clock))),
+                ),
+        )
+        .child(
+            div()
+                .class("agent__grid")
+                .child(
+                    div()
+                        .child(p().class("agent__label").text(t(L(
+                            "Detected on the machine",
+                            "Détecté sur la machine",
+                            "Detectado en la máquina",
+                        ))))
+                        .child(ul().class("probes").children(probes)),
+                )
+                .child(
+                    div()
+                        .child(p().class("agent__label").text("Pools"))
+                        .child(ul().class("chips chips--mono agent__pools").children(pools))
+                        .child(p().class("agent__label").text("ios_build"))
+                        .child(div().class("agent__job").children(steps)),
+                ),
+        )
+        .child(
+            div()
+                .class("sim__controls")
+                .child(
+                    button()
+                        .class("btn btn--primary btn--sm")
+                        .attr("type", "button")
+                        .bool_attr("hidden", move || phase() != AgentPhase::Stopped)
+                        .on_click(move |_| agent_act(agent, logs, MacAgent::start))
+                        .child(icon("play"))
+                        .child(span().text(t(L(
+                            "Start the agent",
+                            "Démarrer l'agent",
+                            "Iniciar el agente",
+                        )))),
+                )
+                .child(
+                    button()
+                        .class("btn btn--primary btn--sm")
+                        .attr("type", "button")
+                        .bool_attr("hidden", move || phase() != AgentPhase::Idle)
+                        .on_click(move |_| agent_act(agent, logs, MacAgent::run_job))
+                        .child(icon("play"))
+                        .child(span().text(t(L("Send a job", "Envoyer un job", "Enviar un job")))),
+                )
+                .child(
+                    button()
+                        .class("btn btn--ghost btn--sm btn--danger")
+                        .attr("type", "button")
+                        .bool_attr("hidden", move || {
+                            matches!(phase(), AgentPhase::Stopped | AgentPhase::Quarantined)
+                        })
+                        .on_click(move |_| agent_act(agent, logs, MacAgent::quarantine))
+                        .child(icon("lock"))
+                        .child(span().text(t(L(
+                            "Quarantine the machine",
+                            "Mettre la machine en quarantaine",
+                            "Poner la máquina en cuarentena",
+                        )))),
+                )
+                .child(
+                    button()
+                        .class("btn btn--warn btn--sm")
+                        .attr("type", "button")
+                        .bool_attr("hidden", move || phase() != AgentPhase::Quarantined)
+                        .on_click(move |_| agent_act(agent, logs, MacAgent::release))
+                        .child(icon("check"))
+                        .child(span().text(t(L(
+                            "Lift the quarantine",
+                            "Lever la quarantaine",
+                            "Levantar la cuarentena",
+                        )))),
+                ),
+        )
+        .child(
+            div()
+                .class("sim__logs")
+                .attr("role", "log")
+                .attr(
+                    "aria-label",
+                    t(L("Live logs", "Logs en direct", "Logs en directo")),
+                )
+                .children_dyn(move || {
+                    let lines =
+                        logs.with(|l| l.iter().rev().take(7).rev().cloned().collect::<Vec<Log>>());
+                    if lines.is_empty() {
+                        return vec![
+                            p().attr("data-kind", "info")
+                                .child(span().text("0.0s"))
+                                .child(span().text("$ runix agent install --platform macos"))
                                 .into(),
                         ];
                     }
@@ -2108,7 +2578,7 @@ mod tests {
         assert!(pipe.done());
         assert_eq!(pipe.counts(), (10, 0));
         assert_eq!(pipe.name(5), "xcodebuild archive");
-        assert_eq!(pipe.machine(5), "remote-mac-01");
+        assert_eq!(pipe.machine(5), "mac-native-01");
         // The steps Linux runs stay on Linux.
         assert_eq!(pipe.machine(1), "linux-01");
         assert!(logs.iter().all(|l| l.1 != "sim"));
@@ -2119,5 +2589,56 @@ mod tests {
                 .iter()
                 .all(|s| !s.name.is_empty() && !s.with_mac.is_empty())
         );
+    }
+
+    #[test]
+    fn the_mac_agent_detects_registers_then_builds() {
+        let mut agent = MacAgent::new();
+        assert!(!agent.active() && !agent.registered());
+        let mut logs = agent.start();
+        let mut registered_at = None;
+        for _ in 0..400 {
+            logs.extend(agent.step());
+            if agent.registered() && registered_at.is_none() {
+                registered_at = Some(agent.probed);
+            }
+        }
+        // It only registers once every capability is detected.
+        assert_eq!(registered_at, Some(AGENT_PROBES.len()));
+        assert_eq!(agent.phase, AgentPhase::Idle);
+        assert_eq!(agent.jobs_done, 1);
+        assert!((0..AGENT_JOB.len()).all(|i| agent.status(i) == Status::Success));
+        assert!(logs.last().unwrap().2.contains("workspace cleaned"));
+        // Another job, on demand.
+        assert!(!agent.run_job().is_empty());
+        for _ in 0..400 {
+            agent.step();
+        }
+        assert_eq!(agent.jobs_done, 2);
+    }
+
+    #[test]
+    fn a_quarantine_stops_the_job_at_once() {
+        let mut agent = MacAgent::new();
+        agent.start();
+        while agent.phase != AgentPhase::Working || agent.step < 1 || agent.spent < 2 {
+            agent.step();
+        }
+        let logs = agent.quarantine();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(agent.phase, AgentPhase::Quarantined);
+        assert!(!agent.active() && !agent.registered());
+        assert_eq!(agent.status(0), Status::Success);
+        assert_eq!(agent.status(1), Status::Failed);
+        assert_eq!(agent.status(2), Status::Skipped);
+        // Nothing moves while it is quarantined, and no job is accepted.
+        let before = agent.clone();
+        assert!(agent.step().is_empty());
+        assert!(agent.run_job().is_empty());
+        assert_eq!(agent, before);
+        assert!(!agent.release().is_empty());
+        assert_eq!(agent.phase, AgentPhase::Idle);
+        assert!(agent.registered());
+        assert!(agent.quarantine().len() == 1 && agent.release().len() == 1);
     }
 }

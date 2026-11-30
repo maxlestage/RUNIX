@@ -307,6 +307,7 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
     let platform = ctx.page(PageKind::Platform);
     let lab = ctx.page(PageKind::Lab);
     let apple = ctx.page(PageKind::Apple);
+    let mac = ctx.page(PageKind::Mac);
     let architecture = ctx.page(PageKind::Architecture);
     let roadmap = ctx.page(PageKind::Roadmap);
     let t = |text: L| ctx.t(text).to_owned();
@@ -383,7 +384,15 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
             same_text("Apple Project Analyzer"),
             apple.anchor("analyzer"),
         ),
-        (same_text("Remote Mac Executor"), apple.anchor("remote-mac")),
+        (same_text("Mac Native Runner"), mac.href()),
+        (
+            t(L(
+                "Security of the Mac",
+                "Sécurité du Mac",
+                "Seguridad del Mac",
+            )),
+            mac.anchor("security"),
+        ),
     ];
     let modules = GROUPS
         .iter()
@@ -484,7 +493,7 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                         .class("foot__cols")
                         .child(foot_column(ctx.t(L("Overview", "Présentation", "Presentación")), product))
                         .child(foot_column(ctx.t(L("Platform", "Plateforme", "Plataforma")), modules))
-                        .child(foot_column("Lab · Apple", laboratory))
+                        .child(foot_column("Lab · Apple · Mac", laboratory))
                         .child(foot_column(ctx.t(L("Project", "Projet", "Proyecto")), project))
                         .child(foot_column(
                             ctx.t(L("Same family", "Même famille", "Misma familia")),
@@ -592,7 +601,8 @@ pub fn cta(ctx: &Ctx<'_>) -> Element {
         PageKind::Home | PageKind::NotFound => PageKind::Platform,
         PageKind::Platform => PageKind::Lab,
         PageKind::Lab => PageKind::Apple,
-        PageKind::Apple => PageKind::Architecture,
+        PageKind::Apple => PageKind::Mac,
+        PageKind::Mac => PageKind::Architecture,
         PageKind::Architecture => PageKind::Roadmap,
         PageKind::Roadmap => PageKind::Platform,
     };
@@ -1196,6 +1206,7 @@ pub fn render(ctx: &Ctx<'_>) -> Page {
         PageKind::Platform => platform(ctx),
         PageKind::Lab => super::lab::lab(ctx),
         PageKind::Apple => super::apple::apple(ctx),
+        PageKind::Mac => super::mac::mac(ctx),
         PageKind::Architecture => architecture(ctx),
         PageKind::Roadmap => roadmap(ctx),
         PageKind::NotFound => not_found(ctx),
