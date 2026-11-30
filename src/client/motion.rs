@@ -167,11 +167,13 @@ fn scroll_state() {
         }
     };
     let update = Rc::new(update);
-    // The first update waits for the next frame, once the page is laid out.
+    // The first update waits until the next frame has been painted: the layout is then
+    // clean, and reading the scroll position forces nothing.
     {
         let update = update.clone();
         request_frame(move |_| {
-            update();
+            let update = update.clone();
+            later(0, move || update());
             false
         });
     }
