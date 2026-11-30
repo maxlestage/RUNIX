@@ -1,5 +1,6 @@
 //! The browser bundle: hydrates the islands and starts the page motion.
 
+pub mod apple;
 pub mod flow;
 pub mod lab;
 pub mod motion;

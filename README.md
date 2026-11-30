@@ -29,7 +29,7 @@ Written in Rust only, with [Paquets](https://github.com/maxlestage/Paquets):
 | | |
 |---|---|
 | Server | a `paquets::App`: pages rendered on the server, with their SEO tags and a strict Content-Security-Policy |
-| Browser | one WebAssembly bundle compiled from the same crate: islands (menu, live pipeline, live lab, workflow tabs, terminal) and the page motion |
+| Browser | one WebAssembly bundle compiled from the same crate: islands (menu, live pipeline, live lab, Apple pipeline, workflow tabs, terminal) and the page motion |
 | Styles | written in Rust too (`src/server/style.rs`), served at `/site.css` |
 | Languages | English, French and Spanish: a missing translation does not compile |
 | Mobile first | designed for a phone first; nothing ever scrolls sideways |
@@ -42,6 +42,7 @@ Written in Rust only, with [Paquets](https://github.com/maxlestage/Paquets):
 | `/{lang}/` | overview: vision, live pipeline, workflows, runners, sandbox, cache, security, signature features, CLI, deployment |
 | `/{lang}/platform/` | the twenty-five modules |
 | `/{lang}/lab/` | RUNIX LAB: a whole CI infrastructure on one computer, real Linux containers and simulated machines, with a live fleet to break |
+| `/{lang}/apple/` | the Apple pipeline: three execution engines, what really runs on Linux, what needs a Mac, and the remote Mac executor |
 | `/{lang}/architecture/` | services, stack, monorepo, principles |
 | `/{lang}/roadmap/` | the twelve phases |
 

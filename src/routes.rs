@@ -1,5 +1,5 @@
 //! The URLs of the site: `/{lang}/`, `/{lang}/platform/`, `/{lang}/lab/`,
-//! `/{lang}/architecture/` and `/{lang}/roadmap/`, behind an optional base path (`/RUNIX`
+//! `/{lang}/apple/`, `/{lang}/architecture/` and `/{lang}/roadmap/`, behind an optional base path (`/RUNIX`
 //! on GitHub Pages).
 
 use std::sync::OnceLock;
@@ -39,6 +39,7 @@ pub enum Page {
     Home,
     Platform,
     Lab,
+    Apple,
     Architecture,
     Roadmap,
     NotFound,
@@ -46,10 +47,11 @@ pub enum Page {
 
 impl Page {
     /// The pages of the menu, in order.
-    pub const MAIN: [Page; 5] = [
+    pub const MAIN: [Page; 6] = [
         Page::Home,
         Page::Platform,
         Page::Lab,
+        Page::Apple,
         Page::Architecture,
         Page::Roadmap,
     ];
@@ -59,6 +61,7 @@ impl Page {
             Page::Home => "",
             Page::Platform => "platform/",
             Page::Lab => "lab/",
+            Page::Apple => "apple/",
             Page::Architecture => "architecture/",
             Page::Roadmap => "roadmap/",
             Page::NotFound => "404/",
@@ -86,6 +89,7 @@ impl Route {
             [] => Page::Home,
             ["platform"] => Page::Platform,
             ["lab"] => Page::Lab,
+            ["apple"] => Page::Apple,
             ["architecture"] => Page::Architecture,
             ["roadmap"] => Page::Roadmap,
             _ => Page::NotFound,
@@ -142,7 +146,8 @@ mod tests {
         assert_eq!(Route::parse("/de/"), None);
         assert_eq!(Route::parse("/"), None);
         assert_eq!(Route::parse("/fr/lab/").unwrap().page, Page::Lab);
-        assert_eq!(Route::all().len(), 15);
+        assert_eq!(Route::parse("/es/apple").unwrap().page, Page::Apple);
+        assert_eq!(Route::all().len(), 18);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! sitemap and the installable app (PWA). Static files come from `public/` and the
 //! browser bundle from `pkg/` (both found by Paquets in the current directory).
 
+pub mod apple;
+pub mod apple_content;
 pub mod content;
 pub mod export;
 pub mod home;

@@ -15,7 +15,7 @@ async fn client() -> TestClient {
 async fn every_page_renders_in_every_language() {
     let client = client().await;
     let routes = Route::all();
-    assert_eq!(routes.len(), 15);
+    assert_eq!(routes.len(), 18);
     for route in routes {
         let path = route.path();
         let res = client.get(&path).header("host", "example.com").await;
@@ -142,6 +142,58 @@ async fn the_lab_page_says_what_is_real_and_what_is_simulated() {
 }
 
 #[tokio::test]
+async fn the_apple_page_says_what_linux_runs_and_what_needs_a_mac() {
+    let client = client().await;
+    for (lang, on_linux, mac) in [
+        (Lang::En, "Real on Linux", "Mac required"),
+        (Lang::Fr, "Réel sous Linux", "Mac requis"),
+        (Lang::Es, "Real en Linux", "Mac necesario"),
+    ] {
+        let html = client.get(&format!("/{}/apple/", lang.code())).await.text();
+        assert!(html.contains("data-island=\"apple\""), "{lang:?}");
+        // The ten steps of the pipeline; without a Mac, four of them are simulated.
+        assert_eq!(html.matches("class=\"job\"").count(), 10, "{lang:?}");
+        assert_eq!(html.matches("data-real=\"false\"").count(), 4, "{lang:?}");
+        // The three engines, and the two tables.
+        assert_eq!(html.matches("spot engine3\"").count(), 3, "{lang:?}");
+        assert_eq!(
+            html.matches("class=\"reality__row\"").count(),
+            37,
+            "{lang:?}"
+        );
+        assert!(
+            html.contains(&format!("data-kind=\"real\">{on_linux}<")),
+            "{lang:?}"
+        );
+        assert!(
+            html.contains(&format!("data-kind=\"mac\">{mac}<")),
+            "{lang:?}"
+        );
+        for id in [
+            "pipeline",
+            "engines",
+            "linux",
+            "analyzer",
+            "simulator",
+            "remote-mac",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "{lang:?}: {id}");
+        }
+    }
+    // The lab and the home page lead to it.
+    for page in ["/fr/lab/", "/fr/"] {
+        assert!(
+            client
+                .get(page)
+                .await
+                .text()
+                .contains("href=\"/fr/apple/\""),
+            "{page}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_root_goes_to_the_language_of_the_browser() {
     let client = client().await;
     for (accept, target) in [
@@ -195,7 +247,7 @@ async fn the_stylesheet_the_sitemap_and_the_robots_file_are_served() {
         .await;
     assert_eq!(sitemap.status(), 200);
     let xml = sitemap.text();
-    assert_eq!(xml.matches("<url>").count(), 15);
+    assert_eq!(xml.matches("<url>").count(), 18);
     assert!(xml.contains("<loc>http://example.com/es/architecture/</loc>"));
 
     let robots = client
