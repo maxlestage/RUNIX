@@ -462,9 +462,9 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                                     p().class("badge")
                                         .child(span().class("badge__dot"))
                                         .child(span().text(ctx.t(L(
-                                            "In design · phase 01 of 12",
-                                            "En conception · phase 01 sur 12",
-                                            "En diseño · fase 01 de 12",
+                                            "In development · phase 01 of 12",
+                                            "En développement · phase 01 sur 12",
+                                            "En desarrollo · fase 01 de 12",
                                         )))),
                                 ),
                         )

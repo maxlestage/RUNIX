@@ -1,0 +1,13 @@
+[package]
+name = "runix-workflow"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "RUNIX workflows: the YAML format, its validation and its plan as a DAG of jobs."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "2"

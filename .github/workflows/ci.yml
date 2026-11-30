@@ -24,13 +24,15 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Formatting
-        run: cargo fmt --check
-      - name: Clippy (server)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo fmt --all --check
+      - name: Clippy (server, platform crates)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (browser, WebAssembly)
         run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
-      - name: Tests
-        run: cargo test
+      - name: Tests (website and platform)
+        run: cargo test --workspace
+      - name: RUNIX checks its own pipeline
+        run: cargo run -p runix-cli -- validate .runix/pipeline.yml
       - name: Browser bundle and static export
         run: |
           set -euo pipefail

@@ -1,0 +1,228 @@
+//! The plan of a workflow: every job with its matrix expanded, placed in stages so that
+//! a job only starts once the jobs it depends on are done. Jobs of a stage may run in
+//! parallel.
+
+use indexmap::IndexMap;
+use serde::Serialize;
+
+use crate::condition::{self, Context};
+use crate::model::{Execution, Job, Runner, Scalar, Step};
+use crate::{Workflow, matrix_references};
+
+/// Why a job will not run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "reason", content = "detail")]
+pub enum Skip {
+    /// Its `if:` is false for this pipeline.
+    Condition(String),
+    /// A job it depends on will not run.
+    Dependency(String),
+}
+
+/// A job of the plan.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlannedJob {
+    /// `test`, or `test (linux, stable)` for a job of a matrix.
+    pub id: String,
+    /// The job of the workflow it comes from.
+    pub job: String,
+    /// The values of its matrix, if any.
+    pub matrix: IndexMap<String, String>,
+    /// Indexes, in the plan, of the jobs it waits for.
+    pub needs: Vec<usize>,
+    /// Its stage, from 0.
+    pub stage: usize,
+    /// Where it runs: `linux`, `macos · mac-native`…
+    pub target: String,
+    pub execution: Execution,
+    /// Waits for an approval.
+    pub manual: bool,
+    /// The commands of its steps, with the matrix values filled in.
+    pub steps: Vec<String>,
+    pub skip: Option<Skip>,
+}
+
+/// The jobs of a pipeline, in stages.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Plan {
+    pub name: String,
+    pub jobs: Vec<PlannedJob>,
+    /// Indexes of the jobs of each stage.
+    pub stages: Vec<Vec<usize>>,
+}
+
+impl Plan {
+    /// Jobs that will run.
+    pub fn runnable(&self) -> usize {
+        self.jobs.iter().filter(|j| j.skip.is_none()).count()
+    }
+}
+
+/// Every combination of the values of a matrix, in the order of its axes.
+fn combinations(matrix: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>> {
+    let mut out = vec![IndexMap::new()];
+    for (axis, values) in matrix {
+        let mut next = Vec::with_capacity(out.len() * values.len());
+        for partial in &out {
+            for value in values {
+                let mut combination = partial.clone();
+                combination.insert(axis.clone(), value.to_string());
+                next.push(combination);
+            }
+        }
+        out = next;
+    }
+    out
+}
+
+/// `text` with every `${{ matrix.NAME }}` replaced by its value.
+fn fill(text: &str, values: &IndexMap<String, String>) -> String {
+    let mut out = text.to_owned();
+    for name in matrix_references(text) {
+        let value = values.get(&name).cloned().unwrap_or_default();
+        // The reference may have spaces inside the braces.
+        let mut rest = out.as_str();
+        let mut filled = String::new();
+        while let Some(start) = rest.find("${{") {
+            let after = &rest[start + 3..];
+            let Some(end) = after.find("}}") else {
+                break;
+            };
+            filled.push_str(&rest[..start]);
+            if after[..end].trim() == format!("matrix.{name}") {
+                filled.push_str(&value);
+            } else {
+                filled.push_str(&rest[start..start + 3 + end + 2]);
+            }
+            rest = &after[end + 2..];
+        }
+        filled.push_str(rest);
+        out = filled;
+    }
+    out
+}
+
+fn target(job: &Job, values: &IndexMap<String, String>) -> (String, Execution) {
+    match (&job.runner, &job.machine) {
+        (Some(Runner::Label(label)), _) => (fill(label, values), Execution::Real),
+        (Some(Runner::Spec(spec)), _) => {
+            let mut t = fill(&spec.os, values);
+            if let Some(arch) = &spec.arch {
+                t.push_str(&format!(" · {}", fill(arch, values)));
+            }
+            (t, Execution::Real)
+        }
+        (None, Some(machine)) => {
+            let mut t = fill(&machine.os, values);
+            if let Some(pool) = &machine.pool {
+                t.push_str(&format!(" · {}", fill(pool, values)));
+            }
+            (t, machine.execution)
+        }
+        (None, None) => (String::new(), Execution::Real),
+    }
+}
+
+fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
+    match step {
+        Step::Action(action) => action.clone(),
+        Step::Run(run) => fill(&run.run, values),
+        Step::Artifact(a) => format!(
+            "artifact upload {} as {}",
+            fill(&a.artifact.upload, values),
+            fill(&a.artifact.name, values)
+        ),
+        Step::Unknown(_) => String::new(),
+    }
+}
+
+/// The plan of a checked workflow, for a pipeline started in `context`.
+pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
+    // Every job of the workflow becomes one or more jobs of the plan.
+    let mut instances: Vec<Vec<usize>> = Vec::with_capacity(workflow.jobs.len());
+    let mut jobs: Vec<PlannedJob> = Vec::new();
+    for (name, job) in &workflow.jobs {
+        let mut mine = Vec::new();
+        let combos = job
+            .matrix
+            .as_ref()
+            .map_or_else(|| vec![IndexMap::new()], combinations);
+        for values in combos {
+            let id = if values.is_empty() {
+                name.clone()
+            } else {
+                let list: Vec<&str> = values.values().map(String::as_str).collect();
+                format!("{name} ({})", list.join(", "))
+            };
+            let (target, execution) = target(job, &values);
+            let skip = job.condition.as_ref().and_then(|text| {
+                let condition = condition::parse(text).ok()?;
+                (!condition.eval(context)).then(|| Skip::Condition(text.clone()))
+            });
+            mine.push(jobs.len());
+            jobs.push(PlannedJob {
+                id,
+                job: name.clone(),
+                steps: job.steps.iter().map(|s| step_text(s, &values)).collect(),
+                matrix: values,
+                needs: Vec::new(),
+                stage: 0,
+                target,
+                execution,
+                manual: job.manual,
+                skip,
+            });
+        }
+        instances.push(mine);
+    }
+    // A job waits for every instance of the jobs it depends on.
+    for (index, job) in workflow.jobs.values().enumerate() {
+        let needs: Vec<usize> = job
+            .depends_on
+            .iter()
+            .filter_map(|d| workflow.jobs.get_index_of(d))
+            .flat_map(|d| instances[d].iter().copied())
+            .collect();
+        for &i in &instances[index] {
+            jobs[i].needs = needs.clone();
+        }
+    }
+    // Stages, in the order of the graph (the workflow was checked: no cycle).
+    let mut done = vec![false; jobs.len()];
+    let mut remaining = jobs.len();
+    while remaining > 0 {
+        let mut progressed = false;
+        for i in 0..jobs.len() {
+            if done[i] || !jobs[i].needs.iter().all(|&n| done[n]) {
+                continue;
+            }
+            jobs[i].stage = jobs[i]
+                .needs
+                .iter()
+                .map(|&n| jobs[n].stage + 1)
+                .max()
+                .unwrap_or(0);
+            if jobs[i].skip.is_none()
+                && let Some(&blocked) = jobs[i].needs.iter().find(|&&n| jobs[n].skip.is_some())
+            {
+                jobs[i].skip = Some(Skip::Dependency(jobs[blocked].id.clone()));
+            }
+            done[i] = true;
+            remaining -= 1;
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let count = jobs.iter().map(|j| j.stage + 1).max().unwrap_or(0);
+    let mut stages = vec![Vec::new(); count];
+    for (i, job) in jobs.iter().enumerate() {
+        stages[job.stage].push(i);
+    }
+    Plan {
+        name: workflow.name.clone(),
+        jobs,
+        stages,
+    }
+}

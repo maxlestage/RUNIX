@@ -1,0 +1,325 @@
+//! The workflows of the RUNIX specification, and the mistakes the checks must catch.
+
+use runix_workflow::{Context, Error, Execution, Skip, parse, plan};
+
+/// The first example of the specification: three jobs in a chain, a condition.
+const PIPELINE: &str = r#"version: 1
+project: my-project
+pipeline:
+  name: main
+  trigger:
+    push:
+      branches: [main]
+    pull_request: true
+  concurrency:
+    group: main
+    limit: 4
+  jobs:
+    lint:
+      runner: linux
+      steps:
+        - run: cargo fmt --check
+        - run: cargo clippy -- -D warnings
+    tests:
+      runner: linux
+      depends_on: [lint]
+      steps:
+        - run: cargo test --all
+    release:
+      runner: linux
+      depends_on: [tests]
+      if: branch == "main"
+      steps:
+        - run: cargo build --release
+        - artifact:
+            upload: target/release
+            name: release-build
+"#;
+
+/// The matrix of the specification: six jobs.
+const MATRIX: &str = r#"jobs:
+  test:
+    matrix:
+      os: [linux, macos, windows]
+      rust: [stable, beta]
+    runner:
+      os: "${{ matrix.os }}"
+    steps:
+      - run: cargo test
+"#;
+
+/// The hybrid pipeline of RUNIX LAB: real Linux, simulated macOS.
+const HYBRID: &str = r#"version: "1"
+name: Cross Platform Simulation
+jobs:
+  linux:
+    machine:
+      os: linux
+      execution: real
+    steps:
+      - checkout
+      - run: cargo test
+  macos:
+    machine:
+      os: macos
+      execution: simulated
+    steps:
+      - checkout
+      - run: swift test
+  release:
+    needs:
+      - linux
+      - macos
+    machine:
+      os: linux
+      execution: real
+    steps:
+      - run: runix release simulate
+"#;
+
+/// The iOS pipeline of the Mac Native Runner.
+const IOS: &str = r#"version: "1"
+name: iOS Application
+jobs:
+  checks:
+    machine:
+      os: linux
+      execution: real
+    steps:
+      - checkout
+      - run: cargo test
+      - run: cargo clippy
+  ios_build:
+    needs: [checks]
+    machine:
+      os: macos
+      execution: real
+      pool: mac-native
+    steps:
+      - checkout
+      - run: xcodebuild -version
+      - run: xcodebuild build
+        with:
+          destination: "generic/platform=iOS"
+  ios_tests:
+    needs: [ios_build]
+    machine:
+      os: macos
+      execution: real
+      pool: mac-native
+    steps:
+      - run: xcodebuild test
+        with:
+          destination: "platform=iOS Simulator,name=iPhone 17"
+  archive:
+    needs: [ios_tests]
+    machine:
+      os: macos
+      execution: real
+      pool: mac-native
+    steps:
+      - run: xcodebuild archive
+      - run: runix artifact upload
+"#;
+
+fn on_branch(branch: &str) -> Context {
+    Context {
+        branch: Some(branch.into()),
+        event: Some("push".into()),
+        ..Context::default()
+    }
+}
+
+fn problems(source: &str) -> Vec<String> {
+    match parse(source) {
+        Ok(_) => panic!("the workflow should be refused:\n{source}"),
+        Err(e) => e.problems(),
+    }
+}
+
+#[test]
+fn reads_the_first_example_and_plans_it_in_three_stages() {
+    let workflow = parse(PIPELINE).unwrap();
+    assert_eq!(workflow.name, "main");
+    assert_eq!(workflow.project.as_deref(), Some("my-project"));
+    assert_eq!(workflow.concurrency.as_ref().unwrap().limit, 4);
+    let main = plan(&workflow, &on_branch("main"));
+    assert_eq!(main.stages, vec![vec![0], vec![1], vec![2]]);
+    assert_eq!(main.runnable(), 3);
+    assert_eq!(
+        main.jobs[2].steps,
+        [
+            "cargo build --release",
+            "artifact upload target/release as release-build"
+        ]
+    );
+    // On another branch, the release is skipped, and says why.
+    let dev = plan(&workflow, &on_branch("dev"));
+    assert_eq!(dev.runnable(), 2);
+    assert_eq!(
+        dev.jobs[2].skip,
+        Some(Skip::Condition(r#"branch == "main""#.into()))
+    );
+}
+
+#[test]
+fn expands_a_matrix_into_one_job_per_combination() {
+    let workflow = parse(MATRIX).unwrap();
+    let plan = plan(&workflow, &Context::default());
+    assert_eq!(plan.jobs.len(), 6);
+    assert_eq!(plan.stages.len(), 1);
+    let ids: Vec<&str> = plan.jobs.iter().map(|j| j.id.as_str()).collect();
+    assert_eq!(ids[0], "test (linux, stable)");
+    assert_eq!(ids[5], "test (windows, beta)");
+    assert_eq!(plan.jobs[2].target, "macos");
+    assert_eq!(plan.jobs[2].matrix["rust"], "stable");
+}
+
+#[test]
+fn a_job_waits_for_every_job_of_a_matrix() {
+    let source = format!(
+        "{MATRIX}  report:\n    runner: linux\n    needs: [test]\n    steps:\n      - run: echo done\n"
+    );
+    let plan = plan(&parse(&source).unwrap(), &Context::default());
+    assert_eq!(plan.jobs.len(), 7);
+    assert_eq!(plan.jobs[6].needs, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(plan.jobs[6].stage, 1);
+}
+
+#[test]
+fn keeps_simulated_and_real_jobs_apart() {
+    let plan = plan(&parse(HYBRID).unwrap(), &Context::default());
+    let executions: Vec<Execution> = plan.jobs.iter().map(|j| j.execution).collect();
+    assert_eq!(
+        executions,
+        [Execution::Real, Execution::Simulated, Execution::Real]
+    );
+    assert_eq!(plan.stages, vec![vec![0, 1], vec![2]]);
+    assert_eq!(plan.name, "Cross Platform Simulation");
+}
+
+#[test]
+fn places_the_ios_jobs_on_the_mac_pool() {
+    let plan = plan(&parse(IOS).unwrap(), &Context::default());
+    assert_eq!(plan.stages.len(), 4);
+    assert_eq!(plan.jobs[0].target, "linux");
+    assert_eq!(plan.jobs[1].target, "macos · mac-native");
+    assert!(plan.jobs.iter().all(|j| j.execution == Execution::Real));
+}
+
+#[test]
+fn a_skipped_job_skips_what_depends_on_it() {
+    let source = r#"jobs:
+  build:
+    runner: linux
+    if: tag
+    steps:
+      - run: cargo build
+  publish:
+    runner: linux
+    needs: [build]
+    steps:
+      - run: cargo publish
+"#;
+    let plan = plan(&parse(source).unwrap(), &on_branch("main"));
+    assert_eq!(plan.jobs[1].skip, Some(Skip::Dependency("build".into())));
+}
+
+#[test]
+fn finds_a_cycle_and_names_it() {
+    let found = problems(
+        r#"jobs:
+  a: { runner: linux, needs: [c], steps: [checkout] }
+  b: { runner: linux, needs: [a], steps: [checkout] }
+  c: { runner: linux, needs: [b], steps: [checkout] }
+"#,
+    );
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("a → c → b → a"), "{found:?}");
+}
+
+#[test]
+fn reports_every_problem_at_once() {
+    let found = problems(
+        r#"version: 2
+jobs:
+  build:
+    runner: linux
+    machine: { os: linux }
+    needs: [build, missing]
+    if: brnch == "main"
+    timeout: 30
+    resources:
+      cpu: 0
+      memory: 8 apples
+    retry:
+      max: 50
+    steps:
+      - chekout
+      - rnu: cargo test
+      - run: echo ${{ matrix.os }}
+  empty:
+    runner: linux
+"#,
+    );
+    let expected = [
+        "version 2 is not supported",
+        "job `build`: use `runner:` or `machine:`, not both",
+        "job `build`: step 1: unknown action `chekout`",
+        "job `build`: step 2: `rnu` is not a step",
+        "job `build`: it depends on itself",
+        "job `build`: it depends on `missing`, which does not exist",
+        "job `build`: if: unknown variable `brnch`",
+        "job `build`: `matrix.os` is used, but the job has no matrix",
+        "job `build`: timeout: `30` is not a duration",
+        "job `build`: resources: cpu must be at least 1",
+        "job `build`: resources: memory: `8 apples` is not a size",
+        "job `build`: retry: max must be between 1 and 10",
+        "job `empty`: it has no step",
+    ];
+    for text in expected {
+        assert!(
+            found.iter().any(|p| p.contains(text)),
+            "missing {text:?} in {found:#?}"
+        );
+    }
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+}
+
+#[test]
+fn refuses_a_misspelled_field_and_a_wrong_execution() {
+    let Err(Error::Syntax(message)) =
+        parse("jobs:\n  a:\n    runner: linux\n    dependson: [b]\n    steps: [checkout]\n")
+    else {
+        panic!("a misspelled field must be refused");
+    };
+    assert!(message.contains("dependson"), "{message}");
+    let Err(Error::Syntax(message)) =
+        parse("jobs:\n  a:\n    machine: { os: macos, execution: maybe }\n    steps: [checkout]\n")
+    else {
+        panic!("an unknown execution must be refused");
+    };
+    assert!(message.contains("maybe"), "{message}");
+}
+
+#[test]
+fn checks_the_axes_used_by_a_matrix_job() {
+    let found = problems(
+        "jobs:\n  t:\n    matrix: { os: [linux], rust: [] }\n    runner: \"${{ matrix.arch }}\"\n    steps: [checkout]\n",
+    );
+    assert!(
+        found.iter().any(|p| p.contains("axis `rust` has no value")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("`matrix.arch` is not an axis")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn an_empty_file_has_no_job() {
+    assert_eq!(problems(""), vec!["the workflow has no job".to_owned()]);
+}

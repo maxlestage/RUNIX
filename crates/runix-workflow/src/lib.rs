@@ -1,0 +1,378 @@
+//! RUNIX workflows: the YAML format a project describes its pipeline with, the checks
+//! made when it is read, and its plan, a DAG of jobs in stages.
+//!
+//! ```
+//! let workflow = runix_workflow::parse(r#"
+//! jobs:
+//!   lint:
+//!     runner: linux
+//!     steps:
+//!       - run: cargo clippy
+//!   test:
+//!     runner: linux
+//!     depends_on: [lint]
+//!     steps:
+//!       - run: cargo test
+//! "#).unwrap();
+//! let plan = runix_workflow::plan(&workflow, &runix_workflow::Context::default());
+//! assert_eq!(plan.stages.len(), 2);
+//! ```
+
+pub mod condition;
+pub mod model;
+mod plan;
+pub mod units;
+
+use std::collections::HashSet;
+use std::fmt;
+
+use indexmap::IndexMap;
+
+pub use condition::Context;
+pub use model::{Execution, Job, Step};
+pub use plan::{Plan, PlannedJob, Skip, plan};
+
+/// The workflow format this version of RUNIX reads.
+pub const VERSION: u32 = 1;
+
+/// A workflow that was read and checked: every job exists, the graph has no cycle, and
+/// every value is understood.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workflow {
+    pub version: u32,
+    pub project: Option<String>,
+    pub name: String,
+    pub trigger: Option<model::Trigger>,
+    pub concurrency: Option<model::Concurrency>,
+    pub jobs: IndexMap<String, Job>,
+}
+
+/// Why a workflow cannot be used.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    /// The file is not valid YAML, or does not have the shape of a workflow.
+    Syntax(String),
+    /// The file is read, but some of it is wrong: every problem, not only the first.
+    Invalid(Vec<String>),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Syntax(message) => write!(f, "{message}"),
+            Error::Invalid(problems) => f.write_str(&problems.join("\n")),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Error {
+    /// Every problem, one per line.
+    pub fn problems(&self) -> Vec<String> {
+        match self {
+            Error::Syntax(message) => vec![message.clone()],
+            Error::Invalid(problems) => problems.clone(),
+        }
+    }
+}
+
+/// Reads and checks a workflow.
+pub fn parse(source: &str) -> Result<Workflow, Error> {
+    let document: model::Document =
+        serde_saphyr::from_str(source).map_err(|e| Error::Syntax(e.to_string()))?;
+    let mut problems = Vec::new();
+
+    let version = match &document.version {
+        None => VERSION,
+        Some(value) => match value.to_string().parse::<u32>() {
+            Ok(VERSION) => VERSION,
+            _ => {
+                problems.push(format!(
+                    "version {value} is not supported: this RUNIX reads version {VERSION}"
+                ));
+                VERSION
+            }
+        },
+    };
+    let (name, trigger, concurrency, jobs) = match (document.pipeline, document.jobs) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Invalid(vec![
+                "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
+            ]));
+        }
+        (Some(pipeline), None) => (
+            pipeline.name.or(document.name),
+            pipeline.trigger,
+            pipeline.concurrency,
+            pipeline.jobs,
+        ),
+        (None, Some(jobs)) => (document.name, None, None, jobs),
+        (None, None) => (document.name, None, None, IndexMap::new()),
+    };
+    let workflow = Workflow {
+        version,
+        project: document.project,
+        name: name.unwrap_or_else(|| "main".to_owned()),
+        trigger,
+        concurrency,
+        jobs,
+    };
+    check(&workflow, &mut problems);
+    if problems.is_empty() {
+        Ok(workflow)
+    } else {
+        Err(Error::Invalid(problems))
+    }
+}
+
+/// Every `${{ matrix.NAME }}` of a text.
+pub(crate) fn matrix_references(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("${{") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let inner = after[..end].trim();
+        if let Some(name) = inner.strip_prefix("matrix.") {
+            found.push(name.trim().to_owned());
+        }
+        rest = &after[end + 2..];
+    }
+    found
+}
+
+/// The texts of a job where `${{ matrix.* }}` may appear.
+pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
+    let mut texts = Vec::new();
+    match &job.runner {
+        Some(model::Runner::Label(label)) => texts.push(label.as_str()),
+        Some(model::Runner::Spec(spec)) => {
+            texts.push(spec.os.as_str());
+            texts.extend(spec.arch.as_deref());
+            texts.extend(spec.labels.iter().map(String::as_str));
+        }
+        None => {}
+    }
+    if let Some(machine) = &job.machine {
+        texts.push(machine.os.as_str());
+        texts.extend(machine.pool.as_deref());
+        texts.extend(machine.architecture.as_deref());
+    }
+    for step in &job.steps {
+        match step {
+            Step::Action(action) => texts.push(action),
+            Step::Run(run) => {
+                texts.push(&run.run);
+                texts.extend(run.with.values().filter_map(|v| match v {
+                    model::Scalar::Text(t) => Some(t.as_str()),
+                    _ => None,
+                }));
+            }
+            Step::Artifact(a) => {
+                texts.push(&a.artifact.upload);
+                texts.push(&a.artifact.name);
+            }
+            Step::Unknown(_) => {}
+        }
+    }
+    texts
+}
+
+/// The built-in actions a step can name.
+pub const ACTIONS: [&str; 1] = ["checkout"];
+
+/// The largest number of jobs one matrix may produce.
+pub const MAX_MATRIX: usize = 256;
+
+fn check(workflow: &Workflow, problems: &mut Vec<String>) {
+    if workflow.jobs.is_empty() {
+        problems.push("the workflow has no job".to_owned());
+        return;
+    }
+    if let Some(c) = &workflow.concurrency {
+        if c.group.trim().is_empty() {
+            problems.push("concurrency: the group needs a name".to_owned());
+        }
+        if c.limit == 0 {
+            problems.push("concurrency: the limit must be at least 1".to_owned());
+        }
+    }
+    for (id, job) in &workflow.jobs {
+        let mut say = |message: String| problems.push(format!("job `{id}`: {message}"));
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            say("a job name uses letters, digits, `-` and `_` (64 at most)".to_owned());
+        }
+        match (&job.runner, &job.machine) {
+            (None, None) => say("say where it runs, with `runner:` or `machine:`".to_owned()),
+            (Some(_), Some(_)) => say("use `runner:` or `machine:`, not both".to_owned()),
+            _ => {}
+        }
+        if job.steps.is_empty() {
+            say("it has no step".to_owned());
+        }
+        for (index, step) in job.steps.iter().enumerate() {
+            let n = index + 1;
+            match step {
+                Step::Action(action) if !ACTIONS.contains(&action.as_str()) => say(format!(
+                    "step {n}: unknown action `{action}` (built-in: {})",
+                    ACTIONS.join(", ")
+                )),
+                Step::Run(run) if run.run.trim().is_empty() => {
+                    say(format!("step {n}: `run` is empty"));
+                }
+                Step::Unknown(keys) => {
+                    let keys: Vec<String> = keys.keys().map(|k| format!("`{k}`")).collect();
+                    say(format!(
+                        "step {n}: {} is not a step (use an action such as `checkout`, `run` or `artifact`)",
+                        keys.join(", ")
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut seen = HashSet::new();
+        for dependency in &job.depends_on {
+            if dependency == id {
+                say("it depends on itself".to_owned());
+            } else if !workflow.jobs.contains_key(dependency) {
+                say(format!(
+                    "it depends on `{dependency}`, which does not exist"
+                ));
+            } else if !seen.insert(dependency) {
+                say(format!(
+                    "`{dependency}` is listed twice in its dependencies"
+                ));
+            }
+        }
+        if let Some(condition) = &job.condition
+            && let Err(e) = condition::parse(condition)
+        {
+            say(format!("if: {e}"));
+        }
+        let axes: Vec<&String> = job.matrix.iter().flat_map(|m| m.keys()).collect();
+        if let Some(matrix) = &job.matrix {
+            if matrix.is_empty() {
+                say("the matrix has no axis".to_owned());
+            }
+            for (axis, values) in matrix {
+                if values.is_empty() {
+                    say(format!("matrix axis `{axis}` has no value"));
+                }
+            }
+            let combinations: usize = matrix.values().map(Vec::len).product();
+            if combinations > MAX_MATRIX {
+                say(format!(
+                    "the matrix makes {combinations} jobs, more than {MAX_MATRIX}"
+                ));
+            }
+        }
+        for text in job_texts(job) {
+            for name in matrix_references(text) {
+                if axes.is_empty() {
+                    say(format!(
+                        "`matrix.{name}` is used, but the job has no matrix"
+                    ));
+                } else if !axes.iter().any(|a| **a == name) {
+                    say(format!("`matrix.{name}` is not an axis of the matrix"));
+                }
+            }
+        }
+        if let Some(timeout) = &job.timeout
+            && let Err(e) = units::parse_duration(timeout)
+        {
+            say(format!("timeout: {e}"));
+        }
+        if let Some(r) = &job.resources {
+            if r.cpu == Some(0) {
+                say("resources: cpu must be at least 1".to_owned());
+            }
+            for (what, size) in [("memory", &r.memory), ("disk", &r.disk)] {
+                if let Some(size) = size
+                    && let Err(e) = units::parse_size(size)
+                {
+                    say(format!("resources: {what}: {e}"));
+                }
+            }
+            if let Some(timeout) = &r.timeout
+                && let Err(e) = units::parse_duration(timeout)
+            {
+                say(format!("resources: timeout: {e}"));
+            }
+        }
+        if let Some(retry) = &job.retry
+            && !(1..=10).contains(&retry.max)
+        {
+            say("retry: max must be between 1 and 10".to_owned());
+        }
+    }
+    if let Some(cycle) = find_cycle(&workflow.jobs) {
+        problems.push(format!(
+            "the jobs depend on each other in a cycle: {}",
+            cycle.join(" → ")
+        ));
+    }
+}
+
+/// A cycle of dependencies, if there is one: `a → b → a`.
+fn find_cycle(jobs: &IndexMap<String, Job>) -> Option<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        New,
+        Open,
+        Done,
+    }
+    fn visit(
+        at: usize,
+        jobs: &IndexMap<String, Job>,
+        marks: &mut [Mark],
+        path: &mut Vec<usize>,
+    ) -> Option<Vec<String>> {
+        marks[at] = Mark::Open;
+        path.push(at);
+        for dependency in &jobs[at].depends_on {
+            let Some(next) = jobs.get_index_of(dependency) else {
+                continue;
+            };
+            if next == at {
+                continue;
+            }
+            match marks[next] {
+                Mark::Open => {
+                    let from = path.iter().position(|&p| p == next).unwrap_or(0);
+                    let mut cycle: Vec<String> = path[from..]
+                        .iter()
+                        .map(|&i| jobs.get_index(i).unwrap().0.clone())
+                        .collect();
+                    cycle.push(jobs.get_index(next).unwrap().0.clone());
+                    return Some(cycle);
+                }
+                Mark::New => {
+                    if let Some(cycle) = visit(next, jobs, marks, path) {
+                        return Some(cycle);
+                    }
+                }
+                Mark::Done => {}
+            }
+        }
+        path.pop();
+        marks[at] = Mark::Done;
+        None
+    }
+    let mut marks = vec![Mark::New; jobs.len()];
+    for start in 0..jobs.len() {
+        if marks[start] == Mark::New
+            && let Some(cycle) = visit(start, jobs, &mut marks, &mut Vec::new())
+        {
+            return Some(cycle);
+        }
+    }
+    None
+}

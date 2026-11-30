@@ -1,0 +1,87 @@
+//! The `runix` binary, run as a user would, in an empty folder.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A new empty folder for one test.
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn runix(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn init_then_validate_then_inspect() {
+    let dir = folder("cycle");
+    let out = runix(&dir, &["validate"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("runix init"));
+
+    let out = runix(&dir, &["init"]);
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "✓ created .runix/pipeline.yml\n");
+    assert!(dir.join(".runix/pipeline.yml").is_file());
+    // A second init keeps the file, unless asked.
+    assert!(!runix(&dir, &["init"]).status.success());
+    assert!(runix(&dir, &["init", "--force"]).status.success());
+
+    let out = runix(&dir, &["validate"]);
+    assert!(out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        "✓ workflow valid · 3 jobs · 3 stages · DAG acyclic\n"
+    );
+
+    let out = runix(&dir, &["pipeline", "inspect", "--branch", "dev"]);
+    assert!(out.status.success());
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("pipeline main · 3 jobs · 3 stages · 2 to run\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("skipped: if branch == \"main\""),
+        "{stdout}"
+    );
+
+    let out = runix(&dir, &["pipeline", "inspect", "--branch", "main", "--json"]);
+    assert!(out.status.success());
+    let json = text(&out.stdout);
+    assert!(json.contains("\"stages\""), "{json}");
+    assert!(json.contains("\"skip\": null"), "{json}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_invalid_workflow_lists_every_problem_and_fails() {
+    let dir = folder("invalid");
+    std::fs::write(
+        dir.join("ci.yml"),
+        "jobs:\n  a:\n    runner: linux\n    needs: [b]\n    steps: [checkout]\n  b:\n    runner: linux\n    needs: [a]\n    steps: [chekout]\n",
+    )
+    .unwrap();
+    let out = runix(&dir, &["validate", "ci.yml"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.starts_with("✗ workflow invalid · 2 problems · ci.yml\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("unknown action `chekout`"), "{stderr}");
+    assert!(stderr.contains("cycle: a → b → a"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
