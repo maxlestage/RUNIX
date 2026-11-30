@@ -570,9 +570,10 @@ pub fn page_hero(
         .child(
             div()
                 .class("wrap")
+                // Above the fold: animated by CSS from the first paint, never hidden
+                // while the browser bundle loads.
                 .child(
                     p().class("eyebrow")
-                        .attr("data-reveal", "")
                         .child(span().class("eyebrow__num").text("RUNIX"))
                         .child(
                             span()
@@ -581,17 +582,8 @@ pub fn page_hero(
                                 .text(ctx.t(page_label(page))),
                         ),
                 )
-                .child(
-                    h1().class("phero__title")
-                        .attr("data-reveal", "")
-                        .text(title),
-                )
-                .child(
-                    p().class("lead")
-                        .attr("data-reveal", "")
-                        .style("--d:90ms")
-                        .text(lead),
-                ),
+                .child(h1().class("phero__title").text(title))
+                .child(p().class("lead phero__lead").text(lead)),
         )
 }
 

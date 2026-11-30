@@ -77,15 +77,10 @@ fn revealed(el: &HtmlElement) {
     }
 }
 
-/// `[data-reveal]` elements animate when they scroll into view.
+/// `[data-reveal]` elements animate when they scroll into view. The observer reports
+/// what is already on screen at once, without reading the layout during the load: the
+/// reveal animations start from transparent anyway, so nothing blinks.
 fn reveals() {
-    let height = viewport_height();
-    for el in all("[data-reveal]") {
-        let rect = el.get_bounding_client_rect();
-        if rect.top() < height * 0.94 && rect.bottom() > 0.0 {
-            revealed(&el);
-        }
-    }
     let options = IntersectionObserverInit::new();
     options.set_threshold(&JsValue::from_f64(0.0));
     options.set_root_margin("0px 0px -6% 0px");
@@ -127,9 +122,25 @@ fn scroll_state() {
     let tracks = all("[data-track]");
     let last = Cell::new(0.0_f64);
     let update = move || {
+        // Every read first, then every write: no layout forced in between.
         let y = window().scroll_y().unwrap_or(0.0);
         let height = viewport_height();
         let total = (f64::from(root.scroll_height()) - height).max(1.0);
+        let shifts: Vec<Option<f64>> = parallax
+            .iter()
+            .map(|(el, speed)| {
+                let rect = el.get_bounding_client_rect();
+                (rect.bottom() > -200.0 && rect.top() < height + 200.0)
+                    .then(|| -(rect.top() + rect.height() / 2.0 - height / 2.0) * speed)
+            })
+            .collect();
+        let progress: Vec<f64> = tracks
+            .iter()
+            .map(|el| {
+                let rect = el.get_bounding_client_rect();
+                ((height * 0.7 - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0)
+            })
+            .collect();
         set(
             &root,
             "--scroll",
@@ -146,21 +157,24 @@ fn scroll_state() {
         if (y - last.get()).abs() > 6.0 {
             last.set(y);
         }
-        for (el, speed) in &parallax {
-            let rect = el.get_bounding_client_rect();
-            if rect.bottom() > -200.0 && rect.top() < height + 200.0 {
-                let center = rect.top() + rect.height() / 2.0 - height / 2.0;
-                set(el, "--py", &format!("{:.1}px", -center * speed));
+        for ((el, _), shift) in parallax.iter().zip(shifts) {
+            if let Some(shift) = shift {
+                set(el, "--py", &format!("{shift:.1}px"));
             }
         }
-        for el in &tracks {
-            let rect = el.get_bounding_client_rect();
-            let progress = (height * 0.7 - rect.top()) / rect.height().max(1.0);
-            set(el, "--track", &format!("{:.4}", progress.clamp(0.0, 1.0)));
+        for (el, progress) in tracks.iter().zip(progress) {
+            set(el, "--track", &format!("{progress:.4}"));
         }
     };
-    update();
     let update = Rc::new(update);
+    // The first update waits for the next frame, once the page is laid out.
+    {
+        let update = update.clone();
+        request_frame(move |_| {
+            update();
+            false
+        });
+    }
     let ticking = Rc::new(Cell::new(false));
     for event in ["scroll", "resize"] {
         let update = update.clone();

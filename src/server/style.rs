@@ -46,7 +46,7 @@ const BASE: &str = r##"
 @font-face{font-family:"JetBrains Mono";src:url(fonts/jetbrains-mono.woff2) format("woff2");font-weight:400 600;font-display:swap}
 :root{
 --bg:#06090b;--bg2:#0a0f12;--panel:#0e1418;--line:#1a252c;--line2:#27353e;
---fg:#e8f1f2;--muted:#93a4ae;--dim:#5f717b;
+--fg:#e8f1f2;--muted:#93a4ae;--dim:#7a8c96;
 --green:#00ff9d;--teal:#19e3d2;--amber:#ffc24b;--red:#ff5468;--blue:#5aa9ff;--violet:#b48cff;--orange:#ff9d5c;
 --grad:linear-gradient(100deg,#00ff9d,#19e3d2);
 --font:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
@@ -55,8 +55,10 @@ const BASE: &str = r##"
 --r:16px;--pad:20px;--ease:cubic-bezier(.2,.7,.2,1);
 color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%;text-size-adjust:100%;scroll-behavior:smooth;scroll-padding-top:88px;background:var(--bg);overflow-x:hidden;overflow-x:clip}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%;scroll-padding-top:88px;background:var(--bg);overflow-x:hidden;overflow-x:clip}
 body{margin:0;min-width:0;font:400 16px/1.6 var(--font);color:var(--fg);background:var(--bg);overflow-x:hidden;overflow-x:clip;overflow-wrap:break-word;-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}
+/* Smooth scrolling for the links of the page only: a page opened on an anchor jumps there at once. */
+html.hydrated{scroll-behavior:smooth}
 html.menu-open,html.menu-open body{overflow:hidden}
 img,svg,canvas{max-width:100%}
 [hidden]{display:none!important}
@@ -222,7 +224,7 @@ const PARTS: &str = r##"
 .word--c .ch{color:var(--green)}
 .hero__tag{margin-top:20px;font:500 clamp(14px,4.2vw,19px)/1.4 var(--mono);color:var(--teal);animation-delay:.95s}
 .hero__tag::after{content:"";display:inline-block;width:.55em;height:1.05em;margin-left:5px;vertical-align:text-bottom;background:var(--teal);animation:blink 1.1s steps(2) infinite}
-.hero__lead{max-width:58ch;margin-top:16px;color:var(--muted);font-size:clamp(16px,4.2vw,18px);animation-delay:1.05s}
+.hero__lead{max-width:58ch;margin-top:16px;color:var(--muted);font-size:clamp(16px,4.2vw,18px);animation-name:slide-in;animation-delay:.25s}
 .hero__cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px;animation-delay:1.15s}
 .hero__cta .btn{flex:1 1 230px}
 .hero__visual{min-width:0;animation-delay:.6s;transform:translate3d(0,var(--py,0px),0)}
@@ -443,12 +445,15 @@ const PAGES: &str = r##"
 .phero{position:relative;padding:128px 0 32px;overflow:hidden;overflow:clip}
 .phero .wrap{position:relative}
 .phero__title{font:700 clamp(34px,9.8vw,74px)/1.02 var(--display);letter-spacing:-.03em;text-wrap:balance}
+.phero .eyebrow{animation:rise-in .8s var(--ease) backwards}
+.phero__title{animation:slide-in .8s var(--ease) .08s backwards}
+.phero__lead{animation:slide-in .8s var(--ease) .16s backwards}
 .jump{display:flex;flex-wrap:wrap;gap:8px;margin-top:28px}
 .jump a{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:8px 12px;border:1px solid var(--line2);border-radius:12px;color:var(--fg);font-size:14px;font-weight:500;text-decoration:none;transition:border-color .25s,color .25s}
 .jump a:hover{border-color:var(--green);color:var(--green)}
 .jump__num{font:600 11px var(--mono);color:var(--green)}
 .jump small{font:500 11px var(--mono);color:var(--dim)}
-.module{padding:20px;scroll-margin-top:96px}
+.module{padding:20px}
 .module__top{display:flex;align-items:center;gap:14px}
 .module h3{margin:0}
 .module__tag{margin:14px 0;color:var(--muted)}
@@ -681,7 +686,7 @@ const LAB: &str = r##"
 .plan li{display:flex;align-items:center;gap:12px;min-width:0;padding:11px 14px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
 .plan__num{font:600 12px var(--mono);color:var(--dim)}
 .plan strong{flex:1;min-width:0;font:600 14.5px/1.3 var(--display)}
-@keyframes motto{0%,18%{color:#00ff9d;text-shadow:0 0 22px rgba(0,255,157,.5)}22%,100%{color:#5f717b;text-shadow:none}}
+@keyframes motto{0%,18%{color:#00ff9d;text-shadow:0 0 22px rgba(0,255,157,.5)}22%,100%{color:#7a8c96;text-shadow:none}}
 @keyframes flow-right{to{background-position:10px 0}}
 @keyframes glitch{0%,90%,100%{transform:none}92%{transform:translate(-2px,1px)}94%{transform:translate(2px,-1px)}96%{transform:translate(-1px,0)}}
 @keyframes jitter{from{transform:scaleX(.8)}to{transform:scaleX(1)}}
@@ -827,6 +832,7 @@ html.hydrated [data-reveal="right"].in{animation-name:from-right}
 .spot:hover{transform:translateY(-4px);box-shadow:0 24px 50px -30px rgba(0,255,157,.45)}
 }
 @keyframes rise-in{from{opacity:0;transform:translate3d(0,24px,0)}}
+@keyframes slide-in{from{transform:translate3d(0,18px,0)}}
 @keyframes zoom-in{from{opacity:0;transform:scale(.94)}}
 @keyframes from-left{from{opacity:0;transform:translate3d(-32px,0,0)}}
 @keyframes from-right{from{opacity:0;transform:translate3d(32px,0,0)}}
@@ -916,6 +922,43 @@ mod tests {
                 continue;
             }
             assert!(defined.contains(&name), "@keyframes {name} is missing");
+        }
+    }
+
+    /// The colour of a custom property of `:root`, as red, green and blue.
+    fn color(name: &str) -> [f64; 3] {
+        let css = css();
+        let start = css.find(&format!("--{name}:#")).expect(name) + name.len() + 4;
+        let hex = &css[start..start + 6];
+        [0, 2, 4].map(|i| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0)
+    }
+
+    /// The contrast ratio of two colours (WCAG 2).
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let luminance = |c: [f64; 3]| {
+            let f = |v: f64| {
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+        };
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// Every text colour stays readable (WCAG AA, 4.5:1) on every background.
+    #[test]
+    fn text_colours_have_enough_contrast() {
+        for text in [
+            "fg", "muted", "dim", "green", "teal", "amber", "red", "violet",
+        ] {
+            for background in ["bg", "bg2", "panel"] {
+                let ratio = contrast(color(text), color(background));
+                assert!(ratio >= 4.5, "--{text} on --{background}: {ratio:.2}");
+            }
         }
     }
 

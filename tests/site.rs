@@ -276,6 +276,35 @@ async fn the_roadmap_shows_the_phases_the_plan_and_the_mac_priorities() {
     }
 }
 
+/// The text a visitor sees first is never hidden while the browser bundle loads: it is
+/// animated by CSS from the first paint (it is also the largest contentful paint).
+#[tokio::test]
+async fn the_text_above_the_fold_does_not_wait_for_the_browser_bundle() {
+    let client = client().await;
+    for route in Route::all() {
+        let html = client.get(&route.path()).await.text();
+        let path = route.path();
+        let hero = if html.contains("<section class=\"phero") {
+            html.split("<section class=\"phero").nth(1).unwrap()
+        } else {
+            html.split("class=\"hero\"").nth(1).expect(&path)
+        };
+        let hero = hero.split("</h1>").next().unwrap();
+        assert!(hero.contains("<h1"), "{path}");
+        assert!(
+            !hero.contains("<h1 class=\"phero__title\" data-reveal"),
+            "{path}"
+        );
+        let lead = html
+            .split("class=\"lead phero__lead\"")
+            .nth(1)
+            .or_else(|| html.split("class=\"hero__lead\"").nth(1))
+            .expect(&path);
+        // The element itself has no `data-reveal`.
+        assert!(lead.starts_with('>'), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn the_root_goes_to_the_language_of_the_browser() {
     let client = client().await;
