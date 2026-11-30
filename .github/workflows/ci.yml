@@ -1,0 +1,86 @@
+# Tests every push. When everything is green, the branch is merged into master
+# automatically (branches named wip/... are not), then master is deployed to GitHub
+# Pages (pages.yml) and to Heroku (heroku.yml).
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy (server)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (browser, WebAssembly)
+        run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Tests
+        run: cargo test
+      - name: Browser bundle and static export
+        run: |
+          set -euo pipefail
+          cargo build --lib --target wasm32-unknown-unknown --profile wasm-release
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          mkdir -p "$RUNNER_TEMP/wasm-bindgen"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
+          "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target web --no-typescript \
+            --remove-name-section --remove-producers-section --out-dir pkg \
+            target/wasm32-unknown-unknown/wasm-release/runix_site.wasm
+          BASE_PATH=/RUNIX cargo run -- export dist
+          test -f dist/index.html && test -f dist/fr/index.html && test -f dist/pkg/runix_site_bg.wasm
+
+  merge:
+    name: Merge into master
+    needs: test
+    if: >-
+      github.event_name == 'push' && github.ref_name != 'master' &&
+      !startsWith(github.ref_name, 'wip/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    concurrency:
+      group: merge-into-master
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Merge ${{ github.ref_name }}
+        env:
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git merge-base --is-ancestor "$SHA" HEAD; then
+            echo "$BRANCH is already in master."
+            exit 0
+          fi
+          git merge --no-ff --no-edit "$SHA" -m "Merge branch '$BRANCH' into master (auto-merge)"
+          git push origin HEAD:master
+      # A push made by a workflow starts no other workflow: start the deployments.
+      - name: Deploy master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run pages.yml --ref master --repo "$GITHUB_REPOSITORY"
+          gh workflow run heroku.yml --ref master --repo "$GITHUB_REPOSITORY"

@@ -1,1 +1,127 @@
+<div align="center">
+
+<img src="public/icons/icon-192.png" width="96" height="96" alt="RUNIX"/>
+
 # RUNIX
+
+**BUILD. TEST. SHIP.** The Rust-native delivery engine.
+
+**English** · [Français](README.fr.md) · [Español](README.es.md)
+
+[Website on Heroku](https://runix-06dd8c1944df.herokuapp.com/) · [Website on GitHub Pages](https://maxlestage.github.io/RUNIX/)
+
+</div>
+
+---
+
+RUNIX is a complete CI/CD platform, 100% Rust, designed to automate the whole life of a
+piece of software: from the commit to the build, the tests, the security checks, the
+artifacts and the deployment. An independent alternative to GitHub Actions and GitLab
+CI, with a distributed architecture, autonomous runners and a professional interface.
+
+The project is in design (phase 01 of 12). **This repository holds its presentation
+website**: what RUNIX is, its twenty-five modules, its architecture and its roadmap.
+
+## The website
+
+Written in Rust only, with [Paquets](https://github.com/maxlestage/Paquets):
+
+| | |
+|---|---|
+| Server | a `paquets::App`: pages rendered on the server, with their SEO tags and a strict Content-Security-Policy |
+| Browser | one WebAssembly bundle compiled from the same crate: islands (menu, live pipeline, workflow tabs, terminal) and the page motion |
+| Styles | written in Rust too (`src/server/style.rs`), served at `/site.css` |
+| Languages | English, French and Spanish: a missing translation does not compile |
+| Mobile first | designed for a phone first; nothing ever scrolls sideways |
+| Installable | a PWA: web app manifest per language, offline service worker, icons |
+| Static export | `runix-site export dist` writes the whole site as files, for GitHub Pages |
+
+| Path | Page |
+|---|---|
+| `/` | goes to `/en/`, `/fr/` or `/es/` (the language of the browser) |
+| `/{lang}/` | overview: vision, live pipeline, workflows, runners, sandbox, cache, security, signature features, CLI, deployment |
+| `/{lang}/platform/` | the twenty-five modules |
+| `/{lang}/architecture/` | services, stack, monorepo, principles |
+| `/{lang}/roadmap/` | the twelve phases |
+
+```text
+src/
+├── main.rs            the server, and `export <dir>`
+├── lib.rs             what the server and the browser share
+├── i18n.rs            the three languages
+├── routes.rs          the URLs, behind an optional base path
+├── icons.rs           inline SVG icons and the RUNIX mark
+├── islands.rs         the interactive parts (rendered by the server, hydrated in the browser)
+├── client/            browser only (wasm32): motion, 2D canvas, timers
+└── server/            native only: pages, content, styles, PWA, static export
+public/                icons, fonts, social image
+tests/                 every page, every language, the static export
+```
+
+## Run it
+
+```sh
+./heroku-build.sh                  # the server and the browser bundle (pkg/)
+target/release/runix-site          # http://localhost:3000 (PORT to change it)
+```
+
+Or step by step, while developing:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked     # the version of Cargo.lock
+cargo build --lib --target wasm32-unknown-unknown --profile wasm-release
+wasm-bindgen --target web --no-typescript --out-dir pkg \
+  target/wasm32-unknown-unknown/wasm-release/runix_site.wasm
+cargo run
+```
+
+Checks, the ones the CI runs:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+cargo test
+```
+
+## Everything from a phone
+
+Three GitHub workflows do the work. Nothing needs a computer.
+
+| Workflow | When | Does |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | every push | formatting, Clippy (server and WebAssembly), tests, static export; when everything is green, **merges the branch into `master`** (except branches named `wip/...`), then starts the two deployments |
+| [`pages.yml`](.github/workflows/pages.yml) | after each merge, pushes to `master`, by hand | exports the site and publishes it on GitHub Pages |
+| [`heroku.yml`](.github/workflows/heroku.yml) | after each merge, pushes to `master`, by hand | deploys `master` to Heroku through the Heroku Platform API |
+
+Two settings to make once, in the GitHub app or the mobile website:
+
+1. **GitHub Pages**: *Settings → Pages → Build and deployment → Source* → **GitHub
+   Actions**. Then *Actions → Deploy to GitHub Pages → Run workflow*.
+2. **Heroku**: *Settings → Secrets and variables → Actions → New repository secret*,
+   named `HEROKU_API_KEY` (Heroku → *Account settings* → *API Key* → *Reveal*). Then
+   *Actions → Deploy to Heroku → Run workflow*. The app is `runix` (variable
+   `HEROKU_APP_NAME` to change it).
+
+Until they are made, both workflows say what is missing and stop, in green.
+
+### Heroku
+
+The app is built by the [emk/rust buildpack](https://elements.heroku.com/buildpacks/emk/heroku-buildpack-rust)
+on the heroku-26 stack: [`RustConfig`](RustConfig) installs Rust,
+[`heroku-build.sh`](heroku-build.sh) builds the server and the browser bundle, the
+[`Procfile`](Procfile) starts it. [`app.json`](app.json) describes it for the
+*Deploy to Heroku* button:
+`https://heroku.com/deploy?template=https://github.com/maxlestage/RUNIX`.
+
+By hand, on an existing app: *Settings → Buildpacks → Add buildpack* → `emk/rust`.
+
+## Credits
+
+Designed and developed by Maxime Nathan Lestage, in the same family of Rust projects as
+[Paquets](https://github.com/maxlestage/Paquets), [Active](https://github.com/maxlestage/Active),
+[Vitesse](https://github.com/maxlestage/Vitesse), [Securite](https://github.com/maxlestage/Securite),
+[Memoire](https://github.com/maxlestage/Memoire) and [Nuage DB](https://github.com/maxlestage/Nuage).
+
+The licence of RUNIX is still to be defined (open source or a hybrid model).

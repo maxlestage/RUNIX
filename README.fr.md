@@ -1,0 +1,103 @@
+<div align="center">
+
+<img src="public/icons/icon-192.png" width="96" height="96" alt="RUNIX"/>
+
+# RUNIX
+
+**BUILD. TEST. SHIP.** The Rust-native delivery engine.
+
+[English](README.md) · **Français** · [Español](README.es.md)
+
+[Site sur Heroku](https://runix-06dd8c1944df.herokuapp.com/) · [Site sur GitHub Pages](https://maxlestage.github.io/RUNIX/)
+
+</div>
+
+---
+
+RUNIX est une plateforme CI/CD complète, 100 % Rust, conçue pour automatiser tout le
+cycle de vie d'un logiciel : du commit à la compilation, aux tests, à la sécurité, aux
+artefacts et au déploiement. Une alternative indépendante à GitHub Actions et GitLab CI,
+avec une architecture distribuée, des runners autonomes et une interface professionnelle.
+
+Le projet est en conception (phase 01 sur 12). **Ce dépôt contient son site de
+présentation** : ce qu'est RUNIX, ses vingt-cinq modules, son architecture et sa feuille
+de route.
+
+## Le site
+
+Écrit uniquement en Rust, avec [Paquets](https://github.com/maxlestage/Paquets) :
+
+| | |
+|---|---|
+| Serveur | une `paquets::App` : des pages rendues par le serveur, avec leurs balises SEO et une Content-Security-Policy stricte |
+| Navigateur | un bundle WebAssembly compilé depuis la même crate : les îlots (menu, pipeline en direct, onglets de workflow, terminal) et les animations |
+| Styles | écrits en Rust eux aussi (`src/server/style.rs`), servis sur `/site.css` |
+| Langues | anglais, français et espagnol : une traduction manquante ne compile pas |
+| Mobile first | conçu d'abord pour un téléphone ; rien ne défile jamais sur le côté |
+| Installable | une PWA : un manifeste par langue, un service worker hors ligne, des icônes |
+| Export statique | `runix-site export dist` écrit tout le site en fichiers, pour GitHub Pages |
+
+| Chemin | Page |
+|---|---|
+| `/` | renvoie vers `/en/`, `/fr/` ou `/es/` (la langue du navigateur) |
+| `/{lang}/` | présentation : vision, pipeline en direct, workflows, runners, sandbox, cache, sécurité, fonctionnalités phares, CLI, déploiement |
+| `/{lang}/platform/` | les vingt-cinq modules |
+| `/{lang}/architecture/` | services, stack, monorepo, principes |
+| `/{lang}/roadmap/` | les douze phases |
+
+## Le lancer
+
+```sh
+./heroku-build.sh                  # le serveur et le bundle du navigateur (pkg/)
+target/release/runix-site          # http://localhost:3000 (PORT pour changer)
+```
+
+Les contrôles, ceux de la CI :
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+cargo test
+```
+
+## Tout depuis un téléphone
+
+Trois workflows GitHub font le travail. Rien ne demande un ordinateur.
+
+| Workflow | Quand | Fait |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | à chaque push | formatage, Clippy (serveur et WebAssembly), tests, export statique ; quand tout est vert, **fusionne la branche dans `master`** (sauf les branches nommées `wip/...`), puis lance les deux déploiements |
+| [`pages.yml`](.github/workflows/pages.yml) | après chaque fusion, à chaque push sur `master`, à la main | exporte le site et le publie sur GitHub Pages |
+| [`heroku.yml`](.github/workflows/heroku.yml) | après chaque fusion, à chaque push sur `master`, à la main | déploie `master` sur Heroku par l'API de la plateforme Heroku |
+
+Deux réglages à faire une fois, dans l'application GitHub ou le site mobile :
+
+1. **GitHub Pages** : *Settings → Pages → Build and deployment → Source* → **GitHub
+   Actions**. Puis *Actions → Deploy to GitHub Pages → Run workflow*.
+2. **Heroku** : *Settings → Secrets and variables → Actions → New repository secret*,
+   nommé `HEROKU_API_KEY` (Heroku → *Account settings* → *API Key* → *Reveal*). Puis
+   *Actions → Deploy to Heroku → Run workflow*. L'application est `runix` (variable
+   `HEROKU_APP_NAME` pour en changer).
+
+Tant qu'ils ne sont pas faits, les deux workflows disent ce qui manque et s'arrêtent, en vert.
+
+### Heroku
+
+L'application est construite par le [buildpack emk/rust](https://elements.heroku.com/buildpacks/emk/heroku-buildpack-rust)
+sur la pile heroku-26 : [`RustConfig`](RustConfig) installe Rust,
+[`heroku-build.sh`](heroku-build.sh) compile le serveur et le bundle du navigateur, le
+[`Procfile`](Procfile) le démarre. [`app.json`](app.json) la décrit pour le bouton
+*Deploy to Heroku* :
+`https://heroku.com/deploy?template=https://github.com/maxlestage/RUNIX`.
+
+À la main, sur une application existante : *Settings → Buildpacks → Add buildpack* → `emk/rust`.
+
+## Crédits
+
+Conçu et développé par Maxime Nathan Lestage, dans la même famille de projets Rust que
+[Paquets](https://github.com/maxlestage/Paquets), [Active](https://github.com/maxlestage/Active),
+[Vitesse](https://github.com/maxlestage/Vitesse), [Securite](https://github.com/maxlestage/Securite),
+[Memoire](https://github.com/maxlestage/Memoire) et [Nuage DB](https://github.com/maxlestage/Nuage).
+
+La licence de RUNIX reste à définir (open source ou modèle hybride).

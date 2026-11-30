@@ -1,0 +1,95 @@
+# Publishes master on GitHub Pages: the whole site exported as static files by the
+# server itself (`runix-site export`), behind the path of the repository.
+#
+# Setup, once, from a phone: GitHub → Settings → Pages → Build and deployment →
+# Source: "GitHub Actions". Until then this workflow explains it and stops, in green.
+
+name: Deploy to GitHub Pages
+
+# Started after every merge into master by ci.yml, by a direct push to master, and by
+# hand: Actions → Deploy to GitHub Pages → Run workflow (GitHub app included).
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.pages.outputs.enabled }}
+    steps:
+      - name: Is GitHub Pages enabled?
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type > "$RUNNER_TEMP/pages" 2>/dev/null \
+            && [ "$(cat "$RUNNER_TEMP/pages")" = workflow ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::GitHub Pages is not set up for GitHub Actions yet: Settings → Pages → Source → GitHub Actions, then run this workflow again."
+            echo "### GitHub Pages is not enabled yet" >> "$GITHUB_STEP_SUMMARY"
+            echo "Open **Settings → Pages → Build and deployment → Source** and choose **GitHub Actions**, then run this workflow again (Actions → Deploy to GitHub Pages → Run workflow)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.pages.outputs.enabled == 'true'
+        with:
+          ref: master
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.pages.outputs.enabled == 'true'
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        if: steps.pages.outputs.enabled == 'true'
+      - uses: actions/configure-pages@v6
+        if: steps.pages.outputs.enabled == 'true'
+        id: site
+      - name: Browser bundle (WebAssembly)
+        if: steps.pages.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          cargo build --lib --target wasm32-unknown-unknown --profile wasm-release
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          mkdir -p "$RUNNER_TEMP/wasm-bindgen"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/wasm-bindgen"
+          "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target web --no-typescript \
+            --remove-name-section --remove-producers-section --out-dir pkg \
+            target/wasm32-unknown-unknown/wasm-release/runix_site.wasm
+      - name: Static export
+        if: steps.pages.outputs.enabled == 'true'
+        env:
+          BASE_PATH: ${{ steps.site.outputs.base_path }}
+          SITE_URL: ${{ steps.site.outputs.base_url }}
+        run: cargo run --release -- export dist
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.pages.outputs.enabled == 'true'
+        with:
+          path: dist
+
+  deploy:
+    name: Deploy
+    needs: build
+    if: needs.build.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deployment

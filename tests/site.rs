@@ -1,0 +1,204 @@
+//! The whole site through Paquets' in-memory test client: every page of every
+//! language, the redirections, the stylesheet, the sitemap and the installable app.
+
+use std::sync::Arc;
+
+use paquets::test::TestClient;
+use runix_site::routes::{Lang, Route};
+use runix_site::server::{ICONS, Site, app};
+
+async fn client() -> TestClient {
+    app(Arc::new(Site::new(None))).test().await
+}
+
+#[tokio::test]
+async fn every_page_renders_in_every_language() {
+    let client = client().await;
+    let routes = Route::all();
+    assert_eq!(routes.len(), 12);
+    for route in routes {
+        let path = route.path();
+        let res = client.get(&path).header("host", "example.com").await;
+        assert_eq!(res.status(), 200, "{path}");
+        let html = res.text();
+        let code = route.lang.code();
+        assert!(
+            html.starts_with(&format!("<!DOCTYPE html><html lang=\"{code}\">")),
+            "{path}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"<link rel="canonical" href="http://example.com{path}"/>"#
+            )),
+            "{path}"
+        );
+        for lang in Lang::ALL {
+            let alternate = route.with_lang(lang).path();
+            assert!(
+                html.contains(&format!(
+                    r#"hreflang="{}" href="http://example.com{alternate}""#,
+                    lang.code()
+                )),
+                "{path}: {alternate}"
+            );
+        }
+        // Every page has an island (the menu), so the browser bundle starts the page
+        // motion everywhere.
+        assert!(
+            html.contains(r#"<active-island data-island="menu""#),
+            "{path}"
+        );
+        assert!(html.contains("/site.css?v="), "{path}");
+        assert!(html.contains("<footer class=\"foot\""), "{path}");
+        assert!(html.contains("name=\"viewport\""), "{path}");
+        // The installable app: the manifest of the language and the touch icon.
+        assert!(
+            html.contains(&format!("href=\"/{code}/manifest.webmanifest\"")),
+            "{path}"
+        );
+        assert!(html.contains("rel=\"apple-touch-icon\""), "{path}");
+        // The page's own policy: nothing from another site, hashes for what is inline.
+        let csp = res
+            .header("content-security-policy")
+            .unwrap_or_default()
+            .to_owned();
+        assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
+        assert!(csp.contains("'sha256-"), "{path}: {csp}");
+        assert!(!html.contains("http://fonts."), "{path}");
+        assert!(!html.contains("https://fonts."), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_home_page_says_the_same_thing_in_three_languages() {
+    let client = client().await;
+    let mut sizes = Vec::new();
+    for (lang, words) in [
+        (Lang::En, ["Explore the platform", "Signature features"]),
+        (
+            Lang::Fr,
+            ["Explorer la plateforme", "Fonctionnalités phares"],
+        ),
+        (Lang::Es, ["Explorar la plataforma", "Funciones estrella"]),
+    ] {
+        let html = client.get(&format!("/{}/", lang.code())).await.text();
+        for word in words {
+            assert!(html.contains(word), "{lang:?}: {word}");
+        }
+        for island in ["menu", "pipeline", "workflow", "terminal"] {
+            assert!(
+                html.contains(&format!("data-island=\"{island}\"")),
+                "{lang:?}: {island}"
+            );
+        }
+        assert!(html.contains("BUILD. TEST. SHIP."), "{lang:?}");
+        assert_eq!(html.matches("class=\"signature spot\"").count(), 10);
+        sizes.push(html.matches("<section").count());
+    }
+    assert!(sizes.iter().all(|&s| s == sizes[0] && s >= 14), "{sizes:?}");
+}
+
+#[tokio::test]
+async fn the_platform_page_lists_every_module() {
+    let client = client().await;
+    let html = client.get("/fr/platform/").await.text();
+    assert_eq!(html.matches("<article class=\"module spot\"").count(), 25);
+    for id in ["engine", "sandbox", "registry", "security", "selfhosted"] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn the_root_goes_to_the_language_of_the_browser() {
+    let client = client().await;
+    for (accept, target) in [
+        ("fr-FR,fr;q=0.9,en;q=0.8", "/fr/"),
+        ("es", "/es/"),
+        ("de", "/en/"),
+        ("", "/en/"),
+    ] {
+        let res = client.get("/").header("accept-language", accept).await;
+        assert_eq!(res.status(), 302, "{accept}");
+        assert_eq!(res.header("location"), Some(target), "{accept}");
+    }
+    let res = client.get("/fr/roadmap").await;
+    assert_eq!(res.status(), 301);
+    assert_eq!(res.header("location"), Some("/fr/roadmap/"));
+}
+
+#[tokio::test]
+async fn unknown_pages_are_not_found_in_their_language() {
+    let client = client().await;
+    for (path, words) in [
+        ("/fr/nope/", "jamais été planifié"),
+        ("/es/a/b/c", "Este job nunca se planificó"),
+        ("/en/404/", "This job was never scheduled"),
+        ("/nothing-here", "This job was never scheduled"),
+    ] {
+        let res = client.get(path).await;
+        assert_eq!(res.status(), 404, "{path}");
+        let html = res.text();
+        assert!(html.contains(words), "{path}");
+        assert!(html.contains("noindex"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_stylesheet_the_sitemap_and_the_robots_file_are_served() {
+    let client = client().await;
+    let css = client.get("/site.css?v=1").await;
+    assert_eq!(css.status(), 200);
+    assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
+    assert!(css.header("cache-control").unwrap().contains("immutable"));
+    assert!(css.text().contains("@keyframes marquee"));
+    assert_eq!(
+        client.get("/site.css").await.header("cache-control"),
+        Some("no-cache")
+    );
+
+    let sitemap = client
+        .get("/sitemap.xml")
+        .header("host", "example.com")
+        .await;
+    assert_eq!(sitemap.status(), 200);
+    let xml = sitemap.text();
+    assert_eq!(xml.matches("<url>").count(), 12);
+    assert!(xml.contains("<loc>http://example.com/es/architecture/</loc>"));
+
+    let robots = client
+        .get("/robots.txt")
+        .header("host", "example.com")
+        .await;
+    assert!(
+        robots
+            .text()
+            .contains("Sitemap: http://example.com/sitemap.xml")
+    );
+}
+
+#[tokio::test]
+async fn the_site_is_an_installable_app() {
+    let client = client().await;
+    for lang in Lang::ALL {
+        let res = client
+            .get(&format!("/{}/manifest.webmanifest", lang.code()))
+            .await;
+        assert_eq!(res.status(), 200);
+        let json = res.text();
+        assert!(json.contains("\"name\":\"RUNIX\""), "{json}");
+        assert!(
+            json.contains(&format!("\"start_url\":\"/{}/\"", lang.code())),
+            "{json}"
+        );
+        assert!(json.contains("\"display\":\"standalone\""), "{json}");
+        assert!(json.contains("\"purpose\":\"maskable\""), "{json}");
+    }
+    let worker = client.get("/sw.js").await;
+    assert_eq!(worker.status(), 200);
+    assert!(worker.text().contains("fetch"));
+    // The icons the manifest lists exist, and are PNG files.
+    for icon in ICONS {
+        let file = std::fs::read(format!("public{icon}")).unwrap();
+        assert_eq!(&file[1..4], b"PNG", "{icon}");
+    }
+}

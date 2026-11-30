@@ -1,0 +1,10 @@
+{
+  "name": "RUNIX",
+  "description": "BUILD. TEST. SHIP. The presentation website of RUNIX, the Rust-native CI/CD platform. Written in Rust with Paquets.",
+  "repository": "https://github.com/maxlestage/RUNIX",
+  "logo": "https://raw.githubusercontent.com/maxlestage/RUNIX/master/public/icons/icon-512.png",
+  "keywords": ["rust", "ci", "cd", "paquets", "wasm", "pwa"],
+  "stack": "heroku-26",
+  "buildpacks": [{ "url": "emk/rust" }],
+  "success_url": "/"
+}
