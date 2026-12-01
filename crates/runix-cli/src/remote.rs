@@ -683,3 +683,59 @@ pub fn simulator(command: crate::SimulatorCommand, paint: &Paint) -> ExitCode {
         }
     }
 }
+
+/// `runix tests --server`: what the server remembers of the tests.
+pub fn tests(
+    server: &str,
+    token: Option<String>,
+    runs: usize,
+    branch: Option<String>,
+    runner: Option<String>,
+    platform: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(token) = self::token(token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let mut query = vec![format!("runs={runs}")];
+    for (key, value) in [
+        ("branch", branch),
+        ("runner", runner),
+        ("platform", platform),
+    ] {
+        if let Some(value) = value {
+            query.push(format!("{key}={}", protocol::encode(&value)));
+        }
+    }
+    let url = format!(
+        "{}{}?{}",
+        server.trim_end_matches('/'),
+        protocol::TESTS,
+        query.join("&")
+    );
+    let report = http()
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|mut r| {
+            if r.status() == 200 {
+                r.body_mut()
+                    .read_json::<runix_tests::Report>()
+                    .map_err(|e| e.to_string())
+            } else {
+                Err(format!(
+                    "refused ({}): {}",
+                    r.status(),
+                    r.body_mut().read_to_string().unwrap_or_default()
+                ))
+            }
+        });
+    match report {
+        Ok(report) => crate::print_tests(&report, paint),
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}

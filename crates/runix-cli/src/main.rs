@@ -119,6 +119,21 @@ enum Command {
         /// How many runs to look back on.
         #[arg(long, default_value_t = 20)]
         runs: usize,
+        /// The tests of the pipelines of a RUNIX server instead of this project's runs.
+        #[arg(long)]
+        server: Option<String>,
+        /// With --server: only the pipelines of this branch.
+        #[arg(long)]
+        branch: Option<String>,
+        /// With --server: only the jobs run by this agent.
+        #[arg(long)]
+        runner: Option<String>,
+        /// With --server: only the jobs run on this system (linux, macos…).
+        #[arg(long)]
+        platform: Option<String>,
+        /// With --server: the token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
     },
     /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
     /// them, masked in the logs.
@@ -877,7 +892,15 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
-        Command::Tests { runs } => tests_report(runs, &paint),
+        Command::Tests {
+            runs,
+            server: Some(server),
+            branch,
+            runner,
+            platform,
+            token,
+        } => remote::tests(&server, token, runs, branch, runner, platform, &paint),
+        Command::Tests { runs, .. } => tests_report(runs, &paint),
         Command::Simulator { command } => remote::simulator(command, &paint),
         Command::Pipeline {
             command:
@@ -1069,12 +1092,12 @@ fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
         .filter(|r| r.jobs.iter().any(|j| !j.tests.is_empty()))
         .take(runs.max(1))
         .collect();
-    let Some(latest) = with_tests.first() else {
+    if with_tests.is_empty() {
         println!(
             "no test report yet: add a `tests:` step to a job (a JUnit XML report), then `runix pipeline run`"
         );
         return ExitCode::SUCCESS;
-    };
+    }
     // A test is followed by its job and its name: the same test in two jobs of a matrix
     // is two tests.
     let as_run = |report: &runix_executor::Report| runix_tests::Run {
@@ -1092,21 +1115,24 @@ fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
             .collect(),
     };
     let memory: Vec<runix_tests::Run> = with_tests.iter().map(|r| as_run(r)).collect();
-    let last = &memory[0];
-    let s = runix_tests::summary(&last.cases);
+    print_tests(&runix_tests::analyze(&memory, 5), paint)
+}
+
+/// Prints a test report; fails when the latest run has failed tests.
+pub(crate) fn print_tests(report: &runix_tests::Report, paint: &Paint) -> ExitCode {
+    let Some(run) = report.run else {
+        println!("no test report yet");
+        return ExitCode::SUCCESS;
+    };
+    let s = report.summary;
     println!(
-        "run #{} · {} tests · {} passed · {} failed · {} skipped",
-        latest.run,
-        last.cases.len(),
+        "run #{run} · {} tests · {} passed · {} failed · {} skipped",
+        s.passed + s.failed + s.skipped,
         s.passed,
         s.failed,
         s.skipped
     );
-    for case in last
-        .cases
-        .iter()
-        .filter(|c| c.outcome == runix_tests::Outcome::Failed)
-    {
+    for case in &report.failed {
         println!(
             "  {} {}{}",
             paint.err("✗"),
@@ -1118,28 +1144,27 @@ fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
         );
     }
     println!("slowest:");
-    for case in runix_tests::slowest(&last.cases, 5) {
+    for case in &report.slowest {
         println!("  {:>8} {}", seconds(case.duration), case.key());
     }
-    let flaky = runix_tests::flaky(&memory);
-    if flaky.is_empty() {
+    if report.flaky.is_empty() {
         println!(
             "{} no flaky test in the last {} runs",
             paint.ok("✓"),
-            memory.len()
+            report.runs
         );
     } else {
         println!(
             "{} flaky: passed and failed on the same commit",
             paint.wrap("33", "!")
         );
-        for f in &flaky {
-            let runs = |list: &[u32]| {
-                list.iter()
-                    .map(|r| format!("#{r}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+        let runs = |list: &[u32]| {
+            list.iter()
+                .map(|r| format!("#{r}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for f in &report.flaky {
             println!(
                 "  {} · commit {} · passed in {}, failed in {}",
                 f.test,
@@ -1149,7 +1174,7 @@ fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
             );
         }
     }
-    for r in runix_tests::regressions(&memory) {
+    for r in &report.regressions {
         println!(
             "{} slower: {} · {} → {}",
             paint.wrap("33", "!"),
