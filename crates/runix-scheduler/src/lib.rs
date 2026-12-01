@@ -86,10 +86,11 @@ pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
     Ok(())
 }
 
-/// A machine known to the scheduler, and how busy it is.
+/// A machine known to the scheduler, and how busy it is. Its profile is borrowed: a
+/// placement among a thousand machines copies none of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Slot {
-    pub profile: Profile,
+pub struct Slot<'a> {
+    pub profile: &'a Profile,
     pub online: bool,
     /// Jobs running on it now.
     pub running: usize,
@@ -117,7 +118,7 @@ pub fn place(need: &Need, slots: &[Slot]) -> Placement {
             reasons.push(format!("{}: offline", slot.profile.machine.name));
             continue;
         }
-        match fits(need, &slot.profile) {
+        match fits(need, slot.profile) {
             Ok(()) => compatible.push(i),
             Err(reason) => reasons.push(reason),
         }
@@ -182,9 +183,9 @@ mod tests {
         }
     }
 
-    fn fleet() -> Vec<Slot> {
+    fn fleet() -> Vec<Slot<'static>> {
         let slot = |profile| Slot {
-            profile,
+            profile: Box::leak(Box::new(profile)),
             online: true,
             running: 0,
             capacity: 2,
@@ -283,11 +284,11 @@ mod tests {
     fn a_container_never_lands_on_a_mac_job() {
         let fleet = fleet();
         assert_eq!(
-            fits(&need(Some("macos"), None, None, true), &fleet[0].profile),
+            fits(&need(Some("macos"), None, None, true), fleet[0].profile),
             Err("linux-01: a container runs Linux, not macos".to_owned())
         );
         assert_eq!(
-            fits(&need(None, None, None, true), &fleet[1].profile),
+            fits(&need(None, None, None, true), fleet[1].profile),
             Err("linux-02: no Docker to run the container".to_owned())
         );
     }

@@ -156,6 +156,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         jobs: original.plan.jobs.iter().map(|_| Job::default()).collect(),
         replay_of: Some(id),
         stored: false,
+        done: false,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();

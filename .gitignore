@@ -4,4 +4,5 @@
 /.runix/runs
 /.runix/artifacts
 /.runix/cache
+/.runix/benchmarks
 /runix-data

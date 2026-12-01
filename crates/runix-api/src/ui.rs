@@ -713,6 +713,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         return to_login();
     }
     inner.sweep(server.config.offline_after);
+    inner.explain();
     server.persist(&mut inner).await;
     let views: Vec<PipelineView> = inner.pipelines.iter().rev().map(view).collect();
     let mut body = String::from("<h1>Pipelines</h1>");
@@ -824,6 +825,7 @@ pub(crate) async fn pipeline(
         return to_login();
     }
     inner.sweep(server.config.offline_after);
+    inner.explain();
     server.persist(&mut inner).await;
     let Some(v) = inner.pipelines.iter().find(|p| p.id == id).map(view) else {
         return not_found("No such pipeline");

@@ -11,6 +11,7 @@
 //! runix tests                     failed, slowest and flaky tests, across runs
 //! runix affected [--since REF]     monorepo: what a change really touches
 //! runix lab fault …                RUNIX LAB: inject faults into a --lab server
+//! runix lab benchmark NAME         RUNIX under load: scheduler, queue, pipeline, api…
 //! runix agent status [--json]      what this machine is and what it can run
 //! runix agent run --server URL     join a RUNIX server: take its jobs and run them
 //! runix simulator run --server URL a simulated machine of RUNIX LAB
@@ -28,6 +29,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod bench;
 mod remote;
 
 use clap::{Parser, Subcommand};
@@ -412,6 +414,27 @@ pub(crate) enum EnvCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum LabCommand {
+    /// RUNIX under load, against the real code (a real server in this process, real
+    /// agents through its API): scheduler, queue, pipeline, api, machine. The report
+    /// (throughput, median, p95 and p99 latency, memory, CPU, failures, saturation) is
+    /// kept in .runix/benchmarks and compared with the previous one.
+    Benchmark {
+        name: String,
+        /// Pipelines (pipeline benchmark).
+        #[arg(long, default_value_t = 1000)]
+        pipelines: usize,
+        /// Jobs, placements or requests in all.
+        #[arg(long, default_value_t = 10000)]
+        jobs: usize,
+        /// Simulated machines.
+        #[arg(long, default_value_t = 1000)]
+        machines: usize,
+        /// Threads at once.
+        #[arg(long, default_value_t = 16)]
+        workers: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inject a fault, with real effects: `machine offline NAME`, `machine unhealthy
     /// NAME`, `network latency`, `job timeout --job NAME`, `job fail --job NAME`,
     /// `storage disk-full`; or `clear`, `list`.
@@ -730,7 +753,12 @@ fn init(force: bool, paint: &Paint) -> ExitCode {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(path, STARTER))
-        .and_then(|()| std::fs::write(".runix/.gitignore", "runs/\nartifacts/\ncache/\n"));
+        .and_then(|()| {
+            std::fs::write(
+                ".runix/.gitignore",
+                "runs/\nartifacts/\ncache/\nbenchmarks/\n",
+            )
+        });
     match written {
         Ok(()) => {
             println!("{} created {DEFAULT_FILE}", paint.ok("✓"));
@@ -1156,6 +1184,27 @@ fn main() -> ExitCode {
         Command::Secret { command } => remote::secret(command, &paint),
         Command::Lab {
             command:
+                LabCommand::Benchmark {
+                    name,
+                    pipelines,
+                    jobs,
+                    machines,
+                    workers,
+                    json,
+                },
+        } => bench::run(
+            &name,
+            &bench::Size {
+                pipelines,
+                jobs,
+                machines,
+                workers,
+            },
+            json,
+            &paint,
+        ),
+        Command::Lab {
+            command:
                 LabCommand::Fault {
                     words,
                     job,
@@ -1316,7 +1365,7 @@ fn agent_status(json: bool, paint: &Paint) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn project() -> PathBuf {
+pub(crate) fn project() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
