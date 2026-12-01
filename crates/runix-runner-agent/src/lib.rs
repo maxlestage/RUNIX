@@ -1,0 +1,162 @@
+//! The RUNIX agent of a machine. When it starts, it finds out what the machine is and
+//! what it can run, on the machine itself: nothing is declared by hand.
+//!
+//! On a Mac it looks for Xcode, its SDKs, Swift, SwiftPM, the iOS simulators and the
+//! notarization tool. It never opens a keychain on its own: signing is reported as not
+//! checked until a project configures it explicitly.
+
+pub mod tools;
+
+use std::path::Path;
+
+use serde::Serialize;
+use sysinfo::{Disks, System};
+
+/// What the machine is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Machine {
+    pub name: String,
+    /// `linux`, `macos`, `windows`.
+    pub platform: String,
+    /// `real`: the agent runs on the machine it describes.
+    pub execution: String,
+    /// `x86_64`, `arm64`.
+    pub architecture: String,
+    /// `macOS 15.5`, `Ubuntu 24.04.3 LTS`…
+    pub os_version: String,
+    pub cpus: usize,
+    /// Bytes.
+    pub memory: u64,
+    /// Bytes free on the disk the agent works on.
+    pub disk_free: u64,
+}
+
+/// A capability, and what it rests on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Capability {
+    pub name: &'static str,
+    pub available: bool,
+    /// A version, or why it is missing.
+    pub detail: String,
+}
+
+/// Everything the agent found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Profile {
+    pub machine: Machine,
+    pub capabilities: Vec<Capability>,
+    /// The iOS simulators that are installed and available.
+    pub simulators: Vec<String>,
+    /// The pools the machine may join, from its capabilities.
+    pub pools: Vec<&'static str>,
+}
+
+impl Profile {
+    pub fn has(&self, name: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c.name == name && c.available)
+    }
+}
+
+/// `aarch64` → `arm64`, as Apple and most tools write it.
+pub fn architecture(arch: &str) -> String {
+    match arch {
+        "aarch64" => "arm64".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// The pools a machine may join, from what it can do: the pools of the RUNIX design.
+pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    let mut pools = Vec::new();
+    match platform {
+        "linux" => {
+            pools.push("linux-general");
+            if has("docker") {
+                pools.push("linux-heavy");
+            }
+        }
+        "macos" if has("xcode") => {
+            pools.push("mac-native");
+            if has("ios_simulator") {
+                pools.push("mac-ios");
+            }
+            // Releases need signing, which a project configures explicitly.
+            if has("apple_signing") && has("archive") {
+                pools.push("mac-release");
+            }
+        }
+        _ => {}
+    }
+    pools
+}
+
+/// What this machine is, and what it can run.
+pub fn detect(workdir: &Path) -> Profile {
+    let memory = System::new().map_or(0, |mut system| {
+        system.refresh_memory();
+        system.total_memory()
+    });
+    let platform = std::env::consts::OS.to_owned();
+    let os_version = System::long_os_version()
+        .or_else(|_| System::os_version())
+        .unwrap_or_else(|_| platform.clone());
+    // The disk whose mount point holds the working directory (the longest match).
+    let workdir = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    let disk_free = Disks::new_with_refreshed_list().map_or(0, |disks| {
+        disks
+            .iter()
+            .filter(|d| workdir.starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().as_os_str().len())
+            .map_or(0, |d| d.available_space())
+    });
+    let machine = Machine {
+        name: System::host_name().unwrap_or_else(|_| "unknown".to_owned()),
+        platform: platform.clone(),
+        execution: "real".to_owned(),
+        architecture: architecture(std::env::consts::ARCH),
+        os_version,
+        cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        memory,
+        disk_free,
+    };
+    let (capabilities, simulators) = tools::detect(&platform);
+    let pools = pools(&platform, |name| {
+        capabilities.iter().any(|c| c.name == name && c.available)
+    });
+    Profile {
+        machine,
+        capabilities,
+        simulators,
+        pools,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pools_follow_the_capabilities() {
+        let none = |_: &str| false;
+        let mac = |name: &str| matches!(name, "xcode" | "ios_simulator" | "archive");
+        assert_eq!(pools("linux", none), ["linux-general"]);
+        assert_eq!(
+            pools("linux", |n| n == "docker"),
+            ["linux-general", "linux-heavy"]
+        );
+        assert!(pools("macos", none).is_empty());
+        assert_eq!(pools("macos", mac), ["mac-native", "mac-ios"]);
+        let signing = |name: &str| mac(name) || name == "apple_signing";
+        assert_eq!(
+            pools("macos", signing),
+            ["mac-native", "mac-ios", "mac-release"]
+        );
+        assert!(pools("windows", |_| true).is_empty());
+        assert_eq!(architecture("aarch64"), "arm64");
+        assert_eq!(architecture("x86_64"), "x86_64");
+    }
+}

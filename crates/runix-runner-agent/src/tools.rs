@@ -1,0 +1,268 @@
+//! The tools of the machine, found by running them: a tool counts only if it answers.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::Capability;
+
+/// How long a tool may take to answer.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// What `program args` prints, if it runs and succeeds in time.
+pub fn output(program: &str, args: &[&str]) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    // Read while it runs: a full pipe would block it.
+    let out = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    // Some tools (java) print their version on stderr.
+    status
+        .success()
+        .then(|| if out.trim().is_empty() { err } else { out })
+}
+
+/// The first line of the output of a tool, if it answers.
+fn version(program: &str, args: &[&str]) -> Option<String> {
+    output(program, args).map(|text| {
+        text.lines()
+            // The JVM announces its options before its version.
+            .find(|l| !l.trim().is_empty() && !l.starts_with("Picked up "))
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    })
+}
+
+fn capability(name: &'static str, found: Option<String>, missing: &str) -> Capability {
+    match found {
+        Some(detail) => Capability {
+            name,
+            available: true,
+            detail,
+        },
+        None => Capability {
+            name,
+            available: false,
+            detail: missing.to_owned(),
+        },
+    }
+}
+
+/// The SDK names of `xcodebuild -showsdks` (`iphoneos18.0`, `macosx15.0`…).
+pub fn sdks(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[0] == "-sdk")
+        .map(|w| w[1].to_owned())
+        .collect()
+}
+
+/// The available iOS simulators listed by `xcrun simctl list devices available --json`.
+pub fn ios_simulators(json: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = value["devices"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(runtime, _)| runtime.contains(".iOS-"))
+        .flat_map(|(_, devices)| devices.as_array().cloned().unwrap_or_default())
+        .filter(|d| d["isAvailable"].as_bool().unwrap_or(true))
+        .filter_map(|d| d["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Every capability of the machine, and its iOS simulators.
+pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
+    let mut found = vec![
+        capability(
+            "git",
+            version("git", &["--version"]),
+            "git is not installed",
+        ),
+        capability(
+            "docker",
+            output("docker", &["version", "--format", "{{.Server.Version}}"])
+                .map(|v| format!("Docker {}", v.trim())),
+            "Docker does not answer here",
+        ),
+        capability(
+            "cargo",
+            version("cargo", &["--version"]),
+            "cargo is not installed",
+        ),
+        capability(
+            "node",
+            version("node", &["--version"]),
+            "node is not installed",
+        ),
+        capability(
+            "python",
+            version("python3", &["--version"]),
+            "python3 is not installed",
+        ),
+        capability("go", version("go", &["version"]), "go is not installed"),
+        capability(
+            "java",
+            version("java", &["-version"]),
+            "java is not installed",
+        ),
+        capability(
+            "swift",
+            version("swift", &["--version"]),
+            "swift is not installed",
+        ),
+        capability(
+            "swiftpm",
+            version("swift", &["package", "--version"]),
+            "SwiftPM is not installed",
+        ),
+    ];
+    let mut simulators = Vec::new();
+    if platform == "macos" {
+        let xcode =
+            output("xcodebuild", &["-version"]).map(|v| v.lines().collect::<Vec<_>>().join(" · "));
+        let has_xcode = xcode.is_some();
+        let sdks = if has_xcode {
+            output("xcodebuild", &["-showsdks"])
+                .map(|t| sdks(&t))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if has_xcode {
+            simulators = output(
+                "xcrun",
+                &["simctl", "list", "devices", "available", "--json"],
+            )
+            .map(|json| ios_simulators(&json))
+            .unwrap_or_default();
+        }
+        let with_xcode = |what: &str| {
+            has_xcode.then(|| format!("{what} with {}", xcode.clone().unwrap_or_default()))
+        };
+        let ios_sdk = sdks.iter().find(|s| s.starts_with("iphoneos")).cloned();
+        found.extend([
+            capability(
+                "xcode",
+                xcode.clone(),
+                "Xcode is not installed (xcodebuild)",
+            ),
+            capability("ios_build", ios_sdk.clone(), "no iOS SDK in Xcode"),
+            capability(
+                "ios_simulator",
+                (!simulators.is_empty()).then(|| format!("{} available", simulators.len())),
+                "no iOS simulator available",
+            ),
+            capability("xctest", with_xcode("XCTest"), "XCTest comes with Xcode"),
+            capability(
+                "xcuitest",
+                with_xcode("XCUITest"),
+                "XCUITest comes with Xcode",
+            ),
+            capability(
+                "archive",
+                with_xcode("xcodebuild archive"),
+                "archives need Xcode",
+            ),
+            capability(
+                "ipa_export",
+                ios_sdk.map(|s| format!("xcodebuild -exportArchive, {s}")),
+                "IPA exports need Xcode and an iOS SDK",
+            ),
+            // The agent never opens a keychain by itself.
+            capability(
+                "apple_signing",
+                None,
+                "not checked: signing needs an explicit keychain configuration",
+            ),
+            capability(
+                "notarization",
+                output("xcrun", &["notarytool", "--version"])
+                    .map(|v| format!("notarytool {} (credentials not checked)", v.trim())),
+                "notarytool is not available",
+            ),
+        ]);
+    }
+    (found, simulators)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_sdks_of_xcodebuild() {
+        let text = "iOS SDKs:\n\tiOS 18.2 \t-sdk iphoneos18.2\n\niOS Simulator SDKs:\n\tSimulator - iOS 18.2 \t-sdk iphonesimulator18.2\n\nmacOS SDKs:\n\tmacOS 15.2 \t-sdk macosx15.2\n";
+        assert_eq!(
+            sdks(text),
+            ["iphoneos18.2", "iphonesimulator18.2", "macosx15.2"]
+        );
+    }
+
+    #[test]
+    fn reads_the_ios_simulators_of_simctl() {
+        let json = r#"{"devices":{
+            "com.apple.CoreSimulator.SimRuntime.iOS-18-2":[
+                {"name":"iPhone 16","isAvailable":true},
+                {"name":"iPad Air 11-inch (M2)","isAvailable":true},
+                {"name":"iPhone 15","isAvailable":false}],
+            "com.apple.CoreSimulator.SimRuntime.watchOS-11-2":[
+                {"name":"Apple Watch Series 10","isAvailable":true}]}}"#;
+        assert_eq!(ios_simulators(json), ["iPad Air 11-inch (M2)", "iPhone 16"]);
+        assert!(ios_simulators("not json").is_empty());
+    }
+
+    #[test]
+    fn a_tool_that_is_missing_or_fails_does_not_count() {
+        assert_eq!(output("runix-no-such-tool", &[]), None);
+        #[cfg(unix)]
+        {
+            assert_eq!(output("sh", &["-c", "exit 3"]), None);
+            assert_eq!(output("sh", &["-c", "echo ok"]).as_deref(), Some("ok\n"));
+            assert_eq!(
+                version("sh", &["-c", "echo; echo v1.2"]).as_deref(),
+                Some("v1.2")
+            );
+            let jvm = "echo Picked up JAVA_TOOL_OPTIONS: x >&2; echo openjdk 21 >&2";
+            assert_eq!(version("sh", &["-c", jvm]).as_deref(), Some("openjdk 21"));
+        }
+    }
+}

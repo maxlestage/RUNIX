@@ -47,9 +47,21 @@ jobs:
           BASE_PATH=/RUNIX cargo run -- export dist
           test -f dist/index.html && test -f dist/fr/index.html && test -f dist/pkg/runix_site_bg.wasm
 
+  mac-agent:
+    name: Mac agent (macOS, Xcode)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Agent tests on a real Mac
+        run: cargo test -p runix-runner-agent -- --nocapture
+      - name: runix agent status
+        run: cargo run -p runix-cli -- agent status
+
   merge:
     name: Merge into master
-    needs: test
+    needs: [test, mac-agent]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')
