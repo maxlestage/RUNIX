@@ -3,3 +3,4 @@
 /dist
 /.runix/runs
 /.runix/artifacts
+/.runix/cache

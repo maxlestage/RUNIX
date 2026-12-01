@@ -37,7 +37,7 @@ fn init_then_validate_then_inspect() {
     assert!(dir.join(".runix/pipeline.yml").is_file());
     assert_eq!(
         std::fs::read_to_string(dir.join(".runix/.gitignore")).unwrap(),
-        "runs/\nartifacts/\n"
+        "runs/\nartifacts/\ncache/\n"
     );
     // A second init keeps the file, unless asked.
     assert!(!runix(&dir, &["init"]).status.success());

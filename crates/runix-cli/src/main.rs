@@ -362,7 +362,7 @@ fn init(force: bool, paint: &Paint) -> ExitCode {
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(path, STARTER))
-        .and_then(|()| std::fs::write(".runix/.gitignore", "runs/\nartifacts/\n"));
+        .and_then(|()| std::fs::write(".runix/.gitignore", "runs/\nartifacts/\ncache/\n"));
     match written {
         Ok(()) => {
             println!("{} created {DEFAULT_FILE}", paint.ok("✓"));

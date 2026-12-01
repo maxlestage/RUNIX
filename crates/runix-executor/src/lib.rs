@@ -556,6 +556,30 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             };
         }
     };
+    // The cache: reuse the earlier result when nothing it depends on changed.
+    let mut caching = None;
+    if let Some(rule) = &job.cache {
+        match look_up(job, rule, context) {
+            Ok((decision, entry, key, signature, inputs)) => {
+                output.line(Stream::Runix, &decision.explain());
+                if let runix_cache::Decision::Hit { run, .. } = decision {
+                    let artifacts = entry
+                        .and_then(|e| serde_json::from_value(e.artifacts).ok())
+                        .unwrap_or_default();
+                    return JobResult {
+                        id: job.id.clone(),
+                        status: Status::Reused(run),
+                        attempts: 0,
+                        duration: started.elapsed(),
+                        log: Some(log_path),
+                        artifacts,
+                    };
+                }
+                caching = Some((key, signature, inputs));
+            }
+            Err(e) => output.line(Stream::Runix, &format!("cache off for this run: {e}")),
+        }
+    }
     if job.resources.is_some() && job.container.is_none() {
         output.line(
             Stream::Runix,
@@ -596,6 +620,15 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             };
         }
     };
+    if let (Status::Passed, Some((key, signature, inputs))) = (&status.0, caching) {
+        let mut entry =
+            runix_cache::entry(&job.id, &signature, inputs, context.run, started.elapsed());
+        entry.artifacts = serde_json::to_value(&status.1).unwrap_or_default();
+        match runix_cache::Cache::of(&context.project).store(&key, &entry) {
+            Ok(()) => output.line(Stream::Runix, "cache: result recorded"),
+            Err(e) => output.line(Stream::Runix, &format!("cache: not recorded: {e}")),
+        }
+    }
     JobResult {
         id: job.id.clone(),
         status: status.0,
@@ -604,6 +637,43 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         log: Some(log_path),
         artifacts: status.1,
     }
+}
+
+type LookUp = (
+    runix_cache::Decision,
+    Option<runix_cache::Entry>,
+    String,
+    String,
+    std::collections::BTreeMap<String, String>,
+);
+
+/// The decision of the cache for a job on this machine, with what to record if it runs.
+fn look_up(
+    job: &PlannedJob,
+    rule: &runix_workflow::CacheRule,
+    context: &RunContext,
+) -> Result<LookUp, String> {
+    let arch = runix_workflow::normalize_arch(std::env::consts::ARCH);
+    let key = runix_cache::Cache::key(&job.id, std::env::consts::OS, &arch);
+    let files = checkout::files(&context.project);
+    let inputs = runix_cache::inputs(&context.project, &files, &rule.inputs)?;
+    // What the job does: its steps, its image, its matrix values.
+    let signature = runix_cache::sha256(
+        serde_json::to_string(&(&job.actions, &job.container, &job.matrix))
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+    );
+    let cache = runix_cache::Cache::of(&context.project);
+    let mut decision = cache.check(&key, &signature, &inputs);
+    let entry = cache.get(&key);
+    // A hit hands over the artifacts it kept: they must still be there.
+    if let (runix_cache::Decision::Hit { run, .. }, Some(e)) = (&decision, &entry) {
+        let kept: Vec<Artifact> = serde_json::from_value(e.artifacts.clone()).unwrap_or_default();
+        if kept.iter().any(|a| !a.dir.is_dir()) {
+            decision = runix_cache::Decision::Miss(format!("the artifacts of run #{run} are gone"));
+        }
+    }
+    Ok((decision, entry, key, signature, inputs))
 }
 
 fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt: u32) -> Attempt {

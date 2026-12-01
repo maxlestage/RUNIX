@@ -124,6 +124,25 @@ pub struct Job {
     /// A duration, e.g. `30m`.
     #[serde(default)]
     pub timeout: Option<String>,
+    /// Reuse its earlier result when its steps and inputs are unchanged.
+    #[serde(default)]
+    pub cache: Option<Cache>,
+}
+
+/// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job
+/// reads (all the files of the project when none are given).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Cache {
+    On(bool),
+    Spec(CacheSpec),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSpec {
+    #[serde(default)]
+    pub inputs: Vec<String>,
 }
 
 /// `runner: linux`, or `runner: { os: linux }`.
