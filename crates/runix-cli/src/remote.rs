@@ -906,3 +906,297 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         }
     }
 }
+
+fn deployment_line(d: &runix_deploy::Deployment, paint: &Paint) -> String {
+    use runix_deploy::DeploymentState as S;
+    let state = match d.state {
+        S::Succeeded => paint.ok("succeeded"),
+        S::Failed => paint.err("failed"),
+        S::Running => paint.wrap("36", "running"),
+        S::WaitingApproval => paint.wrap("33", "waiting for approval"),
+        S::Cancelled => paint.dim("cancelled"),
+    };
+    format!(
+        "#{} {}{} {} → {} · {} · {state}{}",
+        d.id,
+        if d.kind == runix_deploy::Kind::Rollback {
+            "rollback "
+        } else {
+            ""
+        },
+        d.environment,
+        d.from.as_deref().unwrap_or("nothing"),
+        d.version,
+        d.strategy.name(),
+        d.reason
+            .as_deref()
+            .map(|r| paint.dim(&format!(" · {r}")))
+            .unwrap_or_default()
+    )
+}
+
+struct Calls {
+    server: String,
+    auth: String,
+}
+
+impl Calls {
+    fn answer(
+        &self,
+        r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<String, String> {
+        let mut r = r.map_err(|e| format!("cannot reach {}: {e}", self.server))?;
+        let code = r.status().as_u16();
+        let text = r.body_mut().read_to_string().unwrap_or_default();
+        if (200..300).contains(&code) {
+            Ok(text)
+        } else {
+            Err(format!("refused ({code}): {text}"))
+        }
+    }
+
+    fn get(&self, path: &str) -> Result<String, String> {
+        self.answer(
+            http()
+                .get(format!("{}{path}", self.server))
+                .header("Authorization", &self.auth)
+                .call(),
+        )
+    }
+
+    fn post<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<String, String> {
+        self.answer(
+            http()
+                .post(format!("{}{path}", self.server))
+                .header("Authorization", &self.auth)
+                .send_json(body),
+        )
+    }
+
+    fn put<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<String, String> {
+        self.answer(
+            http()
+                .put(format!("{}{path}", self.server))
+                .header("Authorization", &self.auth)
+                .send_json(body),
+        )
+    }
+}
+
+fn calls(server: &str, token: Option<String>, paint: &Paint) -> Option<Calls> {
+    let token = self::token(token, paint)?;
+    Some(Calls {
+        server: server.trim_end_matches('/').to_owned(),
+        auth: format!("Bearer {token}"),
+    })
+}
+
+fn done(result: Result<(), String>, paint: &Paint) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(text: String) -> Result<T, String> {
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+/// `runix env …`.
+pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
+    use crate::EnvCommand as C;
+    let (server, token) = match &command {
+        C::Set { server, token, .. }
+        | C::List { server, token }
+        | C::Show { server, token, .. }
+        | C::Lock { server, token, .. }
+        | C::Unlock { server, token, .. }
+        | C::Rollback { server, token, .. }
+        | C::Approve { server, token, .. }
+        | C::Cancel { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let locking = matches!(command, C::Lock { .. });
+    let approving = matches!(command, C::Approve { .. });
+    let result = match command {
+        C::Set {
+            name,
+            deploy,
+            check,
+            strategy,
+            instances,
+            runner,
+            stop,
+            switch,
+            approval,
+            published_only,
+            auto_rollback,
+            ..
+        } => {
+            let Some(strategy) = runix_deploy::Strategy::parse(&strategy) else {
+                eprintln!(
+                    "{} strategy: rolling, blue-green, canary or recreate",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            };
+            let env = runix_deploy::Environment {
+                name: name.clone(),
+                strategy,
+                instances,
+                deploy,
+                check,
+                stop,
+                switch,
+                runner,
+                approval,
+                locked: false,
+                published_only,
+                auto_rollback,
+                active: None,
+                slot: None,
+            };
+            api.put(&protocol::environment(&name), &env).map(|_| {
+                println!(
+                    "{} environment {name} · {} · {instances} instances",
+                    paint.ok("✓"),
+                    strategy.name()
+                );
+            })
+        }
+        C::List { .. } => api
+            .get(protocol::ENVIRONMENTS)
+            .and_then(parse::<Vec<runix_deploy::Environment>>)
+            .map(|list| {
+                if list.is_empty() {
+                    println!("no environment");
+                }
+                for e in list {
+                    println!(
+                        "{} · {} · {} · runs {}{}",
+                        e.name,
+                        e.strategy.name(),
+                        crate::plural(e.instances as usize, "instance"),
+                        e.active.as_deref().unwrap_or("nothing"),
+                        if e.locked {
+                            paint.wrap("33", " · locked")
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+            }),
+        C::Show { name, .. } => api
+            .get(&protocol::environment(&name))
+            .and_then(parse::<runix_deploy::EnvironmentView>)
+            .map(|v| {
+                println!(
+                    "{} · runs {}{}",
+                    v.environment.name,
+                    v.environment.active.as_deref().unwrap_or("nothing"),
+                    if v.environment.locked {
+                        " · locked"
+                    } else {
+                        ""
+                    }
+                );
+                for d in &v.journal {
+                    println!("  {}", deployment_line(d, paint));
+                }
+            }),
+        C::Lock { name, .. } | C::Unlock { name, .. } => {
+            let action = if locking { "lock" } else { "unlock" };
+            api.post(&format!("{}/{action}", protocol::environment(&name)), &())
+                .map(|_| println!("{} {name} {action}ed", paint.ok("✓")))
+        }
+        C::Rollback { name, .. } => api
+            .post(&format!("{}/rollback", protocol::environment(&name)), &())
+            .and_then(parse::<runix_deploy::DeploymentView>)
+            .map(|v| println!("{}", deployment_line(&v.deployment, paint))),
+        C::Approve { deployment, .. } | C::Cancel { deployment, .. } => {
+            let action = if approving { "approve" } else { "cancel" };
+            api.post(
+                &format!("{}/{action}", protocol::deployment(deployment)),
+                &(),
+            )
+            .and_then(parse::<runix_deploy::DeploymentView>)
+            .map(|v| println!("{}", deployment_line(&v.deployment, paint)))
+        }
+    };
+    done(result, paint)
+}
+
+/// `runix deploy VERSION --to ENV`.
+pub fn deploy(
+    version: &str,
+    to: &str,
+    server: &str,
+    token: Option<String>,
+    wait: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(api) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let started = api
+        .post(
+            &format!("{}/deploy", protocol::environment(to)),
+            &runix_deploy::DeployRequest {
+                version: version.to_owned(),
+            },
+        )
+        .and_then(parse::<runix_deploy::DeploymentView>);
+    let view = match started {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}", deployment_line(&view.deployment, paint));
+    for change in &view.changes {
+        println!("  {}", paint.dim(change));
+    }
+    if !wait {
+        return ExitCode::SUCCESS;
+    }
+    use runix_deploy::DeploymentState as S;
+    let mut last = view.deployment.state;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = match api
+            .get(&protocol::deployment(view.deployment.id))
+            .and_then(parse::<runix_deploy::DeploymentView>)
+        {
+            Ok(v) => v.deployment,
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        };
+        if now.state != last {
+            println!("{}", deployment_line(&now, paint));
+            last = now.state;
+        }
+        match now.state {
+            S::Succeeded => return ExitCode::SUCCESS,
+            S::Failed | S::Cancelled => {
+                // A rollback that followed, if any.
+                if let Ok(env) = api
+                    .get(&protocol::environment(to))
+                    .and_then(parse::<runix_deploy::EnvironmentView>)
+                    && let Some(back) = env.journal.iter().find(|d| d.rolls_back == Some(now.id))
+                {
+                    println!("{}", deployment_line(back, paint));
+                }
+                return ExitCode::FAILURE;
+            }
+            S::Running | S::WaitingApproval => {}
+        }
+    }
+}

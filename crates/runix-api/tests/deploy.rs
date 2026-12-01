@@ -1,0 +1,374 @@
+//! Deployments through a real server and a real agent, with a real deployment script
+//! that writes where the instances "run": approvals, locks, rolling, a failed health
+//! check rolled back by itself, a rollback by hand, blue/green.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use runix_deploy::{
+    DeployRequest, DeploymentState, DeploymentView, Environment, EnvironmentView, Kind, Strategy,
+};
+use runix_runner::protocol::{self, NewRelease, PipelineView, Source, Submit, Submitted};
+
+const TOKEN: &str = "deploy-test-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-dep-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn start() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("data"),
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, runix_api::router(config)).await
+            })
+    });
+    format!("http://{address}")
+}
+
+struct Api(String);
+
+impl Api {
+    fn http() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into()
+    }
+
+    fn post<B: serde::Serialize>(&self, path: &str, body: &B) -> (u16, String) {
+        let mut r = Api::http()
+            .post(format!("{}{path}", self.0))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(body)
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    }
+
+    fn put<B: serde::Serialize>(&self, path: &str, body: &B) -> (u16, String) {
+        let mut r = Api::http()
+            .put(format!("{}{path}", self.0))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(body)
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> T {
+        Api::http()
+            .get(format!("{}{path}", self.0))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    }
+
+    /// Deploys, and waits for the end of the deployment (and of its rollback, if any).
+    fn finished(&self, id: u64) -> DeploymentView {
+        let started = Instant::now();
+        loop {
+            let v: DeploymentView = self.get(&protocol::deployment(id));
+            if !matches!(
+                v.deployment.state,
+                DeploymentState::Running | DeploymentState::WaitingApproval
+            ) {
+                return v;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn deploy(&self, env: &str, version: &str) -> (u16, Option<DeploymentView>) {
+        let (code, body) = self.post(
+            &format!("{}/deploy", protocol::environment(env)),
+            &DeployRequest {
+                version: version.into(),
+            },
+        );
+        (code, serde_json::from_str(&body).ok())
+    }
+}
+
+fn read(dir: &Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn releases_go_to_environments_and_come_back_when_they_fail() {
+    let server = start();
+    let api = Api(server.clone());
+    let repo = temp("repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let os = std::env::consts::OS;
+
+    let work = temp("work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+
+    // One passed pipeline, three versions made from it.
+    let (_, body) = api.post(
+        protocol::PIPELINES,
+        &Submit {
+            workflow: format!(
+                "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: 'true'\n"
+            ),
+            source: source.clone(),
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        },
+    );
+    let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+    let started = Instant::now();
+    while api
+        .get::<PipelineView>(&protocol::pipeline(pipeline))
+        .outcome
+        .is_none()
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for version in ["1.0.0", "1.1.0", "2.0.0-bad"] {
+        let (code, _) = api.post(
+            protocol::RELEASES,
+            &NewRelease {
+                version: version.into(),
+                pipeline,
+                notes: None,
+                simulated: false,
+            },
+        );
+        assert_eq!(code, 201);
+    }
+
+    // Where the instances run: each deployed instance writes its version there; the
+    // health check reads it back, and fails for a "bad" version.
+    let servers = temp("servers");
+    let s = servers.display();
+    let production = Environment {
+        name: "production".into(),
+        strategy: Strategy::Rolling,
+        instances: 2,
+        deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/instance-$RUNIX_WITH_INSTANCE"),
+        check: Some(format!(
+            "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
+        )),
+        stop: None,
+        switch: None,
+        runner: os.into(),
+        approval: true,
+        locked: false,
+        published_only: true,
+        auto_rollback: true,
+        active: None,
+        slot: None,
+    };
+    let (code, body) = api.put(&protocol::environment("production"), &production);
+    assert_eq!(code, 201, "{body}");
+    let mut wrong = production.clone();
+    wrong.instances = 0;
+    assert_eq!(api.put(&protocol::environment("broken"), &wrong).0, 400);
+
+    // Only published releases here.
+    assert_eq!(api.deploy("production", "1.0.0").0, 409);
+    for v in ["1.0.0", "1.1.0", "2.0.0-bad"] {
+        assert_eq!(
+            api.post(&format!("{}/publish", protocol::release(v)), &())
+                .0,
+            200
+        );
+    }
+    // It waits for an approval, then runs.
+    let (code, d) = api.deploy("production", "1.0.0");
+    assert_eq!(code, 201);
+    let d = d.unwrap().deployment;
+    assert_eq!(d.state, DeploymentState::WaitingApproval);
+    assert_eq!(
+        api.post(&format!("{}/approve", protocol::deployment(d.id)), &())
+            .0,
+        200
+    );
+    let done = api.finished(d.id);
+    assert_eq!(
+        done.deployment.state,
+        DeploymentState::Succeeded,
+        "{done:?}"
+    );
+    assert_eq!(
+        (read(&servers, "instance-1"), read(&servers, "instance-2")),
+        ("1.0.0".into(), "1.0.0".into())
+    );
+
+    // Locked: nothing goes.
+    assert_eq!(
+        api.post(
+            &format!("{}/lock", protocol::environment("production")),
+            &()
+        )
+        .0,
+        200
+    );
+    assert_eq!(api.deploy("production", "1.1.0").0, 409);
+    assert_eq!(
+        api.post(
+            &format!("{}/unlock", protocol::environment("production")),
+            &()
+        )
+        .0,
+        200
+    );
+
+    let deploy = |version: &str| {
+        let (code, d) = api.deploy("production", version);
+        assert_eq!(code, 201, "{version}");
+        let id = d.unwrap().deployment.id;
+        api.post(&format!("{}/approve", protocol::deployment(id)), &());
+        api.finished(id)
+    };
+    let next = deploy("1.1.0");
+    assert_eq!(next.deployment.state, DeploymentState::Succeeded);
+    assert_eq!(next.deployment.from.as_deref(), Some("1.0.0"));
+
+    // A version whose health check fails: the deployment fails, and rolls back by
+    // itself to the version before.
+    let bad = deploy("2.0.0-bad");
+    assert_eq!(bad.deployment.state, DeploymentState::Failed);
+    let reason = bad.deployment.reason.clone().unwrap();
+    assert!(reason.contains("instance-1 failed at step 3"), "{reason}");
+    let view: EnvironmentView = api.get(&protocol::environment("production"));
+    let rollback = &view.journal[0];
+    assert_eq!(
+        (rollback.kind, rollback.version.as_str()),
+        (Kind::Rollback, "1.1.0")
+    );
+    assert_eq!(rollback.rolls_back, Some(bad.deployment.id));
+    let rolled = api.finished(rollback.id);
+    assert_eq!(rolled.deployment.state, DeploymentState::Succeeded);
+    let view: EnvironmentView = api.get(&protocol::environment("production"));
+    assert_eq!(view.environment.active.as_deref(), Some("1.1.0"));
+    assert_eq!(read(&servers, "instance-1"), "1.1.0");
+
+    // A rollback by hand: back to the version before the active one.
+    let (code, body) = api.post(
+        &format!("{}/rollback", protocol::environment("production")),
+        &(),
+    );
+    assert_eq!(code, 200, "{body}");
+    let back: DeploymentView = serde_json::from_str(&body).unwrap();
+    assert_eq!(back.deployment.version, "1.0.0");
+    assert_eq!(
+        api.finished(back.deployment.id).deployment.state,
+        DeploymentState::Succeeded
+    );
+    assert_eq!(read(&servers, "instance-2"), "1.0.0");
+    let journal: Vec<(String, DeploymentState)> = api
+        .get::<EnvironmentView>(&protocol::environment("production"))
+        .journal
+        .iter()
+        .map(|d| (d.version.clone(), d.state))
+        .collect();
+    assert_eq!(
+        journal,
+        [
+            ("1.0.0".into(), DeploymentState::Succeeded),
+            ("1.1.0".into(), DeploymentState::Succeeded),
+            ("2.0.0-bad".into(), DeploymentState::Failed),
+            ("1.1.0".into(), DeploymentState::Succeeded),
+            ("1.0.0".into(), DeploymentState::Succeeded),
+        ]
+    );
+
+    // Blue/green: the idle colour, then the switch; the next deployment goes to the
+    // other colour.
+    let preview = Environment {
+        name: "preview".into(),
+        strategy: Strategy::BlueGreen,
+        instances: 1,
+        deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/$RUNIX_WITH_SLOT"),
+        check: None,
+        switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
+        stop: None,
+        approval: false,
+        published_only: false,
+        auto_rollback: false,
+        ..production.clone()
+    };
+    assert_eq!(api.put(&protocol::environment("preview"), &preview).0, 201);
+    let first = api.deploy("preview", "1.0.0").1.unwrap().deployment.id;
+    assert_eq!(
+        api.finished(first).deployment.slot.as_deref(),
+        Some("green")
+    );
+    assert_eq!(
+        (read(&servers, "live"), read(&servers, "green")),
+        ("green".into(), "1.0.0".into())
+    );
+    let second = api.deploy("preview", "1.1.0").1.unwrap().deployment.id;
+    assert_eq!(
+        api.finished(second).deployment.slot.as_deref(),
+        Some("blue")
+    );
+    assert_eq!(
+        (read(&servers, "live"), read(&servers, "blue")),
+        ("blue".into(), "1.1.0".into())
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}

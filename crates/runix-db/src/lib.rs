@@ -261,6 +261,51 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates an environment.
+    pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO environments (name, body) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(&env.name)
+        .bind(Json(env))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn environments(&self) -> Result<Vec<runix_deploy::Environment>, Error> {
+        let rows = sqlx::query("SELECT body FROM environments ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("environment", row.try_get("body")?))
+            .collect()
+    }
+
+    /// Creates or updates a deployment of the journal.
+    pub async fn save_deployment(&self, d: &runix_deploy::Deployment) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO deployments (id, body) VALUES ($1, $2)
+             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(int(d.id))
+        .bind(Json(d))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The journal, the oldest first.
+    pub async fn deployments(&self) -> Result<Vec<runix_deploy::Deployment>, Error> {
+        let rows = sqlx::query("SELECT body FROM deployments ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("deployment", row.try_get("body")?))
+            .collect()
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(
