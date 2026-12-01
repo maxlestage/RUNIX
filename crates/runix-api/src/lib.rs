@@ -15,6 +15,7 @@
 //! for now; finer-grained state comes with the scale.
 
 mod artifacts;
+mod cluster;
 mod deploys;
 mod hooks;
 mod lab;
@@ -24,6 +25,8 @@ mod replay;
 mod secrets;
 mod tests;
 mod ui;
+
+pub use cluster::{Node, node};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -431,14 +434,23 @@ pub fn run(
     address: &str,
     config: Config,
     database: Option<&str>,
+    node: Option<Node>,
     ready: impl FnOnce(std::net::SocketAddr),
 ) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let app = match database {
-            Some(url) => {
+        let app = match (database, node) {
+            (Some(url), Some(node)) => cluster::node(config, url, node)
+                .await
+                .map_err(|e| std::io::Error::other(format!("database: {e}")))?,
+            (None, Some(_)) => {
+                return Err(std::io::Error::other(
+                    "a node of a cluster needs a database",
+                ));
+            }
+            (Some(url), None) => {
                 let db = Db::connect(url)
                     .await
                     .map_err(|e| std::io::Error::other(format!("database: {e}")))?;
@@ -446,7 +458,7 @@ pub fn run(
                     .await
                     .map_err(|e| std::io::Error::other(format!("database: {e}")))?
             }
-            None => router(config),
+            (None, None) => router(config),
         };
         let listener = tokio::net::TcpListener::bind(address).await?;
         ready(listener.local_addr()?);

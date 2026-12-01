@@ -34,6 +34,8 @@ pub struct ServerOptions {
     pub webhook_secret: Option<String>,
     pub data: PathBuf,
     pub lab: bool,
+    pub node: Option<String>,
+    pub advertise: Option<String>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -45,6 +47,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         webhook_secret,
         data,
         lab,
+        node,
+        advertise,
     } = options;
     let listen = listen.as_str();
     let webhook_secret = webhook_secret
@@ -92,13 +96,33 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             let _ = writeln!(out, "  git webhooks: http://{address}/api/v1/hooks/git");
         }
     };
+    if node.is_some() && database.is_none() {
+        eprintln!(
+            "{} a node of a cluster needs a database (--database or RUNIX_DATABASE_URL)",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    let node = node.map(|name| runix_api::Node {
+        name,
+        address: advertise.unwrap_or_else(|| format!("http://{listen}")),
+    });
+    if let Some(node) = &node {
+        let _ = writeln_err(
+            paint,
+            &format!(
+                "node {} of a cluster: it serves once it leads; the agents take every node (--server URL,URL…)",
+                node.name
+            ),
+        );
+    }
     if database.is_none() {
         let _ = writeln_err(
             paint,
             "no database (--database or RUNIX_DATABASE_URL): the state is lost when the server stops",
         );
     }
-    match runix_api::run(listen, config, database.as_deref(), ready) {
+    match runix_api::run(listen, config, database.as_deref(), node, ready) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{} cannot serve on {listen}: {e}", paint.err("✗"));
