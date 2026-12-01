@@ -24,7 +24,8 @@ use runix_runner_agent::Profile;
 /// How the agent connects and works.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// `http://host:port` of the server.
+    /// `http://host:port` of the server; for the nodes of a cluster, every one of them,
+    /// separated by commas: the agent goes to the one that answers.
     pub server: String,
     /// A registration token of the server.
     pub token: String,
@@ -43,6 +44,8 @@ pub struct Config {
 pub struct Client {
     http: ureq::Agent,
     base: String,
+    /// Every node it may talk to; `base` is one of them.
+    servers: Vec<String>,
     secret: Option<String>,
 }
 
@@ -74,11 +77,36 @@ impl Client {
             .http_status_as_error(false)
             .build()
             .into();
+        let servers: Vec<String> = server
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
         Client {
             http,
-            base: server.trim_end_matches('/').to_owned(),
+            base: servers.first().cloned().unwrap_or_default(),
+            servers,
             secret: None,
         }
+    }
+
+    /// The server it talks to now.
+    pub fn server(&self) -> &str {
+        &self.base
+    }
+
+    /// Goes to the next node of the cluster, if it was given several; whether it did.
+    pub fn next_server(&mut self) -> bool {
+        if self.servers.len() < 2 {
+            return false;
+        }
+        let at = self
+            .servers
+            .iter()
+            .position(|s| *s == self.base)
+            .unwrap_or(0);
+        self.base = self.servers[(at + 1) % self.servers.len()].clone();
+        true
     }
 
     /// A connection as an agent that registered before, with its secret.
@@ -323,10 +351,27 @@ pub fn serve_with(
         capacity: config.capacity.max(1),
         profile: profile.clone(),
     };
-    let registered = client.register(&register)?;
+    // With several nodes, the one that answers (the others stand by).
+    let mut tries = 0usize;
+    let registered = loop {
+        match client.register(&register) {
+            Ok(r) => break r,
+            Err(e @ Error::Unreachable(_))
+                if !stop.load(Ordering::Relaxed) && client.next_server() =>
+            {
+                say(&format!("{e}: trying {}", client.server()));
+                tries += 1;
+                if tries.is_multiple_of(config.server.split(',').count()) {
+                    std::thread::sleep(config.poll.max(Duration::from_millis(200)));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
     say(&format!(
         "registered with {} as {}",
-        config.server, registered.agent
+        client.server(),
+        registered.agent
     ));
     // A heartbeat well within the time after which the server counts the agent as lost.
     let beat = Duration::from_secs(registered.offline_after.max(3) / 3);
@@ -492,8 +537,13 @@ pub fn serve_with(
             }
             Err(e @ Error::Unreachable(_)) => {
                 failures += 1;
-                // The jobs keep running; their lines and results wait for the server.
-                say(&format!("{e} (retrying)"));
+                // The jobs keep running; their lines and results wait for the server, or
+                // go to another node of the cluster.
+                if client.next_server() {
+                    say(&format!("{e}: trying {}", client.server()));
+                } else {
+                    say(&format!("{e} (retrying)"));
+                }
                 if stopping && running.is_empty() {
                     if !ended.is_empty() {
                         say(&format!(

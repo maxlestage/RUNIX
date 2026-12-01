@@ -237,6 +237,15 @@ enum Command {
         /// server that runs real work.
         #[arg(long)]
         lab: bool,
+        /// Run as a node of a cluster on the database (--database): one node leads and
+        /// serves, the others stand by and take over when it dies. The nodes share
+        /// their --data folder (the artifacts and the key of the secrets).
+        #[arg(long)]
+        node: Option<String>,
+        /// With --node: the address the agents and the other nodes reach this node at
+        /// (by default http://LISTEN).
+        #[arg(long)]
+        advertise: Option<String>,
     },
 }
 
@@ -1271,6 +1280,8 @@ fn main() -> ExitCode {
             webhook_secret,
             data,
             lab,
+            node,
+            advertise,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1280,6 +1291,8 @@ fn main() -> ExitCode {
                 webhook_secret,
                 data,
                 lab,
+                node,
+                advertise,
             },
             &paint,
         ),

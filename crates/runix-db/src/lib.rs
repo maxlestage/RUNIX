@@ -64,6 +64,51 @@ pub struct Stored {
     pub jobs: Vec<(JobRow, Vec<Line>)>,
 }
 
+/// A node of a cluster, as it last said.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeRow {
+    pub name: String,
+    /// Where it answers.
+    pub address: String,
+    /// `leader` or `standby`.
+    pub role: String,
+    /// Since it last said so.
+    pub seen: std::time::Duration,
+    /// Since it started.
+    pub up: std::time::Duration,
+}
+
+/// The key of the advisory lock the leader of a cluster holds.
+const LEADER: i64 = 0x0052_554e_4958;
+
+/// Being the leader of the nodes on a database: the advisory lock, held by a
+/// connection of its own. When the node dies, its connection closes and PostgreSQL
+/// releases the lock: another node takes it.
+pub struct Leadership {
+    connection: sqlx::PgConnection,
+}
+
+impl Leadership {
+    /// The leadership, if no other node holds it now.
+    pub async fn take(url: &str) -> Result<Option<Leadership>, Error> {
+        use sqlx::Connection;
+        let mut connection = sqlx::PgConnection::connect(url).await?;
+        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(LEADER)
+            .fetch_one(&mut connection)
+            .await?;
+        Ok(got.then_some(Leadership { connection }))
+    }
+
+    /// Still held: the connection that holds the lock answers.
+    pub async fn held(&mut self) -> bool {
+        sqlx::query("SELECT 1")
+            .execute(&mut self.connection)
+            .await
+            .is_ok()
+    }
+}
+
 /// A connection pool to the database.
 #[derive(Clone, Debug)]
 pub struct Db {
@@ -237,6 +282,43 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// A node of the cluster is there, in this role.
+    pub async fn node_seen(&self, name: &str, address: &str, role: &str) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO nodes (name, address, role) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET address = $2, role = $3, seen_at = now()",
+        )
+        .bind(name)
+        .bind(address)
+        .bind(role)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The nodes of the cluster, by name.
+    pub async fn nodes(&self) -> Result<Vec<NodeRow>, Error> {
+        sqlx::query(
+            "SELECT name, address, role,
+                    EXTRACT(EPOCH FROM now() - seen_at)::float8 AS seen,
+                    EXTRACT(EPOCH FROM now() - started_at)::float8 AS up
+             FROM nodes ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(NodeRow {
+                name: row.try_get("name")?,
+                address: row.try_get("address")?,
+                role: row.try_get("role")?,
+                seen: std::time::Duration::from_secs_f64(row.try_get::<f64, _>("seen")?.max(0.0)),
+                up: std::time::Duration::from_secs_f64(row.try_get::<f64, _>("up")?.max(0.0)),
+            })
+        })
+        .collect()
     }
 
     /// Whether the database answers, and how fast.

@@ -360,6 +360,25 @@ pub fn deployment(id: u64) -> String {
 /// the faults of RUNIX LAB, on a server started with `--lab` only.
 pub const FAULTS: &str = "/api/v1/lab/faults";
 
+/// The nodes of a cluster on one database (any node answers).
+pub const NODES: &str = "/api/v1/nodes";
+
+/// A node of a cluster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeView {
+    pub name: String,
+    /// Where it answers.
+    pub address: String,
+    /// `leader` (it serves) or `standby` (it waits to take over).
+    pub role: String,
+    /// Seconds since it last said it was there.
+    pub seen: u64,
+    /// Seconds since it started.
+    pub up: u64,
+    /// Heard from in the last 5 seconds.
+    pub online: bool,
+}
+
 /// The health of the server: every service checked.
 pub const HEALTH: &str = "/api/v1/health";
 /// What needs attention now.

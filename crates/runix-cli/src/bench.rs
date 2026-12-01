@@ -188,7 +188,7 @@ fn server(token: &str) -> String {
             data: std::env::temp_dir().join(format!("runix-bench-{}", std::process::id())),
             lab: true,
         };
-        let _ = runix_api::run("127.0.0.1:0", config, None, move |address| {
+        let _ = runix_api::run("127.0.0.1:0", config, None, None, move |address| {
             let _ = tx.send(address);
         });
     });

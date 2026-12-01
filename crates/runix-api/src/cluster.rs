@@ -1,0 +1,176 @@
+//! Several RUNIX nodes on one database: one leads and serves, the others stand by.
+//!
+//! The leader holds an advisory lock of PostgreSQL on a connection of its own. A node
+//! on standby answers 503 (saying which node leads) and tries to take the lock every
+//! half second: when the leader dies, its connection closes, PostgreSQL releases the
+//! lock, a standby takes it, loads the state from the database, and serves. A leader
+//! whose lock connection stops answering stops serving at once (it may no longer be
+//! the leader). The agents, given every node (`--server URL,URL…`), go to the one that
+//! answers, and deliver there what waited (see the recovery of the agent).
+
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use runix_db::{Db, Leadership};
+use runix_runner::protocol::{self, NodeView};
+use tower::ServiceExt;
+
+use crate::Config;
+
+/// This node: its name in the cluster, and the address the others and the agents
+/// reach it at.
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub name: String,
+    pub address: String,
+}
+
+struct Cluster {
+    node: Node,
+    config: Config,
+    url: String,
+    db: Db,
+    /// The routes of the server, while this node leads.
+    active: RwLock<Option<Router>>,
+}
+
+/// How often a node says it is there, checks its lock, or tries to take it.
+const TICK: Duration = Duration::from_millis(500);
+
+/// The routes of a node of a cluster on the database at `url`: it serves once it
+/// leads, and stands by until then.
+pub async fn node(config: Config, url: &str, node: Node) -> Result<Router, runix_db::Error> {
+    let db = Db::connect(url).await?;
+    let cluster = Arc::new(Cluster {
+        node,
+        config,
+        url: url.to_owned(),
+        db,
+        active: RwLock::new(None),
+    });
+    tokio::spawn(elect(cluster.clone()));
+    Ok(Router::new()
+        .route(protocol::NODES, get(nodes))
+        .fallback(dispatch)
+        .with_state(cluster))
+}
+
+fn leads(cluster: &Cluster) -> bool {
+    cluster.active.read().is_ok_and(|a| a.is_some())
+}
+
+fn set(cluster: &Cluster, router: Option<Router>) {
+    if let Ok(mut active) = cluster.active.write() {
+        *active = router;
+    }
+}
+
+async fn elect(cluster: Arc<Cluster>) {
+    let mut leadership: Option<Leadership> = None;
+    loop {
+        match &mut leadership {
+            Some(held) => {
+                let alive = tokio::time::timeout(Duration::from_secs(2), held.held())
+                    .await
+                    .unwrap_or(false);
+                if !alive {
+                    // Perhaps no longer the leader: stop serving now.
+                    set(&cluster, None);
+                    leadership = None;
+                    eprintln!("node {}: lost the lead, standing by", cluster.node.name);
+                }
+            }
+            None => {
+                if let Ok(Ok(Some(taken))) =
+                    tokio::time::timeout(Duration::from_secs(5), Leadership::take(&cluster.url))
+                        .await
+                {
+                    // The state as the previous leader left it.
+                    match crate::open(cluster.config.clone(), cluster.db.clone()).await {
+                        Ok(router) => {
+                            set(&cluster, Some(router));
+                            leadership = Some(taken);
+                            eprintln!("node {}: leads", cluster.node.name);
+                        }
+                        Err(e) => {
+                            eprintln!("node {}: cannot load the state: {e}", cluster.node.name)
+                        }
+                    }
+                }
+            }
+        }
+        let role = if leads(&cluster) { "leader" } else { "standby" };
+        let _ = cluster
+            .db
+            .node_seen(&cluster.node.name, &cluster.node.address, role)
+            .await;
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+async fn views(cluster: &Cluster) -> Vec<NodeView> {
+    cluster
+        .db
+        .nodes()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| NodeView {
+            online: n.seen < Duration::from_secs(5),
+            name: n.name,
+            address: n.address,
+            role: n.role,
+            seen: n.seen.as_secs(),
+            up: n.up.as_secs(),
+        })
+        .collect()
+}
+
+/// `GET /api/v1/nodes`: answered by any node, leader or not.
+async fn nodes(State(cluster): State<Arc<Cluster>>, headers: HeaderMap) -> Response {
+    let token_ok = crate::bearer(&headers).is_some_and(|given| {
+        let given = crate::hash(given);
+        cluster
+            .config
+            .tokens
+            .iter()
+            .any(|t| !t.is_empty() && crate::same(&crate::hash(t), &given))
+    });
+    if !token_ok {
+        return crate::refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed")
+            .into_response();
+    }
+    Json(views(&cluster).await).into_response()
+}
+
+/// Everything else: served while this node leads; on standby, 503 and who leads.
+async fn dispatch(State(cluster): State<Arc<Cluster>>, request: Request) -> Response {
+    let active = cluster.active.read().ok().and_then(|a| a.clone());
+    if let Some(router) = active {
+        return match router.oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+    }
+    let leader = views(&cluster)
+        .await
+        .into_iter()
+        .find(|n| n.role == "leader" && n.online);
+    let why = match leader {
+        Some(l) => format!(
+            "node {} stands by: node {} leads, at {}",
+            cluster.node.name, l.name, l.address
+        ),
+        None => format!("node {} stands by: no node leads yet", cluster.node.name),
+    };
+    let mut response = crate::refuse(StatusCode::SERVICE_UNAVAILABLE, why).into_response();
+    response
+        .headers_mut()
+        .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+    response
+}
