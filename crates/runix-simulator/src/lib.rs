@@ -8,6 +8,8 @@
 //! simulate failures and exit codes, reproducibly (a seed). A simulated result is never
 //! presented as a real one.
 
+pub mod mac;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -114,6 +116,11 @@ pub fn parse_profile(text: &str) -> Result<Profile, String> {
         .collect();
     let has = |n: &str| names.iter().any(|x| x == n);
     let pools = runix_runner_agent::pools(&platform, has);
+    let simulators = if platform == "macos" {
+        mac::devices(has)
+    } else {
+        Vec::new()
+    };
     let resources = spec.resources.unwrap_or(Resources {
         cpu: None,
         memory: None,
@@ -136,7 +143,7 @@ pub fn parse_profile(text: &str) -> Result<Profile, String> {
             disk_free: bytes(&resources.disk),
         },
         capabilities,
-        simulators: Vec::new(),
+        simulators,
         pools,
     })
 }
@@ -163,7 +170,7 @@ pub fn built_in(name: &str) -> Option<Profile> {
                 "arm64",
                 16,
                 "64GB",
-                "[swift, xcode, ios, xctest, archive]",
+                "[swift, xcode, ios, xctest, xcuitest, archive, ipa_export, watchos, tvos, visionos, notarization]",
             ),
             "arm" => (
                 "arm-simulator",
@@ -191,6 +198,9 @@ pub struct Settings {
     pub failure_rate: f64,
     /// Makes the failures reproducible: the same seed, the same failures.
     pub seed: u64,
+    /// The simulated machine: on a Mac, the Apple tools are simulated against it (its
+    /// SDKs, its devices).
+    pub machine: Option<Profile>,
 }
 
 impl Default for Settings {
@@ -199,6 +209,7 @@ impl Default for Settings {
             step: Duration::from_millis(200),
             failure_rate: 0.0,
             seed: 0,
+            machine: None,
         }
     }
 }
@@ -240,7 +251,41 @@ pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line
         std::thread::sleep(settings.step);
         match action {
             Action::Builtin { name } => say(format!("$ {name}")),
-            Action::Run { command, .. } => say(format!("$ {command}")),
+            Action::Run { command, .. } => {
+                say(format!("$ {command}"));
+                // On a simulated Mac, what the Apple tools would answer.
+                if let Some(machine) = settings
+                    .machine
+                    .as_ref()
+                    .filter(|m| m.machine.platform == "macos")
+                {
+                    let pick = |key: &str| {
+                        draw(settings, &format!("{}#{key}", job.id), assignment.attempt)
+                    };
+                    for part in command.split("&&").map(str::trim) {
+                        let Some(ran) = mac::run(part, machine, &pick) else {
+                            continue;
+                        };
+                        for line in ran.lines {
+                            say(line);
+                        }
+                        if ran.code != 0 {
+                            say(format!("exit code {} (simulated)", ran.code));
+                            return JobResult {
+                                id: job.id.clone(),
+                                status: Status::Failed {
+                                    step,
+                                    code: Some(ran.code),
+                                },
+                                attempts: 1,
+                                duration: started.elapsed(),
+                                log: None,
+                                artifacts: Vec::new(),
+                            };
+                        }
+                    }
+                }
+            }
             Action::Artifact { upload, name } => {
                 say(format!(
                     "$ artifact upload {upload} as {name} (nothing kept: simulated)"
@@ -380,6 +425,7 @@ mod tests {
             step: Duration::ZERO,
             failure_rate: 1.0,
             seed: 42,
+            ..Settings::default()
         };
         let a = play(&settings, &assignment("ios"), &Mutex::new(Vec::new()));
         let b = play(&settings, &assignment("ios"), &Mutex::new(Vec::new()));
