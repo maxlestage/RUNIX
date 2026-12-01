@@ -33,8 +33,8 @@ html{-webkit-text-size-adjust:100%;text-size-adjust:100%;background:var(--bg)}
 body{margin:0;min-width:0;font:400 16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--fg);background:var(--bg);overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
 a{color:inherit}
 :focus-visible{outline:2px solid var(--green);outline-offset:3px;border-radius:6px}
-.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line)}
-.brand{font-weight:700;letter-spacing:.08em;text-decoration:none;background:linear-gradient(100deg,#00ff9d,#19e3d2);-webkit-background-clip:text;background-clip:text;color:transparent}
+.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.brand{white-space:nowrap;font-weight:700;letter-spacing:.08em;text-decoration:none;background:linear-gradient(100deg,#00ff9d,#19e3d2);-webkit-background-clip:text;background-clip:text;color:transparent}
 main{width:100%;max-width:960px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:1.4rem;line-height:1.25;margin:0 0 6px}
 h2{font-size:1rem;margin:28px 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
@@ -52,7 +52,7 @@ a.card:hover{border-color:#27353e}
 .ok{color:var(--green)}.bad{color:var(--red)}.run{color:var(--blue)}.wait{color:var(--amber)}.sim{color:var(--violet)}.off{color:var(--dim)}.warn{color:var(--orange)}.reuse{color:var(--teal)}
 .empty{padding:18px;border:1px dashed var(--line);border-radius:14px;color:var(--muted)}
 .log{margin:14px 0 0;padding:14px;border:1px solid var(--line);border-radius:14px;background:#030506;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
-.nav{display:flex;align-items:center;gap:14px}.nav a{color:var(--muted);text-decoration:none}
+.nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 14px}.nav a,.nav button{white-space:nowrap}.nav a{color:var(--muted);text-decoration:none;font-size:.95rem}
 form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.filters{grid-template-columns:repeat(3,1fr) auto;align-items:end}}
 .actions{margin-top:24px;display:grid;gap:8px;justify-items:start}
 .files{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:6px}.files a{color:var(--teal)}
@@ -98,7 +98,7 @@ fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &st
         esc(title)
     );
     if signed_in {
-        html.push_str("<nav class=\"nav\"><a href=\"/releases\">Releases</a><a href=\"/tests\">Tests</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
+        html.push_str("<nav class=\"nav\"><a href=\"/environments\">Deploys</a><a href=\"/releases\">Releases</a><a href=\"/tests\">Tests</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
     }
     let _ = write!(html, "</header><main>{body}</main></body></html>");
     let mut response = (code, html).into_response();
@@ -487,6 +487,119 @@ pub(crate) async fn release_change(
             runix_runner::protocol::encode(&version)
         ))
         .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// The environments, the version each runs, and their journal.
+pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    use runix_deploy::{DeploymentState as S, Kind};
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let mut body = String::from(
+        "<h1>Deployments</h1><p class=\"sub\">Environments, the version each runs, and their journal.</p>",
+    );
+    if inner.environments.is_empty() {
+        body.push_str("<p class=\"empty\">No environment yet: <code>runix env set production --deploy … --server …</code></p>");
+    }
+    for env in &inner.environments {
+        let _ = write!(
+            body,
+            "<h2>{}</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&env.name),
+            esc(env.active.as_deref().unwrap_or("nothing deployed"))
+        );
+        badge(&mut body, ("reuse", env.strategy.name()));
+        if env.locked {
+            badge(&mut body, ("wait", "locked"));
+        }
+        let _ = write!(
+            body,
+            "</div><p class=\"meta\">{} instance{} on {}{}{}</p><ul class=\"files\">",
+            env.instances,
+            if env.instances == 1 { "" } else { "s" },
+            esc(&env.runner),
+            if env.approval { " · approval" } else { "" },
+            if env.auto_rollback {
+                " · rolls back by itself"
+            } else {
+                ""
+            }
+        );
+        for d in inner
+            .deployments
+            .iter()
+            .rev()
+            .filter(|d| d.environment == env.name)
+            .take(10)
+        {
+            let (class, word) = match d.state {
+                S::Succeeded => ("ok", "succeeded"),
+                S::Failed => ("bad", "failed"),
+                S::Running => ("run", "running"),
+                S::WaitingApproval => ("wait", "waiting for approval"),
+                S::Cancelled => ("off", "cancelled"),
+            };
+            let _ = write!(
+                body,
+                "<li><span class=\"name\">#{} {}{} → {}</span> ",
+                d.id,
+                if d.kind == Kind::Rollback {
+                    "rollback "
+                } else {
+                    ""
+                },
+                esc(d.from.as_deref().unwrap_or("nothing")),
+                esc(&d.version)
+            );
+            badge(&mut body, (class, word));
+            if let Some(p) = d.pipeline {
+                let _ = write!(body, " <a href=\"/pipelines/{p}\">pipeline #{p}</a>");
+            }
+            if let Some(reason) = &d.reason {
+                let _ = write!(body, "<p class=\"why\">{}</p>", esc(reason));
+            }
+            if d.state == S::WaitingApproval {
+                let _ = write!(
+                    body,
+                    "<form class=\"row\" method=\"post\" action=\"/deployments/{0}/approve\"><button>Approve</button><button class=\"quiet\" formaction=\"/deployments/{0}/cancel\">Cancel</button></form>",
+                    d.id
+                );
+            }
+            body.push_str("</li>");
+        }
+        body.push_str("</ul></div>");
+    }
+    page(
+        StatusCode::OK,
+        "Deployments",
+        inner.deployments.iter().any(|d| d.state == S::Running),
+        true,
+        &body,
+    )
+}
+
+/// Approves or cancels a deployment, for a signed-in person.
+pub(crate) async fn deployment_decide(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(u64, String)>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let approve = match action.as_str() {
+        "approve" => true,
+        "cancel" => false,
+        _ => return not_found("No such action"),
+    };
+    let result = crate::deploys::decide(&mut inner, id, approve);
+    server.persist(&mut inner).await;
+    match result {
+        Ok(_) => Redirect::to("/environments").into_response(),
         Err(refusal) => refusal.into_response(),
     }
 }

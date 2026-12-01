@@ -1950,6 +1950,7 @@ dependencies = [
  "http-body-util",
  "runix-artifacts",
  "runix-db",
+ "runix-deploy",
  "runix-executor",
  "runix-runner",
  "runix-runner-agent",
@@ -1991,6 +1992,7 @@ dependencies = [
  "clap",
  "runix-api",
  "runix-artifacts",
+ "runix-deploy",
  "runix-executor",
  "runix-runner",
  "runix-runner-agent",
@@ -1999,6 +2001,7 @@ dependencies = [
  "runix-simulator",
  "runix-tests",
  "runix-workflow",
+ "serde",
  "serde_json",
  "ureq",
 ]
@@ -2007,6 +2010,7 @@ dependencies = [
 name = "runix-db"
 version = "0.1.0"
 dependencies = [
+ "runix-deploy",
  "runix-executor",
  "runix-runner",
  "runix-runner-agent",
@@ -2017,6 +2021,14 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "runix-deploy"
+version = "0.1.0"
+dependencies = [
+ "runix-workflow",
+ "serde",
 ]
 
 [[package]]

@@ -1,0 +1,14 @@
+[package]
+name = "runix-deploy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The deployment engine of RUNIX: environments, strategies (rolling, blue/green, canary, recreate), health checks, approvals, locks, a journal and a way back."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+runix-workflow = { path = "../runix-workflow" }

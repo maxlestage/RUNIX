@@ -324,6 +324,20 @@ impl Release {
     }
 }
 
+/// `GET`: the environments (a list of `runix_deploy::Environment`).
+pub const ENVIRONMENTS: &str = "/api/v1/environments";
+
+/// `PUT` (an environment), `GET` (with its journal): an environment. With `/deploy`
+/// (`POST`, a `DeployRequest`), `/rollback`, `/lock`, `/unlock`.
+pub fn environment(name: &str) -> String {
+    format!("{ENVIRONMENTS}/{}", encode(name))
+}
+
+/// `GET`: a deployment and what it changes. With `/approve` or `/cancel` (`POST`).
+pub fn deployment(id: u64) -> String {
+    format!("/api/v1/deployments/{id}")
+}
+
 /// A tool of the machine that ran a job (or its system), and its version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {

@@ -16,6 +16,8 @@
 //! runix pipeline submit [FILE]     send a pipeline to a server, and follow it (--wait)
 //! runix pipeline replay ID         replay it at the same commit, and compare
 //! runix release create|publish|…   releases: notes, checksums, provenance
+//! runix env set|show|rollback …     environments, their journal
+//! runix deploy VERSION --to ENV     deploy a release (rolling, blue-green, canary…)
 //! ```
 
 use std::io::IsTerminal;
@@ -142,6 +144,28 @@ enum Command {
         #[command(subcommand)]
         command: ReleaseCommand,
     },
+    /// The environments of a server (staging, production…): how a release is deployed
+    /// there, and their journal.
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
+    /// Deploy a release to an environment of a server: a real pipeline cut by its
+    /// strategy, rolled back by itself when it fails if the environment says so.
+    Deploy {
+        /// The version of the release.
+        version: String,
+        /// The environment.
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+        /// Follow it to its end (exit code 0 when it succeeded).
+        #[arg(long)]
+        wait: bool,
+    },
     /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
     /// them, masked in the logs.
     Secret {
@@ -264,6 +288,102 @@ pub(crate) enum ReleaseCommand {
         version: String,
         /// Files or folders to put in it.
         files: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum EnvCommand {
+    /// Create an environment, or change how it deploys.
+    Set {
+        name: String,
+        #[arg(long)]
+        server: String,
+        /// The command that deploys one instance (it gets RUNIX_WITH_VERSION,
+        /// RUNIX_WITH_INSTANCE, RUNIX_WITH_ENVIRONMENT, RUNIX_WITH_SLOT).
+        #[arg(long)]
+        deploy: String,
+        /// The health check of an instance, after it is deployed.
+        #[arg(long)]
+        check: Option<String>,
+        /// rolling, blue-green, canary or recreate.
+        #[arg(long, default_value = "rolling")]
+        strategy: String,
+        #[arg(long, default_value_t = 1)]
+        instances: u32,
+        /// Where the deployment runs: linux, macos, windows.
+        #[arg(long, default_value = "linux")]
+        runner: String,
+        /// recreate: the command that stops everything.
+        #[arg(long)]
+        stop: Option<String>,
+        /// blue-green: the command that switches the traffic.
+        #[arg(long)]
+        switch: Option<String>,
+        /// A deployment waits for an approval.
+        #[arg(long)]
+        approval: bool,
+        /// Only published releases.
+        #[arg(long)]
+        published_only: bool,
+        /// A failed deployment goes back to the version before by itself.
+        #[arg(long)]
+        auto_rollback: bool,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The environments and the version each runs.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// An environment and its journal.
+    Show {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// No deployment while locked.
+    Lock {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    Unlock {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Back to the version before the one that runs.
+    Rollback {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Approve a deployment that waits for an approval.
+    Approve {
+        deployment: u64,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Cancel a deployment that waits for an approval.
+    Cancel {
+        deployment: u64,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -961,6 +1081,14 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Env { command } => remote::env(command, &paint),
+        Command::Deploy {
+            version,
+            to,
+            server,
+            token,
+            wait,
+        } => remote::deploy(&version, &to, &server, token, wait, &paint),
         Command::Release { command } => remote::release(command, &paint),
         Command::Tests {
             runs,

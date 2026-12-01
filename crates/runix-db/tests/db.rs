@@ -233,3 +233,44 @@ async fn releases_are_kept_and_updated() {
     db.save_release(&release).await.unwrap();
     assert_eq!(db.releases().await.unwrap(), vec![release]);
 }
+
+#[tokio::test]
+async fn environments_and_the_journal_are_kept() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let env = runix_deploy::Environment {
+        name: "production".into(),
+        strategy: runix_deploy::Strategy::Canary,
+        instances: 3,
+        deploy: "./deploy.sh".into(),
+        check: Some("./check.sh".into()),
+        stop: None,
+        switch: None,
+        runner: "linux".into(),
+        approval: true,
+        locked: false,
+        published_only: true,
+        auto_rollback: true,
+        active: Some("1.0.0".into()),
+        slot: None,
+    };
+    db.save_environment(&env).await.unwrap();
+    let d = runix_deploy::Deployment {
+        id: 1,
+        environment: "production".into(),
+        version: "1.0.0".into(),
+        from: None,
+        kind: runix_deploy::Kind::Deploy,
+        strategy: runix_deploy::Strategy::Canary,
+        state: runix_deploy::DeploymentState::Succeeded,
+        pipeline: Some(4),
+        rolls_back: None,
+        slot: None,
+        created_at: 1,
+        finished_at: Some(2),
+        reason: None,
+    };
+    db.save_deployment(&d).await.unwrap();
+    assert_eq!(db.environments().await.unwrap(), vec![env]);
+    assert_eq!(db.deployments().await.unwrap(), vec![d]);
+}

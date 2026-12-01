@@ -15,6 +15,7 @@
 //! for now; finer-grained state comes with the scale.
 
 mod artifacts;
+mod deploys;
 mod hooks;
 mod releases;
 mod replay;
@@ -160,6 +161,12 @@ struct Inner {
     secrets: Vec<runix_secrets::Sealed>,
     /// The releases, the oldest first.
     releases: Vec<protocol::Release>,
+    /// The environments deployments go to.
+    environments: Vec<runix_deploy::Environment>,
+    /// The journal of the deployments, the oldest first.
+    deployments: Vec<runix_deploy::Deployment>,
+    /// Environments or deployments changed since they were written to the database.
+    deploys_changed: bool,
 }
 
 struct Server {
@@ -206,6 +213,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     }
     inner.secrets = db.secrets().await?;
     inner.releases = db.releases().await?;
+    inner.environments = db.environments().await?;
+    inner.deployments = db.deployments().await?;
     let vault = runix_secrets::Vault::open(&config.data.join("secrets.key"));
     for stored in db.pipelines().await? {
         let id = stored.pipeline.id;
@@ -304,6 +313,24 @@ fn routes(server: Server) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/hooks/git", post(hooks::git))
         .route(protocol::TESTS, get(tests::api))
+        .route(protocol::ENVIRONMENTS, get(deploys::list))
+        .route(
+            "/api/v1/environments/{name}",
+            get(deploys::get).put(deploys::set),
+        )
+        .route(
+            "/api/v1/environments/{name}/deploy",
+            post(deploys::deploy_route),
+        )
+        .route(
+            "/api/v1/environments/{name}/{action}",
+            post(deploys::action),
+        )
+        .route("/api/v1/deployments/{id}", get(deploys::deployment))
+        .route(
+            "/api/v1/deployments/{id}/{action}",
+            post(deploys::deployment_action),
+        )
         .route(
             protocol::RELEASES,
             get(releases::list).post(releases::create),
@@ -331,6 +358,8 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
+        .route("/environments", get(ui::environments))
+        .route("/deployments/{id}/{action}", post(ui::deployment_decide))
         .route("/releases", get(ui::releases))
         .route("/releases/{version}", get(ui::release))
         .route("/releases/{version}/SHA256SUMS", get(ui::release_sums))
@@ -479,6 +508,22 @@ impl Server {
                 }
             }
         }
+        if inner.deploys_changed {
+            let mut ok = true;
+            for env in &inner.environments {
+                if let Err(e) = db.save_environment(env).await {
+                    failed = Some(e);
+                    ok = false;
+                }
+            }
+            for d in &inner.deployments {
+                if let Err(e) = db.save_deployment(d).await {
+                    failed = Some(e);
+                    ok = false;
+                }
+            }
+            inner.deploys_changed = !ok;
+        }
         if let Some(e) = failed {
             eprintln!("runix server: database write failed, retried at the next request: {e}");
         }
@@ -548,6 +593,7 @@ impl Inner {
             settle(pipeline);
         }
         self.explain();
+        deploys::progress(self);
     }
 
     /// Says, for every job ready to run, why no agent has it yet: every compatible
@@ -931,6 +977,8 @@ async fn finish(
         p.jobs[job].state = JobState::Done(status);
         settle(p);
     }
+    // A deployment whose pipeline ended: succeeded, or failed (and rolled back).
+    deploys::progress(&mut inner);
     server.persist(&mut inner).await;
     StatusCode::NO_CONTENT.into_response()
 }
@@ -975,10 +1023,26 @@ impl Server {
         context: &Context,
         approve: Vec<String>,
     ) -> (u64, usize) {
+        let mut inner = self.inner.lock().await;
+        let created = inner.add_pipeline(workflow, source, context, approve);
+        self.persist(&mut inner).await;
+        created
+    }
+}
+
+impl Inner {
+    /// A new pipeline of the workflow, planned for the context; its id and its number
+    /// of jobs.
+    fn add_pipeline(
+        &mut self,
+        workflow: &runix_workflow::Workflow,
+        source: Source,
+        context: &Context,
+        approve: Vec<String>,
+    ) -> (u64, usize) {
         let plan = runix_workflow::plan(workflow, context);
         let jobs = plan.jobs.iter().map(|_| Job::default()).collect();
-        let mut inner = self.inner.lock().await;
-        let id = inner.pipelines.last().map_or(1, |p| p.id + 1);
+        let id = self.pipelines.last().map_or(1, |p| p.id + 1);
         let mut pipeline = Pipeline {
             id,
             source,
@@ -991,9 +1055,9 @@ impl Server {
         };
         settle(&mut pipeline);
         let count = pipeline.jobs.len();
-        inner.pipelines.push(pipeline);
-        inner.explain();
-        self.persist(&mut inner).await;
+        self.pipelines.push(pipeline);
+        self.explain();
+        deploys::progress(self);
         (id, count)
     }
 }
