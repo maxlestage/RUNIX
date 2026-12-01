@@ -1876,6 +1876,8 @@ dependencies = [
  "axum",
  "getrandom 0.4.3",
  "hmac",
+ "http-body-util",
+ "runix-artifacts",
  "runix-db",
  "runix-executor",
  "runix-runner",
@@ -1886,7 +1888,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-util",
  "ureq",
+]
+
+[[package]]
+name = "runix-artifacts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
 ]
 
 [[package]]
@@ -1945,6 +1956,7 @@ dependencies = [
 name = "runix-runner"
 version = "0.1.0"
 dependencies = [
+ "runix-artifacts",
  "runix-executor",
  "runix-runner-agent",
  "runix-workflow",
@@ -2646,6 +2658,19 @@ dependencies = [
  "log",
  "tokio",
  "tungstenite",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]

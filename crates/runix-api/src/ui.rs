@@ -52,6 +52,7 @@ a.card:hover{border-color:#27353e}
 .ok{color:var(--green)}.bad{color:var(--red)}.run{color:var(--blue)}.wait{color:var(--amber)}.sim{color:var(--violet)}.off{color:var(--dim)}.warn{color:var(--orange)}.reuse{color:var(--teal)}
 .empty{padding:18px;border:1px dashed var(--line);border-radius:14px;color:var(--muted)}
 .log{margin:14px 0 0;padding:14px;border:1px solid var(--line);border-radius:14px;background:#030506;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.files{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:6px}.files a{color:var(--teal)}
 .log .runix{color:var(--teal)}.log .err{color:var(--red)}
 form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}
 label{color:var(--muted);font-size:.9rem}
@@ -262,6 +263,33 @@ fn badge(out: &mut String, (class, word): (&str, &str)) {
     let _ = write!(out, "<span class=\"badge {class}\">{word}</span>");
 }
 
+/// `1.2 MB`, `640 B`.
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+/// A file of an artifact, for a signed-in person.
+pub(crate) async fn download(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((pipeline, job, name, path)): Path<(u64, usize, String, String)>,
+) -> Response {
+    if !signed_in(&mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    crate::artifacts::download(&server, pipeline, job, &name, &path).await
+}
+
 fn short(revision: &str) -> &str {
     &revision[..revision.len().min(10)]
 }
@@ -462,6 +490,35 @@ pub(crate) async fn job(
     body.push_str("</div>");
     if let Some(agent) = &job.agent {
         let _ = write!(body, "<p class=\"sub\">on {}</p>", esc(agent));
+    }
+    if !job.artifacts.is_empty() {
+        body.push_str("<h2>Artifacts</h2><ul class=\"list\">");
+        for artifact in &job.artifacts {
+            let _ = write!(
+                body,
+                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span><span class=\"badge ok\">{}</span></div><ul class=\"files\">",
+                esc(&artifact.name),
+                size(artifact.size())
+            );
+            for file in &artifact.files {
+                let task = runix_runner::protocol::Task {
+                    pipeline: id,
+                    job: index,
+                };
+                let href = runix_runner::protocol::artifact_file(task, &artifact.name, &file.path)
+                    .replacen("/api/v1", "", 1);
+                let _ = write!(
+                    body,
+                    "<li><a href=\"{}\" download>{}</a> <span class=\"meta\">{} · sha256 {}</span></li>",
+                    esc(&href),
+                    esc(&file.path),
+                    size(file.size),
+                    esc(&file.sha256[..12.min(file.sha256.len())])
+                );
+            }
+            body.push_str("</ul></li>");
+        }
+        body.push_str("</ul><h2>Log</h2>");
     }
     if job.log.is_empty() {
         body.push_str("<p class=\"empty\">No output yet.</p>");

@@ -126,6 +126,9 @@ enum Command {
         /// point the forge at /api/v1/hooks/git.
         #[arg(long)]
         webhook_secret: Option<String>,
+        /// Where the server keeps its files (the artifacts).
+        #[arg(long, default_value = "runix-data")]
+        data: PathBuf,
     },
 }
 
@@ -761,12 +764,16 @@ fn main() -> ExitCode {
             token,
             database,
             webhook_secret,
+            data,
         } => remote::server(
-            &listen,
-            offline_after,
-            token,
-            database,
-            webhook_secret,
+            remote::ServerOptions {
+                listen,
+                offline_after,
+                token,
+                database,
+                webhook_secret,
+                data,
+            },
             &paint,
         ),
         Command::Pipeline {

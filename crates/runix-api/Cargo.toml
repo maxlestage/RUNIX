@@ -10,7 +10,9 @@ repository = "https://github.com/maxlestage/RUNIX"
 [dependencies]
 axum = "0.8"
 getrandom = "0.4"
+http-body-util = "0.1"
 hmac = "0.13"
+runix-artifacts = { path = "../runix-artifacts" }
 runix-db = { path = "../runix-db" }
 runix-executor = { path = "../runix-executor" }
 runix-runner = { path = "../runix-runner" }
@@ -20,7 +22,8 @@ runix-workflow = { path = "../runix-workflow" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "signal", "sync"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "signal", "sync", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]
 sha2 = "0.11"
