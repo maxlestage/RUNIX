@@ -9,11 +9,11 @@ pub mod tools;
 
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sysinfo::{Disks, System};
 
 /// What the machine is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     pub name: String,
     /// `linux`, `macos`, `windows`.
@@ -32,23 +32,23 @@ pub struct Machine {
 }
 
 /// A capability, and what it rests on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capability {
-    pub name: &'static str,
+    pub name: String,
     pub available: bool,
     /// A version, or why it is missing.
     pub detail: String,
 }
 
 /// Everything the agent found.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub machine: Machine,
     pub capabilities: Vec<Capability>,
     /// The iOS simulators that are installed and available.
     pub simulators: Vec<String>,
     /// The pools the machine may join, from its capabilities.
-    pub pools: Vec<&'static str>,
+    pub pools: Vec<String>,
 }
 
 impl Profile {
@@ -68,23 +68,23 @@ pub fn architecture(arch: &str) -> String {
 }
 
 /// The pools a machine may join, from what it can do: the pools of the RUNIX design.
-pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    let mut pools = Vec::new();
+pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut pools: Vec<String> = Vec::new();
     match platform {
         "linux" => {
-            pools.push("linux-general");
+            pools.push("linux-general".to_owned());
             if has("docker") {
-                pools.push("linux-heavy");
+                pools.push("linux-heavy".to_owned());
             }
         }
         "macos" if has("xcode") => {
-            pools.push("mac-native");
+            pools.push("mac-native".to_owned());
             if has("ios_simulator") {
-                pools.push("mac-ios");
+                pools.push("mac-ios".to_owned());
             }
             // Releases need signing, which a project configures explicitly.
             if has("apple_signing") && has("archive") {
-                pools.push("mac-release");
+                pools.push("mac-release".to_owned());
             }
         }
         _ => {}

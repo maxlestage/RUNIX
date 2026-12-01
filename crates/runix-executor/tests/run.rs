@@ -370,7 +370,7 @@ fn profile(platform: &str, arch: &str, caps: &[&'static str]) -> runix_runner_ag
         capabilities: caps
             .iter()
             .map(|&name| Capability {
-                name,
+                name: name.to_owned(),
                 available: true,
                 detail: "test".into(),
             })

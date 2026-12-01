@@ -33,13 +33,21 @@ What exists today:
 | [`crates/runix-executor`](crates/runix-executor) | runs a pipeline on this machine: a job starts as soon as its dependencies pass, several at once, each attempt in a new working directory (`checkout` copies the project); logs, exit codes, timeouts, retries, approvals, artifacts with their SHA-256. Simulated jobs are never run, and a job that needs another operating system is reported as unavailable. A job with `container: <image>` runs in a new Docker container, destroyed afterwards, and its resources are enforced by Docker (CPUs, memory without extra swap, processes, no network) |
 | [`crates/runix-runner-agent`](crates/runix-runner-agent) | the agent of a machine: what it is (OS, architecture, CPUs, memory, free disk) and what it can run (Git, Docker, Cargo, Node, Python, Go, Java, Swift, SwiftPM; on a Mac: Xcode, iOS SDK, simulators, XCTest, XCUITest, archives, IPA export, notarization), detected by running the tools. It never opens a keychain by itself: signing stays "not checked". The CI checks it on a real Mac with Xcode |
 | [`crates/runix-scheduler`](crates/runix-scheduler) | places each job on a machine that can run it (operating system, architecture, pool, Docker for a container), the least loaded one; a job waits when every compatible machine is busy, and when no machine fits it says why, machine by machine. `runix pipeline run` checks every job against what this machine really is |
-| [`crates/runix-cli`](crates/runix-cli) | the `runix` command: `agent status` (the profile of this machine, also in JSON), `pipeline inspect --here` (whether this machine can run each job, and why not), `init`, `validate`, `pipeline inspect` (the plan, also in JSON), `pipeline run` (exit code 0 passed or hybrid, 1 failed, 3 waiting for an approval), `pipeline list` (the runs, recorded in `.runix/runs/<n>/run.json`), `pipeline retry` (runs again what did not pass, with the workflow as it was, reusing the jobs that passed), `job logs` |
+| [`crates/runix-runner`](crates/runix-runner) | the protocol between a server and the agents (HTTP and JSON; the agent always speaks first, so a machine behind a firewall needs no open port) and the agent loop: it registers with a registration token, gets a secret of its own, asks for the jobs its machine can run, clones the source at the commit, runs them for real, streams their lines and reports their results |
+| [`crates/runix-api`](crates/runix-api) | the RUNIX server (Axum, Tokio): pipelines are submitted to it, the scheduler hands each job to the least loaded agent that can run it (a job for a Mac only ever goes to a Mac; a job no machine can run says why), the jobs of an agent that stops answering go back to the queue when their `retry: { on: [runner_lost] }` allows it. Agent secrets are kept as SHA-256 only. The state is in memory until `runix-db` |
+| [`crates/runix-cli`](crates/runix-cli) | the `runix` command: `server`, `agent run --server URL`, `pipeline submit --server URL --wait` (the token in `RUNIX_TOKEN`), `agent status` (the profile of this machine, also in JSON), `pipeline inspect --here` (whether this machine can run each job, and why not), `init`, `validate`, `pipeline inspect` (the plan, also in JSON), `pipeline run` (exit code 0 passed or hybrid, 1 failed, 3 waiting for an approval), `pipeline list` (the runs, recorded in `.runix/runs/<n>/run.json`), `pipeline retry` (runs again what did not pass, with the workflow as it was, reusing the jobs that passed), `job logs` |
 
 ```sh
 cargo run -p runix-cli -- init                       # .runix/pipeline.yml
 cargo run -p runix-cli -- validate                   # ✓ workflow valid · 3 jobs · 3 stages · DAG acyclic
 cargo run -p runix-cli -- pipeline inspect --branch dev
 cargo run -p runix-cli -- pipeline run                 # logs in .runix/runs/, artifacts in .runix/artifacts/
+
+# A server, an agent, and the pipeline of this repository sent to it
+export RUNIX_TOKEN=$(openssl rand -hex 24)
+cargo run -p runix-cli -- server &                                  # http://127.0.0.1:7878
+cargo run -p runix-cli -- agent run --server http://127.0.0.1:7878 &
+cargo run -p runix-cli -- pipeline submit --server http://127.0.0.1:7878 --wait
 ```
 
 This repository describes its own pipeline in the RUNIX format, in

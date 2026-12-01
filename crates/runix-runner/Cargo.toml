@@ -1,0 +1,16 @@
+[package]
+name = "runix-runner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The RUNIX runner: the protocol between a RUNIX server and the agents of the machines, and the agent loop that registers, receives jobs, runs them for real and reports."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+runix-executor = { path = "../runix-executor" }
+runix-runner-agent = { path = "../runix-runner-agent" }
+runix-workflow = { path = "../runix-workflow" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }

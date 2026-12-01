@@ -18,7 +18,7 @@ fn describes_this_machine() {
     // The agent never claims signing on its own.
     assert!(!profile.has("apple_signing"));
     if machine.platform == "linux" {
-        assert!(profile.pools.contains(&"linux-general"));
+        assert!(profile.pools.iter().any(|p| p == "linux-general"));
     }
 }
 
@@ -38,6 +38,10 @@ fn finds_xcode_and_the_ios_toolchain_on_a_mac() {
             profile.capabilities
         );
     }
-    assert!(profile.pools.contains(&"mac-native"), "{:?}", profile.pools);
+    assert!(
+        profile.pools.iter().any(|p| p == "mac-native"),
+        "{:?}",
+        profile.pools
+    );
     println!("{}", serde_json::to_string_pretty(&profile).unwrap());
 }

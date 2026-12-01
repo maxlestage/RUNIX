@@ -3,7 +3,7 @@
 //! parallel.
 
 use indexmap::IndexMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::condition::{self, Context};
 use crate::model::{Execution, Job, Resources, RetryReason, Runner, Scalar, Step};
@@ -11,7 +11,7 @@ use crate::units;
 use crate::{Workflow, matrix_references};
 
 /// Why a job will not run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "reason", content = "detail")]
 pub enum Skip {
     /// Its `if:` is false for this pipeline.
@@ -21,7 +21,7 @@ pub enum Skip {
 }
 
 /// A step of a job of the plan, with the matrix values filled in.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Action {
     /// A built-in action, e.g. `checkout`.
@@ -36,7 +36,7 @@ pub enum Action {
 }
 
 /// When a failed job runs again.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RetryPolicy {
     /// Runs again at most this many times.
     pub max: u32,
@@ -44,7 +44,7 @@ pub struct RetryPolicy {
 }
 
 /// A job of the plan.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlannedJob {
     /// `test`, or `test (linux, stable)` for a job of a matrix.
     pub id: String,
@@ -81,7 +81,7 @@ pub struct PlannedJob {
 }
 
 /// The jobs of a pipeline, in stages.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub name: String,
     pub jobs: Vec<PlannedJob>,

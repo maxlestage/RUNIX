@@ -1,0 +1,178 @@
+//! What a RUNIX server and the agents of the machines say to each other, over HTTP and
+//! JSON. The agent always speaks first: it registers with a registration token, then
+//! asks for work, streams the lines of its jobs and reports their results. A machine
+//! behind a firewall therefore needs no open port.
+//!
+//! Every agent request after the registration carries `Authorization: Bearer <secret>`,
+//! the secret the server gave the agent when it registered (the server keeps only its
+//! SHA-256). The requests of people and tools (submit a pipeline, read it) carry a
+//! token of the server.
+
+use runix_executor::{JobResult, Outcome, Status, Stream};
+use runix_runner_agent::Profile;
+use runix_workflow::PlannedJob;
+use serde::{Deserialize, Serialize};
+
+/// `POST`: an agent registers. Body [`Register`], answer [`Registered`].
+pub const REGISTER: &str = "/api/v1/agents/register";
+/// `POST`: an agent is alive. Body [`Heartbeat`], answer `204`.
+pub const HEARTBEAT: &str = "/api/v1/agents/heartbeat";
+/// `POST`: an agent asks for a job. Answer [`Assignment`], or `204` when there is none.
+pub const NEXT: &str = "/api/v1/agents/jobs/next";
+/// `POST` / `GET`: the pipelines. Body [`Submit`], answer [`Submitted`]; or the list.
+pub const PIPELINES: &str = "/api/v1/pipelines";
+/// `GET`: the agents and their state, a list of [`AgentView`].
+pub const AGENTS: &str = "/api/v1/agents";
+
+/// `POST`: lines of the log of a job the agent runs. Body: a list of [`Line`].
+pub fn lines(task: Task) -> String {
+    format!("/api/v1/agents/jobs/{}/{}/lines", task.pipeline, task.job)
+}
+
+/// `POST`: the result of a job the agent ran. Body [`Finish`].
+pub fn finish(task: Task) -> String {
+    format!("/api/v1/agents/jobs/{}/{}/finish", task.pipeline, task.job)
+}
+
+/// `GET`: a pipeline, as a [`PipelineView`].
+pub fn pipeline(id: u64) -> String {
+    format!("{PIPELINES}/{id}")
+}
+
+/// `GET`: the log of a job of a pipeline, as text.
+pub fn log(task: Task) -> String {
+    format!("{PIPELINES}/{}/jobs/{}/log", task.pipeline, task.job)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Register {
+    /// A registration token of the server.
+    pub token: String,
+    pub name: String,
+    /// Jobs the agent runs at the same time.
+    pub capacity: usize,
+    /// What the machine is, detected on the machine.
+    pub profile: Profile,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Registered {
+    pub agent: String,
+    /// The credential of this agent, shown once.
+    pub secret: String,
+    /// The agent is considered lost after this many seconds without a heartbeat.
+    pub offline_after: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Heartbeat {
+    /// The jobs it is running.
+    pub running: Vec<Task>,
+}
+
+/// A job of a pipeline: the pipeline, and the index of the job in its plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Task {
+    pub pipeline: u64,
+    pub job: usize,
+}
+
+/// Where the source of a pipeline comes from: a Git repository, at a commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// A URL or a path that `git clone` understands.
+    pub repository: String,
+    /// A commit, a branch or a tag.
+    pub revision: String,
+}
+
+/// A job handed to an agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Assignment {
+    pub task: Task,
+    /// The name of the pipeline.
+    pub pipeline: String,
+    pub source: Source,
+    pub job: PlannedJob,
+    /// Which attempt this is: more than 1 when the agent that ran it before was lost.
+    pub attempt: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    pub stream: Stream,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finish {
+    pub result: JobResult,
+}
+
+/// A pipeline to run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Submit {
+    /// The workflow file, as text.
+    pub workflow: String,
+    pub source: Source,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub event: Option<String>,
+    /// Jobs approved in advance (`manual: true`), by name or id; `all` approves them all.
+    #[serde(default)]
+    pub approve: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Submitted {
+    pub pipeline: u64,
+    pub jobs: usize,
+}
+
+/// Where a job of a pipeline is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state", content = "detail")]
+pub enum JobState {
+    /// Waiting for its dependencies, or for a machine that can run it.
+    Queued,
+    Running,
+    Done(Status),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobView {
+    pub id: String,
+    pub state: JobState,
+    /// The agent that runs it, or ran it.
+    pub agent: Option<String>,
+    pub attempts: u32,
+    /// Why it is still queued, when no agent can take it.
+    pub waiting: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PipelineView {
+    pub id: u64,
+    pub name: String,
+    pub source: Source,
+    /// Once every job is done.
+    pub outcome: Option<Outcome>,
+    pub jobs: Vec<JobView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentView {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub architecture: String,
+    pub pools: Vec<String>,
+    pub capacity: usize,
+    pub running: usize,
+    pub online: bool,
+    /// Seconds since its last request.
+    pub last_seen: u64,
+}
