@@ -198,6 +198,24 @@ fn lists_the_runs_retries_the_failed_one_and_prints_logs() {
 }
 
 #[test]
+fn the_agent_describes_this_machine() {
+    let dir = folder("agent");
+    let out = runix(&dir, &["agent", "status", "--json"]);
+    assert!(out.status.success());
+    let json = text(&out.stdout);
+    assert!(
+        json.contains(&format!("\"platform\": \"{}\"", std::env::consts::OS)),
+        "{json}"
+    );
+    assert!(json.contains("\"execution\": \"real\""), "{json}");
+    let out = runix(&dir, &["agent", "status"]);
+    let stdout = text(&out.stdout);
+    assert!(stdout.starts_with("machine:\n  name: "), "{stdout}");
+    assert!(stdout.contains("\ncapabilities:\n"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_invalid_workflow_lists_every_problem_and_fails() {
     let dir = folder("invalid");
     std::fs::write(

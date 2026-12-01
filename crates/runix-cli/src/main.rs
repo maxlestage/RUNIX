@@ -8,6 +8,7 @@
 //! runix pipeline list             the runs of the project
 //! runix pipeline retry [--run N]   run again what did not pass
 //! runix job logs JOB [--run N]     the log of a job
+//! runix agent status [--json]      what this machine is and what it can run
 //! ```
 
 use std::io::IsTerminal;
@@ -91,6 +92,22 @@ enum Command {
     Job {
         #[command(subcommand)]
         command: JobCommand,
+    },
+    /// The agent of this machine.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// What this machine is and what it can run, detected on the machine itself: the
+    /// profile the agent sends to the scheduler.
+    Status {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -607,7 +624,79 @@ fn main() -> ExitCode {
         Command::Job {
             command: JobCommand::Logs { job, run },
         } => job_logs(&job, run, &paint),
+        Command::Agent {
+            command: AgentCommand::Status { json },
+        } => agent_status(json, &paint),
     }
+}
+
+/// `8.0 GB`, `512.0 MB`.
+fn size(bytes: u64) -> String {
+    let gb = bytes as f64 / f64::from(1u32 << 30);
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.1} MB", bytes as f64 / f64::from(1u32 << 20))
+    }
+}
+
+fn agent_status(json: bool, paint: &Paint) -> ExitCode {
+    let profile = runix_runner_agent::detect(&project());
+    if json {
+        return match serde_json::to_string_pretty(&profile) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let m = &profile.machine;
+    println!("machine:");
+    println!("  name: {}", m.name);
+    println!("  platform: {}", m.platform);
+    println!("  execution: {}", m.execution);
+    println!("  architecture: {}", m.architecture);
+    println!("  os: {}", m.os_version);
+    println!("  resources:");
+    println!("    cpu: {}", m.cpus);
+    println!("    memory: {}", size(m.memory));
+    println!("    disk free: {}", size(m.disk_free));
+    println!("capabilities:");
+    let width = profile
+        .capabilities
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(0);
+    for c in &profile.capabilities {
+        let value = if c.available {
+            paint.ok("true ")
+        } else {
+            paint.dim("false")
+        };
+        println!(
+            "  {:<width$} {value}  {}",
+            format!("{}:", c.name),
+            paint.dim(&format!("# {}", c.detail)),
+            width = width + 1
+        );
+    }
+    if !profile.simulators.is_empty() {
+        println!("simulators:");
+        for simulator in &profile.simulators {
+            println!("  - {simulator}");
+        }
+    }
+    if profile.pools.is_empty() {
+        println!("pools: []");
+    } else {
+        println!("pools: [{}]", profile.pools.join(", "));
+    }
+    ExitCode::SUCCESS
 }
 
 fn project() -> PathBuf {
