@@ -1,0 +1,14 @@
+[package]
+name = "runix-secrets"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The secrets of RUNIX: encrypted at rest (AES-256-GCM), scoped to a repository and its branches, given only to the jobs that ask for them, masked in the logs."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+aes-gcm = "0.11"
+getrandom = "0.4"
+globset = "0.4"
+serde = { version = "1", features = ["derive"] }

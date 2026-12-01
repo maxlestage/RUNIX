@@ -7,6 +7,7 @@
 
 use runix_runner::protocol::{JobState, Line, Source, StoredArtifact};
 use runix_runner_agent::Profile;
+pub use runix_secrets::Sealed;
 use runix_workflow::Plan;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::types::Json;
@@ -32,6 +33,8 @@ pub struct AgentRow {
 pub struct PipelineRow {
     pub id: u64,
     pub source: Source,
+    /// The branch it runs for, if any.
+    pub branch: Option<String>,
     pub plan: Plan,
     pub approve: Vec<String>,
 }
@@ -132,8 +135,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -141,6 +144,7 @@ impl Db {
         .bind(&pipeline.source.revision)
         .bind(Json(&pipeline.plan))
         .bind(Json(&pipeline.approve))
+        .bind(&pipeline.branch)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -198,10 +202,61 @@ impl Db {
         Ok(())
     }
 
+    /// Sets a secret, sealed; replaces it if it exists (rotation).
+    pub async fn save_secret(&self, sealed: &Sealed) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO secrets (repository, name, branches, nonce, ciphertext, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (repository, name) DO UPDATE SET
+               branches = $3, nonce = $4, ciphertext = $5, updated_at = $6",
+        )
+        .bind(&sealed.repository)
+        .bind(&sealed.name)
+        .bind(Json(&sealed.branches))
+        .bind(&sealed.nonce)
+        .bind(&sealed.ciphertext)
+        .bind(int(sealed.updated_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a secret (revocation); whether it existed.
+    pub async fn delete_secret(&self, repository: &str, name: &str) -> Result<bool, Error> {
+        let done = sqlx::query("DELETE FROM secrets WHERE repository = $1 AND name = $2")
+            .bind(repository)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Every secret, sealed.
+    pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
+        let rows = sqlx::query(
+            "SELECT repository, name, branches, nonce, ciphertext, updated_at
+             FROM secrets ORDER BY repository, name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(Sealed {
+                    repository: row.try_get("repository")?,
+                    name: row.try_get("name")?,
+                    branches: decode("branches", row.try_get("branches")?)?,
+                    nonce: row.try_get("nonce")?,
+                    ciphertext: row.try_get("ciphertext")?,
+                    updated_at: u64::try_from(row.try_get::<i64, _>("updated_at")?).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -216,6 +271,7 @@ impl Db {
                 },
                 plan: decode("plan", row.try_get("plan")?)?,
                 approve: decode("approve", row.try_get("approve")?)?,
+                branch: row.try_get("branch")?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts

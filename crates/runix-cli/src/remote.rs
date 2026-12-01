@@ -399,3 +399,118 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
         std::thread::sleep(Duration::from_millis(500));
     }
 }
+
+/// `runix secret set|list|delete`.
+pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
+    use crate::SecretCommand;
+    let (server, token) = match &command {
+        SecretCommand::Set { server, token, .. }
+        | SecretCommand::List { server, token }
+        | SecretCommand::Delete { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(token) = self::token(token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let server = server.trim_end_matches('/').to_owned();
+    let auth = format!("Bearer {token}");
+    let result = match command {
+        SecretCommand::Set {
+            name,
+            repository,
+            branch,
+            ..
+        } => {
+            let mut value = String::new();
+            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut value) {
+                eprintln!("{} cannot read the value: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            // A trailing new line typed or added by `echo` is not part of the value.
+            let value = value.strip_suffix('\n').unwrap_or(&value).to_owned();
+            if value.is_empty() {
+                eprintln!("{} no value on the standard input", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            http()
+                .put(format!("{server}{}", protocol::secret(&name)))
+                .header("Authorization", &auth)
+                .send_json(protocol::SetSecret {
+                    repository,
+                    branches: branch,
+                    value: runix_secrets::Value(value),
+                })
+                .map(|mut r| {
+                    (
+                        r.status().as_u16(),
+                        r.body_mut().read_to_string().unwrap_or_default(),
+                    )
+                })
+                .map(|(code, text)| match code {
+                    200 => Ok(format!("{} secret {name} replaced", paint.ok("✓"))),
+                    201 => Ok(format!("{} secret {name} set", paint.ok("✓"))),
+                    _ => Err(format!("refused ({code}): {text}")),
+                })
+        }
+        SecretCommand::List { .. } => http()
+            .get(format!("{server}{}", protocol::SECRETS))
+            .header("Authorization", &auth)
+            .call()
+            .map(|mut r| {
+                if r.status() != 200 {
+                    return Err(format!(
+                        "refused ({}): {}",
+                        r.status(),
+                        r.body_mut().read_to_string().unwrap_or_default()
+                    ));
+                }
+                let list: Vec<protocol::SecretView> =
+                    r.body_mut().read_json().map_err(|e| e.to_string())?;
+                if list.is_empty() {
+                    return Ok("no secret".to_owned());
+                }
+                Ok(list
+                    .iter()
+                    .map(|s| {
+                        let branches = if s.branches.is_empty() {
+                            "every branch".to_owned()
+                        } else {
+                            s.branches.join(", ")
+                        };
+                        format!("{}  {} · {branches}", s.name, s.repository)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }),
+        SecretCommand::Delete {
+            name, repository, ..
+        } => http()
+            .delete(format!(
+                "{server}{}?repository={}",
+                protocol::secret(&name),
+                protocol::encode(&repository)
+            ))
+            .header("Authorization", &auth)
+            .call()
+            .map(|mut r| match r.status().as_u16() {
+                204 => Ok(format!("{} secret {name} removed", paint.ok("✓"))),
+                code => Err(format!(
+                    "refused ({code}): {}",
+                    r.body_mut().read_to_string().unwrap_or_default()
+                )),
+            }),
+    };
+    match result {
+        Ok(Ok(text)) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Ok(Err(e)) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}

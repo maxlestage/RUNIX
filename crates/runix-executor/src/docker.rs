@@ -163,8 +163,11 @@ impl Container {
     ) -> End {
         let mut exec = docker();
         exec.args(["exec", "--workdir", WORKSPACE]);
+        // The names only: the values go through the environment of the docker
+        // command, never its arguments (which any user of the machine can list).
         for (key, value) in env {
-            exec.arg("--env").arg(format!("{key}={value}"));
+            exec.arg("--env").arg(key);
+            exec.env(key, value);
         }
         exec.args([&self.name, "sh", "-c", command]);
         process::run_command(exec, deadline, output)

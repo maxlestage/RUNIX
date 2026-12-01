@@ -211,6 +211,17 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
     }
     for (id, job) in &workflow.jobs {
         let mut say = |message: String| problems.push(format!("job `{id}`: {message}"));
+        for name in &job.secrets {
+            let mut chars = name.chars();
+            let ok = matches!(chars.next(), Some('A'..='Z' | '_'))
+                && chars.all(|c| matches!(c, 'A'..='Z' | '0'..='9' | '_'))
+                && !name.starts_with("RUNIX");
+            if !ok {
+                say(format!(
+                    "secret `{name}`: a name in capitals, digits and `_`, not starting with RUNIX"
+                ));
+            }
+        }
         if let Some(model::Cache::Spec(spec)) = &job.cache {
             for pattern in &spec.inputs {
                 if let Err(e) = trigger::glob(pattern) {

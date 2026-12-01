@@ -103,6 +103,12 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
+    /// them, masked in the logs.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
     /// Run a RUNIX server: agents register with it and take its jobs; pipelines are
     /// submitted to it. The token comes from RUNIX_TOKEN (at least 16 characters).
     Server {
@@ -129,6 +135,45 @@ enum Command {
         /// Where the server keeps its files (the artifacts).
         #[arg(long, default_value = "runix-data")]
         data: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SecretCommand {
+    /// Set a secret, or replace it (rotation). Its value is read from the standard
+    /// input, never from the command line: `printf %s "$TOKEN" | runix secret set NAME …`.
+    Set {
+        /// Its name, as the jobs ask for it: capitals, digits and `_`.
+        name: String,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The repository whose pipelines get it, as their source says.
+        #[arg(long)]
+        repository: String,
+        /// Only for these branches (globs, repeatable); every branch otherwise.
+        #[arg(long)]
+        branch: Vec<String>,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The secrets of the server, without their values.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove a secret (revocation).
+    Delete {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        repository: String,
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -585,6 +630,19 @@ fn run_pipeline(
     options.retry = retry;
     // The scheduler places every job against what this machine really is.
     options.machine = Some(runix_runner_agent::detect(&options.project));
+    // On this machine, the secrets a job names come from the environment of the same
+    // name; a job whose secret is not set does not run, and says why.
+    let mut names: Vec<&String> = plan.jobs.iter().flat_map(|j| &j.secrets).collect();
+    names.sort();
+    names.dedup();
+    options.secrets = names
+        .into_iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|v| (name.clone(), runix_secrets::Value(v)))
+        })
+        .collect();
     let report = match runix_executor::run(&plan, &options) {
         Ok(report) => report,
         Err(e) => {
@@ -758,6 +816,7 @@ fn main() -> ExitCode {
             },
             &paint,
         ),
+        Command::Secret { command } => remote::secret(command, &paint),
         Command::Server {
             listen,
             offline_after,
