@@ -431,3 +431,74 @@ fn test_reports_are_read_even_after_a_failure_and_flaky_tests_are_found() {
             .unwrap();
     assert!(report["commit"].is_null());
 }
+
+#[test]
+fn a_change_runs_only_the_jobs_of_what_it_touches() {
+    let dir = folder("monorepo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let os = std::env::consts::OS;
+    for (path, text) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n".to_owned()),
+        ("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n".to_owned()),
+        ("crates/core/src/lib.rs", "".to_owned()),
+        ("crates/api/Cargo.toml", "[package]\nname = \"api\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\n".to_owned()),
+        ("crates/api/src/lib.rs", "".to_owned()),
+        ("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n".to_owned()),
+        ("crates/cli/src/main.rs", "".to_owned()),
+        (".runix/.gitignore", "runs/\nartifacts/\ncache/\n".to_owned()),
+        (
+            ".runix/pipeline.yml",
+            format!(
+                "jobs:\n  api:\n    runner: {os}\n    packages: [api]\n    steps:\n      - run: echo api\n  cli:\n    runner: {os}\n    packages: [cli]\n    steps:\n      - run: echo cli\n"
+            ),
+        ),
+    ] {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "workspace"]);
+    // core changes: api depends on it, cli does not.
+    std::fs::write(dir.join("crates/core/src/lib.rs"), "pub fn x() {}\n").unwrap();
+
+    let out = runix(&dir, &["affected"]);
+    let text = self::text(&out.stdout);
+    assert!(
+        text.contains("● core changed") && text.contains("○ api depends on a change"),
+        "{text}"
+    );
+    assert!(text.contains("1 package untouched: cli"), "{text}");
+
+    let out = runix(&dir, &["pipeline", "run", "--since", "HEAD"]);
+    let text = self::text(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("api passed"), "{text}");
+    assert!(
+        text.contains("cli skipped: not affected: no change touches cli"),
+        "{text}"
+    );
+
+    // The lockfile: everything runs.
+    std::fs::write(dir.join("Cargo.lock"), "# lock\n").unwrap();
+    let out = runix(&dir, &["pipeline", "run", "--since", "HEAD"]);
+    let text = self::text(&out.stdout);
+    assert!(
+        text.contains("every job runs: Cargo.lock can touch every package"),
+        "{text}"
+    );
+    assert!(text.contains("cli passed"), "{text}");
+
+    let out = runix(&dir, &["affected", "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["graph"]["packages"].as_array().unwrap().len(), 3);
+}

@@ -130,6 +130,10 @@ pub struct Job {
     /// The secrets it is given, by name, as environment variables; masked in its log.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// The packages of the monorepo it builds or tests: it runs only when a change
+    /// touches one of them (or what they depend on). Every change touches it when empty.
+    #[serde(default)]
+    pub packages: Vec<String>,
 }
 
 /// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job

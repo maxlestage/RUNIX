@@ -17,6 +17,7 @@ runix-api = { path = "../runix-api" }
 runix-artifacts = { path = "../runix-artifacts" }
 runix-deploy = { path = "../runix-deploy" }
 runix-executor = { path = "../runix-executor" }
+runix-monorepo = { path = "../runix-monorepo" }
 runix-runner = { path = "../runix-runner" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-scheduler = { path = "../runix-scheduler" }

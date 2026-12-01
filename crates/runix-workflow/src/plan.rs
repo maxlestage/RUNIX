@@ -18,6 +18,8 @@ pub enum Skip {
     Condition(String),
     /// A job it depends on will not run.
     Dependency(String),
+    /// No change touches its packages, nor what they depend on.
+    Unaffected(String),
 }
 
 /// A step of a job of the plan, with the matrix values filled in.
@@ -92,6 +94,9 @@ pub struct PlannedJob {
     /// The secrets it asks for, by name.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// The packages of the monorepo it is about.
+    #[serde(default)]
+    pub packages: Vec<String>,
 }
 
 /// The jobs of a pipeline, in stages.
@@ -306,6 +311,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 }),
                 resources: job.resources.clone(),
                 secrets: job.secrets.clone(),
+                packages: job.packages.clone(),
                 cache: match &job.cache {
                     Some(crate::model::Cache::On(true)) => Some(CacheRule { inputs: Vec::new() }),
                     Some(crate::model::Cache::Spec(spec)) => Some(CacheRule {
