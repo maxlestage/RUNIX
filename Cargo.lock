@@ -1952,6 +1952,7 @@ dependencies = [
  "runix-db",
  "runix-deploy",
  "runix-executor",
+ "runix-monorepo",
  "runix-runner",
  "runix-runner-agent",
  "runix-scheduler",

@@ -1026,8 +1026,21 @@ impl Server {
         context: &Context,
         approve: Vec<String>,
     ) -> (u64, usize) {
+        self.create_narrowed(workflow, source, context, approve, None)
+            .await
+    }
+
+    /// [`Server::create`], the jobs no change touches left out (monorepo).
+    async fn create_narrowed(
+        &self,
+        workflow: &runix_workflow::Workflow,
+        source: Source,
+        context: &Context,
+        approve: Vec<String>,
+        narrow: Option<(&runix_monorepo::Graph, &runix_monorepo::Affected)>,
+    ) -> (u64, usize) {
         let mut inner = self.inner.lock().await;
-        let created = inner.add_pipeline(workflow, source, context, approve);
+        let created = inner.add_pipeline_narrowed(workflow, source, context, approve, narrow);
         self.persist(&mut inner).await;
         created
     }
@@ -1043,7 +1056,21 @@ impl Inner {
         context: &Context,
         approve: Vec<String>,
     ) -> (u64, usize) {
-        let plan = runix_workflow::plan(workflow, context);
+        self.add_pipeline_narrowed(workflow, source, context, approve, None)
+    }
+
+    fn add_pipeline_narrowed(
+        &mut self,
+        workflow: &runix_workflow::Workflow,
+        source: Source,
+        context: &Context,
+        approve: Vec<String>,
+        narrow: Option<(&runix_monorepo::Graph, &runix_monorepo::Affected)>,
+    ) -> (u64, usize) {
+        let mut plan = runix_workflow::plan(workflow, context);
+        if let Some((graph, affected)) = narrow {
+            runix_monorepo::apply(&mut plan, graph, affected);
+        }
         let jobs = plan.jobs.iter().map(|_| Job::default()).collect();
         let id = self.pipelines.last().map_or(1, |p| p.id + 1);
         let mut pipeline = Pipeline {
