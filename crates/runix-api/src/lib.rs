@@ -14,6 +14,8 @@
 //! Every request is handled under one lock, database writes included: simple and safe
 //! for now; finer-grained state comes with the scale.
 
+mod ui;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -124,6 +126,8 @@ struct Inner {
     agents: Vec<Agent>,
     pipelines: Vec<Pipeline>,
     registered: u64,
+    /// The sessions of the web interface.
+    sessions: Vec<ui::Session>,
 }
 
 struct Server {
@@ -218,6 +222,13 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route("/health", get(|| async { "ok" }))
+        // The web interface.
+        .route("/", get(ui::home))
+        .route("/ui.css", get(ui::css))
+        .route("/login", get(ui::login_form).post(ui::login))
+        .route("/logout", post(ui::logout))
+        .route("/pipelines/{pipeline}", get(ui::pipeline))
+        .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .with_state(server)
 }
 
@@ -424,6 +435,35 @@ impl Inner {
                 text,
             });
             settle(pipeline);
+        }
+        self.explain();
+    }
+
+    /// Says, for every job ready to run, why no agent has it yet: every compatible
+    /// machine is busy, or no machine can run it, and why, machine by machine.
+    fn explain(&mut self) {
+        let slots: Vec<Slot> = self
+            .agents
+            .iter()
+            .map(|a| Slot {
+                profile: a.profile.clone(),
+                online: a.online,
+                running: a.running.len(),
+                capacity: a.capacity,
+            })
+            .collect();
+        for pipeline in &mut self.pipelines {
+            for i in 0..pipeline.jobs.len() {
+                if !ready(pipeline, i) {
+                    continue;
+                }
+                let need = Need::of(&pipeline.plan.jobs[i]);
+                pipeline.jobs[i].waiting = match runix_scheduler::place(&need, &slots) {
+                    Placement::On(_) => None,
+                    Placement::Wait(reason) => Some(reason),
+                    Placement::Nowhere(reasons) => Some(reasons.join("; ")),
+                };
+            }
         }
     }
 }
