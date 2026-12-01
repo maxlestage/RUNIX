@@ -342,6 +342,38 @@ pub fn deployment(id: u64) -> String {
 /// the faults of RUNIX LAB, on a server started with `--lab` only.
 pub const FAULTS: &str = "/api/v1/lab/faults";
 
+/// The health of the server: every service checked.
+pub const HEALTH: &str = "/api/v1/health";
+/// What needs attention now.
+pub const ALERTS: &str = "/api/v1/alerts";
+/// The metrics, in the Prometheus text format.
+pub const METRICS: &str = "/metrics";
+
+/// A service, checked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub service: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// The health of the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    /// `ok` when every check passed, `degraded` otherwise.
+    pub status: String,
+    pub checks: Vec<Check>,
+}
+
+/// Something that needs attention.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alert {
+    pub name: String,
+    /// `critical`, `warning` or `info`.
+    pub severity: String,
+    pub summary: String,
+}
+
 /// What a fault does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

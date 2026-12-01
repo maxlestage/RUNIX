@@ -153,7 +153,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         branch: original.branch.clone(),
         plan: original.plan.clone(),
         approve: original.approve.clone(),
-        jobs: original.plan.jobs.iter().map(|_| Job::default()).collect(),
+        jobs: original.plan.jobs.iter().map(|_| Job::queued()).collect(),
         replay_of: Some(id),
         stored: false,
         done: false,

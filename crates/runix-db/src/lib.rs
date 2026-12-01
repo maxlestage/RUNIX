@@ -236,6 +236,13 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Whether the database answers, and how fast.
+    pub async fn ping(&self) -> Result<std::time::Duration, Error> {
+        let started = std::time::Instant::now();
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(started.elapsed())
+    }
+
     /// Creates or updates a release.
     pub async fn save_release(&self, release: &Release) -> Result<(), Error> {
         sqlx::query(

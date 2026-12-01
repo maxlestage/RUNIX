@@ -743,6 +743,77 @@ pub fn tests(
     }
 }
 
+/// `runix status --server …`: the health of a server and its alerts.
+pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    // A degraded server answers 503, with its checks.
+    let health = http()
+        .get(format!("{}{}", calls.server, protocol::HEALTH))
+        .header("Authorization", &calls.auth)
+        .call()
+        .map_err(|e| format!("cannot reach {}: {e}", calls.server))
+        .and_then(|mut r| {
+            let code = r.status().as_u16();
+            let text = r.body_mut().read_to_string().unwrap_or_default();
+            if code == 200 || code == 503 {
+                parse::<protocol::Health>(text)
+            } else {
+                Err(format!("refused ({code}): {text}"))
+            }
+        });
+    let health = match health {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let alerts = match calls
+        .get(protocol::ALERTS)
+        .and_then(parse::<Vec<protocol::Alert>>)
+    {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let failing = health.status != "ok" || alerts.iter().any(|a| a.severity == "critical");
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "health": health, "alerts": alerts })
+        );
+    } else {
+        for c in &health.checks {
+            let mark = if c.ok {
+                paint.ok("✓")
+            } else {
+                paint.err("✗")
+            };
+            println!("{mark} {:<15} {}", c.service, paint.dim(&c.detail));
+        }
+        if alerts.is_empty() {
+            println!("{} no alert", paint.ok("✓"));
+        }
+        for a in &alerts {
+            let mark = match a.severity.as_str() {
+                "critical" => paint.err("✗"),
+                "warning" => paint.wrap("33", "!"),
+                _ => paint.dim("·"),
+            };
+            println!("{mark} {} {}", a.name, paint.dim(&a.summary));
+        }
+    }
+    if failing {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn print_release(r: &protocol::Release, paint: &Paint) {
     let state = if r.simulated {
         paint.wrap("35", "simulated")
