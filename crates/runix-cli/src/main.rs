@@ -122,6 +122,20 @@ enum Command {
     /// The tests of the last run that had test reports, and their memory across runs:
     /// failed tests, the slowest, flaky tests (passed and failed on the same commit),
     /// duration regressions.
+    /// The state of a RUNIX server: every service checked (database, artifact store,
+    /// secrets, agents) and the alerts in force. Fails when a service is down or an
+    /// alert is critical.
+    Status {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// The state as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     Tests {
         /// How many runs to look back on.
         #[arg(long, default_value_t = 20)]
@@ -1225,6 +1239,11 @@ fn main() -> ExitCode {
             wait,
         } => remote::deploy(&version, &to, &server, token, wait, &paint),
         Command::Release { command } => remote::release(command, &paint),
+        Command::Status {
+            server,
+            token,
+            json,
+        } => remote::status(&server, token, json, &paint),
         Command::Tests {
             runs,
             server: Some(server),

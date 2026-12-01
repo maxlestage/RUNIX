@@ -18,6 +18,7 @@ mod artifacts;
 mod deploys;
 mod hooks;
 mod lab;
+mod observe;
 mod releases;
 mod replay;
 mod secrets;
@@ -109,9 +110,19 @@ struct Job {
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
     saved_lines: usize,
+    /// Since when it waits in the queue (to measure the wait).
+    queued_at: Option<std::time::Instant>,
 }
 
 impl Job {
+    /// A job that starts in the queue, now.
+    fn queued() -> Self {
+        Job {
+            queued_at: Some(std::time::Instant::now()),
+            ..Job::default()
+        }
+    }
+
     fn row(&self) -> JobRow {
         JobRow {
             state: self.state.clone(),
@@ -183,6 +194,8 @@ struct Server {
     inner: Mutex<Inner>,
     db: Option<Db>,
     store: runix_artifacts::Store,
+    /// What is counted as it happens, for `/metrics`.
+    metrics: std::sync::Mutex<observe::Metrics>,
 }
 
 type Shared = Arc<Server>;
@@ -195,6 +208,7 @@ pub fn router(config: Config) -> Router {
         config,
         inner: Mutex::new(Inner::default()),
         db: None,
+        metrics: Default::default(),
     })
 }
 
@@ -271,6 +285,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 artifacts: row.artifacts.clone(),
                 tools: row.tools.clone(),
                 tests: row.tests.clone(),
+                queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 saved: Some(row),
             });
         }
@@ -292,6 +307,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         config,
         inner: Mutex::new(inner),
         db: Some(db),
+        metrics: Default::default(),
     }))
 }
 
@@ -381,6 +397,13 @@ fn routes(server: Server) -> Router {
             "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
             get(ui::download),
         )
+        .route("/metrics", get(observe::metrics))
+        .route("/api/v1/health", get(observe::health))
+        .route("/api/v1/alerts", get(observe::alerts))
+        .route_layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            observe::measure,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             server.clone(),
             lab::latency,
@@ -598,6 +621,7 @@ impl Inner {
                 job.state = JobState::Queued;
                 job.agent = None;
                 job.agent_id = None;
+                job.queued_at = Some(std::time::Instant::now());
                 format!("agent {name} stopped answering: the job goes back to the queue")
             } else {
                 job.state = JobState::Done(Status::Unavailable(format!(
@@ -943,6 +967,12 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                     job.agent = Some(agent.name.clone());
                     job.agent_id = Some(agent.id.clone());
                     job.attempts += 1;
+                    if let Ok(mut m) = server.metrics.lock() {
+                        m.placements += 1;
+                        if let Some(since) = job.queued_at.take() {
+                            m.queue_wait.observe(since.elapsed());
+                        }
+                    }
                     job.waiting = None;
                     job.masks = given.iter().map(|(_, v)| v.0.clone()).collect();
                     job.tools = tools_of(&agent.profile);
@@ -1145,7 +1175,7 @@ impl Inner {
         if let Some((graph, affected)) = narrow {
             runix_monorepo::apply(&mut plan, graph, affected);
         }
-        let jobs = plan.jobs.iter().map(|_| Job::default()).collect();
+        let jobs = plan.jobs.iter().map(|_| Job::queued()).collect();
         let id = self.pipelines.last().map_or(1, |p| p.id + 1);
         let mut pipeline = Pipeline {
             id,

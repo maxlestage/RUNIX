@@ -532,4 +532,29 @@ fn a_server_that_restarts_carries_on_where_it_was() {
     let agents: Vec<protocol::AgentView> = response.body_mut().read_json().unwrap();
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].name, "builder");
+
+    // Its health checks the database for real: up, then gone.
+    let health = |server: &str| {
+        let mut r = http()
+            .get(format!("{server}{}", protocol::HEALTH))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        let code = r.status().as_u16();
+        (code, r.body_mut().read_json::<protocol::Health>().unwrap())
+    };
+    let (code, h) = health(&third);
+    assert_eq!((code, h.status.as_str()), (200, "ok"), "{h:?}");
+    let db = h.checks.iter().find(|c| c.service == "database").unwrap();
+    assert!(db.detail.starts_with("PostgreSQL answered"), "{db:?}");
+    drop(postgres);
+    let (code, h) = health(&third);
+    assert_eq!((code, h.status.as_str()), (503, "degraded"), "{h:?}");
+    assert!(
+        !h.checks
+            .iter()
+            .find(|c| c.service == "database")
+            .unwrap()
+            .ok
+    );
 }

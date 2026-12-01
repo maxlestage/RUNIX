@@ -38,11 +38,32 @@ pub(crate) async fn put(
     Path(sha256): Path<String>,
     body: Body,
 ) -> Response {
+    let response = receive(&server, &headers, &sha256, body).await;
+    let result = match response.status() {
+        StatusCode::CREATED => "stored",
+        StatusCode::INSUFFICIENT_STORAGE => "disk_full",
+        StatusCode::UNPROCESSABLE_ENTITY => "mismatch",
+        StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "refused",
+        _ => "error",
+    };
+    if let Ok(mut m) = server.metrics.lock() {
+        *m.uploads.entry(result).or_default() += 1;
+    }
+    response
+}
+
+async fn receive(
+    server: &crate::Server,
+    headers: &HeaderMap,
+    sha256: &str,
+    body: Body,
+) -> Response {
     // The lock is not held while the file arrives.
-    if let Err(refusal) = server.inner.lock().await.agent(&headers) {
+    if let Err(refusal) = server.inner.lock().await.agent(headers) {
         return refusal.into_response();
     }
-    if !runix_artifacts::valid(&sha256) {
+    if !runix_artifacts::valid(sha256) {
         return refuse(StatusCode::BAD_REQUEST, "not a SHA-256").into_response();
     }
     if server.config.lab && server.inner.lock().await.disk_full() {
@@ -52,7 +73,7 @@ pub(crate) async fn put(
         )
         .into_response();
     }
-    let mut incoming = match server.store.receive(&sha256) {
+    let mut incoming = match server.store.receive(sha256) {
         Ok(i) => i,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
