@@ -16,6 +16,7 @@
 
 mod artifacts;
 mod hooks;
+mod releases;
 mod replay;
 mod secrets;
 mod tests;
@@ -157,6 +158,8 @@ struct Inner {
     sessions: Vec<ui::Session>,
     /// The secrets, sealed.
     secrets: Vec<runix_secrets::Sealed>,
+    /// The releases, the oldest first.
+    releases: Vec<protocol::Release>,
 }
 
 struct Server {
@@ -202,6 +205,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         });
     }
     inner.secrets = db.secrets().await?;
+    inner.releases = db.releases().await?;
     let vault = runix_secrets::Vault::open(&config.data.join("secrets.key"));
     for stored in db.pipelines().await? {
         let id = stored.pipeline.id;
@@ -300,6 +304,20 @@ fn routes(server: Server) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/hooks/git", post(hooks::git))
         .route(protocol::TESTS, get(tests::api))
+        .route(
+            protocol::RELEASES,
+            get(releases::list).post(releases::create),
+        )
+        .route("/api/v1/releases/{version}", get(releases::get))
+        .route("/api/v1/releases/{version}/SHA256SUMS", get(releases::sums))
+        .route(
+            "/api/v1/releases/{version}/publish",
+            post(releases::publish),
+        )
+        .route(
+            "/api/v1/releases/{version}/unpublish",
+            post(releases::unpublish),
+        )
         .route(protocol::SECRETS, get(secrets::list))
         .route(
             "/api/v1/secrets/{name}",
@@ -313,6 +331,10 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
+        .route("/releases", get(ui::releases))
+        .route("/releases/{version}", get(ui::release))
+        .route("/releases/{version}/SHA256SUMS", get(ui::release_sums))
+        .route("/releases/{version}/{action}", post(ui::release_change))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
@@ -378,7 +400,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// A request refused, with its status and why.
-struct Refusal(StatusCode, String);
+pub(crate) struct Refusal(StatusCode, String);
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {

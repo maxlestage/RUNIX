@@ -1,0 +1,290 @@
+//! Releases through a real server and a real agent: made from a pipeline, with the
+//! checksums of its artifacts and its provenance; drafted, published, unpublished.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use runix_runner::protocol::{
+    self, NewRelease, PipelineView, Release, ReleaseState, Source, Submit, Submitted,
+};
+
+const TOKEN: &str = "releases-test-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-rel-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn start() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("data"),
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, runix_api::router(config)).await
+            })
+    });
+    format!("http://{address}")
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
+fn submit(server: &str, workflow: &str, source: &Source) -> u64 {
+    http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: workflow.into(),
+            source: source.clone(),
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json::<Submitted>()
+        .unwrap()
+        .pipeline
+}
+
+fn done(server: &str, id: u64) -> PipelineView {
+    let started = Instant::now();
+    loop {
+        let v: PipelineView = http()
+            .get(format!("{server}{}", protocol::pipeline(id)))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        if v.outcome.is_some() {
+            return v;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Status and body of a release request.
+fn release(server: &str, request: NewRelease) -> (u16, String) {
+    let mut r = http()
+        .post(format!("{server}{}", protocol::RELEASES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(request)
+        .unwrap();
+    (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+}
+
+fn action(server: &str, version: &str, what: &str) -> (u16, String) {
+    let mut r = http()
+        .post(format!("{server}{}/{what}", protocol::release(version)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_empty()
+        .unwrap();
+    (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+}
+
+#[test]
+fn a_release_carries_its_checksums_and_provenance_and_is_published_with_care() {
+    let server = start();
+    let repo = temp("repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let os = std::env::consts::OS;
+    let good = format!(
+        "pipeline:\n  name: app\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - run: mkdir -p out && printf 'binary 1.0\\n' > out/app\n        - artifact: {{ upload: out, name: dist }}\n"
+    );
+    let bad = format!("jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: exit 1\n");
+    let hybrid = format!(
+        "jobs:\n  linux:\n    runner: {os}\n    steps:\n      - run: 'true'\n  ios:\n    machine: {{ os: macos, execution: simulated }}\n    steps:\n      - run: xcodebuild archive -scheme App\n"
+    );
+
+    let work = temp("work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let passed = submit(&server, &good, &source);
+    let built = done(&server, passed);
+    let failed = submit(&server, &bad, &source);
+    done(&server, failed);
+    let mixed = submit(&server, &hybrid, &source);
+    done(&server, mixed);
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+
+    let new = |version: &str, pipeline: u64, simulated: bool| NewRelease {
+        version: version.into(),
+        pipeline,
+        notes: None,
+        simulated,
+    };
+    // A release of the passed pipeline: a draft, with checksums and provenance.
+    let (code, body) = release(&server, new("1.0.0", passed, false));
+    assert_eq!(code, 201, "{body}");
+    let r: Release = serde_json::from_str(&body).unwrap();
+    assert_eq!(r.state, ReleaseState::Draft);
+    assert!(!r.simulated);
+    assert_eq!(r.assets.len(), 1);
+    let file = &built.jobs[0].artifacts[0].files[0];
+    assert_eq!(
+        (r.assets[0].path.as_str(), &r.assets[0].sha256),
+        ("app", &file.sha256)
+    );
+    assert_eq!(r.provenance.commit, source.revision);
+    assert_eq!(r.provenance.pipeline, passed);
+    assert_eq!(r.provenance.jobs[0].agent.as_deref(), Some("builder"));
+    assert!(
+        r.provenance.jobs[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "system")
+    );
+    assert!(
+        r.notes.contains(&format!("Built by pipeline #{passed}")),
+        "{}",
+        r.notes
+    );
+    let mut sums = http()
+        .get(format!("{server}{}/SHA256SUMS", protocol::release("1.0.0")))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(
+        sums.body_mut().read_to_string().unwrap(),
+        format!("{}  dist/app\n", file.sha256)
+    );
+
+    // Refused: a version made twice, a version that is not one, a failed pipeline, a
+    // hybrid pipeline as a real release.
+    assert_eq!(release(&server, new("1.0.0", passed, false)).0, 409);
+    assert_eq!(release(&server, new("latest", passed, false)).0, 400);
+    let (code, body) = release(&server, new("1.0.1", failed, false));
+    assert_eq!(code, 409);
+    assert!(body.contains("failed"), "{body}");
+    let (code, body) = release(&server, new("1.0.2", mixed, false));
+    assert_eq!(code, 409);
+    assert!(body.contains("simulated"), "{body}");
+    assert_eq!(release(&server, new("1.0.3", 99, false)).0, 404);
+
+    // A simulated release of it: made, never published.
+    let (code, body) = release(&server, new("1.1.0-sim", mixed, true));
+    assert_eq!(code, 201, "{body}");
+    let sim: Release = serde_json::from_str(&body).unwrap();
+    assert!(sim.simulated);
+    assert!(sim.notes.contains("(simulated)"));
+    let (code, body) = action(&server, "1.1.0-sim", "publish");
+    assert_eq!(code, 409);
+    assert!(body.contains("never published"));
+
+    // Published, unpublished, published again; never deleted.
+    let (code, body) = action(&server, "1.0.0", "publish");
+    assert_eq!(code, 200);
+    let published: Release = serde_json::from_str(&body).unwrap();
+    assert_eq!(published.state, ReleaseState::Published);
+    assert!(published.published_at.is_some());
+    assert_eq!(action(&server, "1.0.0", "unpublish").0, 200);
+    assert_eq!(action(&server, "1.0.0", "unpublish").0, 409);
+    assert_eq!(action(&server, "1.0.0", "publish").0, 200);
+    let list: Vec<Release> = http()
+        .get(format!("{server}{}", protocol::RELEASES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(
+        list.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(),
+        ["1.1.0-sim", "1.0.0"]
+    );
+
+    // The web interface: the releases, a release, unpublished from there.
+    let login = http()
+        .post(format!("{server}/login"))
+        .send_form([("token", TOKEN)])
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let page = |path: &str| {
+        http()
+            .get(format!("{server}{path}"))
+            .header("Cookie", &cookie)
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+    };
+    let html = page("/releases");
+    assert!(html.contains("1.0.0") && html.contains("published") && html.contains("simulated"));
+    let html = page("/releases/1.0.0");
+    assert!(
+        html.contains(&file.sha256) && html.contains("Unpublish"),
+        "{html}"
+    );
+    let changed = http()
+        .post(format!("{server}/releases/1.0.0/unpublish"))
+        .header("Cookie", &cookie)
+        .send_empty()
+        .unwrap();
+    assert_eq!(changed.status(), 303);
+    assert!(page("/releases/1.0.0").contains("badge warn\">unpublished"));
+    assert!(!page("/releases/1.1.0-sim").contains("<button>Publish"));
+}

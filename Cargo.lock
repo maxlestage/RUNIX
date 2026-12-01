@@ -1990,6 +1990,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "runix-api",
+ "runix-artifacts",
  "runix-executor",
  "runix-runner",
  "runix-runner-agent",

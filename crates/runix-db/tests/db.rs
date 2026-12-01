@@ -204,3 +204,32 @@ async fn secrets_are_kept_sealed_and_replaced() {
     assert!(!db.delete_secret("repo", "DEPLOY_TOKEN").await.unwrap());
     assert!(db.secrets().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn releases_are_kept_and_updated() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let mut release = runix_runner::protocol::Release {
+        version: "1.0.0".into(),
+        state: runix_runner::protocol::ReleaseState::Draft,
+        simulated: false,
+        notes: "first".into(),
+        assets: Vec::new(),
+        provenance: runix_runner::protocol::Provenance {
+            repository: "repo".into(),
+            commit: "abc".into(),
+            branch: Some("main".into()),
+            pipeline: 1,
+            pipeline_name: "app".into(),
+            outcome: runix_executor::Outcome::Passed,
+            jobs: Vec::new(),
+        },
+        created_at: 10,
+        published_at: None,
+    };
+    db.save_release(&release).await.unwrap();
+    release.state = runix_runner::protocol::ReleaseState::Published;
+    release.published_at = Some(20);
+    db.save_release(&release).await.unwrap();
+    assert_eq!(db.releases().await.unwrap(), vec![release]);
+}

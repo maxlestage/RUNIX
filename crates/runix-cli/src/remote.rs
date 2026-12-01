@@ -739,3 +739,170 @@ pub fn tests(
         }
     }
 }
+
+fn print_release(r: &protocol::Release, paint: &Paint) {
+    let state = if r.simulated {
+        paint.wrap("35", "simulated")
+    } else {
+        match r.state {
+            protocol::ReleaseState::Draft => paint.dim("draft"),
+            protocol::ReleaseState::Published => paint.ok("published"),
+            protocol::ReleaseState::Unpublished => paint.wrap("33", "unpublished"),
+        }
+    };
+    println!(
+        "{} {state} · pipeline #{} · commit {}",
+        r.version,
+        r.provenance.pipeline,
+        &r.provenance.commit[..r.provenance.commit.len().min(12)]
+    );
+}
+
+/// The files of the paths given (folders walked), sorted.
+fn walk_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                let children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                out.extend(walk_files(&children));
+            }
+        } else {
+            out.push(path.clone());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `runix release …`.
+pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
+    use crate::ReleaseCommand as C;
+    if let C::Simulate { version, files } = &command {
+        let commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "(no commit)".into());
+        let dirty = git(&["status", "--porcelain"]).is_some();
+        println!(
+            "{} simulated release {version} · commit {}{} · nothing is published",
+            paint.wrap("35", "◇"),
+            &commit[..commit.len().min(12)],
+            if dirty {
+                " (with uncommitted changes)"
+            } else {
+                ""
+            }
+        );
+        for file in walk_files(files) {
+            match runix_artifacts::sha256_of(&file) {
+                Ok(sha) => println!("{sha}  {}", file.display()),
+                Err(e) => {
+                    eprintln!("{} {}: {e}", paint.err("✗"), file.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let (server, token) = match &command {
+        C::Create { server, token, .. }
+        | C::Publish { server, token, .. }
+        | C::Unpublish { server, token, .. }
+        | C::List { server, token }
+        | C::Show { server, token, .. } => (server.trim_end_matches('/').to_owned(), token.clone()),
+        C::Simulate { .. } => unreachable!(),
+    };
+    let Some(token) = self::token(token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let auth = format!("Bearer {token}");
+    let answer =
+        |r: Result<ureq::http::Response<ureq::Body>, ureq::Error>| -> Result<String, String> {
+            let mut r = r.map_err(|e| format!("cannot reach {server}: {e}"))?;
+            let code = r.status().as_u16();
+            let text = r.body_mut().read_to_string().unwrap_or_default();
+            if (200..300).contains(&code) {
+                Ok(text)
+            } else {
+                Err(format!("refused ({code}): {text}"))
+            }
+        };
+    let publishing = matches!(command, C::Publish { .. });
+    let result = match command {
+        C::Create {
+            pipeline,
+            version,
+            notes_file,
+            simulated,
+            ..
+        } => {
+            let notes = match notes_file.map(std::fs::read_to_string).transpose() {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            answer(
+                http()
+                    .post(format!("{server}{}", protocol::RELEASES))
+                    .header("Authorization", &auth)
+                    .send_json(protocol::NewRelease {
+                        version,
+                        pipeline,
+                        notes,
+                        simulated,
+                    }),
+            )
+            .and_then(|t| serde_json::from_str::<protocol::Release>(&t).map_err(|e| e.to_string()))
+            .map(|r| {
+                print_release(&r, paint);
+                println!("{}", r.notes);
+            })
+        }
+        C::Publish { version, .. } | C::Unpublish { version, .. } => {
+            let action = if publishing { "publish" } else { "unpublish" };
+            answer(
+                http()
+                    .post(format!("{server}{}/{action}", protocol::release(&version)))
+                    .header("Authorization", &auth)
+                    .send_empty(),
+            )
+            .and_then(|t| serde_json::from_str::<protocol::Release>(&t).map_err(|e| e.to_string()))
+            .map(|r| print_release(&r, paint))
+        }
+        C::List { .. } => answer(
+            http()
+                .get(format!("{server}{}", protocol::RELEASES))
+                .header("Authorization", &auth)
+                .call(),
+        )
+        .and_then(|t| serde_json::from_str::<Vec<protocol::Release>>(&t).map_err(|e| e.to_string()))
+        .map(|list| {
+            if list.is_empty() {
+                println!("no release");
+            }
+            for r in &list {
+                print_release(r, paint);
+            }
+        }),
+        C::Show { version, .. } => answer(
+            http()
+                .get(format!("{server}{}", protocol::release(&version)))
+                .header("Authorization", &auth)
+                .call(),
+        )
+        .and_then(|t| serde_json::from_str::<protocol::Release>(&t).map_err(|e| e.to_string()))
+        .map(|r| {
+            print_release(&r, paint);
+            println!("\n{}\n", r.notes);
+            print!("{}", r.sha256sums());
+        }),
+        _ => unreachable!(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
