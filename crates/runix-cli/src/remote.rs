@@ -36,6 +36,7 @@ pub struct ServerOptions {
     pub lab: bool,
     pub node: Option<String>,
     pub advertise: Option<String>,
+    pub limits: runix_api::Limits,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -49,6 +50,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         lab,
         node,
         advertise,
+        limits,
     } = options;
     let listen = listen.as_str();
     let webhook_secret = webhook_secret
@@ -81,6 +83,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         webhook_secret,
         data,
         lab,
+        limits,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {
@@ -767,6 +770,72 @@ pub fn tests(
     }
 }
 
+/// `runix audit --server …`: the last actions on a server.
+pub fn audit(
+    server: &str,
+    token: Option<String>,
+    limit: usize,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let entries = calls
+        .get(&format!("{}?limit={limit}", protocol::AUDIT))
+        .and_then(parse::<Vec<protocol::AuditEntry>>);
+    let entries = match entries {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string(&entries).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    if entries.is_empty() {
+        println!("{}", paint.dim("no action yet"));
+    }
+    for e in &entries {
+        let status = if e.status < 400 {
+            paint.ok(&e.status.to_string())
+        } else {
+            paint.err(&e.status.to_string())
+        };
+        println!(
+            "{} {status} {} {} {}",
+            paint.dim(&utc(e.at)),
+            e.method,
+            e.path,
+            paint.dim(&format!("· {} · {}", e.actor, e.ip))
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Seconds since 1970, as a UTC date and time.
+fn utc(at: u64) -> String {
+    let (days, secs) = (at / 86_400, at % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
 /// `runix status --server …`: the health of a server and its alerts.
 pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
@@ -1391,4 +1460,14 @@ pub fn lab_fault(
             }),
         paint,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn utc_dates() {
+        assert_eq!(super::utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(super::utc(951_782_400), "2000-02-29 00:00:00Z");
+        assert_eq!(super::utc(1_796_169_599), "2026-12-01 23:59:59Z");
+    }
 }

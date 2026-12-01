@@ -17,6 +17,7 @@
 mod artifacts;
 mod cluster;
 mod deploys;
+mod guard;
 mod hooks;
 mod lab;
 mod observe;
@@ -27,6 +28,7 @@ mod tests;
 mod ui;
 
 pub use cluster::{Node, node};
+pub use guard::Limits;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,6 +65,8 @@ pub struct Config {
     pub data: std::path::PathBuf,
     /// RUNIX LAB: faults may be injected (`runix lab fault …`). Never on a real server.
     pub lab: bool,
+    /// How much one client address may ask.
+    pub limits: Limits,
 }
 
 struct Agent {
@@ -202,6 +206,8 @@ struct Server {
     store: runix_artifacts::Store,
     /// What is counted as it happens, for `/metrics`.
     metrics: std::sync::Mutex<observe::Metrics>,
+    /// The limits per address, and the audit trail when there is no database.
+    guard: std::sync::Mutex<guard::Guard>,
 }
 
 type Shared = Arc<Server>;
@@ -215,6 +221,7 @@ pub fn router(config: Config) -> Router {
         inner: Mutex::new(Inner::default()),
         db: None,
         metrics: Default::default(),
+        guard: Default::default(),
     })
 }
 
@@ -315,6 +322,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         inner: Mutex::new(inner),
         db: Some(db),
         metrics: Default::default(),
+        guard: Default::default(),
     }))
 }
 
@@ -407,6 +415,11 @@ fn routes(server: Server) -> Router {
         .route("/metrics", get(observe::metrics))
         .route("/api/v1/health", get(observe::health))
         .route("/api/v1/alerts", get(observe::alerts))
+        .route(protocol::AUDIT, get(guard::trail))
+        .route_layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            guard::audit,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
             observe::measure,
@@ -415,16 +428,24 @@ fn routes(server: Server) -> Router {
             server.clone(),
             lab::latency,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            guard::limit,
+        ))
         .with_state(server)
 }
 
 /// Serves the API on `listener` until Ctrl-C.
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    // With the address of each client, for the limits and the audit trail.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
 }
 
 /// Listens on `address` and serves the API until Ctrl-C, on a runtime of its own,

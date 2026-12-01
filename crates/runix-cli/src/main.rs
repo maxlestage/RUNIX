@@ -122,6 +122,22 @@ enum Command {
     /// The tests of the last run that had test reports, and their memory across runs:
     /// failed tests, the slowest, flaky tests (passed and failed on the same commit),
     /// duration regressions.
+    /// The audit trail of a RUNIX server: every action (what changes something), who
+    /// did it (a fingerprint of the token, never the token), from where, and the answer.
+    Audit {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// How many actions, the newest first.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The state of a RUNIX server: every service checked (database, artifact store,
     /// secrets, agents) and the alerts in force. Fails when a service is down or an
     /// alert is critical.
@@ -246,6 +262,14 @@ enum Command {
         /// (by default http://LISTEN).
         #[arg(long)]
         advertise: Option<String>,
+        /// Requests per second one client address may make, on average (twice as many
+        /// at once); beyond, 429. 0: no limit.
+        #[arg(long, default_value_t = 200)]
+        rate_limit: u32,
+        /// Failed authentications in a minute after which an address is locked out
+        /// until the minute ends. 0: never.
+        #[arg(long, default_value_t = 20)]
+        auth_failures: u32,
     },
 }
 
@@ -1253,6 +1277,12 @@ fn main() -> ExitCode {
             token,
             json,
         } => remote::status(&server, token, json, &paint),
+        Command::Audit {
+            server,
+            token,
+            limit,
+            json,
+        } => remote::audit(&server, token, limit, json, &paint),
         Command::Tests {
             runs,
             server: Some(server),
@@ -1282,6 +1312,8 @@ fn main() -> ExitCode {
             lab,
             node,
             advertise,
+            rate_limit,
+            auth_failures,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1293,6 +1325,11 @@ fn main() -> ExitCode {
                 lab,
                 node,
                 advertise,
+                limits: runix_api::Limits {
+                    per_second: rate_limit,
+                    burst: rate_limit.saturating_mul(2),
+                    auth_failures,
+                },
             },
             &paint,
         ),

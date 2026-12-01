@@ -360,6 +360,28 @@ pub fn deployment(id: u64) -> String {
 /// the faults of RUNIX LAB, on a server started with `--lab` only.
 pub const FAULTS: &str = "/api/v1/lab/faults";
 
+/// `GET ?limit=N`: the audit trail, the newest first.
+pub const AUDIT: &str = "/api/v1/audit";
+
+/// An action on the server, in the audit trail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// When, in seconds since 1970.
+    pub at: u64,
+    /// Who: `token:` and the start of the SHA-256 of the token (never the token), `web`
+    /// (a session of the web interface), `webhook`, or `anonymous`.
+    pub actor: String,
+    /// From where.
+    pub ip: String,
+    pub method: String,
+    /// The route, as declared (`/api/v1/secrets/{name}`).
+    pub route: String,
+    /// The path asked for.
+    pub path: String,
+    /// What the server answered.
+    pub status: u16,
+}
+
 /// The nodes of a cluster on one database (any node answers).
 pub const NODES: &str = "/api/v1/nodes";
 

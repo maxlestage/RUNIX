@@ -5,7 +5,7 @@
 //!
 //! The schema is in `migrations/`, applied when the server connects.
 
-use runix_runner::protocol::{JobState, Line, Release, Source, StoredArtifact, Tool};
+use runix_runner::protocol::{AuditEntry, JobState, Line, Release, Source, StoredArtifact, Tool};
 use runix_runner_agent::Profile;
 pub use runix_secrets::Sealed;
 use runix_workflow::Plan;
@@ -282,6 +282,46 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// An action, in the audit trail.
+    pub async fn audit(&self, entry: &AuditEntry) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO audit (actor, ip, method, route, path, status) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&entry.actor)
+        .bind(&entry.ip)
+        .bind(&entry.method)
+        .bind(&entry.route)
+        .bind(&entry.path)
+        .bind(i32::from(entry.status))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The last `limit` actions of the audit trail, the newest first.
+    pub async fn audit_trail(&self, limit: usize) -> Result<Vec<AuditEntry>, Error> {
+        sqlx::query(
+            "SELECT EXTRACT(EPOCH FROM at)::float8 AS at, actor, ip, method, route, path, status
+             FROM audit ORDER BY id DESC LIMIT $1",
+        )
+        .bind(int(limit))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(AuditEntry {
+                at: row.try_get::<f64, _>("at")?.max(0.0) as u64,
+                actor: row.try_get("actor")?,
+                ip: row.try_get("ip")?,
+                method: row.try_get("method")?,
+                route: row.try_get("route")?,
+                path: row.try_get("path")?,
+                status: u16::try_from(row.try_get::<i32, _>("status")?).unwrap_or(0),
+            })
+        })
+        .collect()
     }
 
     /// A node of the cluster is there, in this role.

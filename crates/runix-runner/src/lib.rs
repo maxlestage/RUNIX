@@ -217,7 +217,9 @@ impl Client {
         match response.status().as_u16() {
             200..=299 => Ok(()),
             401 => Err(Error::Unknown),
-            code @ 502..=504 => Err(Error::Unreachable(format!("{} answers {code}", self.base))),
+            code @ (429 | 502..=504) => {
+                Err(Error::Unreachable(format!("{} answers {code}", self.base)))
+            }
             code => Err(Error::Refused(
                 code,
                 response.body_mut().read_to_string().unwrap_or_default(),
@@ -246,8 +248,8 @@ impl Client {
                 .map(Some)
                 .map_err(|e| Error::Unreachable(e.to_string())),
             401 if self.secret.is_some() => Err(Error::Unknown),
-            // A proxy in front of a server that restarts.
-            502..=504 => Err(Error::Unreachable(format!(
+            // A proxy in front of a server that restarts, or too many requests: later.
+            429 | 502..=504 => Err(Error::Unreachable(format!(
                 "{} answers {status}",
                 self.base
             ))),
