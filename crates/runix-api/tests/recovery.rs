@@ -1,0 +1,322 @@
+//! Recovery: a server that stops and comes back while an agent runs a job, and reports
+//! sent again, received once.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use runix_executor::{JobResult, Status, Stream};
+use runix_runner::protocol::{
+    self, JobState, Line, PipelineView, Register, Source, Submit, Submitted,
+};
+use runix_runner::{Client, Error};
+use runix_runner_agent::{Capability, Machine, Profile};
+
+const TOKEN: &str = "recovery-test-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-recovery-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn config() -> runix_api::Config {
+    runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("data"),
+        lab: false,
+    }
+}
+
+/// A server on `address`, on the database at `database` if any; it stops (its
+/// connections closed, its port free) when the sender is dropped or used.
+fn start_at(address: &str, database: Option<&str>) -> (String, std::sync::mpsc::Sender<()>) {
+    let listener = std::net::TcpListener::bind(address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bound = listener.local_addr().unwrap().to_string();
+    let database = database.map(str::to_owned);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = runtime.block_on(async {
+            match database {
+                Some(url) => {
+                    let db = runix_db::Db::connect(&url).await.unwrap();
+                    runix_api::open(config(), db).await.unwrap()
+                }
+                None => runix_api::router(config()),
+            }
+        });
+        runtime.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await
+        });
+        ready.send(()).unwrap();
+        let _ = stopped.recv();
+        // Every task stops with the runtime: the server is gone, as if killed.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    });
+    started.recv_timeout(Duration::from_secs(60)).unwrap();
+    (bound, stop)
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn submit(server: &str, workflow: &str, source: &Source) -> u64 {
+    http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: workflow.into(),
+            source: source.clone(),
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json::<Submitted>()
+        .unwrap()
+        .pipeline
+}
+
+fn view(server: &str, id: u64) -> PipelineView {
+    http()
+        .get(format!("{server}{}", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap()
+}
+
+fn log(server: &str, id: u64) -> String {
+    http()
+        .get(format!(
+            "{server}{}",
+            protocol::log(protocol::Task {
+                pipeline: id,
+                job: 0
+            })
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap()
+}
+
+fn line(text: &str) -> Line {
+    Line {
+        stream: Stream::Stdout,
+        text: text.into(),
+    }
+}
+
+fn passed() -> JobResult {
+    JobResult {
+        id: "build".into(),
+        status: Status::Passed,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+    }
+}
+
+#[test]
+fn reports_sent_again_are_received_once() {
+    let (address, _server) = start_at("127.0.0.1:0", None);
+    let server = format!("http://{address}");
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            profile: Profile {
+                machine: Machine {
+                    name: "builder".into(),
+                    platform: "linux".into(),
+                    execution: "real".into(),
+                    architecture: "x86_64".into(),
+                    os_version: String::new(),
+                    cpus: 2,
+                    memory: 4 << 30,
+                    disk_free: 20 << 30,
+                },
+                capabilities: vec![Capability {
+                    name: "git".into(),
+                    available: true,
+                    detail: "test".into(),
+                }],
+                simulators: Vec::new(),
+                pools: runix_runner_agent::pools("linux", |n| n == "git"),
+            },
+        })
+        .unwrap();
+    let source = Source {
+        repository: "https://example.org/app.git".into(),
+        revision: "abc123".into(),
+    };
+    let id = submit(
+        &server,
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n",
+        &source,
+    );
+    let job = agent.next().unwrap().expect("a job");
+    assert_eq!(job.attempt, 1);
+
+    // A batch sent twice (its answer lost), then one that overlaps it.
+    agent
+        .lines_from(job.task, 1, 0, &[line("one"), line("two")])
+        .unwrap();
+    agent
+        .lines_from(job.task, 1, 0, &[line("one"), line("two")])
+        .unwrap();
+    agent
+        .lines_from(job.task, 1, 1, &[line("two"), line("three")])
+        .unwrap();
+    let text = log(&server, id);
+    for word in ["one", "two", "three"] {
+        assert_eq!(
+            text.lines().filter(|l| l.ends_with(word)).count(),
+            1,
+            "{word}: {text}"
+        );
+    }
+
+    // The result, twice: received once, and the second is not an error.
+    agent.report(job.task, 1, passed(), Vec::new()).unwrap();
+    agent.report(job.task, 1, passed(), Vec::new()).unwrap();
+    agent.lines_from(job.task, 1, 2, &[line("three")]).unwrap();
+    let v = view(&server, id);
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed));
+    assert_eq!(v.jobs[0].attempts, 1);
+    // Another attempt than the one that ran is not this agent's to report.
+    assert!(matches!(
+        agent.report(job.task, 2, passed(), Vec::new()),
+        Err(Error::Refused(409, _))
+    ));
+}
+
+#[test]
+fn a_job_survives_its_server_stopping_and_coming_back() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let server = format!("http://{address}");
+
+    let repo = temp("repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let os = std::env::consts::OS;
+    let id = submit(
+        &server,
+        &format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: for i in $(seq 1 20); do echo line $i; sleep 0.1; done\n      - run: mkdir -p out && echo built > out/app\n      - artifact: {{ upload: out, name: dist }}\n"
+        ),
+        &source,
+    );
+
+    let work = temp("work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "machine-a".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+
+    // The job prints; the server stops in the middle, and stays away until the job
+    // has ended.
+    let started = Instant::now();
+    while !log(&server, id).contains("line 3") {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(first);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        http()
+            .get(format!("{server}/api/v1/health"))
+            .call()
+            .is_err(),
+        "the server is down"
+    );
+
+    // Back on the same database: the agent delivers what waited, once.
+    let _second = start_at(&address, Some(&postgres.url));
+    let started = Instant::now();
+    let v = loop {
+        let v = view(&server, id);
+        if v.outcome.is_some() {
+            break v;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed), "{v:?}");
+    assert_eq!(v.jobs[0].attempts, 1);
+    assert_eq!(v.jobs[0].agent.as_deref(), Some("machine-a"));
+    assert_eq!(v.jobs[0].artifacts.len(), 1, "{v:?}");
+    let text = log(&server, id);
+    for i in 1..=20 {
+        let wanted = format!("line {i}");
+        assert_eq!(
+            text.lines().filter(|l| l.ends_with(&wanted)).count(),
+            1,
+            "{wanted}: {text}"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}

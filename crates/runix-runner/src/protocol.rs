@@ -95,6 +95,21 @@ pub fn lines(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/lines", task.pipeline, task.job)
 }
 
+/// [`lines`], numbered: of attempt `attempt`, the first line being line `from` (from 0)
+/// of what the agent sent for it. A batch sent again is kept once.
+pub fn lines_from(task: Task, attempt: u32, from: u64) -> String {
+    format!("{}?attempt={attempt}&from={from}", lines(task))
+}
+
+/// Where a batch of lines comes in the log of an attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    #[serde(default)]
+    pub from: Option<u64>,
+}
+
 /// `POST`: the result of a job the agent ran. Body [`Finish`].
 pub fn finish(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/finish", task.pipeline, task.job)
@@ -176,6 +191,9 @@ pub struct Line {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finish {
     pub result: JobResult,
+    /// The attempt it reports: sent again, a result already received is accepted once.
+    #[serde(default)]
+    pub attempt: Option<u32>,
     /// The artifacts it kept, whose files the agent sent first.
     #[serde(default)]
     pub artifacts: Vec<StoredArtifact>,

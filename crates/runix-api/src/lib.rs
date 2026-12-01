@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -112,6 +112,8 @@ struct Job {
     saved_lines: usize,
     /// Since when it waits in the queue (to measure the wait).
     queued_at: Option<std::time::Instant>,
+    /// Lines received from the agent of the current attempt.
+    received: u64,
 }
 
 impl Job {
@@ -133,6 +135,7 @@ impl Job {
             artifacts: self.artifacts.clone(),
             tools: self.tools.clone(),
             tests: self.tests.clone(),
+            received: self.received,
         }
     }
 }
@@ -286,6 +289,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 tools: row.tools.clone(),
                 tests: row.tests.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
+                received: row.received,
                 saved: Some(row),
             });
         }
@@ -967,6 +971,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                     job.agent = Some(agent.name.clone());
                     job.agent_id = Some(agent.id.clone());
                     job.attempts += 1;
+                    job.received = 0;
                     if let Ok(mut m) = server.metrics.lock() {
                         m.placements += 1;
                         if let Some(since) = job.queued_at.take() {
@@ -1000,40 +1005,81 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// The job is running on the agent that sent the request.
-fn running_on(inner: &mut Inner, headers: &HeaderMap, task: Task) -> Result<usize, Refusal> {
+/// What a report of an agent about a job is.
+enum Report {
+    /// The job runs on it, at this attempt: the report counts.
+    Running(usize),
+    /// It already reported the end of this attempt: a report sent again, nothing to do.
+    Again,
+}
+
+/// The job is running on the agent that sent the request (at `attempt`, when given).
+fn running_on(
+    inner: &mut Inner,
+    headers: &HeaderMap,
+    task: Task,
+    attempt: Option<u32>,
+) -> Result<Report, Refusal> {
     let me = inner.agent(headers)?;
-    if inner.agents[me].running.contains(&task) {
-        Ok(me)
-    } else {
-        Err(refuse(
-            StatusCode::CONFLICT,
-            "this job is not running on this agent",
-        ))
+    let id = inner.agents[me].id.clone();
+    let job = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == task.pipeline)
+        .and_then(|p| p.jobs.get(task.job));
+    let this_attempt = |j: &Job| attempt.is_none_or(|a| a == j.attempts);
+    if inner.agents[me].running.contains(&task) && job.is_some_and(this_attempt) {
+        return Ok(Report::Running(me));
     }
+    if let Some(job) = job
+        && matches!(job.state, JobState::Done(_))
+        && job.agent_id.as_ref() == Some(&id)
+        && attempt.is_some()
+        && this_attempt(job)
+    {
+        return Ok(Report::Again);
+    }
+    Err(refuse(
+        StatusCode::CONFLICT,
+        "this job is not running on this agent",
+    ))
 }
 
 async fn lines(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((pipeline, job)): Path<(u64, usize)>,
+    Query(batch): Query<protocol::Batch>,
     Json(lines): Json<Vec<Line>>,
 ) -> Response {
     let task = Task { pipeline, job };
     let mut inner = server.inner.lock().await;
-    match running_on(&mut inner, &headers, task) {
+    match running_on(&mut inner, &headers, task, batch.attempt) {
         // A machine cut off by a fault of the lab: its lines are lost.
-        Ok(me) if inner.unheard(me) => return StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => {}
+        Ok(Report::Running(me)) if inner.unheard(me) => {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Ok(Report::Running(_)) => {}
+        Ok(Report::Again) => return StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => return refusal.into_response(),
     }
     if let Some(p) = inner.pipeline(pipeline) {
+        let job = &mut p.jobs[job];
+        // Numbered lines already received (a batch sent again) are kept once.
+        let skip = batch
+            .from
+            .map_or(0, |from| job.received.saturating_sub(from) as usize);
+        job.received = match batch.from {
+            Some(from) => job.received.max(from + lines.len() as u64),
+            None => job.received + lines.len() as u64,
+        };
         // A second guard, after the agent's: no secret value is ever kept in a log.
-        let masks = p.jobs[job].masks.clone();
-        p.jobs[job].log.extend(lines.into_iter().map(|line| Line {
-            text: runix_secrets::mask(&line.text, &masks),
-            ..line
-        }));
+        let masks = job.masks.clone();
+        job.log
+            .extend(lines.into_iter().skip(skip).map(|line| Line {
+                text: runix_secrets::mask(&line.text, &masks),
+                ..line
+            }));
     }
     server.persist(&mut inner).await;
     StatusCode::NO_CONTENT.into_response()
@@ -1043,14 +1089,22 @@ async fn finish(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((pipeline, job)): Path<(u64, usize)>,
-    Json(Finish { result, artifacts }): Json<Finish>,
+    Json(Finish {
+        result,
+        attempt,
+        artifacts,
+    }): Json<Finish>,
 ) -> Response {
     let task = Task { pipeline, job };
     let mut inner = server.inner.lock().await;
-    let me = match running_on(&mut inner, &headers, task) {
+    let me = match running_on(&mut inner, &headers, task, attempt) {
         // A machine cut off by a fault of the lab: its result is lost.
-        Ok(me) if inner.unheard(me) => return StatusCode::NO_CONTENT.into_response(),
-        Ok(me) => me,
+        Ok(Report::Running(me)) if inner.unheard(me) => {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Ok(Report::Running(me)) => me,
+        // Received already: its answer was lost on the way.
+        Ok(Report::Again) => return StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => return refusal.into_response(),
     };
     inner.agents[me].running.retain(|t| *t != task);
