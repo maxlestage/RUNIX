@@ -5,7 +5,7 @@
 //!
 //! The schema is in `migrations/`, applied when the server connects.
 
-use runix_runner::protocol::{JobState, Line, Source};
+use runix_runner::protocol::{JobState, Line, Source, StoredArtifact};
 use runix_runner_agent::Profile;
 use runix_workflow::Plan;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -44,6 +44,7 @@ pub struct JobRow {
     pub agent: Option<String>,
     pub attempts: u32,
     pub waiting: Option<String>,
+    pub artifacts: Vec<StoredArtifact>,
 }
 
 /// A pipeline with its jobs and their logs.
@@ -217,7 +218,7 @@ impl Db {
                 approve: decode("approve", row.try_get("approve")?)?,
             };
             let jobs = sqlx::query(
-                "SELECT index, state, agent_id, agent_name, attempts, waiting
+                "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts
                  FROM jobs WHERE pipeline = $1 ORDER BY index",
             )
             .bind(id)
@@ -238,6 +239,7 @@ impl Db {
                         agent: job.try_get("agent_name")?,
                         attempts: u32::try_from(job.try_get::<i32, _>("attempts")?).unwrap_or(0),
                         waiting: job.try_get("waiting")?,
+                        artifacts: decode("artifacts", job.try_get("artifacts")?)?,
                     },
                     Vec::new(),
                 ));
@@ -269,11 +271,11 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     job: &JobRow,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = $4, agent_id = $5, agent_name = $6, attempts = $7, waiting = $8,
-           updated_at = now()",
+           artifacts = $9, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(int32(index))
@@ -283,6 +285,7 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(&job.agent)
     .bind(int32(job.attempts))
     .bind(&job.waiting)
+    .bind(Json(&job.artifacts))
     .execute(executor)
     .await?;
     Ok(())

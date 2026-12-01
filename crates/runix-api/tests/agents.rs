@@ -21,6 +21,7 @@ fn start(offline_after: Duration) -> String {
         tokens: vec![TOKEN.to_owned()],
         offline_after,
         webhook_secret: None,
+        data: std::env::temp_dir().join(format!("runix-data-{}", std::process::id())),
     };
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -432,6 +433,7 @@ fn start_on(url: &str) -> String {
         tokens: vec![TOKEN.to_owned()],
         offline_after: Duration::from_secs(30),
         webhook_secret: None,
+        data: std::env::temp_dir().join(format!("runix-data-{}", std::process::id())),
     };
     let url = url.to_owned();
     let (ready, started) = std::sync::mpsc::channel();

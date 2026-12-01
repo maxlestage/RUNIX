@@ -46,6 +46,7 @@ fn job(state: JobState) -> JobRow {
         agent: None,
         attempts: 0,
         waiting: None,
+        artifacts: Vec::new(),
     }
 }
 
@@ -89,6 +90,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         agent: Some("mac-mini".into()),
         attempts: 1,
         waiting: None,
+        artifacts: Vec::new(),
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![
@@ -109,6 +111,14 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             step: 1,
             code: Some(101),
         }),
+        artifacts: vec![runix_runner::protocol::StoredArtifact {
+            name: "logs".into(),
+            files: vec![runix_runner::protocol::StoredFile {
+                path: "build/report.txt".into(),
+                sha256: "ab".repeat(32),
+                size: 42,
+            }],
+        }],
         ..running
     };
     db.save_job(1, 0, "build", &failed).await.unwrap();

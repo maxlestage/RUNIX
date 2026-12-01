@@ -26,14 +26,25 @@ fn token(given: Option<String>, paint: &Paint) -> Option<String> {
     token
 }
 
-pub fn server(
-    listen: &str,
-    offline_after: u64,
-    given: Option<String>,
-    database: Option<String>,
-    webhook_secret: Option<String>,
-    paint: &Paint,
-) -> ExitCode {
+pub struct ServerOptions {
+    pub listen: String,
+    pub offline_after: u64,
+    pub token: Option<String>,
+    pub database: Option<String>,
+    pub webhook_secret: Option<String>,
+    pub data: PathBuf,
+}
+
+pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
+    let ServerOptions {
+        listen,
+        offline_after,
+        token: given,
+        database,
+        webhook_secret,
+        data,
+    } = options;
+    let listen = listen.as_str();
     let webhook_secret = webhook_secret
         .or_else(|| std::env::var("RUNIX_WEBHOOK_SECRET").ok())
         .filter(|s| !s.is_empty());
@@ -62,6 +73,7 @@ pub fn server(
         tokens: vec![token],
         offline_after: Duration::from_secs(offline_after.max(1)),
         webhook_secret,
+        data,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {

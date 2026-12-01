@@ -14,6 +14,7 @@
 //! Every request is handled under one lock, database writes included: simple and safe
 //! for now; finer-grained state comes with the scale.
 
+mod artifacts;
 mod hooks;
 mod ui;
 
@@ -48,6 +49,8 @@ pub struct Config {
     /// The secret shared with the Git forge that signs its webhooks (HMAC-SHA256).
     /// Without it, webhooks are refused.
     pub webhook_secret: Option<String>,
+    /// Where the server keeps its files: the artifacts, in `artifacts/`.
+    pub data: std::path::PathBuf,
 }
 
 struct Agent {
@@ -86,6 +89,8 @@ struct Job {
     attempts: u32,
     log: Vec<Line>,
     waiting: Option<String>,
+    /// What it kept, on the server.
+    artifacts: Vec<runix_artifacts::StoredArtifact>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -100,6 +105,7 @@ impl Job {
             agent: self.agent.clone(),
             attempts: self.attempts,
             waiting: self.waiting.clone(),
+            artifacts: self.artifacts.clone(),
         }
     }
 }
@@ -138,6 +144,7 @@ struct Server {
     config: Config,
     inner: Mutex<Inner>,
     db: Option<Db>,
+    store: runix_artifacts::Store,
 }
 
 type Shared = Arc<Server>;
@@ -145,6 +152,7 @@ type Shared = Arc<Server>;
 /// The routes of the API, with the state in memory only.
 pub fn router(config: Config) -> Router {
     routes(Server {
+        store: runix_artifacts::Store::new(config.data.join("artifacts")),
         config,
         inner: Mutex::new(Inner::default()),
         db: None,
@@ -194,6 +202,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 saved_lines: log.len(),
                 log,
                 waiting: row.waiting.clone(),
+                artifacts: row.artifacts.clone(),
                 saved: Some(row),
             });
         }
@@ -207,6 +216,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         });
     }
     Ok(routes(Server {
+        store: runix_artifacts::Store::new(config.data.join("artifacts")),
         config,
         inner: Mutex::new(inner),
         db: Some(db),
@@ -225,6 +235,15 @@ fn routes(server: Server) -> Router {
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
+        .route(protocol::BLOBS_MISSING, post(artifacts::missing))
+        .route(
+            "/api/v1/agents/blobs/{sha256}",
+            axum::routing::put(artifacts::put).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
+            get(artifacts::api_download),
+        )
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/hooks/git", post(hooks::git))
         // The web interface.
@@ -234,6 +253,10 @@ fn routes(server: Server) -> Router {
         .route("/logout", post(ui::logout))
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
+        .route(
+            "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
+            get(ui::download),
+        )
         .with_state(server)
 }
 
@@ -706,7 +729,7 @@ async fn finish(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((pipeline, job)): Path<(u64, usize)>,
-    Json(Finish { result }): Json<Finish>,
+    Json(Finish { result, artifacts }): Json<Finish>,
 ) -> Response {
     let task = Task { pipeline, job };
     let mut inner = server.inner.lock().await;
@@ -730,6 +753,10 @@ async fn finish(
                 }
             }
         };
+        if status == Status::Passed {
+            let kept = artifacts::accept(&server, artifacts, &mut p.jobs[job].log);
+            p.jobs[job].artifacts = kept;
+        }
         p.jobs[job].state = JobState::Done(status);
         settle(p);
     }
@@ -830,6 +857,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 agent: job.agent.clone(),
                 attempts: job.attempts,
                 waiting: job.waiting.clone(),
+                artifacts: job.artifacts.clone(),
             })
             .collect(),
     }

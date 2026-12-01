@@ -1,0 +1,12 @@
+[package]
+name = "runix-artifacts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The artifact store of RUNIX: files kept by their SHA-256 (deduplicated), checked when they arrive and every time they are read."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"

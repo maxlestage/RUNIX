@@ -1,0 +1,198 @@
+//! The artifacts on the server: the agents send the files of the artifacts of a job
+//! that passed (only the ones the server does not have yet), the server keeps them by
+//! their SHA-256 and serves them, checked, to the people and tools allowed to read the
+//! pipeline.
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use http_body_util::BodyExt;
+use runix_artifacts::{PutError, StoredArtifact};
+use runix_executor::Stream;
+use runix_runner::protocol::{Line, StoredFile};
+
+use crate::{Shared, refuse};
+
+/// `POST /api/v1/agents/blobs/missing`: of the SHA-256 given, those not kept yet.
+pub(crate) async fn missing(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Json(wanted): Json<Vec<String>>,
+) -> Response {
+    if let Err(refusal) = server.inner.lock().await.agent(&headers) {
+        return refusal.into_response();
+    }
+    if let Some(bad) = wanted.iter().find(|s| !runix_artifacts::valid(s)) {
+        return refuse(StatusCode::BAD_REQUEST, format!("not a SHA-256: {bad}")).into_response();
+    }
+    Json(server.store.missing(&wanted)).into_response()
+}
+
+/// `PUT /api/v1/agents/blobs/{sha256}`: a file, received as it comes, kept only if its
+/// content has that SHA-256.
+pub(crate) async fn put(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+    body: Body,
+) -> Response {
+    // The lock is not held while the file arrives.
+    if let Err(refusal) = server.inner.lock().await.agent(&headers) {
+        return refusal.into_response();
+    }
+    if !runix_artifacts::valid(&sha256) {
+        return refuse(StatusCode::BAD_REQUEST, "not a SHA-256").into_response();
+    }
+    let mut incoming = match server.store.receive(&sha256) {
+        Ok(i) => i,
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let mut body = body;
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(f) => f,
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
+        if let Ok(data) = frame.into_data()
+            && let Err(e) = incoming.write(&data)
+        {
+            return put_error(e);
+        }
+    }
+    match incoming.finish() {
+        Ok(_) => StatusCode::CREATED.into_response(),
+        Err(e) => put_error(e),
+    }
+}
+
+fn put_error(e: PutError) -> Response {
+    let code = match e {
+        PutError::Mismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        PutError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        PutError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    refuse(code, e.to_string()).into_response()
+}
+
+/// The artifacts an agent reports, kept only when every file is in the store with the
+/// size announced; the others are dropped, and the log says so.
+pub(crate) fn accept(
+    server: &crate::Server,
+    artifacts: Vec<StoredArtifact>,
+    log: &mut Vec<Line>,
+) -> Vec<StoredArtifact> {
+    artifacts
+        .into_iter()
+        .filter(|artifact| {
+            let missing: Vec<&StoredFile> = artifact
+                .files
+                .iter()
+                .filter(|f| server.store.size(&f.sha256) != Some(f.size))
+                .collect();
+            if missing.is_empty() {
+                true
+            } else {
+                log.push(Line {
+                    stream: Stream::Runix,
+                    text: format!(
+                        "artifact {} dropped: {} files were not received ({})",
+                        artifact.name,
+                        missing.len(),
+                        missing[0].path
+                    ),
+                });
+                false
+            }
+        })
+        .collect()
+}
+
+/// A file of an artifact of a job, checked, as a download.
+pub(crate) async fn download(
+    server: &crate::Server,
+    pipeline: u64,
+    job: usize,
+    name: &str,
+    path: &str,
+) -> Response {
+    let file = {
+        let inner = server.inner.lock().await;
+        inner
+            .pipelines
+            .iter()
+            .find(|p| p.id == pipeline)
+            .and_then(|p| p.jobs.get(job))
+            .and_then(|j| j.artifacts.iter().find(|a| a.name == name))
+            .and_then(|a| a.files.iter().find(|f| f.path == path))
+            .cloned()
+    };
+    // Only a file recorded for that job and that artifact: nothing else of the store.
+    let Some(file) = file else {
+        return refuse(StatusCode::NOT_FOUND, "no such artifact file").into_response();
+    };
+    let store = server.store.clone();
+    let sha256 = file.sha256.clone();
+    let checked = tokio::task::spawn_blocking(move || store.checked(&sha256)).await;
+    let local = match checked {
+        Ok(Ok(local)) => local,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the stored file is damaged and is not served: {e}"),
+            )
+            .into_response();
+        }
+        Ok(Err(e)) => return refuse(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let opened = match tokio::fs::File::open(&local).await {
+        Ok(f) => f,
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let base: String = file
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or("file")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut response = Body::from_stream(tokio_util::io::ReaderStream::new(opened)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(file.size));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{base}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&file.sha256) {
+        headers.insert("x-checksum-sha256", v);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// `GET /api/v1/pipelines/{p}/jobs/{j}/artifacts/{name}/{*path}`, with a token.
+pub(crate) async fn api_download(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((pipeline, job, name, path)): Path<(u64, usize, String, String)>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    download(&server, pipeline, job, &name, &path).await
+}

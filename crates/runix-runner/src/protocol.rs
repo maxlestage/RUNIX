@@ -8,6 +8,7 @@
 //! SHA-256). The requests of people and tools (submit a pipeline, read it) carry a
 //! token of the server.
 
+pub use runix_artifacts::{StoredArtifact, StoredFile};
 use runix_executor::{JobResult, Outcome, Status, Stream};
 use runix_runner_agent::Profile;
 use runix_workflow::PlannedJob;
@@ -23,6 +24,40 @@ pub const NEXT: &str = "/api/v1/agents/jobs/next";
 pub const PIPELINES: &str = "/api/v1/pipelines";
 /// `GET`: the agents and their state, a list of [`AgentView`].
 pub const AGENTS: &str = "/api/v1/agents";
+
+/// `POST`: of a list of SHA-256, the files the server does not have yet (a list).
+pub const BLOBS_MISSING: &str = "/api/v1/agents/blobs/missing";
+
+/// `PUT`: a file of an artifact, its bytes as the body. The server keeps it only if its
+/// content has that SHA-256.
+pub fn blob(sha256: &str) -> String {
+    format!("/api/v1/agents/blobs/{sha256}")
+}
+
+/// A part of a URL path, with everything but unreserved characters percent-encoded.
+pub fn encode(segment: &str) -> String {
+    let mut out = String::new();
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `GET`: a file of an artifact of a job, as bytes.
+pub fn artifact_file(task: Task, name: &str, path: &str) -> String {
+    let path: Vec<String> = path.split('/').map(encode).collect();
+    format!(
+        "{PIPELINES}/{}/jobs/{}/artifacts/{}/{}",
+        task.pipeline,
+        task.job,
+        encode(name),
+        path.join("/")
+    )
+}
 
 /// `POST`: lines of the log of a job the agent runs. Body: a list of [`Line`].
 pub fn lines(task: Task) -> String {
@@ -107,6 +142,9 @@ pub struct Line {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finish {
     pub result: JobResult,
+    /// The artifacts it kept, whose files the agent sent first.
+    #[serde(default)]
+    pub artifacts: Vec<StoredArtifact>,
 }
 
 /// A pipeline to run.
@@ -152,6 +190,9 @@ pub struct JobView {
     pub attempts: u32,
     /// Why it is still queued, when no agent can take it.
     pub waiting: Option<String>,
+    /// The artifacts it kept, on the server.
+    #[serde(default)]
+    pub artifacts: Vec<StoredArtifact>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

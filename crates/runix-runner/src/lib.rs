@@ -17,7 +17,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use protocol::{Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
-use runix_executor::{Event, JobResult, Single, Status, Stream};
+use protocol::{StoredArtifact, StoredFile};
+use runix_executor::{Artifact, Event, JobResult, Single, Status, Stream};
 use runix_runner_agent::Profile;
 
 /// How the agent connects and works.
@@ -112,8 +113,48 @@ impl Client {
     }
 
     pub fn finish(&self, task: Task, result: JobResult) -> Result<(), Error> {
-        self.post::<_, serde_json::Value>(&protocol::finish(task), &Finish { result })
+        self.finish_with(task, result, Vec::new())
+    }
+
+    /// The result of a job, with the artifacts whose files were sent.
+    pub fn finish_with(
+        &self,
+        task: Task,
+        result: JobResult,
+        artifacts: Vec<protocol::StoredArtifact>,
+    ) -> Result<(), Error> {
+        self.post::<_, serde_json::Value>(&protocol::finish(task), &Finish { result, artifacts })
             .map(|_| ())
+    }
+
+    /// Of these SHA-256, the files the server does not have yet.
+    pub fn missing(&self, sha256: &[String]) -> Result<Vec<String>, Error> {
+        self.post(protocol::BLOBS_MISSING, &sha256)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Sends a file, under its SHA-256.
+    pub fn upload(&self, sha256: &str, path: &Path) -> Result<(), Error> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| Error::Refused(0, format!("{}: {e}", path.display())))?;
+        let mut request = self
+            .http
+            .put(format!("{}{}", self.base, protocol::blob(sha256)))
+            .header("Content-Type", "application/octet-stream");
+        if let Some(secret) = &self.secret {
+            request = request.header("Authorization", format!("Bearer {secret}"));
+        }
+        let mut response = request
+            .send(file)
+            .map_err(|e| Error::Unreachable(e.to_string()))?;
+        match response.status().as_u16() {
+            200..=299 => Ok(()),
+            401 => Err(Error::Unknown),
+            code => Err(Error::Refused(
+                code,
+                response.body_mut().read_to_string().unwrap_or_default(),
+            )),
+        }
     }
 
     fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
@@ -149,6 +190,43 @@ impl Client {
 struct Running {
     handle: JoinHandle<JobResult>,
     lines: Arc<Mutex<Vec<Line>>>,
+    /// Its folder: the source, the logs and what the job kept.
+    dir: PathBuf,
+}
+
+/// Sends the files of the artifacts the server does not have yet; the artifacts as
+/// the server keeps them.
+fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>, String> {
+    let mut stored = Vec::new();
+    let mut paths: HashMap<String, PathBuf> = HashMap::new();
+    for artifact in artifacts {
+        let mut files = Vec::new();
+        for (path, sha256) in &artifact.files {
+            let full = artifact.dir.join(path);
+            let size = std::fs::metadata(&full)
+                .map_err(|e| format!("{}: {e}", full.display()))?
+                .len();
+            paths.insert(sha256.clone(), full);
+            files.push(StoredFile {
+                path: path.clone(),
+                sha256: sha256.clone(),
+                size,
+            });
+        }
+        stored.push(StoredArtifact {
+            name: artifact.name.clone(),
+            files,
+        });
+    }
+    let all: Vec<String> = paths.keys().cloned().collect();
+    let missing = client.missing(&all).map_err(|e| e.to_string())?;
+    for sha256 in &missing {
+        let path = paths
+            .get(sha256)
+            .ok_or_else(|| format!("the server asked for an unknown file {sha256}"))?;
+        client.upload(sha256, path).map_err(|e| e.to_string())?;
+    }
+    Ok(stored)
 }
 
 /// Registers, then works until `stop` is set; the jobs that are running then are
@@ -201,9 +279,38 @@ pub fn serve(
                     log: None,
                     artifacts: Vec::new(),
                 });
+                // The files of its artifacts go to the server first.
+                let mut stored = Vec::new();
+                if result.status == Status::Passed && !result.artifacts.is_empty() {
+                    let note = match upload(&client, &result.artifacts) {
+                        Ok(artifacts) => {
+                            let files: usize = artifacts.iter().map(|a| a.files.len()).sum();
+                            stored = artifacts;
+                            format!(
+                                "{} sent to the server ({files} file{})",
+                                if stored.len() == 1 {
+                                    "1 artifact".to_owned()
+                                } else {
+                                    format!("{} artifacts", stored.len())
+                                },
+                                if files == 1 { "" } else { "s" }
+                            )
+                        }
+                        Err(e) => format!("artifacts not sent: {e}"),
+                    };
+                    if let Ok(mut lines) = job.lines.lock() {
+                        lines.push(Line {
+                            stream: Stream::Runix,
+                            text: note,
+                        });
+                    }
+                }
                 given_back(flush(&client, task, &job.lines), say)?;
                 say(&format!("{}: {:?}", result.id, result.status));
-                given_back(client.finish(task, result), say)?;
+                given_back(client.finish_with(task, result, stored), say)?;
+                if !config.keep {
+                    let _ = std::fs::remove_dir_all(&job.dir);
+                }
             }
             if last_beat.elapsed() >= beat {
                 client.heartbeat(running.keys().copied().collect())?;
@@ -222,13 +329,19 @@ pub fn serve(
                 ));
                 let lines = Arc::new(Mutex::new(Vec::new()));
                 let task = assignment.task;
+                let dir = config.work.join(format!(
+                    "p{}-{}-{}",
+                    task.pipeline,
+                    task.job,
+                    runix_executor::slug(&assignment.job.id)
+                ));
                 let handle = {
                     let lines = lines.clone();
-                    let work = config.work.clone();
+                    let dir = dir.clone();
                     let keep = config.keep;
-                    std::thread::spawn(move || execute(&assignment, &work, keep, lines))
+                    std::thread::spawn(move || execute(&assignment, &dir, keep, lines))
                 };
-                running.insert(task, Running { handle, lines });
+                running.insert(task, Running { handle, lines, dir });
             }
             Ok(took)
         })();
@@ -291,7 +404,7 @@ fn flush(client: &Client, task: Task, lines: &Mutex<Vec<Line>>) -> Result<(), Er
 /// the executor.
 fn execute(
     assignment: &Assignment,
-    work: &Path,
+    dir: &Path,
     keep: bool,
     lines: Arc<Mutex<Vec<Line>>>,
 ) -> JobResult {
@@ -301,13 +414,7 @@ fn execute(
         }
     };
     let task = assignment.task;
-    let dir = work.join(format!(
-        "p{}-{}-{}",
-        task.pipeline,
-        task.job,
-        runix_executor::slug(&assignment.job.id)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir);
     let source = dir.join("source");
     let logs = dir.join("logs");
     say(
@@ -322,9 +429,6 @@ fn execute(
         .and_then(|()| clone(&assignment.source, &source))
     {
         say(Stream::Runix, format!("cannot get the source: {e}"));
-        if !keep {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
         return JobResult {
             id: assignment.job.id.clone(),
             status: Status::Failed {
@@ -358,16 +462,8 @@ fn execute(
         keep,
         on_event,
     };
-    let result = runix_executor::run_one(&assignment.job, &single);
-    if !result.artifacts.is_empty() {
-        say(
-            Stream::Runix,
-            format!("artifacts kept on this machine in {}", dir.display()),
-        );
-    } else if !keep {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    result
+    // The folder is removed by the agent, once the artifacts are sent.
+    runix_executor::run_one(&assignment.job, &single)
 }
 
 /// `git clone` of the repository, then the revision checked out.
