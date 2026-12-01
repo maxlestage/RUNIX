@@ -1220,6 +1220,7 @@ dependencies = [
  "clap",
  "runix-executor",
  "runix-runner-agent",
+ "runix-scheduler",
  "runix-workflow",
  "serde_json",
 ]
@@ -1228,6 +1229,8 @@ dependencies = [
 name = "runix-executor"
 version = "0.1.0"
 dependencies = [
+ "runix-runner-agent",
+ "runix-scheduler",
  "runix-workflow",
  "serde",
  "serde_json",
@@ -1241,6 +1244,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+]
+
+[[package]]
+name = "runix-scheduler"
+version = "0.1.0"
+dependencies = [
+ "runix-runner-agent",
+ "runix-workflow",
 ]
 
 [[package]]

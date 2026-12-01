@@ -15,5 +15,6 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive"] }
 runix-executor = { path = "../runix-executor" }
 runix-runner-agent = { path = "../runix-runner-agent" }
+runix-scheduler = { path = "../runix-scheduler" }
 runix-workflow = { path = "../runix-workflow" }
 serde_json = "1"
