@@ -17,6 +17,7 @@
 mod artifacts;
 mod deploys;
 mod hooks;
+mod lab;
 mod releases;
 mod replay;
 mod secrets;
@@ -56,6 +57,8 @@ pub struct Config {
     pub webhook_secret: Option<String>,
     /// Where the server keeps its files: the artifacts, in `artifacts/`.
     pub data: std::path::PathBuf,
+    /// RUNIX LAB: faults may be injected (`runix lab fault …`). Never on a real server.
+    pub lab: bool,
 }
 
 struct Agent {
@@ -167,6 +170,8 @@ struct Inner {
     deployments: Vec<runix_deploy::Deployment>,
     /// Environments or deployments changed since they were written to the database.
     deploys_changed: bool,
+    /// The faults of RUNIX LAB in force.
+    faults: Vec<protocol::Fault>,
 }
 
 struct Server {
@@ -311,6 +316,10 @@ fn routes(server: Server) -> Router {
             get(artifacts::api_download),
         )
         .route("/health", get(|| async { "ok" }))
+        .route(
+            protocol::FAULTS,
+            get(lab::list).post(lab::inject).delete(lab::clear),
+        )
         .route("/api/v1/hooks/git", post(hooks::git))
         .route(protocol::TESTS, get(tests::api))
         .route(protocol::ENVIRONMENTS, get(deploys::list))
@@ -369,6 +378,10 @@ fn routes(server: Server) -> Router {
             "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
             get(ui::download),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            lab::latency,
+        ))
         .with_state(server)
 }
 
@@ -537,8 +550,11 @@ impl Inner {
         let found = secret.and_then(|s| self.agents.iter().position(|a| same(&a.secret, &s)));
         match found {
             Some(i) => {
-                self.agents[i].last_seen = Instant::now();
-                self.agents[i].online = true;
+                // A machine cut off by a fault of the lab: nothing it says is heard.
+                if !self.unheard(i) {
+                    self.agents[i].last_seen = Instant::now();
+                    self.agents[i].online = true;
+                }
                 Ok(i)
             }
             None => Err(refuse(StatusCode::UNAUTHORIZED, "unknown agent")),
@@ -599,13 +615,15 @@ impl Inner {
     /// Says, for every job ready to run, why no agent has it yet: every compatible
     /// machine is busy, or no machine can run it, and why, machine by machine.
     fn explain(&mut self) {
+        let sidelined: Vec<bool> = (0..self.agents.len()).map(|i| self.sidelined(i)).collect();
         let slots = |simulated: bool| -> Vec<Slot> {
             self.agents
                 .iter()
-                .filter(|a| is_simulated(a) == simulated)
-                .map(|a| Slot {
+                .zip(&sidelined)
+                .filter(|(a, _)| is_simulated(a) == simulated)
+                .map(|(a, out)| Slot {
                     profile: a.profile.clone(),
-                    online: a.online,
+                    online: a.online && !out,
                     running: a.running.len(),
                     capacity: a.capacity,
                 })
@@ -814,9 +832,10 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         Ok(i) => i,
         Err(refusal) => return refusal.into_response(),
     };
-    if inner.agents[me].running.len() >= inner.agents[me].capacity {
+    if inner.agents[me].running.len() >= inner.agents[me].capacity || inner.sidelined(me) {
         return StatusCode::NO_CONTENT.into_response();
     }
+    let faults = inner.faults().to_vec();
     // The agent that asks comes first: between machines equally loaded, it gets the job.
     // A simulated agent only competes with simulated ones, for simulated jobs; a real
     // one with real ones, for real jobs.
@@ -882,7 +901,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         task,
                         pipeline: pipeline.plan.name.clone(),
                         source: pipeline.source.clone(),
-                        job: planned.clone(),
+                        job: lab::faulted(&faults, planned.clone()),
                         attempt: job.attempts,
                         secrets: given,
                     };
@@ -922,8 +941,11 @@ async fn lines(
 ) -> Response {
     let task = Task { pipeline, job };
     let mut inner = server.inner.lock().await;
-    if let Err(refusal) = running_on(&mut inner, &headers, task) {
-        return refusal.into_response();
+    match running_on(&mut inner, &headers, task) {
+        // A machine cut off by a fault of the lab: its lines are lost.
+        Ok(me) if inner.unheard(me) => return StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {}
+        Err(refusal) => return refusal.into_response(),
     }
     if let Some(p) = inner.pipeline(pipeline) {
         // A second guard, after the agent's: no secret value is ever kept in a log.
@@ -946,6 +968,8 @@ async fn finish(
     let task = Task { pipeline, job };
     let mut inner = server.inner.lock().await;
     let me = match running_on(&mut inner, &headers, task) {
+        // A machine cut off by a fault of the lab: its result is lost.
+        Ok(me) if inner.unheard(me) => return StatusCode::NO_CONTENT.into_response(),
         Ok(me) => me,
         Err(refusal) => return refusal.into_response(),
     };

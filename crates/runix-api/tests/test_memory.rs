@@ -27,6 +27,7 @@ fn start() -> String {
         offline_after: Duration::from_secs(30),
         webhook_secret: None,
         data: temp("data"),
+        lab: false,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

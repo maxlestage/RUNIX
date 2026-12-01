@@ -45,6 +45,13 @@ pub(crate) async fn put(
     if !runix_artifacts::valid(&sha256) {
         return refuse(StatusCode::BAD_REQUEST, "not a SHA-256").into_response();
     }
+    if server.config.lab && server.inner.lock().await.disk_full() {
+        return refuse(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "disk full (RUNIX LAB: fault injected)",
+        )
+        .into_response();
+    }
     let mut incoming = match server.store.receive(&sha256) {
         Ok(i) => i,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
