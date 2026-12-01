@@ -1,0 +1,12 @@
+[package]
+name = "runix-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The test engine of RUNIX: test reports read (JUnit XML, from cargo-nextest, pytest, jest, xcodebuild…), kept with every run, and a memory of their results: flaky tests, slow tests, duration regressions."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+quick-xml = "0.42"
+serde = { version = "1", features = ["derive"] }

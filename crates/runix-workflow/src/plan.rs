@@ -33,6 +33,8 @@ pub enum Action {
     },
     /// Files kept after the job, under a name.
     Artifact { upload: String, name: String },
+    /// A test report to read (JUnit XML): a file, or a folder of them.
+    Tests { report: String },
 }
 
 /// What a cached job reads: globs of files of the project, all of them when empty.
@@ -188,6 +190,9 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
             upload: fill(&a.artifact.upload, values),
             name: fill(&a.artifact.name, values),
         },
+        Step::Tests(t) => Action::Tests {
+            report: fill(&t.tests, values),
+        },
         Step::Unknown(_) => return None,
     })
 }
@@ -243,6 +248,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
             fill(&a.artifact.upload, values),
             fill(&a.artifact.name, values)
         ),
+        Step::Tests(t) => format!("tests {}", fill(&t.tests, values)),
         Step::Unknown(_) => String::new(),
     }
 }

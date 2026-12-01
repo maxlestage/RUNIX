@@ -357,3 +357,77 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("401"), "{}", text(&out.stderr));
 }
+
+#[test]
+fn test_reports_are_read_even_after_a_failure_and_flaky_tests_are_found() {
+    let dir = folder("tests");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(dir.join(".runix/.gitignore"), "runs/\nartifacts/\ncache/\n").unwrap();
+    let os = std::env::consts::OS;
+    // `login` fails on even runs, with the same code: a flaky test.
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            r#"jobs:
+  test:
+    runner: {os}
+    steps:
+      - run: |
+          if [ $((RUNIX_RUN % 2)) -eq 0 ]; then login='<testcase classname="app" name="login" time="0.4"><failure message="timeout"/></testcase>'; code=1; else login='<testcase classname="app" name="login" time="0.3"/>'; code=0; fi
+          printf '<testsuites><testsuite name="app"><testcase classname="app" name="health" time="0.01"/>%s</testsuite></testsuites>' "$login" > junit.xml
+          exit $code
+      - tests: junit.xml
+"#
+        ),
+    )
+    .unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "tests"]);
+
+    let first = runix(&dir, &["pipeline", "run"]);
+    assert!(first.status.success(), "{}", text(&first.stdout));
+    assert!(text(&first.stdout).contains("tests: 2 passed, 0 failed, 0 skipped"));
+    let second = runix(&dir, &["pipeline", "run"]);
+    assert!(!second.status.success());
+    // The step failed, and the report was still read.
+    let out = text(&second.stdout);
+    assert!(
+        out.contains("tests: 1 passed, 1 failed, 0 skipped"),
+        "{out}"
+    );
+    assert!(out.contains("failed: app::login (timeout)"), "{out}");
+    let third = runix(&dir, &["pipeline", "run"]);
+    assert!(third.status.success());
+
+    let report = runix(&dir, &["tests"]);
+    let out = text(&report.stdout);
+    assert!(report.status.success(), "{out}");
+    assert!(
+        out.starts_with("run #3 · 2 tests · 2 passed · 0 failed · 0 skipped"),
+        "{out}"
+    );
+    assert!(
+        out.contains("flaky: passed and failed on the same commit"),
+        "{out}"
+    );
+    assert!(out.contains("test › app::login · commit "), "{out}");
+    assert!(out.contains("passed in #1, #3, failed in #2"), "{out}");
+
+    // Uncommitted changes: the runs are not counted as the same code.
+    std::fs::write(dir.join("NOTES.md"), "draft\n").unwrap();
+    runix(&dir, &["pipeline", "run"]);
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(".runix/runs/4/run.json")).unwrap())
+            .unwrap();
+    assert!(report["commit"].is_null());
+}

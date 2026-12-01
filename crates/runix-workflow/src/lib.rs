@@ -184,6 +184,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.push(&a.artifact.upload);
                 texts.push(&a.artifact.name);
             }
+            Step::Tests(t) => texts.push(&t.tests),
             Step::Unknown(_) => {}
         }
     }
@@ -282,10 +283,20 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 Step::Run(run) if run.run.trim().is_empty() => {
                     say(format!("step {n}: `run` is empty"));
                 }
+                Step::Tests(t)
+                    if t.tests.trim().is_empty()
+                        || t.tests.starts_with('/')
+                        || t.tests.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `tests` is a path inside the working directory, not `{}`",
+                        t.tests
+                    ));
+                }
                 Step::Unknown(keys) => {
                     let keys: Vec<String> = keys.keys().map(|k| format!("`{k}`")).collect();
                     say(format!(
-                        "step {n}: {} is not a step (use an action such as `checkout`, `run` or `artifact`)",
+                        "step {n}: {} is not a step (use an action such as `checkout`, `run`, `artifact` or `tests`)",
                         keys.join(", ")
                     ));
                 }

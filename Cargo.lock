@@ -1822,6 +1822,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1986,6 +1995,7 @@ dependencies = [
  "runix-scheduler",
  "runix-secrets",
  "runix-simulator",
+ "runix-tests",
  "runix-workflow",
  "serde_json",
  "ureq",
@@ -2014,6 +2024,7 @@ dependencies = [
  "runix-runner-agent",
  "runix-scheduler",
  "runix-secrets",
+ "runix-tests",
  "runix-workflow",
  "serde",
  "serde_json",
@@ -2084,6 +2095,14 @@ dependencies = [
  "tokio",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "runix-tests"
+version = "0.1.0"
+dependencies = [
+ "quick-xml",
+ "serde",
 ]
 
 [[package]]

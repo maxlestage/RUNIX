@@ -978,6 +978,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 duration: Duration::ZERO,
                 log: None,
                 artifacts: Vec::new(),
+                tests: Vec::new(),
             }),
             _ => None,
         })

@@ -80,6 +80,9 @@ pub struct JobResult {
     pub duration: Duration,
     pub log: Option<PathBuf>,
     pub artifacts: Vec<Artifact>,
+    /// The tests of its reports (`tests:` steps).
+    #[serde(default)]
+    pub tests: Vec<runix_tests::TestCase>,
 }
 
 /// The result of the whole pipeline.
@@ -107,6 +110,10 @@ pub struct Report {
     pub started_at: u64,
     /// The run this one retries.
     pub retry_of: Option<u32>,
+    /// The commit the project was at, when nothing was uncommitted: runs of the same
+    /// commit run the same code (what flaky tests are found by).
+    #[serde(default)]
+    pub commit: Option<String>,
     /// `.runix/runs/<run>`: the logs.
     pub dir: PathBuf,
     pub jobs: Vec<JobResult>,
@@ -164,6 +171,8 @@ pub struct Options {
     pub machine: Option<runix_runner_agent::Profile>,
     /// The secrets available to this run, by name. A job gets only those it names.
     pub secrets: Vec<(String, runix_secrets::Value)>,
+    /// The commit of the project, when it is a clean checkout of it.
+    pub commit: Option<String>,
 }
 
 impl Options {
@@ -180,6 +189,7 @@ impl Options {
             retry: None,
             machine: None,
             secrets: Vec::new(),
+            commit: None,
         }
     }
 
@@ -267,6 +277,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         duration: Duration::ZERO,
                         log: None,
                         artifacts: Vec::new(),
+                        tests: Vec::new(),
                     };
                     emit(&Event::Finished(result.clone()));
                     results[i] = Some(result);
@@ -314,6 +325,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 duration: Duration::ZERO,
                 log: None,
                 artifacts: Vec::new(),
+                tests: Vec::new(),
             })
         })
         .collect();
@@ -326,6 +338,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         event: options.context.event.clone(),
         started_at,
         retry_of: options.retry.as_ref().map(|r| r.run),
+        commit: options.commit.clone(),
         dir,
         jobs,
         duration: started.elapsed(),
@@ -531,6 +544,8 @@ struct Output {
     emit: Arc<dyn Fn(&Event) + Send + Sync>,
     /// The values of the secrets of the job, never written.
     masks: Vec<String>,
+    /// The tests its reports gave, in its last attempt.
+    tests: Mutex<Vec<runix_tests::TestCase>>,
 }
 
 impl Output {
@@ -573,6 +588,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 .into_iter()
                 .map(|(_, v)| v)
                 .collect(),
+            tests: Mutex::new(Vec::new()),
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -590,6 +606,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 duration: started.elapsed(),
                 log: None,
                 artifacts: vec![],
+                tests: Vec::new(),
             };
         }
     };
@@ -610,6 +627,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                         duration: started.elapsed(),
                         log: Some(log_path),
                         artifacts,
+                        tests: Vec::new(),
                     };
                 }
                 caching = Some((key, signature, inputs));
@@ -673,7 +691,38 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         duration: started.elapsed(),
         log: Some(log_path),
         artifacts: status.1,
+        tests: output
+            .tests
+            .lock()
+            .map(|mut t| std::mem::take(&mut *t))
+            .unwrap_or_default(),
     }
+}
+
+/// The tests of a JUnit report, or of every `.xml` report of a folder.
+fn read_reports(path: &Path) -> Result<Vec<runix_tests::TestCase>, String> {
+    let files: Vec<PathBuf> = if path.is_dir() {
+        let mut found: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "xml"))
+            .collect();
+        found.sort();
+        found
+    } else if path.is_file() {
+        vec![path.to_owned()]
+    } else {
+        return Err(format!("no test report at {}", path.display()));
+    };
+    let mut cases = Vec::new();
+    for file in files {
+        let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        cases.extend(
+            runix_tests::parse_junit(&text).map_err(|e| format!("{}: {e}", file.display()))?,
+        );
+    }
+    Ok(cases)
 }
 
 type LookUp = (
@@ -714,6 +763,10 @@ fn look_up(
 }
 
 fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt: u32) -> Attempt {
+    // Only the tests of the last attempt are kept.
+    if let Ok(mut tests) = output.tests.lock() {
+        tests.clear();
+    }
     let workdir = std::env::temp_dir().join(format!(
         "runix-{}-run{}-{}-{attempt}",
         std::process::id(),
@@ -776,6 +829,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     let mut result = None;
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
+        // After a failure, only the test reports are still read.
+        if result.is_some() && !matches!(action, Action::Tests { .. }) {
+            continue;
+        }
         match action {
             Action::Builtin { name } if name == "checkout" => {
                 output.line(Stream::Runix, "$ checkout");
@@ -790,14 +847,14 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     Err(e) => {
                         output.line(Stream::Runix, &format!("checkout failed: {e}"));
                         result = Some(Attempt::Failed { step, code: None });
-                        break;
+                        continue;
                     }
                 }
             }
             Action::Builtin { name } => {
                 output.line(Stream::Runix, &format!("unknown action `{name}`"));
                 result = Some(Attempt::Failed { step, code: None });
-                break;
+                continue;
             }
             Action::Run { command, with } => {
                 output.line(Stream::Runix, &format!("$ {command}"));
@@ -817,22 +874,74 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                             step,
                             code: Some(code),
                         });
-                        break;
+                        continue;
                     }
                     process::End::Killed => {
                         output.line(Stream::Runix, "stopped by a signal");
                         result = Some(Attempt::Failed { step, code: None });
-                        break;
+                        continue;
                     }
                     process::End::TimedOut => {
                         output.line(Stream::Runix, "out of time: stopped");
                         result = Some(Attempt::TimedOut { step });
-                        break;
+                        continue;
                     }
                     process::End::Error(e) => {
                         output.line(Stream::Runix, &format!("cannot start: {e}"));
                         result = Some(Attempt::Failed { step, code: None });
-                        break;
+                        continue;
+                    }
+                }
+            }
+            Action::Tests { report } => {
+                output.line(Stream::Runix, &format!("$ tests {report}"));
+                // From a container, the reports are copied out first.
+                let read = safe_relative(report).and_then(|relative| match &container {
+                    Some(c) => {
+                        let target = workdir.join(".runix-reports").join(relative);
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        c.copy_out(report, &target)?;
+                        read_reports(&target)
+                    }
+                    None => read_reports(&workdir.join(relative)),
+                });
+                match read {
+                    Ok(cases) => {
+                        let s = runix_tests::summary(&cases);
+                        output.line(
+                            Stream::Runix,
+                            &format!(
+                                "tests: {} passed, {} failed, {} skipped",
+                                s.passed, s.failed, s.skipped
+                            ),
+                        );
+                        for case in cases
+                            .iter()
+                            .filter(|c| c.outcome == runix_tests::Outcome::Failed)
+                        {
+                            output.line(
+                                Stream::Runix,
+                                &format!(
+                                    "failed: {}{}",
+                                    case.key(),
+                                    case.message
+                                        .as_deref()
+                                        .map(|m| format!(" ({m})"))
+                                        .unwrap_or_default()
+                                ),
+                            );
+                        }
+                        if let Ok(mut tests) = output.tests.lock() {
+                            tests.extend(cases);
+                        }
+                    }
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("tests: {e}"));
+                        if result.is_none() {
+                            result = Some(Attempt::Failed { step, code: None });
+                        }
                     }
                 }
             }
@@ -869,7 +978,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     Err(e) => {
                         output.line(Stream::Runix, &format!("artifact failed: {e}"));
                         result = Some(Attempt::Failed { step, code: None });
-                        break;
+                        continue;
                     }
                 }
             }
