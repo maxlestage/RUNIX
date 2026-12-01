@@ -14,6 +14,7 @@
 //! Every request is handled under one lock, database writes included: simple and safe
 //! for now; finer-grained state comes with the scale.
 
+mod hooks;
 mod ui;
 
 use std::sync::Arc;
@@ -44,6 +45,9 @@ pub struct Config {
     pub tokens: Vec<String>,
     /// An agent is lost after this long without a request.
     pub offline_after: Duration,
+    /// The secret shared with the Git forge that signs its webhooks (HMAC-SHA256).
+    /// Without it, webhooks are refused.
+    pub webhook_secret: Option<String>,
 }
 
 struct Agent {
@@ -222,6 +226,7 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route("/health", get(|| async { "ok" }))
+        .route("/api/v1/hooks/git", post(hooks::git))
         // The web interface.
         .route("/", get(ui::home))
         .route("/ui.css", get(ui::css))
@@ -752,27 +757,45 @@ async fn submit(
         tag: request.tag,
         event: request.event,
     };
-    let plan = runix_workflow::plan(&workflow, &context);
-    let jobs = plan.jobs.iter().map(|_| Job::default()).collect();
-    let mut inner = server.inner.lock().await;
-    let id = inner.pipelines.last().map_or(1, |p| p.id + 1);
-    let mut pipeline = Pipeline {
-        id,
-        source: request.source,
-        plan,
-        approve: request.approve,
-        jobs,
-        stored: false,
-    };
-    settle(&mut pipeline);
-    let count = pipeline.jobs.len();
-    inner.pipelines.push(pipeline);
-    server.persist(&mut inner).await;
+    let (id, count) = server
+        .create(&workflow, request.source, &context, request.approve)
+        .await;
     Json(Submitted {
         pipeline: id,
         jobs: count,
     })
     .into_response()
+}
+
+impl Server {
+    /// A new pipeline of the workflow, planned for the context; its id and its number
+    /// of jobs.
+    async fn create(
+        &self,
+        workflow: &runix_workflow::Workflow,
+        source: Source,
+        context: &Context,
+        approve: Vec<String>,
+    ) -> (u64, usize) {
+        let plan = runix_workflow::plan(workflow, context);
+        let jobs = plan.jobs.iter().map(|_| Job::default()).collect();
+        let mut inner = self.inner.lock().await;
+        let id = inner.pipelines.last().map_or(1, |p| p.id + 1);
+        let mut pipeline = Pipeline {
+            id,
+            source,
+            plan,
+            approve,
+            jobs,
+            stored: false,
+        };
+        settle(&mut pipeline);
+        let count = pipeline.jobs.len();
+        inner.pipelines.push(pipeline);
+        inner.explain();
+        self.persist(&mut inner).await;
+        (id, count)
+    }
 }
 
 fn view(p: &Pipeline) -> PipelineView {

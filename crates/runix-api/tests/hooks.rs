@@ -1,0 +1,326 @@
+//! Git webhooks, signed as a forge signs them, for pushes to a real Git repository.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use hmac::{Hmac, KeyInit, Mac};
+use runix_executor::{Outcome, Status};
+use runix_runner::protocol::{self, JobState, PipelineView};
+use sha2::Sha256;
+
+const TOKEN: &str = "hooks-test-token-0123456789";
+const SECRET: &str = "a-secret-shared-with-the-forge";
+
+fn start(secret: Option<&str>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: secret.map(str::to_owned),
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, runix_api::router(config)).await
+            })
+    });
+    format!("http://{address}")
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn sign(secret: &str, body: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    let hex: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256={hex}")
+}
+
+/// Sends a webhook; the status and the JSON answer.
+fn hook(
+    server: &str,
+    event: &str,
+    body: &serde_json::Value,
+    secret: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut response = http()
+        .post(format!("{server}/api/v1/hooks/git"))
+        .header("X-GitHub-Event", event)
+        .header("X-Hub-Signature-256", sign(secret, &body))
+        .header("Content-Type", "application/json")
+        .send(&body[..])
+        .unwrap();
+    let code = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    (
+        code,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    )
+}
+
+fn view(server: &str, id: u64) -> PipelineView {
+    http()
+        .get(format!("{server}{}", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap()
+}
+
+struct Repo(PathBuf);
+
+impl Repo {
+    fn new(name: &str) -> Repo {
+        let dir = std::env::temp_dir().join(format!("runix-hooks-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".runix")).unwrap();
+        let repo = Repo(dir);
+        repo.git(&["init", "--quiet", "--initial-branch=main"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&self.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(&self, files: &[(&str, &str)]) -> String {
+        for (path, text) in files {
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        self.git(&["add", "."]);
+        self.git(&["commit", "--quiet", "-m", "change"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn push(repo: &Repo, reference: &str, after: &str, changed: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "ref": reference,
+        "before": "0000000000000000000000000000000000000000",
+        "after": after,
+        "deleted": false,
+        "repository": { "clone_url": repo.path().display().to_string(), "full_name": "acme/app" },
+        "commits": [{ "id": after, "added": [], "modified": changed, "removed": [] }],
+    })
+}
+
+const WORKFLOW: &str = r#"
+pipeline:
+  name: app
+  trigger:
+    push:
+      branches: [main]
+      paths: ['src/**', '.runix/**']
+    tag: true
+  jobs:
+    build:
+      runner: {OS}
+      steps:
+        - checkout
+        - run: cat src/lib.txt
+    release:
+      runner: {OS}
+      needs: [build]
+      if: tag
+      steps:
+        - run: echo "release $RUNIX_PIPELINE"
+"#;
+
+#[test]
+fn a_signed_push_starts_the_pipeline_at_that_commit() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("push");
+    let first = repo.commit(&[
+        (
+            ".runix/pipeline.yml",
+            &WORKFLOW.replace("{OS}", std::env::consts::OS),
+        ),
+        ("src/lib.txt", "version one\n"),
+    ]);
+
+    // The forge checks the hook first.
+    let (code, answer) = hook(&server, "ping", &serde_json::json!({ "zen": "hi" }), SECRET);
+    assert_eq!((code, answer["pong"].as_bool()), (200, Some(true)));
+    // Signed with another secret: refused.
+    let body = push(&repo, "refs/heads/main", &first, &["src/lib.txt"]);
+    assert_eq!(hook(&server, "push", &body, "not-the-secret").0, 401);
+
+    // A push to main that changes src/: a pipeline.
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(code, 201, "{answer}");
+    let id = answer["pipeline"].as_u64().unwrap();
+    let v = view(&server, id);
+    assert_eq!(v.name, "app");
+    assert_eq!(v.source.revision, first);
+    // Not a tag: the release job is skipped by its condition.
+    assert!(matches!(
+        &v.jobs[1].state,
+        JobState::Done(Status::Skipped(_))
+    ));
+
+    // Pushes that do not start it, with the reason.
+    let second = repo.commit(&[("README.md", "docs\n")]);
+    let (code, answer) = hook(
+        &server,
+        "push",
+        &push(&repo, "refs/heads/main", &second, &["README.md"]),
+        SECRET,
+    );
+    assert_eq!(code, 200);
+    assert!(
+        answer["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("no changed file"),
+        "{answer}"
+    );
+    let (_, answer) = hook(
+        &server,
+        "push",
+        &push(&repo, "refs/heads/feature", &second, &["src/lib.txt"]),
+        SECRET,
+    );
+    assert!(
+        answer["skipped"].as_str().unwrap().contains("feature"),
+        "{answer}"
+    );
+    let mut deleted = push(&repo, "refs/heads/main", &second, &[]);
+    deleted["deleted"] = serde_json::Value::Bool(true);
+    assert!(hook(&server, "push", &deleted, SECRET).1["ignored"].is_string());
+
+    // A tag: the release job runs too.
+    repo.git(&["tag", "v1.0.0"]);
+    let (code, answer) = hook(
+        &server,
+        "push",
+        &push(&repo, "refs/tags/v1.0.0", &second, &[]),
+        SECRET,
+    );
+    assert_eq!(code, 201, "{answer}");
+    let tagged = answer["pipeline"].as_u64().unwrap();
+    assert_eq!(view(&server, tagged).jobs[1].state, JobState::Queued);
+
+    // An agent runs them, from the repository at the pushed commits.
+    let work = std::env::temp_dir().join(format!("runix-hooks-work-{}", std::process::id()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "here".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let start = Instant::now();
+    while view(&server, id).outcome.is_none() || view(&server, tagged).outcome.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(view(&server, id).outcome, Some(Outcome::Passed));
+    let v = view(&server, tagged);
+    assert_eq!(v.outcome, Some(Outcome::Passed));
+    assert_eq!(v.jobs[1].state, JobState::Done(Status::Passed));
+    let log = http()
+        .get(format!(
+            "{server}{}",
+            protocol::log(protocol::Task {
+                pipeline: id,
+                job: 0
+            })
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(log.contains("version one"), "{log}");
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(work);
+}
+
+#[test]
+fn hooks_are_refused_without_a_secret_and_errors_are_explained() {
+    let off = start(None);
+    let repo = Repo::new("errors");
+    let commit = repo.commit(&[("src/lib.txt", "no workflow here\n")]);
+    let body = push(&repo, "refs/heads/main", &commit, &["src/lib.txt"]);
+    assert_eq!(hook(&off, "push", &body, SECRET).0, 404);
+
+    let server = start(Some(SECRET));
+    // No workflow in the repository at that commit.
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(code, 422);
+    assert!(
+        answer.as_str().unwrap().contains(".runix/pipeline.yml"),
+        "{answer}"
+    );
+    // An invalid workflow: every problem.
+    let bad = repo.commit(&[(".runix/pipeline.yml", "jobs:\n  a:\n    needs: [ghost]\n")]);
+    let (code, answer) = hook(
+        &server,
+        "push",
+        &push(&repo, "refs/heads/main", &bad, &[]),
+        SECRET,
+    );
+    assert_eq!(code, 422);
+    assert!(answer.as_str().unwrap().contains("ghost"), "{answer}");
+    // Not a commit hash.
+    let (code, _) = hook(
+        &server,
+        "push",
+        &push(&repo, "refs/heads/main", "--upload-pack=evil", &[]),
+        SECRET,
+    );
+    assert_eq!(code, 422);
+    // Other events are acknowledged, not handled.
+    assert!(hook(&server, "issues", &serde_json::json!({}), SECRET).1["ignored"].is_string());
+}
