@@ -235,6 +235,95 @@ pub struct JobView {
     pub tests: Vec<runix_tests::TestCase>,
 }
 
+/// `GET` (a list of [`Release`]) or `POST` (a [`NewRelease`]): the releases.
+pub const RELEASES: &str = "/api/v1/releases";
+
+/// `GET`: a release. With `/publish` or `/unpublish` (`POST`), its state changes; with
+/// `/SHA256SUMS` (`GET`), its checksums, as `sha256sum -c` reads them.
+pub fn release(version: &str) -> String {
+    format!("{RELEASES}/{}", encode(version))
+}
+
+/// A release to create from a pipeline that is done.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewRelease {
+    /// `1.2.0`, `v2.0.0-beta.1`…
+    pub version: String,
+    pub pipeline: u64,
+    /// The notes; written from the pipeline when absent.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// From a hybrid pipeline (with simulated jobs): a simulated release, never
+    /// published. Required for such a pipeline.
+    #[serde(default)]
+    pub simulated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseState {
+    Draft,
+    Published,
+    Unpublished,
+}
+
+/// A file of a release: from an artifact of a job of its pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    pub job: usize,
+    pub job_id: String,
+    pub artifact: String,
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Where a job of a release comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobProvenance {
+    pub id: String,
+    pub result: String,
+    pub agent: Option<String>,
+    pub tools: Vec<Tool>,
+    pub tests: runix_tests::Summary,
+}
+
+/// Where a release comes from: its commit, its pipeline, its jobs, the machines and
+/// tools that built it, its tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub repository: String,
+    pub commit: String,
+    pub branch: Option<String>,
+    pub pipeline: u64,
+    pub pipeline_name: String,
+    pub outcome: Outcome,
+    pub jobs: Vec<JobProvenance>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub version: String,
+    pub state: ReleaseState,
+    /// Made from simulated results: never published.
+    pub simulated: bool,
+    pub notes: String,
+    pub assets: Vec<Asset>,
+    pub provenance: Provenance,
+    pub created_at: u64,
+    pub published_at: Option<u64>,
+}
+
+impl Release {
+    /// The checksums of its assets, one line each, as `sha256sum` writes them.
+    pub fn sha256sums(&self) -> String {
+        self.assets
+            .iter()
+            .map(|a| format!("{}  {}/{}\n", a.sha256, a.artifact, a.path))
+            .collect()
+    }
+}
+
 /// A tool of the machine that ran a job (or its system), and its version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {

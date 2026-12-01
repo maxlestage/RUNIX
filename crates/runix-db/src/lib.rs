@@ -5,7 +5,7 @@
 //!
 //! The schema is in `migrations/`, applied when the server connects.
 
-use runix_runner::protocol::{JobState, Line, Source, StoredArtifact, Tool};
+use runix_runner::protocol::{JobState, Line, Release, Source, StoredArtifact, Tool};
 use runix_runner_agent::Profile;
 pub use runix_secrets::Sealed;
 use runix_workflow::Plan;
@@ -234,6 +234,31 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Creates or updates a release.
+    pub async fn save_release(&self, release: &Release) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO releases (version, body) VALUES ($1, $2)
+             ON CONFLICT (version) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(&release.version)
+        .bind(Json(release))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every release, the oldest first.
+    pub async fn releases(&self) -> Result<Vec<Release>, Error> {
+        let rows = sqlx::query(
+            "SELECT body FROM releases ORDER BY (body->>'created_at')::bigint, version",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| decode("release", row.try_get("body")?))
+            .collect()
     }
 
     /// Every secret, sealed.

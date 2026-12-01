@@ -15,6 +15,7 @@
 //! runix server [--database URL]   a RUNIX server: the queue, the agents, the API
 //! runix pipeline submit [FILE]     send a pipeline to a server, and follow it (--wait)
 //! runix pipeline replay ID         replay it at the same commit, and compare
+//! runix release create|publish|…   releases: notes, checksums, provenance
 //! ```
 
 use std::io::IsTerminal;
@@ -135,6 +136,12 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Releases: a version made from a pipeline that is done, with its notes, the
+    /// checksums of its files and its provenance; draft, published, unpublished.
+    Release {
+        #[command(subcommand)]
+        command: ReleaseCommand,
+    },
     /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
     /// them, masked in the logs.
     Secret {
@@ -195,6 +202,68 @@ pub(crate) enum SimulatorCommand {
         /// The seed of the failures: the same seed, the same failures.
         #[arg(long, default_value_t = 0)]
         seed: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ReleaseCommand {
+    /// Make a release (a draft) from a pipeline of a server.
+    Create {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        pipeline: u64,
+        /// MAJOR.MINOR.PATCH, e.g. 1.2.0 or v2.0.0-beta.1.
+        #[arg(long)]
+        version: String,
+        /// The notes, from a file (written from the pipeline otherwise).
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
+        /// A simulated release, from a pipeline with simulated jobs: never published.
+        #[arg(long)]
+        simulated: bool,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Publish a draft (or an unpublished release).
+    Publish {
+        version: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Unpublish a published release: it stays, with its history.
+    Unpublish {
+        version: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The releases of a server.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// A release: its notes, its checksums (SHA256SUMS) and its provenance.
+    Show {
+        version: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Simulates a release here: what it would be (provenance from Git, checksums of
+    /// the files given), marked simulated; nothing is published.
+    Simulate {
+        /// The version it would have.
+        #[arg(long, default_value = "0.0.0-simulated")]
+        version: String,
+        /// Files or folders to put in it.
+        files: Vec<PathBuf>,
     },
 }
 
@@ -892,6 +961,7 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Release { command } => remote::release(command, &paint),
         Command::Tests {
             runs,
             server: Some(server),

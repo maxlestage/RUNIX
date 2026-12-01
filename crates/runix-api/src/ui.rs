@@ -98,7 +98,7 @@ fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &st
         esc(title)
     );
     if signed_in {
-        html.push_str("<nav class=\"nav\"><a href=\"/tests\">Tests</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
+        html.push_str("<nav class=\"nav\"><a href=\"/releases\">Releases</a><a href=\"/tests\">Tests</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
     }
     let _ = write!(html, "</header><main>{body}</main></body></html>");
     let mut response = (code, html).into_response();
@@ -291,6 +291,204 @@ pub(crate) async fn download(
         return to_login();
     }
     crate::artifacts::download(&server, pipeline, job, &name, &path).await
+}
+
+fn release_badge(release: &runix_runner::protocol::Release) -> (&'static str, &'static str) {
+    use runix_runner::protocol::ReleaseState;
+    if release.simulated {
+        return ("sim", "simulated");
+    }
+    match release.state {
+        ReleaseState::Draft => ("off", "draft"),
+        ReleaseState::Published => ("ok", "published"),
+        ReleaseState::Unpublished => ("warn", "unpublished"),
+    }
+}
+
+/// The releases, the latest first.
+pub(crate) async fn releases(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let mut body = String::from(
+        "<h1>Releases</h1><p class=\"sub\">Versions made from pipelines: notes, checksums, provenance.</p>",
+    );
+    if inner.releases.is_empty() {
+        body.push_str("<p class=\"empty\">No release yet: <code>runix release create --pipeline ID --version 1.0.0 --server …</code></p>");
+    } else {
+        body.push_str("<ul class=\"list\">");
+        for r in inner.releases.iter().rev() {
+            let _ = write!(
+                body,
+                "<li><a class=\"card\" href=\"/releases/{}\"><div class=\"row\"><span class=\"name\">{}</span>",
+                esc(&runix_runner::protocol::encode(&r.version)),
+                esc(&r.version)
+            );
+            badge(&mut body, release_badge(r));
+            let _ = write!(
+                body,
+                "</div><p class=\"meta\">pipeline #{} · commit {} · {} files</p></a></li>",
+                r.provenance.pipeline,
+                esc(short(&r.provenance.commit)),
+                r.assets.len()
+            );
+        }
+        body.push_str("</ul>");
+    }
+    page(StatusCode::OK, "Releases", false, true, &body)
+}
+
+/// A release: its notes, its files with their checksums, its provenance.
+pub(crate) async fn release(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let Some(r) = inner
+        .releases
+        .iter()
+        .find(|r| r.version == version)
+        .cloned()
+    else {
+        return not_found("No such release");
+    };
+    let encoded = runix_runner::protocol::encode(&r.version);
+    let mut body = format!(
+        "<a class=\"back\" href=\"/releases\">← Releases</a><div class=\"row\"><h1>{}</h1>",
+        esc(&r.version)
+    );
+    badge(&mut body, release_badge(&r));
+    let p = &r.provenance;
+    let _ = write!(
+        body,
+        "</div><p class=\"sub\">{} @ {}{} · <a href=\"/pipelines/{}\">pipeline #{}</a></p><pre class=\"log\">{}</pre>",
+        esc(&p.repository),
+        esc(short(&p.commit)),
+        p.branch
+            .as_deref()
+            .map(|b| format!(" · {}", esc(b)))
+            .unwrap_or_default(),
+        p.pipeline,
+        p.pipeline,
+        esc(&r.notes)
+    );
+    if !r.simulated {
+        use runix_runner::protocol::ReleaseState;
+        let (action, label) = if r.state == ReleaseState::Published {
+            ("unpublish", "Unpublish")
+        } else {
+            ("publish", "Publish")
+        };
+        let _ = write!(
+            body,
+            "<form class=\"actions\" method=\"post\" action=\"/releases/{encoded}/{action}\"><button>{label}</button></form>"
+        );
+    }
+    let _ = write!(
+        body,
+        "<h2>Files · <a href=\"/releases/{encoded}/SHA256SUMS\">SHA256SUMS</a></h2>"
+    );
+    if r.assets.is_empty() {
+        body.push_str("<p class=\"empty\">No artifact in this pipeline.</p>");
+    } else {
+        body.push_str("<ul class=\"list\"><li class=\"card\"><ul class=\"files\">");
+        for a in &r.assets {
+            let href = runix_runner::protocol::artifact_file(
+                runix_runner::protocol::Task {
+                    pipeline: p.pipeline,
+                    job: a.job,
+                },
+                &a.artifact,
+                &a.path,
+            )
+            .replacen("/api/v1", "", 1);
+            let _ = write!(
+                body,
+                "<li><a href=\"{}\" download>{}/{}</a> <span class=\"meta\">{} · sha256 {}</span></li>",
+                esc(&href),
+                esc(&a.artifact),
+                esc(&a.path),
+                size(a.size),
+                esc(&a.sha256)
+            );
+        }
+        body.push_str("</ul></li></ul>");
+    }
+    body.push_str("<h2>Provenance</h2><ul class=\"list\">");
+    for job in &p.jobs {
+        let _ = write!(
+            body,
+            "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span><span class=\"meta\">{}</span></div>",
+            esc(&job.id),
+            esc(&job.result)
+        );
+        if let Some(agent) = &job.agent {
+            let system = job
+                .tools
+                .iter()
+                .find(|t| t.name == "system")
+                .map(|t| t.version.clone())
+                .unwrap_or_default();
+            let _ = write!(
+                body,
+                "<p class=\"meta\">on {} · {}</p>",
+                esc(agent),
+                esc(&system)
+            );
+        }
+        body.push_str("</li>");
+    }
+    body.push_str("</ul>");
+    page(StatusCode::OK, &r.version, false, true, &body)
+}
+
+/// The checksums of a release, for a signed-in person.
+pub(crate) async fn release_sums(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    match inner.releases.iter().find(|r| r.version == version) {
+        Some(r) => (
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            r.sha256sums(),
+        )
+            .into_response(),
+        None => not_found("No such release"),
+    }
+}
+
+/// Publishes or unpublishes a release, for a signed-in person.
+pub(crate) async fn release_change(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((version, action)): Path<(String, String)>,
+) -> Response {
+    if !signed_in(&mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    let publish = match action.as_str() {
+        "publish" => true,
+        "unpublish" => false,
+        _ => return not_found("No such action"),
+    };
+    match crate::releases::change(&server, &version, publish).await {
+        Ok(_) => Redirect::to(&format!(
+            "/releases/{}",
+            runix_runner::protocol::encode(&version)
+        ))
+        .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 fn secs(d: std::time::Duration) -> String {

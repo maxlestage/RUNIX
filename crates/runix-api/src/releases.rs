@@ -1,0 +1,343 @@
+//! Releases: a version made from a pipeline that is done, with its notes, the checksums
+//! of its assets (the artifacts of the pipeline) and its provenance (commit, pipeline,
+//! jobs, the machines and tools that built it, its tests). Draft, then published,
+//! then unpublished if need be; never deleted, so that its history stays.
+//!
+//! A pipeline that failed or waits for an approval makes no release. A hybrid pipeline
+//! (with simulated jobs) only makes a simulated release, which is never published: a
+//! simulated result is never presented as a real one.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use runix_executor::{Outcome, Status};
+use runix_runner::protocol::{
+    Asset, JobProvenance, JobState, NewRelease, Provenance, Release, ReleaseState,
+};
+
+use crate::{Pipeline, Refusal, Shared, refuse, view};
+
+/// `1.2.0`, `v1.2.0`, `2.0.0-beta.1`, `1.0.0+build.5`: a semantic version.
+pub(crate) fn valid_version(version: &str) -> bool {
+    let rest = version.strip_prefix('v').unwrap_or(version);
+    let (core, extra) = match rest.find(['-', '+']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+        && extra
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.'))
+        && extra.len() <= 64
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn result(state: &JobState) -> String {
+    match state {
+        JobState::Done(Status::Passed) => "passed".into(),
+        JobState::Done(Status::Simulated) => "simulated".into(),
+        JobState::Done(Status::Skipped(why)) => format!("skipped ({why})"),
+        JobState::Done(Status::Reused(run)) => format!("reused from #{run}"),
+        JobState::Done(other) => format!("{other:?}").to_lowercase(),
+        JobState::Queued => "queued".into(),
+        JobState::Running => "running".into(),
+    }
+}
+
+/// A release of a pipeline, or why it cannot have one.
+pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release, Refusal> {
+    if !valid_version(&request.version) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{}` is not a version: MAJOR.MINOR.PATCH, e.g. 1.2.0 or v2.0.0-beta.1",
+                request.version
+            ),
+        ));
+    }
+    let v = view(pipeline);
+    let simulated = match v.outcome {
+        None => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("pipeline #{} is not done yet", pipeline.id),
+            ));
+        }
+        Some(Outcome::Failed) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("pipeline #{} failed: no release from it", pipeline.id),
+            ));
+        }
+        Some(Outcome::Waiting) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("pipeline #{} waits for an approval", pipeline.id),
+            ));
+        }
+        Some(Outcome::Hybrid) if !request.simulated => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "pipeline #{} has simulated jobs: only a simulated release can be made from it (simulated: true), and it is never published",
+                    pipeline.id
+                ),
+            ));
+        }
+        Some(Outcome::Hybrid) => true,
+        Some(Outcome::Passed) => request.simulated,
+    };
+    let mut assets = Vec::new();
+    for (index, job) in pipeline.jobs.iter().enumerate() {
+        for artifact in &job.artifacts {
+            for file in &artifact.files {
+                assets.push(Asset {
+                    job: index,
+                    job_id: pipeline.plan.jobs[index].id.clone(),
+                    artifact: artifact.name.clone(),
+                    path: file.path.clone(),
+                    sha256: file.sha256.clone(),
+                    size: file.size,
+                });
+            }
+        }
+    }
+    let provenance = Provenance {
+        repository: pipeline.source.repository.clone(),
+        commit: pipeline.source.revision.clone(),
+        branch: pipeline.branch.clone(),
+        pipeline: pipeline.id,
+        pipeline_name: pipeline.plan.name.clone(),
+        outcome: v.outcome.unwrap_or(Outcome::Failed),
+        jobs: pipeline
+            .jobs
+            .iter()
+            .zip(&pipeline.plan.jobs)
+            .map(|(job, planned)| JobProvenance {
+                id: planned.id.clone(),
+                result: result(&job.state),
+                agent: job.agent.clone(),
+                tools: job.tools.clone(),
+                tests: runix_tests::summary(&job.tests),
+            })
+            .collect(),
+    };
+    let notes = request.notes.clone().unwrap_or_else(|| {
+        let mut notes = format!(
+            "{} {}{}\n\nBuilt by pipeline #{} ({}) at commit {}{}.\n",
+            pipeline.plan.name,
+            request.version,
+            if simulated { " (simulated)" } else { "" },
+            pipeline.id,
+            pipeline.plan.name,
+            &provenance.commit[..provenance.commit.len().min(12)],
+            provenance
+                .branch
+                .as_deref()
+                .map(|b| format!(" on {b}"))
+                .unwrap_or_default()
+        );
+        for job in &provenance.jobs {
+            let t = job.tests;
+            let tests = if t.passed + t.failed + t.skipped > 0 {
+                format!(", tests {} passed", t.passed)
+            } else {
+                String::new()
+            };
+            notes.push_str(&format!("\n- {}: {}{tests}", job.id, job.result));
+        }
+        if !assets.is_empty() {
+            notes.push_str(&format!(
+                "\n\n{} files, checksums in SHA256SUMS.",
+                assets.len()
+            ));
+        }
+        notes
+    });
+    Ok(Release {
+        version: request.version.clone(),
+        state: ReleaseState::Draft,
+        simulated,
+        notes,
+        assets,
+        provenance,
+        created_at: now(),
+        published_at: None,
+    })
+}
+
+/// `GET /api/v1/releases`.
+pub(crate) async fn list(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let inner = server.inner.lock().await;
+    Json(inner.releases.iter().rev().cloned().collect::<Vec<_>>()).into_response()
+}
+
+/// `POST /api/v1/releases`.
+pub(crate) async fn create(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<NewRelease>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().await;
+    if inner.releases.iter().any(|r| r.version == request.version) {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "release {} exists already: a version is made once",
+                request.version
+            ),
+        )
+        .into_response();
+    }
+    let Some(pipeline) = inner.pipelines.iter().find(|p| p.id == request.pipeline) else {
+        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+    };
+    let release = match make(&request, pipeline) {
+        Ok(r) => r,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Some(db) = &server.db
+        && let Err(e) = db.save_release(&release).await
+    {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
+    }
+    inner.releases.push(release.clone());
+    (StatusCode::CREATED, Json(release)).into_response()
+}
+
+/// `GET /api/v1/releases/{version}`.
+pub(crate) async fn get(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let inner = server.inner.lock().await;
+    match inner.releases.iter().find(|r| r.version == version) {
+        Some(r) => Json(r.clone()).into_response(),
+        None => refuse(StatusCode::NOT_FOUND, "no such release").into_response(),
+    }
+}
+
+/// `GET /api/v1/releases/{version}/SHA256SUMS`.
+pub(crate) async fn sums(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let inner = server.inner.lock().await;
+    match inner.releases.iter().find(|r| r.version == version) {
+        Some(r) => (
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            r.sha256sums(),
+        )
+            .into_response(),
+        None => refuse(StatusCode::NOT_FOUND, "no such release").into_response(),
+    }
+}
+
+/// Publishes or unpublishes a release, for a person or a tool allowed to.
+pub(crate) async fn change(
+    server: &crate::Server,
+    version: &str,
+    publish: bool,
+) -> Result<Release, Refusal> {
+    let mut inner = server.inner.lock().await;
+    let Some(release) = inner.releases.iter_mut().find(|r| r.version == version) else {
+        return Err(refuse(StatusCode::NOT_FOUND, "no such release"));
+    };
+    if publish {
+        if release.simulated {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("release {version} is simulated: it is never published"),
+            ));
+        }
+        if release.state == ReleaseState::Published {
+            return Ok(release.clone());
+        }
+        release.state = ReleaseState::Published;
+        release.published_at = Some(now());
+    } else {
+        if release.state != ReleaseState::Published {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("release {version} is not published"),
+            ));
+        }
+        release.state = ReleaseState::Unpublished;
+    }
+    let changed = release.clone();
+    if let Some(db) = &server.db {
+        db.save_release(&changed)
+            .await
+            .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")))?;
+    }
+    Ok(changed)
+}
+
+/// `POST /api/v1/releases/{version}/publish`.
+pub(crate) async fn publish(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    match change(&server, &version, true).await {
+        Ok(r) => Json(r).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// `POST /api/v1/releases/{version}/unpublish`.
+pub(crate) async fn unpublish(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    match change(&server, &version, false).await {
+        Ok(r) => Json(r).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        for good in ["1.2.0", "v1.2.0", "2.0.0-beta.1", "1.0.0+build.5", "0.0.1"] {
+            assert!(valid_version(good), "{good}");
+        }
+        for bad in ["1.2", "v1", "1.2.x", "", "1.2.0-<script>", "latest", "1..2"] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+    }
+}

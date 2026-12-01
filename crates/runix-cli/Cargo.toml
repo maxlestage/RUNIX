@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 runix-api = { path = "../runix-api" }
+runix-artifacts = { path = "../runix-artifacts" }
 runix-executor = { path = "../runix-executor" }
 runix-runner = { path = "../runix-runner" }
 runix-runner-agent = { path = "../runix-runner-agent" }
