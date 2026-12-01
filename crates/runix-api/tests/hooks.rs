@@ -325,3 +325,50 @@ fn hooks_are_refused_without_a_secret_and_errors_are_explained() {
     // Other events are acknowledged, not handled.
     assert!(hook(&server, "issues", &serde_json::json!({}), SECRET).1["ignored"].is_string());
 }
+
+#[test]
+fn a_push_runs_only_the_jobs_of_the_packages_it_touches() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("monorepo");
+    let os = std::env::consts::OS;
+    let first = repo.commit(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n"),
+        ("crates/core/src/lib.rs", ""),
+        ("crates/api/Cargo.toml", "[package]\nname = \"api\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\n"),
+        ("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n"),
+        (
+            ".runix/pipeline.yml",
+            &format!(
+                "jobs:\n  api:\n    runner: {os}\n    packages: [api]\n    steps:\n      - run: 'true'\n  cli:\n    runner: {os}\n    packages: [cli]\n    steps:\n      - run: 'true'\n"
+            ),
+        ),
+    ]);
+    // An ordinary push that changes core: api depends on it, cli does not.
+    let second = repo.commit(&[("crates/core/src/lib.rs", "pub fn x() {}\n")]);
+    let mut body = push(
+        &repo,
+        "refs/heads/main",
+        &second,
+        &["crates/core/src/lib.rs"],
+    );
+    body["before"] = serde_json::Value::String(first.clone());
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(code, 201, "{answer}");
+    assert_eq!(answer["affected"]["dependents"], serde_json::json!(["api"]));
+    let v = view(&server, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(v.jobs[0].state, JobState::Queued);
+    assert_eq!(
+        v.jobs[1].state,
+        JobState::Done(Status::Skipped(
+            "not affected: no change touches cli".into()
+        ))
+    );
+
+    // A forced push: what changed is not known, every job runs.
+    body["forced"] = serde_json::Value::Bool(true);
+    let (_, answer) = hook(&server, "push", &body, SECRET);
+    assert!(answer["affected"]["all"].is_string(), "{answer}");
+    let v = view(&server, answer["pipeline"].as_u64().unwrap());
+    assert!(v.jobs.iter().all(|j| j.state == JobState::Queued), "{v:?}");
+}

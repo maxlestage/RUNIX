@@ -7,7 +7,8 @@
 //! For a push, the server reads `.runix/pipeline.yml` at the pushed commit, checks its
 //! `trigger:` (branches, tags, changed paths) and, when the push starts it, creates the
 //! pipeline; the agents then run it at that commit. A push that does not start it is
-//! answered with the reason.
+//! answered with the reason. In a monorepo, a job with `packages:` only runs when the
+//! files of the push touch one of them, or what they depend on (when in doubt, it runs).
 
 use std::path::Path;
 use std::process::Command;
@@ -32,9 +33,15 @@ pub const WORKFLOW: &str = ".runix/pipeline.yml";
 struct Push {
     #[serde(rename = "ref")]
     reference: String,
+    #[serde(default)]
+    before: String,
     after: String,
     #[serde(default)]
     deleted: bool,
+    #[serde(default)]
+    created: bool,
+    #[serde(default)]
+    forced: bool,
     repository: Repository,
     #[serde(default)]
     commits: Vec<Commit>,
@@ -128,6 +135,9 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
             serde_json::json!({ "ignored": "the branch or tag was deleted" }),
         );
     }
+    // What changed is known for an ordinary push to a branch; for a new branch, a forced
+    // push or a tag, it is not, and every job runs.
+    let mut changed: Option<Vec<String>> = None;
     let (event, context) = if let Some(branch) = push.reference.strip_prefix("refs/heads/") {
         let mut paths: Vec<String> = Vec::new();
         for commit in &push.commits {
@@ -141,6 +151,13 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
                     paths.push(path.clone());
                 }
             }
+        }
+        let new_or_rewritten = push.created
+            || push.forced
+            || push.before.is_empty()
+            || push.before.bytes().all(|b| b == b'0');
+        if !new_or_rewritten && !push.commits.is_empty() {
+            changed = Some(paths.clone());
         }
         (
             GitEvent::Push {
@@ -180,8 +197,8 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
         let reference = push.reference.clone();
         tokio::task::spawn_blocking(move || workflow_at(&source, &reference)).await
     };
-    let text = match fetched {
-        Ok(Ok(text)) => text,
+    let (text, graph) = match fetched {
+        Ok(Ok(found)) => found,
         Ok(Err(e)) => {
             return refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -203,16 +220,33 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
     if let Err(reason) = runix_workflow::starts(workflow.trigger.as_ref(), &event) {
         return answer(StatusCode::OK, serde_json::json!({ "skipped": reason }));
     }
-    let (id, jobs) = server.create(&workflow, source, &context, Vec::new()).await;
+    // Monorepo: only the jobs whose packages the change touches (conservatively).
+    let affected = match &graph {
+        Ok(graph) => graph.affected(changed.as_deref()),
+        Err(e) => runix_monorepo::Affected::everything(e.clone()),
+    };
+    let graph = graph.unwrap_or_default();
+    let (id, jobs) = server
+        .create_narrowed(
+            &workflow,
+            source,
+            &context,
+            Vec::new(),
+            Some((&graph, &affected)),
+        )
+        .await;
     answer(
         StatusCode::CREATED,
-        serde_json::json!({ "pipeline": id, "jobs": jobs }),
+        serde_json::json!({ "pipeline": id, "jobs": jobs, "affected": affected }),
     )
 }
 
 /// The workflow file of the repository at the commit: fetched into a temporary
 /// repository, read, then removed.
-fn workflow_at(source: &Source, reference: &str) -> Result<String, String> {
+fn workflow_at(
+    source: &Source,
+    reference: &str,
+) -> Result<(String, Result<runix_monorepo::Graph, String>), String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
     let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -239,7 +273,11 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn read_at(dir: &Path, source: &Source, reference: &str) -> Result<String, String> {
+fn read_at(
+    dir: &Path,
+    source: &Source,
+    reference: &str,
+) -> Result<(String, Result<runix_monorepo::Graph, String>), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     run_git(dir, &["init", "--quiet"])?;
     let url = source.repository.as_str();
@@ -267,7 +305,11 @@ fn read_at(dir: &Path, source: &Source, reference: &str) -> Result<String, Strin
             return Err(format!("{reference} has moved on from {commit}"));
         }
     }
-    run_git(dir, &["show", &format!("{commit}:{WORKFLOW}")])
+    let workflow = run_git(dir, &["show", &format!("{commit}:{WORKFLOW}")])?;
+    // The files of the commit, for the packages of the monorepo and their dependencies.
+    let graph = run_git(dir, &["checkout", "--quiet", "--detach", commit])
+        .and_then(|_| runix_monorepo::detect(dir));
+    Ok((workflow, graph))
 }
 
 #[cfg(test)]
