@@ -138,6 +138,8 @@ struct Pipeline {
     jobs: Vec<Job>,
     /// Written to the database.
     stored: bool,
+    /// Every job is done (kept by `settle`).
+    done: bool,
 }
 
 impl Pipeline {
@@ -279,6 +281,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             replay_of: stored.pipeline.replay_of,
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
+            done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             jobs,
             stored: true,
         });
@@ -608,13 +611,20 @@ impl Inner {
             });
             settle(pipeline);
         }
-        self.explain();
+        // The reasons jobs wait are said where they are read (explain): not here, at
+        // every request of every agent, where they would cost the most.
         deploys::progress(self);
     }
 
     /// Says, for every job ready to run, why no agent has it yet: every compatible
     /// machine is busy, or no machine can run it, and why, machine by machine.
     fn explain(&mut self) {
+        self.explain_from(0);
+    }
+
+    /// [`Inner::explain`], for the pipelines from `first` on (a new pipeline is
+    /// explained alone). A need is placed once: the jobs alike share its answer.
+    fn explain_from(&mut self, first: usize) {
         let sidelined: Vec<bool> = (0..self.agents.len()).map(|i| self.sidelined(i)).collect();
         let slots = |simulated: bool| -> Vec<Slot> {
             self.agents
@@ -622,7 +632,7 @@ impl Inner {
                 .zip(&sidelined)
                 .filter(|(a, _)| is_simulated(a) == simulated)
                 .map(|(a, out)| Slot {
-                    profile: a.profile.clone(),
+                    profile: &a.profile,
                     online: a.online && !out,
                     running: a.running.len(),
                     capacity: a.capacity,
@@ -630,7 +640,11 @@ impl Inner {
                 .collect()
         };
         let (real, simulated) = (slots(false), slots(true));
-        for pipeline in &mut self.pipelines {
+        let mut placed: Vec<(bool, Need, Placement)> = Vec::new();
+        for pipeline in self.pipelines.iter_mut().skip(first) {
+            if pipeline.done {
+                continue;
+            }
             let mut changed = true;
             while changed {
                 changed = false;
@@ -641,8 +655,20 @@ impl Inner {
                     let planned = &pipeline.plan.jobs[i];
                     let simulation = planned.execution == Execution::Simulated;
                     let need = Need::of(planned);
-                    let placement =
-                        runix_scheduler::place(&need, if simulation { &simulated } else { &real });
+                    let placement = match placed
+                        .iter()
+                        .find(|(sim, n, _)| *sim == simulation && *n == need)
+                    {
+                        Some((_, _, p)) => p.clone(),
+                        None => {
+                            let p = runix_scheduler::place(
+                                &need,
+                                if simulation { &simulated } else { &real },
+                            );
+                            placed.push((simulation, need, p.clone()));
+                            p
+                        }
+                    };
                     pipeline.jobs[i].waiting = match placement {
                         Placement::On(_) => None,
                         Placement::Wait(reason) => Some(reason),
@@ -734,6 +760,10 @@ fn settle(pipeline: &mut Pipeline) {
             }
         }
     }
+    pipeline.done = pipeline
+        .jobs
+        .iter()
+        .all(|j| matches!(j.state, JobState::Done(_)));
 }
 
 /// Where the jobs a job depends on are.
@@ -849,14 +879,19 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         .map(|&i| {
             let a = &inner.agents[i];
             Slot {
-                profile: a.profile.clone(),
+                profile: &a.profile,
                 online: a.online,
                 running: a.running.len(),
                 capacity: a.capacity,
             }
         })
         .collect();
+    let mut placed: Vec<(Need, Placement)> = Vec::new();
     for pipeline in &mut inner.pipelines {
+        // A pipeline whose every job is done has nothing to hand out.
+        if pipeline.done {
+            continue;
+        }
         for i in 0..pipeline.jobs.len() {
             if !ready(pipeline, i) {
                 continue;
@@ -865,7 +900,22 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             if (planned.execution == Execution::Simulated) != mine {
                 continue;
             }
-            match runix_scheduler::place(&Need::of(planned), &slots) {
+            // A job this machine cannot run is not for it: no placement among all the
+            // machines to find that out. And a need already placed in this request is
+            // placed once: a thousand jobs alike cost one placement.
+            let need = Need::of(planned);
+            if runix_scheduler::fits(&need, slots[0].profile).is_err() {
+                continue;
+            }
+            let placement = match placed.iter().find(|(n, _)| *n == need) {
+                Some((_, p)) => p.clone(),
+                None => {
+                    let p = runix_scheduler::place(&need, &slots);
+                    placed.push((need, p.clone()));
+                    p
+                }
+            };
+            match placement {
                 Placement::On(0) => {
                     let given = secrets::given(
                         server.vault.as_ref(),
@@ -1106,11 +1156,12 @@ impl Inner {
             approve,
             jobs,
             stored: false,
+            done: false,
         };
         settle(&mut pipeline);
         let count = pipeline.jobs.len();
         self.pipelines.push(pipeline);
-        self.explain();
+        self.explain_from(self.pipelines.len() - 1);
         deploys::progress(self);
         (id, count)
     }
@@ -1164,6 +1215,7 @@ async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response
     }
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
+    inner.explain();
     server.persist(&mut inner).await;
     Json(inner.pipelines.iter().map(view).collect::<Vec<_>>()).into_response()
 }
@@ -1178,6 +1230,7 @@ async fn pipeline(
     }
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
+    inner.explain();
     server.persist(&mut inner).await;
     match inner.pipeline(id) {
         Some(p) => Json(view(p)).into_response(),
@@ -1215,6 +1268,7 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
     }
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
+    inner.explain();
     server.persist(&mut inner).await;
     let now = Instant::now();
     Json(

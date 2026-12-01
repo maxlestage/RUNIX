@@ -37,7 +37,7 @@ fn init_then_validate_then_inspect() {
     assert!(dir.join(".runix/pipeline.yml").is_file());
     assert_eq!(
         std::fs::read_to_string(dir.join(".runix/.gitignore")).unwrap(),
-        "runs/\nartifacts/\ncache/\n"
+        "runs/\nartifacts/\ncache/\nbenchmarks/\n"
     );
     // A second init keeps the file, unless asked.
     assert!(!runix(&dir, &["init"]).status.success());
@@ -371,7 +371,11 @@ fn test_reports_are_read_even_after_a_failure_and_flaky_tests_are_found() {
         assert!(out.status.success(), "{out:?}");
     };
     std::fs::create_dir_all(dir.join(".runix")).unwrap();
-    std::fs::write(dir.join(".runix/.gitignore"), "runs/\nartifacts/\ncache/\n").unwrap();
+    std::fs::write(
+        dir.join(".runix/.gitignore"),
+        "runs/\nartifacts/\ncache/\nbenchmarks/\n",
+    )
+    .unwrap();
     let os = std::env::consts::OS;
     // `login` fails on even runs, with the same code: a flaky test.
     std::fs::write(
@@ -453,7 +457,7 @@ fn a_change_runs_only_the_jobs_of_what_it_touches() {
         ("crates/api/src/lib.rs", "".to_owned()),
         ("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n".to_owned()),
         ("crates/cli/src/main.rs", "".to_owned()),
-        (".runix/.gitignore", "runs/\nartifacts/\ncache/\n".to_owned()),
+        (".runix/.gitignore", "runs/\nartifacts/\ncache/\nbenchmarks/\n".to_owned()),
         (
             ".runix/pipeline.yml",
             format!(
@@ -501,4 +505,51 @@ fn a_change_runs_only_the_jobs_of_what_it_touches() {
     let out = runix(&dir, &["affected", "--json"]);
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["graph"]["packages"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn benchmarks_run_against_the_real_code_and_compare_with_the_previous_one() {
+    let dir = folder("bench");
+    for name in ["scheduler", "machine", "api", "queue", "pipeline"] {
+        let args = [
+            "lab",
+            "benchmark",
+            name,
+            "--pipelines",
+            "5",
+            "--jobs",
+            "50",
+            "--machines",
+            "8",
+            "--workers",
+            "4",
+        ];
+        let out = runix(&dir, &args);
+        let text = self::text(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{name}: {text}{}",
+            self::text(&out.stderr)
+        );
+        assert!(text.contains(&format!("benchmark {name}")), "{text}");
+        assert!(
+            text.contains("throughput:") && text.contains("p95"),
+            "{text}"
+        );
+        assert!(text.contains("failures: 0"), "{text}");
+        assert!(
+            text.contains("first report of this benchmark here"),
+            "{text}"
+        );
+        // Again: compared with the first.
+        let again = self::text(&runix(&dir, &args).stdout);
+        assert!(again.contains("compared with"), "{again}");
+        let history: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!(".runix/benchmarks/{name}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 2);
+    }
+    let out = runix(&dir, &["lab", "benchmark", "everything"]);
+    assert!(!out.status.success());
 }
