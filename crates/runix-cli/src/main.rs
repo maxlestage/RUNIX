@@ -12,6 +12,7 @@
 //! runix agent run --server URL     join a RUNIX server: take its jobs and run them
 //! runix server [--database URL]   a RUNIX server: the queue, the agents, the API
 //! runix pipeline submit [FILE]     send a pipeline to a server, and follow it (--wait)
+//! runix pipeline replay ID         replay it at the same commit, and compare
 //! ```
 
 use std::io::IsTerminal;
@@ -303,6 +304,20 @@ enum PipelineCommand {
         approve: Vec<String>,
         /// Follow the pipeline until it ends. Exit code: 0 passed (or hybrid), 1 failed,
         /// 3 waiting for an approval.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Replay a pipeline of a RUNIX server at the same commit with the same plan, then
+    /// compare it with the original, job by job (result, artifacts by SHA-256, tools).
+    /// Exit code with --wait: 0 reproducible, 1 not.
+    Replay {
+        /// The pipeline to replay.
+        pipeline: u64,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+        /// Wait for the replay, then print the comparison.
         #[arg(long)]
         wait: bool,
     },
@@ -817,6 +832,15 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Replay {
+                    pipeline,
+                    server,
+                    token,
+                    wait,
+                },
+        } => remote::replay(pipeline, &server, token, wait, &paint),
         Command::Server {
             listen,
             offline_after,

@@ -52,6 +52,7 @@ a.card:hover{border-color:#27353e}
 .ok{color:var(--green)}.bad{color:var(--red)}.run{color:var(--blue)}.wait{color:var(--amber)}.sim{color:var(--violet)}.off{color:var(--dim)}.warn{color:var(--orange)}.reuse{color:var(--teal)}
 .empty{padding:18px;border:1px dashed var(--line);border-radius:14px;color:var(--muted)}
 .log{margin:14px 0 0;padding:14px;border:1px solid var(--line);border-radius:14px;background:#030506;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.actions{margin-top:24px;display:grid;gap:8px;justify-items:start}
 .files{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:6px}.files a{color:var(--teal)}
 .log .runix{color:var(--teal)}.log .err{color:var(--red)}
 form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}
@@ -463,7 +464,64 @@ pub(crate) async fn pipeline(
         body.push_str("</a></li>");
     }
     body.push_str("</ul>");
+    // A replay, compared with what it replays.
+    let compared = v.replay_of.and_then(|o| {
+        let original = inner.pipelines.iter().find(|p| p.id == o)?;
+        let replay = inner.pipelines.iter().find(|p| p.id == id)?;
+        Some(crate::replay::comparison(original, replay))
+    });
+    if let Some(c) = compared {
+        let _ = write!(
+            body,
+            "<h2>Replay of <a href=\"/pipelines/{0}\">#{0}</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">Reproducibility</span>",
+            c.original
+        );
+        badge(
+            &mut body,
+            match c.reproducible {
+                None => ("run", "comparing"),
+                Some(true) => ("ok", "reproducible"),
+                Some(false) => ("bad", "not reproducible"),
+            },
+        );
+        body.push_str("</div><ul class=\"files\">");
+        for job in &c.jobs {
+            let (class, word) = match job.verdict {
+                runix_runner::protocol::Verdict::Identical => ("ok", "identical"),
+                runix_runner::protocol::Verdict::Different => ("bad", "different"),
+                runix_runner::protocol::Verdict::Pending => ("off", "pending"),
+            };
+            let _ = write!(body, "<li><span class=\"name\">{}</span> ", esc(&job.id));
+            badge(&mut body, (class, word));
+            for difference in &job.differences {
+                let _ = write!(body, "<p class=\"why\">{}</p>", esc(difference));
+            }
+            body.push_str("</li>");
+        }
+        body.push_str("</ul></div>");
+    }
+    if v.outcome.is_some() {
+        let _ = write!(
+            body,
+            "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/replay\"><button>Replay at the same commit</button><p class=\"meta\">The same plan and inputs, run again, then compared job by job.</p></form>"
+        );
+    }
     page(StatusCode::OK, &v.name, v.outcome.is_none(), true, &body)
+}
+
+/// Replays a pipeline, for a signed-in person.
+pub(crate) async fn replay(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if !signed_in(&mut *server.inner.lock().await, &headers) {
+        return to_login();
+    }
+    match crate::replay::start(&server, id).await {
+        Some((new, _)) => Redirect::to(&format!("/pipelines/{new}")).into_response(),
+        None => not_found("No such pipeline"),
+    }
 }
 
 pub(crate) async fn job(
