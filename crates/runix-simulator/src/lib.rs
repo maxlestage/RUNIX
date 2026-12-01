@@ -1,0 +1,405 @@
+//! RUNIX LAB: the machine simulator.
+//!
+//! A simulated agent registers like a real one, with the profile of a machine that is
+//! not there (written as in the specification, or one of the built-in profiles: Mac
+//! Mini, Mac Pro, ARM…). It is marked `simulated`: the server only hands it the jobs
+//! marked `execution: simulated`, never a real one. It plays their steps with
+//! deterministic durations, writes logs where every line says it is simulated, and can
+//! simulate failures and exit codes, reproducibly (a seed). A simulated result is never
+//! presented as a real one.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runix_executor::{JobResult, Status, Stream};
+use runix_runner::protocol::{Assignment, Line};
+use runix_runner_agent::{Capability, Machine, Profile};
+use runix_workflow::Action;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+/// What every line of a simulated job starts with.
+pub const MARK: &str = "[simulated]";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    machine: Spec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    name: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    os: Os,
+    architecture: String,
+    #[serde(default)]
+    resources: Option<Resources>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Os {
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resources {
+    #[serde(default)]
+    cpu: Option<u32>,
+    #[serde(default)]
+    memory: Option<String>,
+    #[serde(default)]
+    disk: Option<String>,
+}
+
+fn bytes(size: &Option<String>) -> u64 {
+    size.as_deref()
+        .and_then(|s| runix_workflow::units::parse_size(s).ok())
+        .unwrap_or(0)
+}
+
+/// What a capability of a profile stands for, among the names the agents detect.
+fn capability_names(name: &str) -> Vec<&str> {
+    match name {
+        "ios" => vec!["ios_build", "ios_simulator"],
+        "macos" => vec!["xcode"],
+        other => vec![other],
+    }
+}
+
+/// A machine profile, as written in the specification (`machine: { name, type, os,
+/// architecture, resources, capabilities, labels }`).
+pub fn parse_profile(text: &str) -> Result<Profile, String> {
+    let file: File = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+    let spec = file.machine;
+    if let Some(kind) = &spec.kind
+        && kind != "simulated"
+    {
+        return Err(format!(
+            "type `{kind}`: the simulator only stands for simulated machines"
+        ));
+    }
+    let platform = match spec.os.name.to_lowercase().as_str() {
+        "macos" | "mac" | "darwin" => "macos".to_owned(),
+        "linux" => "linux".to_owned(),
+        "windows" => "windows".to_owned(),
+        other => return Err(format!("unknown system `{other}`")),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for c in spec.capabilities.iter().chain(&spec.labels) {
+        for n in capability_names(c) {
+            if !names.iter().any(|x| x == n) {
+                names.push(n.to_owned());
+            }
+        }
+    }
+    let capabilities: Vec<Capability> = names
+        .iter()
+        .map(|n| Capability {
+            name: n.clone(),
+            available: true,
+            detail: "simulated".into(),
+        })
+        .collect();
+    let has = |n: &str| names.iter().any(|x| x == n);
+    let pools = runix_runner_agent::pools(&platform, has);
+    let resources = spec.resources.unwrap_or(Resources {
+        cpu: None,
+        memory: None,
+        disk: None,
+    });
+    Ok(Profile {
+        machine: Machine {
+            name: spec.name,
+            os_version: format!(
+                "{} {} (simulated)",
+                spec.os.name,
+                spec.os.version.unwrap_or_default()
+            )
+            .replace("  ", " "),
+            platform,
+            execution: "simulated".into(),
+            architecture: runix_workflow::normalize_arch(&spec.architecture),
+            cpus: resources.cpu.unwrap_or(1) as usize,
+            memory: bytes(&resources.memory),
+            disk_free: bytes(&resources.disk),
+        },
+        capabilities,
+        simulators: Vec::new(),
+        pools,
+    })
+}
+
+/// The built-in profiles, by name, from the hardware profiles of RUNIX LAB.
+pub const BUILT_IN: [&str; 3] = ["mac-mini", "mac-pro", "arm"];
+
+pub fn built_in(name: &str) -> Option<Profile> {
+    let (title, os, version, arch, cpu, memory, caps): (&str, &str, &str, &str, u32, &str, &str) =
+        match name {
+            "mac-mini" => (
+                "mac-mini-simulator",
+                "macOS",
+                "15.5",
+                "arm64",
+                8,
+                "16GB",
+                "[swift, xcode, ios, xctest]",
+            ),
+            "mac-pro" => (
+                "mac-pro-simulator",
+                "macOS",
+                "15.5",
+                "arm64",
+                16,
+                "64GB",
+                "[swift, xcode, ios, xctest, archive]",
+            ),
+            "arm" => (
+                "arm-simulator",
+                "Linux",
+                "",
+                "arm64",
+                8,
+                "16GB",
+                "[git, docker]",
+            ),
+            _ => return None,
+        };
+    parse_profile(&format!(
+        "machine:\n  name: {title}\n  type: simulated\n  os:\n    name: {os}\n    version: \"{version}\"\n  architecture: {arch}\n  resources:\n    cpu: {cpu}\n    memory: {memory}\n  capabilities: {caps}\n"
+    ))
+    .ok()
+}
+
+/// How the simulator plays jobs.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// How long each step takes.
+    pub step: Duration,
+    /// The share of jobs that fail, from 0 to 1.
+    pub failure_rate: f64,
+    /// Makes the failures reproducible: the same seed, the same failures.
+    pub seed: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            step: Duration::from_millis(200),
+            failure_rate: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+/// A number in [0, 1) that depends only on the seed, the job and the attempt.
+fn draw(settings: &Settings, job: &str, attempt: u32) -> f64 {
+    let digest = Sha256::digest(format!("{}\n{job}\n{attempt}", settings.seed));
+    let n = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+    (n >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Plays a job: every step logged as simulated, a failure where the settings say so.
+pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line>>) -> JobResult {
+    let started = Instant::now();
+    let say = |text: String| {
+        if let Ok(mut lines) = lines.lock() {
+            lines.push(Line {
+                stream: Stream::Runix,
+                text: format!("{MARK} {text}"),
+            });
+        }
+    };
+    let job = &assignment.job;
+    say(format!(
+        "{} is not run: this machine is simulated, its result is marked as simulated",
+        job.id
+    ));
+    let steps = job.actions.len().max(1);
+    let fails = draw(settings, &job.id, assignment.attempt) < settings.failure_rate;
+    // The step that fails, and its exit code, follow from the same seed.
+    let failing_step = if fails {
+        1 + (draw(settings, &format!("{}#step", job.id), assignment.attempt) * steps as f64)
+            as usize
+    } else {
+        0
+    };
+    for (index, action) in job.actions.iter().enumerate() {
+        let step = index + 1;
+        std::thread::sleep(settings.step);
+        match action {
+            Action::Builtin { name } => say(format!("$ {name}")),
+            Action::Run { command, .. } => say(format!("$ {command}")),
+            Action::Artifact { upload, name } => {
+                say(format!(
+                    "$ artifact upload {upload} as {name} (nothing kept: simulated)"
+                ));
+            }
+        }
+        if step == failing_step {
+            let code = 1
+                + (draw(settings, &format!("{}#code", job.id), assignment.attempt) * 125.0) as i32;
+            say(format!("exit code {code} (simulated failure)"));
+            return JobResult {
+                id: job.id.clone(),
+                status: Status::Failed {
+                    step,
+                    code: Some(code),
+                },
+                attempts: 1,
+                duration: started.elapsed(),
+                log: None,
+                artifacts: Vec::new(),
+            };
+        }
+    }
+    say(format!(
+        "done in {:.1}s (simulated)",
+        started.elapsed().as_secs_f64()
+    ));
+    JobResult {
+        id: job.id.clone(),
+        status: Status::Simulated,
+        attempts: 1,
+        duration: started.elapsed(),
+        log: None,
+        artifacts: Vec::new(),
+    }
+}
+
+/// The way a simulated agent plays the jobs, for [`runix_runner::serve_with`].
+pub fn player(settings: Settings) -> runix_runner::Play {
+    Arc::new(
+        move |assignment: &Assignment, _dir: &Path, _keep: bool, lines: Arc<Mutex<Vec<Line>>>| {
+            play(&settings, assignment, &lines)
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runix_runner::protocol::{Source, Task};
+
+    /// The profile of a simulated machine, exactly as in the specification of RUNIX LAB.
+    const SPEC: &str = r#"machine:
+  name: macos-simulator-01
+  type: simulated
+  os:
+    name: macOS
+    version: "15.5"
+  architecture: arm64
+  resources:
+    cpu: 8
+    memory: 16GB
+    disk: 100GB
+  capabilities:
+    - swift
+    - xcode
+    - ios
+    - xctest
+  labels:
+    - macos
+    - apple
+    - simulator"#;
+
+    #[test]
+    fn the_profile_of_the_specification_is_read() {
+        let p = parse_profile(SPEC).unwrap();
+        assert_eq!(p.machine.name, "macos-simulator-01");
+        assert_eq!(p.machine.platform, "macos");
+        assert_eq!(p.machine.execution, "simulated");
+        assert_eq!(p.machine.architecture, "arm64");
+        assert_eq!(p.machine.cpus, 8);
+        assert_eq!(p.machine.memory, 16 << 30);
+        assert_eq!(p.machine.os_version, "macOS 15.5 (simulated)");
+        assert!(p.has("xcode") && p.has("ios_simulator") && p.has("xctest"));
+        assert!(p.pools.iter().any(|x| x == "mac-native"));
+        assert!(p.pools.iter().any(|x| x == "mac-ios"));
+        assert!(parse_profile(&SPEC.replace("type: simulated", "type: real")).is_err());
+        for name in BUILT_IN {
+            assert_eq!(
+                built_in(name).unwrap().machine.execution,
+                "simulated",
+                "{name}"
+            );
+        }
+        assert!(built_in("cray").is_none());
+    }
+
+    fn assignment(job: &str) -> Assignment {
+        let workflow = runix_workflow::parse(&format!(
+            "jobs:\n  {job}:\n    machine: {{ os: macos, execution: simulated }}\n    steps:\n      - checkout\n      - run: swift test\n      - run: xcodebuild archive\n"
+        ))
+        .unwrap();
+        let plan = runix_workflow::plan(&workflow, &Default::default());
+        Assignment {
+            task: Task {
+                pipeline: 1,
+                job: 0,
+            },
+            pipeline: "p".into(),
+            source: Source {
+                repository: "r".into(),
+                revision: "c".into(),
+            },
+            job: plan.jobs[0].clone(),
+            attempt: 1,
+            secrets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_job_is_played_with_every_line_marked() {
+        let settings = Settings {
+            step: Duration::ZERO,
+            ..Settings::default()
+        };
+        let lines = Mutex::new(Vec::new());
+        let result = play(&settings, &assignment("ios"), &lines);
+        assert_eq!(result.status, Status::Simulated);
+        let lines = lines.into_inner().unwrap();
+        assert!(lines.iter().all(|l| l.text.starts_with(MARK)), "{lines:?}");
+        assert!(lines.iter().any(|l| l.text == "[simulated] $ swift test"));
+    }
+
+    #[test]
+    fn failures_are_simulated_reproducibly() {
+        let settings = Settings {
+            step: Duration::ZERO,
+            failure_rate: 1.0,
+            seed: 42,
+        };
+        let a = play(&settings, &assignment("ios"), &Mutex::new(Vec::new()));
+        let b = play(&settings, &assignment("ios"), &Mutex::new(Vec::new()));
+        assert!(matches!(a.status, Status::Failed { code: Some(c), .. } if (1..=126).contains(&c)));
+        assert_eq!(a.status, b.status);
+        // With a rate of a half, some jobs fail and others do not.
+        let half = Settings {
+            failure_rate: 0.5,
+            ..settings
+        };
+        let outcomes: Vec<bool> = (0..40)
+            .map(|i| {
+                let r = play(
+                    &half,
+                    &assignment(&format!("job{i}")),
+                    &Mutex::new(Vec::new()),
+                );
+                r.status == Status::Simulated
+            })
+            .collect();
+        assert!(outcomes.iter().any(|x| *x) && outcomes.iter().any(|x| !*x));
+    }
+}

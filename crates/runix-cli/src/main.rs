@@ -10,6 +10,7 @@
 //! runix job logs JOB [--run N]     the log of a job
 //! runix agent status [--json]      what this machine is and what it can run
 //! runix agent run --server URL     join a RUNIX server: take its jobs and run them
+//! runix simulator run --server URL a simulated machine of RUNIX LAB
 //! runix server [--database URL]   a RUNIX server: the queue, the agents, the API
 //! runix pipeline submit [FILE]     send a pipeline to a server, and follow it (--wait)
 //! runix pipeline replay ID         replay it at the same commit, and compare
@@ -104,6 +105,12 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// RUNIX LAB: simulated machines (a Mac, an ARM box) that join a server, take only
+    /// the jobs marked `execution: simulated`, and play them with logs marked simulated.
+    Simulator {
+        #[command(subcommand)]
+        command: SimulatorCommand,
+    },
     /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
     /// them, masked in the logs.
     Secret {
@@ -136,6 +143,34 @@ enum Command {
         /// Where the server keeps its files (the artifacts).
         #[arg(long, default_value = "runix-data")]
         data: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SimulatorCommand {
+    /// Join a server as a simulated machine.
+    Run {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// A built-in profile (mac-mini, mac-pro, arm) or a machine profile file.
+        #[arg(long, default_value = "mac-mini")]
+        profile: String,
+        /// The registration token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// Jobs it plays at the same time.
+        #[arg(long, default_value_t = 2)]
+        capacity: usize,
+        /// How long each step takes, in milliseconds.
+        #[arg(long, default_value_t = 200)]
+        step_ms: u64,
+        /// The share of jobs that fail on purpose, from 0 to 1.
+        #[arg(long, default_value_t = 0.0)]
+        failure_rate: f64,
+        /// The seed of the failures: the same seed, the same failures.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
     },
 }
 
@@ -832,6 +867,7 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Simulator { command } => remote::simulator(command, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Replay {

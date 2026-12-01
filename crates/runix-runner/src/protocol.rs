@@ -293,6 +293,9 @@ pub struct PipelineView {
 pub struct AgentView {
     pub id: String,
     pub name: String,
+    /// `real`, or `simulated` for a machine of RUNIX LAB that is not there.
+    #[serde(default)]
+    pub execution: String,
     pub platform: String,
     pub architecture: String,
     pub pools: Vec<String>,

@@ -1946,6 +1946,7 @@ dependencies = [
  "runix-runner-agent",
  "runix-scheduler",
  "runix-secrets",
+ "runix-simulator",
  "runix-workflow",
  "serde",
  "serde_json",
@@ -1984,6 +1985,7 @@ dependencies = [
  "runix-runner-agent",
  "runix-scheduler",
  "runix-secrets",
+ "runix-simulator",
  "runix-workflow",
  "serde_json",
  "ureq",
@@ -2057,6 +2059,19 @@ dependencies = [
  "getrandom 0.4.3",
  "globset",
  "serde",
+]
+
+[[package]]
+name = "runix-simulator"
+version = "0.1.0"
+dependencies = [
+ "runix-executor",
+ "runix-runner",
+ "runix-runner-agent",
+ "runix-workflow",
+ "serde",
+ "serde-saphyr",
+ "sha2",
 ]
 
 [[package]]
