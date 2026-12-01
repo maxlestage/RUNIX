@@ -110,6 +110,10 @@ fn simulated(
     stop: &Arc<AtomicBool>,
 ) -> JoinHandle<Result<(), runix_runner::Error>> {
     let profile = runix_simulator::built_in(profile).unwrap();
+    let settings = Settings {
+        machine: Some(profile.clone()),
+        ..settings
+    };
     let config = runix_runner::Config {
         server: server.into(),
         token: TOKEN.into(),
@@ -202,7 +206,7 @@ jobs:
       execution: simulated
     steps:
       - checkout
-      - run: swift test
+      - run: swift test && xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 16'
   release:
     needs:
       - linux
@@ -269,6 +273,10 @@ jobs:
     let played = log(&server, id, 1);
     assert!(played.contains("[simulated] $ swift test"), "{played}");
     assert!(
+        played.contains("[simulated] ** TEST SUCCEEDED ** (simulated)"),
+        "{played}"
+    );
+    assert!(
         played.lines().all(|l| l.contains("[simulated]")),
         "{played}"
     );
@@ -293,7 +301,7 @@ fn a_simulated_machine_never_takes_a_real_job_and_can_fail_on_purpose() {
     agents(&server, 1);
     let id = submit(
         &server,
-        "jobs:\n  real-ios:\n    machine: { os: macos }\n    steps:\n      - run: xcodebuild test\n  sim-ios:\n    machine: { os: macos, execution: simulated }\n    steps:\n      - run: xcodebuild test\n",
+        "jobs:\n  real-ios:\n    machine: { os: macos }\n    steps:\n      - run: xcodebuild test\n  sim-ios:\n    machine: { os: macos, execution: simulated }\n    steps:\n      - run: xcodebuild test -scheme App\n",
         source,
     );
     wait(&server, id, |v| {

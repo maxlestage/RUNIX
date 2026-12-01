@@ -662,6 +662,7 @@ pub fn simulator(command: crate::SimulatorCommand, paint: &Paint) -> ExitCode {
         step: Duration::from_millis(step_ms),
         failure_rate,
         seed,
+        machine: Some(machine.clone()),
     };
     let stop = AtomicBool::new(false);
     let say = |text: &str| {
