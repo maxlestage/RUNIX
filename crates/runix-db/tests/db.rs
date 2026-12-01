@@ -49,6 +49,7 @@ fn job(state: JobState) -> JobRow {
         artifacts: Vec::new(),
         tools: Vec::new(),
         tests: Vec::new(),
+        received: 0,
     }
 }
 
@@ -106,6 +107,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             duration: std::time::Duration::from_millis(420),
             message: Some("timeout".into()),
         }],
+        received: 2,
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![

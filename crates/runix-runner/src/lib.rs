@@ -112,6 +112,19 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Lines of attempt `attempt`, the first being line `from` of what was sent for it:
+    /// sent again (the answer lost, the server restarted), they are kept once.
+    pub fn lines_from(
+        &self,
+        task: Task,
+        attempt: u32,
+        from: u64,
+        lines: &[Line],
+    ) -> Result<(), Error> {
+        self.post::<_, serde_json::Value>(&protocol::lines_from(task, attempt, from), &lines)
+            .map(|_| ())
+    }
+
     pub fn finish(&self, task: Task, result: JobResult) -> Result<(), Error> {
         self.finish_with(task, result, Vec::new())
     }
@@ -123,8 +136,34 @@ impl Client {
         result: JobResult,
         artifacts: Vec<protocol::StoredArtifact>,
     ) -> Result<(), Error> {
-        self.post::<_, serde_json::Value>(&protocol::finish(task), &Finish { result, artifacts })
-            .map(|_| ())
+        self.post::<_, serde_json::Value>(
+            &protocol::finish(task),
+            &Finish {
+                result,
+                attempt: None,
+                artifacts,
+            },
+        )
+        .map(|_| ())
+    }
+
+    /// The result of attempt `attempt` of a job: sent again, it is received once.
+    pub fn report(
+        &self,
+        task: Task,
+        attempt: u32,
+        result: JobResult,
+        artifacts: Vec<protocol::StoredArtifact>,
+    ) -> Result<(), Error> {
+        self.post::<_, serde_json::Value>(
+            &protocol::finish(task),
+            &Finish {
+                result,
+                attempt: Some(attempt),
+                artifacts,
+            },
+        )
+        .map(|_| ())
     }
 
     /// Of these SHA-256, the files the server does not have yet.
@@ -150,6 +189,7 @@ impl Client {
         match response.status().as_u16() {
             200..=299 => Ok(()),
             401 => Err(Error::Unknown),
+            code @ 502..=504 => Err(Error::Unreachable(format!("{} answers {code}", self.base))),
             code => Err(Error::Refused(
                 code,
                 response.body_mut().read_to_string().unwrap_or_default(),
@@ -178,6 +218,11 @@ impl Client {
                 .map(Some)
                 .map_err(|e| Error::Unreachable(e.to_string())),
             401 if self.secret.is_some() => Err(Error::Unknown),
+            // A proxy in front of a server that restarts.
+            502..=504 => Err(Error::Unreachable(format!(
+                "{} answers {status}",
+                self.base
+            ))),
             _ => Err(Error::Refused(
                 status,
                 response.body_mut().read_to_string().unwrap_or_default(),
@@ -189,14 +234,31 @@ impl Client {
 /// A job running on this machine.
 struct Running {
     handle: JoinHandle<JobResult>,
+    attempt: u32,
+    /// The lines it printed that the server has not received yet.
     lines: Arc<Mutex<Vec<Line>>>,
+    /// Lines the server received.
+    sent: u64,
     /// Its folder: the source, the logs and what the job kept.
+    dir: PathBuf,
+}
+
+/// A job that ended, until the server has its result: kept through a server that
+/// does not answer, and sent again (it is received once).
+struct Ended {
+    task: Task,
+    attempt: u32,
+    result: JobResult,
+    lines: Arc<Mutex<Vec<Line>>>,
+    sent: u64,
+    /// Its artifacts as the server keeps them, once their files were sent.
+    stored: Option<Vec<StoredArtifact>>,
     dir: PathBuf,
 }
 
 /// Sends the files of the artifacts the server does not have yet; the artifacts as
 /// the server keeps them.
-fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>, String> {
+fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>, Error> {
     let mut stored = Vec::new();
     let mut paths: HashMap<String, PathBuf> = HashMap::new();
     for artifact in artifacts {
@@ -204,7 +266,7 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
         for (path, sha256) in &artifact.files {
             let full = artifact.dir.join(path);
             let size = std::fs::metadata(&full)
-                .map_err(|e| format!("{}: {e}", full.display()))?
+                .map_err(|e| Error::Refused(0, format!("{}: {e}", full.display())))?
                 .len();
             paths.insert(sha256.clone(), full);
             files.push(StoredFile {
@@ -219,12 +281,12 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
         });
     }
     let all: Vec<String> = paths.keys().cloned().collect();
-    let missing = client.missing(&all).map_err(|e| e.to_string())?;
+    let missing = client.missing(&all)?;
     for sha256 in &missing {
-        let path = paths
-            .get(sha256)
-            .ok_or_else(|| format!("the server asked for an unknown file {sha256}"))?;
-        client.upload(sha256, path).map_err(|e| e.to_string())?;
+        let path = paths.get(sha256).ok_or_else(|| {
+            Error::Refused(0, format!("the server asked for an unknown file {sha256}"))
+        })?;
+        client.upload(sha256, path)?;
     }
     Ok(stored)
 }
@@ -270,20 +332,24 @@ pub fn serve_with(
     let beat = Duration::from_secs(registered.offline_after.max(3) / 3);
     let mut last_beat = Instant::now();
     let mut running: HashMap<Task, Running> = HashMap::new();
+    let mut ended: Vec<Ended> = Vec::new();
     let mut failures = 0u32;
 
     loop {
         let stopping = stop.load(Ordering::Relaxed);
         let step = (|| -> Result<bool, Error> {
             // What the jobs printed, and the jobs that ended.
-            let mut ended = Vec::new();
-            for (&task, job) in &running {
-                given_back(flush(&client, task, &job.lines), say)?;
+            let mut done = Vec::new();
+            for (&task, job) in running.iter_mut() {
+                given_back(
+                    flush(&client, task, job.attempt, &job.lines, &mut job.sent),
+                    say,
+                )?;
                 if job.handle.is_finished() {
-                    ended.push(task);
+                    done.push(task);
                 }
             }
-            for task in ended {
+            for task in done {
                 let job = running.remove(&task).expect("listed above");
                 let result = job.handle.join().unwrap_or_else(|_| JobResult {
                     id: String::new(),
@@ -297,35 +363,64 @@ pub fn serve_with(
                     artifacts: Vec::new(),
                     tests: Vec::new(),
                 });
-                // The files of its artifacts go to the server first.
-                let mut stored = Vec::new();
-                if result.status == Status::Passed && !result.artifacts.is_empty() {
-                    let note = match upload(&client, &result.artifacts) {
-                        Ok(artifacts) => {
-                            let files: usize = artifacts.iter().map(|a| a.files.len()).sum();
-                            stored = artifacts;
-                            format!(
-                                "{} sent to the server ({files} file{})",
-                                if stored.len() == 1 {
-                                    "1 artifact".to_owned()
-                                } else {
-                                    format!("{} artifacts", stored.len())
-                                },
-                                if files == 1 { "" } else { "s" }
-                            )
-                        }
-                        Err(e) => format!("artifacts not sent: {e}"),
-                    };
-                    if let Ok(mut lines) = job.lines.lock() {
-                        lines.push(Line {
-                            stream: Stream::Runix,
-                            text: note,
-                        });
-                    }
-                }
-                given_back(flush(&client, task, &job.lines), say)?;
                 say(&format!("{}: {:?}", result.id, result.status));
-                given_back(client.finish_with(task, result, stored), say)?;
+                ended.push(Ended {
+                    task,
+                    attempt: job.attempt,
+                    result,
+                    lines: job.lines,
+                    sent: job.sent,
+                    stored: None,
+                    dir: job.dir,
+                });
+            }
+            // Their results, in order, until the server has them.
+            while let Some(job) = ended.first_mut() {
+                if job.stored.is_none() {
+                    // The files of its artifacts go to the server first.
+                    let mut stored = Vec::new();
+                    if job.result.status == Status::Passed && !job.result.artifacts.is_empty() {
+                        let note = match upload(&client, &job.result.artifacts) {
+                            Ok(artifacts) => {
+                                let files: usize = artifacts.iter().map(|a| a.files.len()).sum();
+                                stored = artifacts;
+                                format!(
+                                    "{} sent to the server ({files} file{})",
+                                    if stored.len() == 1 {
+                                        "1 artifact".to_owned()
+                                    } else {
+                                        format!("{} artifacts", stored.len())
+                                    },
+                                    if files == 1 { "" } else { "s" }
+                                )
+                            }
+                            // Sent again when the server answers.
+                            Err(e @ (Error::Unreachable(_) | Error::Unknown)) => return Err(e),
+                            Err(e) => format!("artifacts not sent: {e}"),
+                        };
+                        if let Ok(mut lines) = job.lines.lock() {
+                            lines.push(Line {
+                                stream: Stream::Runix,
+                                text: note,
+                            });
+                        }
+                    }
+                    job.stored = Some(stored);
+                }
+                given_back(
+                    flush(&client, job.task, job.attempt, &job.lines, &mut job.sent),
+                    say,
+                )?;
+                given_back(
+                    client.report(
+                        job.task,
+                        job.attempt,
+                        job.result.clone(),
+                        job.stored.clone().unwrap_or_default(),
+                    ),
+                    say,
+                )?;
+                let job = ended.remove(0);
                 if !config.keep {
                     let _ = std::fs::remove_dir_all(&job.dir);
                 }
@@ -347,6 +442,7 @@ pub fn serve_with(
                 ));
                 let lines = Arc::new(Mutex::new(Vec::new()));
                 let task = assignment.task;
+                let attempt = assignment.attempt;
                 let dir = config.work.join(format!(
                     "p{}-{}-{}",
                     task.pipeline,
@@ -360,14 +456,23 @@ pub fn serve_with(
                     let play = play.clone();
                     std::thread::spawn(move || play(&assignment, &dir, keep, lines))
                 };
-                running.insert(task, Running { handle, lines, dir });
+                running.insert(
+                    task,
+                    Running {
+                        handle,
+                        attempt,
+                        lines,
+                        sent: 0,
+                        dir,
+                    },
+                );
             }
             Ok(took)
         })();
         match step {
             Ok(took) => {
                 failures = 0;
-                if stopping && running.is_empty() {
+                if stopping && running.is_empty() && ended.is_empty() {
                     return Ok(());
                 }
                 if !took {
@@ -387,8 +492,15 @@ pub fn serve_with(
             }
             Err(e @ Error::Unreachable(_)) => {
                 failures += 1;
+                // The jobs keep running; their lines and results wait for the server.
                 say(&format!("{e} (retrying)"));
                 if stopping && running.is_empty() {
+                    if !ended.is_empty() {
+                        say(&format!(
+                            "stopped: {} result(s) not delivered to the server",
+                            ended.len()
+                        ));
+                    }
                     return Err(e);
                 }
                 std::thread::sleep(config.poll * failures.min(10));
@@ -410,13 +522,30 @@ fn given_back(result: Result<(), Error>, say: &dyn Fn(&str)) -> Result<(), Error
     }
 }
 
-/// Sends the lines printed since the last time.
-fn flush(client: &Client, task: Task, lines: &Mutex<Vec<Line>>) -> Result<(), Error> {
-    let batch = std::mem::take(&mut *lines.lock().expect("lines"));
-    if batch.is_empty() {
-        return Ok(());
+/// The most lines sent in one request.
+const BATCH: usize = 1000;
+
+/// Sends the lines printed since the last time. They are dropped only once the server
+/// has them: a batch sent again is numbered, and kept once.
+fn flush(
+    client: &Client,
+    task: Task,
+    attempt: u32,
+    lines: &Mutex<Vec<Line>>,
+    sent: &mut u64,
+) -> Result<(), Error> {
+    loop {
+        let batch: Vec<Line> = {
+            let lines = lines.lock().expect("lines");
+            lines[..lines.len().min(BATCH)].to_vec()
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        client.lines_from(task, attempt, *sent, &batch)?;
+        lines.lock().expect("lines").drain(..batch.len());
+        *sent += batch.len() as u64;
     }
-    client.lines(task, &batch)
 }
 
 /// Runs a job handed by the server: a fresh clone of the source at the revision, then
