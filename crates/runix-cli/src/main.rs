@@ -143,6 +143,9 @@ enum PipelineCommand {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+        /// Say, for each job, whether this machine can run it, and why not.
+        #[arg(long)]
+        here: bool,
     },
     /// Run the pipeline on this machine: each job in its own working directory, logs in
     /// .runix/runs/. Exit code: 0 passed (or hybrid), 1 failed, 3 waiting for an approval.
@@ -301,7 +304,7 @@ fn validate(file: &Path, paint: &Paint) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn print_plan(plan: &Plan, paint: &Paint) {
+fn print_plan(plan: &Plan, here: Option<&runix_runner_agent::Profile>, paint: &Paint) {
     println!(
         "pipeline {} · {} · {} · {} to run",
         plan.name,
@@ -330,6 +333,20 @@ fn print_plan(plan: &Plan, paint: &Paint) {
             );
             if job.manual {
                 line.push_str(" · manual approval");
+            }
+            if let Some(machine) = here
+                && job.skip.is_none()
+            {
+                if job.execution == Execution::Simulated {
+                    line.push_str(&paint.dim("  here: simulated, no machine needed"));
+                } else {
+                    match runix_scheduler::fits(&runix_scheduler::Need::of(job), machine) {
+                        Ok(()) => line.push_str(&format!("  here: {}", paint.ok("✓"))),
+                        Err(reason) => {
+                            line.push_str(&format!("  here: {} {reason}", paint.err("✗")))
+                        }
+                    }
+                }
             }
             match &job.skip {
                 Some(Skip::Condition(condition)) => {
@@ -477,6 +494,8 @@ fn run_pipeline(
     options.context = context.clone();
     options.source = Some(source);
     options.retry = retry;
+    // The scheduler places every job against what this machine really is.
+    options.machine = Some(runix_runner_agent::detect(&options.project));
     let report = match runix_executor::run(&plan, &options) {
         Ok(report) => report,
         Err(e) => {
@@ -538,6 +557,7 @@ fn main() -> ExitCode {
                     tag,
                     event,
                     json,
+                    here,
                 },
         } => {
             let Ok(workflow) = load(&file, &paint) else {
@@ -553,7 +573,8 @@ fn main() -> ExitCode {
                     }
                 }
             } else {
-                print_plan(&plan, &paint);
+                let machine = here.then(|| runix_runner_agent::detect(&project()));
+                print_plan(&plan, machine.as_ref(), &paint);
             }
             ExitCode::SUCCESS
         }

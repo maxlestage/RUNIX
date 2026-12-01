@@ -69,6 +69,10 @@ pub struct PlannedJob {
     pub os: Option<String>,
     /// The image of the container its steps run in, if any.
     pub container: Option<String>,
+    /// The architecture it needs (`arm64`, `x86_64`), when it names one.
+    pub arch: Option<String>,
+    /// The pool of machines it runs in (`mac-native`…), when it names one.
+    pub pool: Option<String>,
     /// The longest it may run, in seconds.
     pub timeout: Option<u64>,
     pub retry: Option<RetryPolicy>,
@@ -176,6 +180,15 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
     })
 }
 
+/// `aarch64` and `arm64` are the same architecture, as are `amd64` and `x86_64`.
+pub fn normalize_arch(arch: &str) -> String {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => "arm64".to_owned(),
+        "amd64" | "x86_64" | "x64" => "x86_64".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// The operating system a target names: `linux`, `macos` or `windows`.
 fn os_of(target: &str) -> Option<String> {
     let first = target
@@ -257,6 +270,17 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .collect(),
                 os: os_of(&target),
                 container: job.container.as_ref().map(|c| fill(c.image(), &values)),
+                arch: match (&job.runner, &job.machine) {
+                    (Some(Runner::Spec(spec)), _) => spec.arch.as_ref(),
+                    (None, Some(machine)) => machine.architecture.as_ref(),
+                    _ => None,
+                }
+                .map(|a| normalize_arch(&fill(a, &values))),
+                pool: job
+                    .machine
+                    .as_ref()
+                    .and_then(|m| m.pool.as_ref())
+                    .map(|p| fill(p, &values)),
                 timeout: timeout_of(job),
                 retry: job.retry.as_ref().map(|r| RetryPolicy {
                     max: r.max,

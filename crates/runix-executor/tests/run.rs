@@ -352,3 +352,77 @@ fn every_run_is_recorded_and_a_retry_reuses_what_passed() {
     let history = runix_executor::history(&dir);
     assert_eq!(history.iter().map(|r| r.run).collect::<Vec<_>>(), [3, 2, 1]);
 }
+
+/// What a machine is, as its agent would describe it.
+fn profile(platform: &str, arch: &str, caps: &[&'static str]) -> runix_runner_agent::Profile {
+    use runix_runner_agent::{Capability, Machine, Profile};
+    Profile {
+        machine: Machine {
+            name: "box".into(),
+            platform: platform.into(),
+            execution: "real".into(),
+            architecture: arch.into(),
+            os_version: platform.into(),
+            cpus: 2,
+            memory: 4 << 30,
+            disk_free: 10 << 30,
+        },
+        capabilities: caps
+            .iter()
+            .map(|&name| Capability {
+                name,
+                available: true,
+                detail: "test".into(),
+            })
+            .collect(),
+        simulators: Vec::new(),
+        pools: runix_runner_agent::pools(platform, |n| caps.contains(&n)),
+    }
+}
+
+#[test]
+fn the_scheduler_keeps_jobs_off_a_machine_that_cannot_run_them() {
+    let dir = project("scheduler");
+    let marker = dir.join("ran");
+    let workflow = format!(
+        r#"jobs:
+  plain:
+    runner: linux
+    steps: [{{ run: echo plain }}]
+  heavy:
+    machine: {{ os: linux, pool: linux-heavy }}
+    steps: [{{ run: touch {m} }}]
+  arm:
+    runner: {{ os: linux, arch: arm64 }}
+    steps: [{{ run: touch {m} }}]
+  boxed:
+    runner: linux
+    container: alpine:3
+    steps: [{{ run: touch {m} }}]
+"#,
+        m = marker.display()
+    );
+    let (report, _) = go(&dir, &workflow, |o| {
+        o.machine = Some(profile("linux", "x86_64", &["git"]));
+    });
+    assert_eq!(*status(&report, "plain"), Status::Passed);
+    assert_eq!(
+        *status(&report, "heavy"),
+        Status::Unavailable(
+            "box: not in pool linux-heavy (it needs a Linux machine with Docker)".into()
+        )
+    );
+    assert_eq!(
+        *status(&report, "arm"),
+        Status::Unavailable("box: needs arm64, this machine is x86_64".into())
+    );
+    assert_eq!(
+        *status(&report, "boxed"),
+        Status::Unavailable("box: no Docker to run the container".into())
+    );
+    assert!(
+        !marker.exists(),
+        "a job ran on a machine that cannot run it"
+    );
+    assert_eq!(report.outcome, Outcome::Failed);
+}

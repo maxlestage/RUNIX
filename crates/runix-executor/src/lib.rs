@@ -158,6 +158,9 @@ pub struct Options {
     pub source: Option<String>,
     /// Retrying this run: its passing jobs are reused, not run again.
     pub retry: Option<Report>,
+    /// What this machine is (detected by its agent): the scheduler checks every job
+    /// against it. Without it, only the operating system and Docker are checked.
+    pub machine: Option<runix_runner_agent::Profile>,
 }
 
 impl Options {
@@ -172,6 +175,7 @@ impl Options {
             context: Context::default(),
             source: None,
             retry: None,
+            machine: None,
         }
     }
 
@@ -408,7 +412,12 @@ fn decide(
     if job.execution == Execution::Simulated {
         return Some(Status::Simulated);
     }
-    if job.container.is_some() {
+    if let Some(machine) = &options.machine {
+        // The scheduler decides, with what this machine really is.
+        if let Err(reason) = runix_scheduler::fits(&runix_scheduler::Need::of(job), machine) {
+            return Some(Status::Unavailable(reason));
+        }
+    } else if job.container.is_some() {
         // A container runs Linux, on any machine that runs Docker.
         if let Some(Err(e)) = docker {
             return Some(Status::Unavailable(format!("needs Docker: {e}")));

@@ -1,0 +1,12 @@
+[package]
+name = "runix-scheduler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Places the jobs of RUNIX on the machines that can run them: operating system, architecture, pool, Docker, load."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+runix-runner-agent = { path = "../runix-runner-agent" }
+runix-workflow = { path = "../runix-workflow" }
