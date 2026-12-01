@@ -6,9 +6,15 @@
 //! An agent that stops answering is counted as lost: its jobs go back to the queue when
 //! their `retry:` allows it (`on: [runner_lost]`), and fail with the reason otherwise.
 //!
-//! The state is kept in memory for now; the database comes with `runix-db`.
+//! The state lives in memory, and, with a database (`runix-db`, PostgreSQL), every
+//! change is written through to it: a server that restarts reloads its agents (who keep
+//! their credentials), its pipelines, the state of their jobs and their logs. A write
+//! that fails is retried at the next request.
+//!
+//! Every request is handled under one lock, database writes included: simple and safe
+//! for now; finer-grained state comes with the scale.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -17,6 +23,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use runix_db::{AgentRow, Db, JobRow, PipelineRow};
 use runix_executor::{JobResult, Status, Stream};
 use runix_runner::protocol::{
     self, AgentView, Assignment, Finish, Heartbeat, JobState, JobView, Line, PipelineView,
@@ -26,6 +33,7 @@ use runix_runner_agent::Profile;
 use runix_scheduler::{Need, Placement, Slot};
 use runix_workflow::{Context, Execution, Plan, RetryReason, Skip};
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
 
 /// How the server works.
 #[derive(Clone, Debug)]
@@ -46,14 +54,48 @@ struct Agent {
     running: Vec<Task>,
     last_seen: Instant,
     online: bool,
+    /// Written to the database.
+    stored: bool,
 }
 
+impl Agent {
+    fn row(&self, seq: u64) -> AgentRow {
+        AgentRow {
+            id: self.id.clone(),
+            seq,
+            name: self.name.clone(),
+            secret: self.secret,
+            profile: self.profile.clone(),
+            capacity: self.capacity,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Job {
     state: JobState,
+    agent_id: Option<String>,
+    /// The name of the agent.
     agent: Option<String>,
     attempts: u32,
     log: Vec<Line>,
     waiting: Option<String>,
+    /// As it was last written to the database.
+    saved: Option<JobRow>,
+    /// Lines of the log written to the database.
+    saved_lines: usize,
+}
+
+impl Job {
+    fn row(&self) -> JobRow {
+        JobRow {
+            state: self.state.clone(),
+            agent_id: self.agent_id.clone(),
+            agent: self.agent.clone(),
+            attempts: self.attempts,
+            waiting: self.waiting.clone(),
+        }
+    }
 }
 
 struct Pipeline {
@@ -62,6 +104,19 @@ struct Pipeline {
     plan: Plan,
     approve: Vec<String>,
     jobs: Vec<Job>,
+    /// Written to the database.
+    stored: bool,
+}
+
+impl Pipeline {
+    fn row(&self) -> PipelineRow {
+        PipelineRow {
+            id: self.id,
+            source: self.source.clone(),
+            plan: self.plan.clone(),
+            approve: self.approve.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -74,16 +129,84 @@ struct Inner {
 struct Server {
     config: Config,
     inner: Mutex<Inner>,
+    db: Option<Db>,
 }
 
 type Shared = Arc<Server>;
 
-/// The routes of the API.
+/// The routes of the API, with the state in memory only.
 pub fn router(config: Config) -> Router {
-    let server = Arc::new(Server {
+    routes(Server {
         config,
         inner: Mutex::new(Inner::default()),
-    });
+        db: None,
+    })
+}
+
+/// The routes of the API, with the state written through to the database, and reloaded
+/// from it first.
+pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
+    let mut inner = Inner::default();
+    let now = Instant::now();
+    for row in db.agents().await? {
+        inner.registered = inner.registered.max(row.seq);
+        inner.agents.push(Agent {
+            id: row.id,
+            name: row.name,
+            secret: row.secret,
+            profile: row.profile,
+            capacity: row.capacity,
+            running: Vec::new(),
+            // Seen now: an agent that does not come back is lost after the usual delay.
+            last_seen: now,
+            online: true,
+            stored: true,
+        });
+    }
+    for stored in db.pipelines().await? {
+        let id = stored.pipeline.id;
+        let mut jobs = Vec::with_capacity(stored.jobs.len());
+        for (index, (row, log)) in stored.jobs.into_iter().enumerate() {
+            if row.state == JobState::Running
+                && let Some(agent) = inner
+                    .agents
+                    .iter_mut()
+                    .find(|a| Some(&a.id) == row.agent_id.as_ref())
+            {
+                agent.running.push(Task {
+                    pipeline: id,
+                    job: index,
+                });
+            }
+            jobs.push(Job {
+                state: row.state.clone(),
+                agent_id: row.agent_id.clone(),
+                agent: row.agent.clone(),
+                attempts: row.attempts,
+                saved_lines: log.len(),
+                log,
+                waiting: row.waiting.clone(),
+                saved: Some(row),
+            });
+        }
+        inner.pipelines.push(Pipeline {
+            id,
+            source: stored.pipeline.source,
+            plan: stored.pipeline.plan,
+            approve: stored.pipeline.approve,
+            jobs,
+            stored: true,
+        });
+    }
+    Ok(routes(Server {
+        config,
+        inner: Mutex::new(inner),
+        db: Some(db),
+    }))
+}
+
+fn routes(server: Server) -> Router {
+    let server = Arc::new(server);
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::HEARTBEAT, post(heartbeat))
@@ -99,28 +222,41 @@ pub fn router(config: Config) -> Router {
 }
 
 /// Serves the API on `listener` until Ctrl-C.
-pub async fn serve(listener: tokio::net::TcpListener, config: Config) -> std::io::Result<()> {
-    axum::serve(listener, router(config))
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
 }
 
-/// Listens on `address` and serves the API until Ctrl-C, on a runtime of its own.
-/// `ready` receives the address actually bound (useful with port 0).
+/// Listens on `address` and serves the API until Ctrl-C, on a runtime of its own,
+/// with the database at `database` if one is given. `ready` receives the address
+/// actually bound (useful with port 0).
 pub fn run(
     address: &str,
     config: Config,
+    database: Option<&str>,
     ready: impl FnOnce(std::net::SocketAddr),
 ) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        let app = match database {
+            Some(url) => {
+                let db = Db::connect(url)
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("database: {e}")))?;
+                open(config, db)
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("database: {e}")))?
+            }
+            None => router(config),
+        };
         let listener = tokio::net::TcpListener::bind(address).await?;
         ready(listener.local_addr()?);
-        serve(listener, config).await
+        serve(listener, app).await
     })
 }
 
@@ -173,6 +309,58 @@ impl Server {
             )),
         }
     }
+
+    /// Writes what changed to the database. What fails stays to write, and is tried
+    /// again at the next request.
+    async fn persist(&self, inner: &mut Inner) {
+        let Some(db) = &self.db else { return };
+        let mut failed = None;
+        for (i, agent) in inner.agents.iter_mut().enumerate() {
+            if !agent.stored {
+                match db.save_agent(&agent.row(i as u64 + 1)).await {
+                    Ok(()) => agent.stored = true,
+                    Err(e) => failed = Some(e),
+                }
+            }
+        }
+        for pipeline in &mut inner.pipelines {
+            if !pipeline.stored {
+                let rows: Vec<JobRow> = pipeline.jobs.iter().map(Job::row).collect();
+                match db.add_pipeline(&pipeline.row(), &rows).await {
+                    Ok(()) => {
+                        pipeline.stored = true;
+                        for (job, row) in pipeline.jobs.iter_mut().zip(rows) {
+                            job.saved = Some(row);
+                        }
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        continue;
+                    }
+                }
+            }
+            for (index, job) in pipeline.jobs.iter_mut().enumerate() {
+                let now = job.row();
+                if job.saved.as_ref() != Some(&now) {
+                    let id = &pipeline.plan.jobs[index].id;
+                    match db.save_job(pipeline.id, index, id, &now).await {
+                        Ok(()) => job.saved = Some(now),
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                if job.log.len() > job.saved_lines {
+                    let new = &job.log[job.saved_lines..];
+                    match db.add_lines(pipeline.id, index, job.saved_lines, new).await {
+                        Ok(()) => job.saved_lines = job.log.len(),
+                        Err(e) => failed = Some(e),
+                    }
+                }
+            }
+        }
+        if let Some(e) = failed {
+            eprintln!("runix server: database write failed, retried at the next request: {e}");
+        }
+    }
 }
 
 impl Inner {
@@ -223,6 +411,7 @@ impl Inner {
             let text = if again {
                 job.state = JobState::Queued;
                 job.agent = None;
+                job.agent_id = None;
                 format!("agent {name} stopped answering: the job goes back to the queue")
             } else {
                 job.state = JobState::Done(Status::Unavailable(format!(
@@ -333,7 +522,7 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         Ok(s) => s,
         Err(refusal) => return refusal.into_response(),
     };
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     inner.registered += 1;
     let id = format!("agent-{}", inner.registered);
     inner.agents.push(Agent {
@@ -345,7 +534,9 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         running: Vec::new(),
         last_seen: Instant::now(),
         online: true,
+        stored: false,
     });
+    server.persist(&mut inner).await;
     Json(Registered {
         agent: id,
         secret,
@@ -359,7 +550,7 @@ async fn heartbeat(
     headers: HeaderMap,
     Json(_beat): Json<Heartbeat>,
 ) -> Response {
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     match inner.agent(&headers) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => refusal.into_response(),
@@ -367,9 +558,10 @@ async fn heartbeat(
 }
 
 async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    let mut guard = server.inner.lock().expect("state");
+    let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
     inner.sweep(server.config.offline_after);
+    server.persist(inner).await;
     let me = match inner.agent(&headers) {
         Ok(i) => i,
         Err(refusal) => return refusal.into_response(),
@@ -408,17 +600,19 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
+                    job.agent_id = Some(agent.id.clone());
                     job.attempts += 1;
                     job.waiting = None;
                     agent.running.push(task);
-                    return Json(Assignment {
+                    let assignment = Assignment {
                         task,
                         pipeline: pipeline.plan.name.clone(),
                         source: pipeline.source.clone(),
                         job: planned.clone(),
                         attempt: job.attempts,
-                    })
-                    .into_response();
+                    };
+                    server.persist(inner).await;
+                    return Json(assignment).into_response();
                 }
                 Placement::On(_) => pipeline.jobs[i].waiting = None,
                 Placement::Wait(reason) => pipeline.jobs[i].waiting = Some(reason),
@@ -428,6 +622,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             }
         }
     }
+    server.persist(inner).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -451,13 +646,14 @@ async fn lines(
     Json(lines): Json<Vec<Line>>,
 ) -> Response {
     let task = Task { pipeline, job };
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     if let Err(refusal) = running_on(&mut inner, &headers, task) {
         return refusal.into_response();
     }
     if let Some(p) = inner.pipeline(pipeline) {
         p.jobs[job].log.extend(lines);
     }
+    server.persist(&mut inner).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -468,7 +664,7 @@ async fn finish(
     Json(Finish { result }): Json<Finish>,
 ) -> Response {
     let task = Task { pipeline, job };
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     let me = match running_on(&mut inner, &headers, task) {
         Ok(me) => me,
         Err(refusal) => return refusal.into_response(),
@@ -492,6 +688,7 @@ async fn finish(
         p.jobs[job].state = JobState::Done(status);
         settle(p);
     }
+    server.persist(&mut inner).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -516,18 +713,8 @@ async fn submit(
         event: request.event,
     };
     let plan = runix_workflow::plan(&workflow, &context);
-    let jobs = plan
-        .jobs
-        .iter()
-        .map(|_| Job {
-            state: JobState::Queued,
-            agent: None,
-            attempts: 0,
-            log: Vec::new(),
-            waiting: None,
-        })
-        .collect();
-    let mut inner = server.inner.lock().expect("state");
+    let jobs = plan.jobs.iter().map(|_| Job::default()).collect();
+    let mut inner = server.inner.lock().await;
     let id = inner.pipelines.last().map_or(1, |p| p.id + 1);
     let mut pipeline = Pipeline {
         id,
@@ -535,10 +722,12 @@ async fn submit(
         plan,
         approve: request.approve,
         jobs,
+        stored: false,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();
     inner.pipelines.push(pipeline);
+    server.persist(&mut inner).await;
     Json(Submitted {
         pipeline: id,
         jobs: count,
@@ -587,8 +776,9 @@ async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
+    server.persist(&mut inner).await;
     Json(inner.pipelines.iter().map(view).collect::<Vec<_>>()).into_response()
 }
 
@@ -600,8 +790,9 @@ async fn pipeline(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
+    server.persist(&mut inner).await;
     match inner.pipeline(id) {
         Some(p) => Json(view(p)).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
@@ -616,7 +807,7 @@ async fn log(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
@@ -636,8 +827,9 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let mut inner = server.inner.lock().expect("state");
+    let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
+    server.persist(&mut inner).await;
     let now = Instant::now();
     Json(
         inner

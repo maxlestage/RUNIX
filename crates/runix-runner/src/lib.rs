@@ -80,6 +80,14 @@ impl Client {
         }
     }
 
+    /// A connection as an agent that registered before, with its secret.
+    pub fn resume(server: &str, secret: &str) -> Client {
+        Client {
+            secret: Some(secret.to_owned()),
+            ..Client::new(server)
+        }
+    }
+
     pub fn register(&mut self, request: &Register) -> Result<Registered, Error> {
         let registered: Registered = self
             .post(protocol::REGISTER, request)?

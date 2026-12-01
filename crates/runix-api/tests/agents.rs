@@ -421,3 +421,106 @@ fn nothing_works_without_a_token() {
         .unwrap();
     assert_eq!(response.status(), 422);
 }
+
+/// A server on the database at `url`, reloading what it holds.
+fn start_on(url: &str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+    };
+    let url = url.to_owned();
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let db = runix_db::Db::connect(&url).await.unwrap();
+            let app = runix_api::open(config, db).await.unwrap();
+            ready.send(()).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await
+        })
+    });
+    started.recv_timeout(Duration::from_secs(60)).unwrap();
+    format!("http://{address}")
+}
+
+#[test]
+fn a_server_that_restarts_carries_on_where_it_was() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let first = start_on(&postgres.url);
+    let mut agent = Client::new(&first);
+    let registered = agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            profile: profile("builder", "linux", &["git"]),
+        })
+        .unwrap();
+    let workflow = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n  test:\n    runner: linux\n    needs: [build]\n    steps:\n      - run: make test\n";
+    let source = Source {
+        repository: "https://example.org/app.git".into(),
+        revision: "abc123".into(),
+    };
+    let id = submit(&first, workflow, source.clone());
+    let build = agent.next().unwrap().unwrap();
+    assert_eq!(build.job.id, "build");
+    agent
+        .lines(
+            build.task,
+            &[protocol::Line {
+                stream: runix_executor::Stream::Stdout,
+                text: "compiling app".into(),
+            }],
+        )
+        .unwrap();
+
+    // Another server process on the same database: it reloads everything.
+    let second = start_on(&postgres.url);
+    let v = view(&second, id);
+    assert_eq!(state(&v, "build"), &JobState::Running);
+    assert_eq!(v.jobs[0].agent.as_deref(), Some("builder"));
+    assert_eq!(state(&v, "test"), &JobState::Queued);
+    assert!(log(&second, id, 0).contains("compiling app"));
+
+    // The agent keeps its credentials, and its job.
+    let agent = Client::resume(&second, &registered.secret);
+    let passed = |id: &str| runix_executor::JobResult {
+        id: id.into(),
+        status: Status::Passed,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+    };
+    agent.finish(build.task, passed("build")).unwrap();
+    let test = agent.next().unwrap().expect("the next job");
+    assert_eq!((test.job.id.as_str(), test.attempt), ("test", 1));
+    agent.finish(test.task, passed("test")).unwrap();
+
+    // And a third one sees the end, and numbers the next pipeline after it.
+    let third = start_on(&postgres.url);
+    let v = view(&third, id);
+    assert_eq!(v.outcome, Some(runix_executor::Outcome::Passed));
+    assert_eq!(submit(&third, workflow, source), id + 1);
+    let mut response = http()
+        .get(format!("{third}{}", protocol::AGENTS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let agents: Vec<protocol::AgentView> = response.body_mut().read_json().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].name, "builder");
+}
