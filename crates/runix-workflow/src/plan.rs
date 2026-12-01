@@ -67,6 +67,8 @@ pub struct PlannedJob {
     pub actions: Vec<Action>,
     /// The operating system it needs, when it names one: `linux`, `macos`, `windows`.
     pub os: Option<String>,
+    /// The image of the container its steps run in, if any.
+    pub container: Option<String>,
     /// The longest it may run, in seconds.
     pub timeout: Option<u64>,
     pub retry: Option<RetryPolicy>,
@@ -254,6 +256,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .filter_map(|s| action(s, &values))
                     .collect(),
                 os: os_of(&target),
+                container: job.container.as_ref().map(|c| fill(c.image(), &values)),
                 timeout: timeout_of(job),
                 retry: job.retry.as_ref().map(|r| RetryPolicy {
                     max: r.max,

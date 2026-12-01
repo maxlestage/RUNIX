@@ -1,0 +1,199 @@
+//! Jobs in Docker containers. Skipped, with a message, where Docker does not run.
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runix_executor::{Event, Options, Outcome, Report, Status, Stream, docker, run};
+use runix_workflow::{Context, parse, plan};
+
+const IMAGE: &str = "alpine:3";
+
+fn docker_runs() -> bool {
+    match docker::available() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("Docker tests skipped: {e}");
+            false
+        }
+    }
+}
+
+fn project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-docker-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn go(dir: &PathBuf, workflow: &str) -> (Report, Vec<String>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let mut options = Options::new(dir);
+    options.on_event = Arc::new(move |event| {
+        if let Event::Line { stream, text, .. } = event {
+            let mark = if *stream == Stream::Runix {
+                "runix: "
+            } else {
+                ""
+            };
+            sink.lock().unwrap().push(format!("{mark}{text}"));
+        }
+    });
+    let report = run(
+        &plan(&parse(workflow).unwrap(), &Context::default()),
+        &options,
+    )
+    .unwrap();
+    let lines = lines.lock().unwrap().clone();
+    (report, lines)
+}
+
+/// The containers RUNIX left behind for a job (none, ever). The tests run at the same
+/// time: each one only looks at the containers of its own jobs.
+fn leftover_containers(job: &str) -> String {
+    let out = Command::new("docker")
+        .args(["ps", "--all", "--quiet", "--filter", "label=runix=job"])
+        .args(["--filter", &format!("name=-{job}-")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn runs_the_steps_inside_a_container_and_removes_it() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("steps");
+    std::fs::write(dir.join("hello.txt"), "from the project\n").unwrap();
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  inside:
+    runner: linux
+    container: {IMAGE}
+    steps:
+      - checkout
+      - run: cat hello.txt && grep -q Alpine /etc/os-release && echo "in alpine at $PWD as $RUNIX_JOB"
+      - run: mkdir -p dist && echo built > dist/app && touch only-in-the-container
+      - artifact: {{ upload: dist, name: app }}
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    assert!(lines.contains(&"from the project".to_owned()), "{lines:#?}");
+    assert!(
+        lines.contains(&"in alpine at /workspace as inside".to_owned()),
+        "{lines:#?}"
+    );
+    assert!(!dir.join("only-in-the-container").exists());
+    let kept = dir.join(".runix/artifacts/1/app");
+    assert_eq!(
+        std::fs::read_to_string(kept.join("app")).unwrap(),
+        "built\n"
+    );
+    assert!(
+        std::fs::read_to_string(kept.join("SHA256SUMS"))
+            .unwrap()
+            .ends_with("  app\n")
+    );
+    assert_eq!(leftover_containers("inside"), "");
+}
+
+#[test]
+fn the_resources_of_a_job_are_enforced_by_docker() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("limits");
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  boxed:
+    runner: linux
+    container: {IMAGE}
+    resources:
+      cpu: 1
+      memory: 64MB
+      network: none
+    steps:
+      - run: if wget -q -T 2 -O /dev/null http://example.com; then echo network; else echo no-network; fi
+      - run: cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    assert!(lines.contains(&"no-network".to_owned()), "{lines:#?}");
+    assert!(lines.contains(&(64u64 << 20).to_string()), "{lines:#?}");
+    assert_eq!(leftover_containers("boxed"), "");
+}
+
+#[test]
+fn a_failing_or_endless_step_ends_the_job_and_its_container() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("end");
+    let started = Instant::now();
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  fails:\n    runner: linux\n    container: {IMAGE}\n    steps: [{{ run: exit 4 }}]\n  endless:\n    runner: linux\n    container: {IMAGE}\n    timeout: 2s\n    steps: [{{ run: sleep 300 }}]\n"
+        ),
+    );
+    let status = |id: &str| {
+        report
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .unwrap()
+            .status
+            .clone()
+    };
+    assert_eq!(
+        status("fails"),
+        Status::Failed {
+            step: 1,
+            code: Some(4)
+        },
+        "{lines:#?}"
+    );
+    assert_eq!(
+        status("endless"),
+        Status::TimedOut { step: 1 },
+        "{lines:#?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(leftover_containers("fails"), "");
+    assert_eq!(leftover_containers("endless"), "");
+}
+
+#[test]
+fn an_image_that_does_not_exist_fails_the_job_clearly() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("missing");
+    let (report, lines) = go(
+        &dir,
+        "jobs:\n  a:\n    runner: linux\n    container: runix-no-such-image-anywhere:0\n    steps: [{ run: 'true' }]\n",
+    );
+    assert_eq!(
+        report.jobs[0].status,
+        Status::Failed {
+            step: 0,
+            code: None
+        }
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("cannot pull runix-no-such-image-anywhere:0")),
+        "{lines:#?}"
+    );
+}

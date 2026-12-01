@@ -100,6 +100,9 @@ pub struct Job {
     pub runner: Option<Runner>,
     #[serde(default)]
     pub machine: Option<Machine>,
+    /// Runs the steps in a new container of this image (Linux), destroyed afterwards.
+    #[serde(default)]
+    pub container: Option<Container>,
     /// The jobs that must succeed first. `needs:` is accepted too.
     #[serde(default, alias = "needs")]
     pub depends_on: Vec<String>,
@@ -139,6 +142,29 @@ pub struct RunnerSpec {
     pub arch: Option<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+}
+
+/// `container: rust:1`, or `container: { image: rust:1 }`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Container {
+    Image(String),
+    Spec(ContainerSpec),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerSpec {
+    pub image: String,
+}
+
+impl Container {
+    pub fn image(&self) -> &str {
+        match self {
+            Container::Image(image) => image,
+            Container::Spec(spec) => &spec.image,
+        }
+    }
 }
 
 /// `machine: { os: macos, execution: real, pool: mac-native }`.
