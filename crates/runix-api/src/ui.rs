@@ -146,7 +146,7 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Whether the request comes with a valid session.
-fn signed_in(inner: &mut Inner, headers: &HeaderMap) -> bool {
+pub(crate) fn signed_in(inner: &mut Inner, headers: &HeaderMap) -> bool {
     let now = Instant::now();
     inner.sessions.retain(|s| s.until > now);
     cookie(headers).is_some_and(|value| {

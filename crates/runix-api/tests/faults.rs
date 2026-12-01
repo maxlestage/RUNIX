@@ -32,6 +32,7 @@ fn start(lab: bool, offline_after: Duration) -> String {
         webhook_secret: None,
         data: temp(if lab { "data-lab" } else { "data" }),
         lab,
+        limits: runix_api::Limits::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

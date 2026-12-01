@@ -30,6 +30,7 @@ fn config() -> runix_api::Config {
         webhook_secret: None,
         data: temp("data"),
         lab: false,
+        limits: runix_api::Limits::default(),
     }
 }
 

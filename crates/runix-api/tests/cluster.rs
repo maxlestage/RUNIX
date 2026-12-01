@@ -35,6 +35,7 @@ fn node(
         webhook_secret: None,
         data: data.to_owned(),
         lab: false,
+        limits: runix_api::Limits::default(),
     };
     let node = runix_api::Node {
         name: name.to_owned(),

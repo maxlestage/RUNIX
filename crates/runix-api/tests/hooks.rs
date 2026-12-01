@@ -24,6 +24,7 @@ fn start(secret: Option<&str>) -> String {
         webhook_secret: secret.map(str::to_owned),
         data: std::env::temp_dir().join(format!("runix-data-{}", std::process::id())),
         lab: false,
+        limits: runix_api::Limits::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

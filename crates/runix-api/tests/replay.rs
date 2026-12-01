@@ -27,6 +27,7 @@ fn start(data: PathBuf) -> String {
         webhook_secret: None,
         data,
         lab: false,
+        limits: runix_api::Limits::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
