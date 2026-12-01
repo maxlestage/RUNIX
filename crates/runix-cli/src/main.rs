@@ -10,7 +10,7 @@
 //! runix job logs JOB [--run N]     the log of a job
 //! runix agent status [--json]      what this machine is and what it can run
 //! runix agent run --server URL     join a RUNIX server: take its jobs and run them
-//! runix server [--listen ADDR]     a RUNIX server: the queue, the agents, the API
+//! runix server [--database URL]   a RUNIX server: the queue, the agents, the API
 //! runix pipeline submit [FILE]     send a pipeline to a server, and follow it (--wait)
 //! ```
 
@@ -116,6 +116,11 @@ enum Command {
         /// The token (better: RUNIX_TOKEN, which stays out of the list of processes).
         #[arg(long)]
         token: Option<String>,
+        /// A PostgreSQL database (postgres://…, or RUNIX_DATABASE_URL) that keeps the
+        /// agents, the pipelines and their logs across restarts. Without it, the state
+        /// is in memory only.
+        #[arg(long)]
+        database: Option<String>,
     },
 }
 
@@ -749,7 +754,8 @@ fn main() -> ExitCode {
             listen,
             offline_after,
             token,
-        } => remote::server(&listen, offline_after, token, &paint),
+            database,
+        } => remote::server(&listen, offline_after, token, database, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Submit {

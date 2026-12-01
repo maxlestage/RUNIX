@@ -1,0 +1,375 @@
+//! The database of a RUNIX server: PostgreSQL, through SQLx. It keeps the agents that
+//! registered (only the SHA-256 of their secret), the pipelines with their plan, the
+//! state of every job and the lines of their logs, so that a server that restarts
+//! carries on where it was: the agents keep their credentials, the jobs their state.
+//!
+//! The schema is in `migrations/`, applied when the server connects.
+
+use runix_runner::protocol::{JobState, Line, Source};
+use runix_runner_agent::Profile;
+use runix_workflow::Plan;
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::types::Json;
+use sqlx::{Executor, Row};
+
+pub use sqlx::Error;
+
+/// An agent, as it is kept.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentRow {
+    pub id: String,
+    /// Its order of registration.
+    pub seq: u64,
+    pub name: String,
+    /// SHA-256 of its secret.
+    pub secret: [u8; 32],
+    pub profile: Profile,
+    pub capacity: usize,
+}
+
+/// A pipeline, as it is kept.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PipelineRow {
+    pub id: u64,
+    pub source: Source,
+    pub plan: Plan,
+    pub approve: Vec<String>,
+}
+
+/// A job of a pipeline, as it is kept.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobRow {
+    pub state: JobState,
+    pub agent_id: Option<String>,
+    pub agent: Option<String>,
+    pub attempts: u32,
+    pub waiting: Option<String>,
+}
+
+/// A pipeline with its jobs and their logs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    pub pipeline: PipelineRow,
+    pub jobs: Vec<(JobRow, Vec<Line>)>,
+}
+
+/// A connection pool to the database.
+#[derive(Clone, Debug)]
+pub struct Db {
+    pool: PgPool,
+}
+
+fn int(n: impl TryInto<i64>) -> i64 {
+    n.try_into().unwrap_or(i64::MAX)
+}
+
+fn int32(n: impl TryInto<i32>) -> i32 {
+    n.try_into().unwrap_or(i32::MAX)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(
+    what: &str,
+    value: serde_json::Value,
+) -> Result<T, Error> {
+    serde_json::from_value(value).map_err(|e| Error::Decode(format!("{what}: {e}").into()))
+}
+
+impl Db {
+    /// Connects, and brings the schema up to date.
+    pub async fn connect(url: &str) -> Result<Db, Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(url)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Db { pool })
+    }
+
+    pub async fn save_agent(&self, agent: &AgentRow) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO agents (id, seq, name, secret_sha256, profile, capacity)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (id) DO UPDATE SET name = $3, profile = $5, capacity = $6",
+        )
+        .bind(&agent.id)
+        .bind(int(agent.seq))
+        .bind(&agent.name)
+        .bind(agent.secret.as_slice())
+        .bind(Json(&agent.profile))
+        .bind(int32(agent.capacity))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every agent, in the order they registered.
+    pub async fn agents(&self) -> Result<Vec<AgentRow>, Error> {
+        let rows = sqlx::query(
+            "SELECT id, seq, name, secret_sha256, profile, capacity FROM agents ORDER BY seq",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let secret: Vec<u8> = row.try_get("secret_sha256")?;
+                Ok(AgentRow {
+                    id: row.try_get("id")?,
+                    seq: u64::try_from(row.try_get::<i64, _>("seq")?).unwrap_or(0),
+                    name: row.try_get("name")?,
+                    secret: secret
+                        .try_into()
+                        .map_err(|_| Error::Decode("secret_sha256: not 32 bytes".into()))?,
+                    profile: decode("profile", row.try_get("profile")?)?,
+                    capacity: usize::try_from(row.try_get::<i32, _>("capacity")?).unwrap_or(1),
+                })
+            })
+            .collect()
+    }
+
+    /// A new pipeline and its jobs, in one transaction.
+    pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(int(pipeline.id))
+        .bind(&pipeline.plan.name)
+        .bind(&pipeline.source.repository)
+        .bind(&pipeline.source.revision)
+        .bind(Json(&pipeline.plan))
+        .bind(Json(&pipeline.approve))
+        .execute(&mut *tx)
+        .await?;
+        for (index, job) in jobs.iter().enumerate() {
+            let id = pipeline.plan.jobs.get(index).map_or("", |j| j.id.as_str());
+            upsert_job(&mut *tx, pipeline.id, index, id, job).await?;
+        }
+        tx.commit().await
+    }
+
+    /// The new state of job `index` of a pipeline already added; `id` is its id in the plan.
+    pub async fn save_job(
+        &self,
+        pipeline: u64,
+        index: usize,
+        id: &str,
+        job: &JobRow,
+    ) -> Result<(), Error> {
+        upsert_job(&self.pool, pipeline, index, id, job).await
+    }
+
+    /// Lines of the log of a job, numbered from `first`.
+    pub async fn add_lines(
+        &self,
+        pipeline: u64,
+        index: usize,
+        first: usize,
+        lines: &[Line],
+    ) -> Result<(), Error> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let numbers: Vec<i32> = (first..first + lines.len()).map(int32).collect();
+        let streams: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                serde_json::to_value(l.stream)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        sqlx::query(
+            "INSERT INTO job_lines (pipeline, index, line, stream, text)
+             SELECT $1, $2, * FROM UNNEST($3::INTEGER[], $4::TEXT[], $5::TEXT[])
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(int(pipeline))
+        .bind(int32(index))
+        .bind(&numbers)
+        .bind(&streams)
+        .bind(&texts)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every pipeline, with its jobs and their logs, in the order they were submitted.
+    pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
+        let pipelines = sqlx::query(
+            "SELECT id, repository, revision, plan, approve FROM pipelines ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut stored = Vec::with_capacity(pipelines.len());
+        for row in pipelines {
+            let id: i64 = row.try_get("id")?;
+            let pipeline = PipelineRow {
+                id: u64::try_from(id).unwrap_or(0),
+                source: Source {
+                    repository: row.try_get("repository")?,
+                    revision: row.try_get("revision")?,
+                },
+                plan: decode("plan", row.try_get("plan")?)?,
+                approve: decode("approve", row.try_get("approve")?)?,
+            };
+            let jobs = sqlx::query(
+                "SELECT index, state, agent_id, agent_name, attempts, waiting
+                 FROM jobs WHERE pipeline = $1 ORDER BY index",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?;
+            let lines = sqlx::query(
+                "SELECT index, stream, text FROM job_lines WHERE pipeline = $1 ORDER BY index, line",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut out: Vec<(JobRow, Vec<Line>)> = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                out.push((
+                    JobRow {
+                        state: decode("state", job.try_get("state")?)?,
+                        agent_id: job.try_get("agent_id")?,
+                        agent: job.try_get("agent_name")?,
+                        attempts: u32::try_from(job.try_get::<i32, _>("attempts")?).unwrap_or(0),
+                        waiting: job.try_get("waiting")?,
+                    },
+                    Vec::new(),
+                ));
+            }
+            for line in lines {
+                let index = usize::try_from(line.try_get::<i32, _>("index")?).unwrap_or(0);
+                let stream: String = line.try_get("stream")?;
+                if let Some((_, log)) = out.get_mut(index) {
+                    log.push(Line {
+                        stream: decode("stream", serde_json::Value::String(stream))?,
+                        text: line.try_get("text")?,
+                    });
+                }
+            }
+            stored.push(Stored {
+                pipeline,
+                jobs: out,
+            });
+        }
+        Ok(stored)
+    }
+}
+
+async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
+    executor: E,
+    pipeline: u64,
+    index: usize,
+    id: &str,
+    job: &JobRow,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (pipeline, index) DO UPDATE SET
+           state = $4, agent_id = $5, agent_name = $6, attempts = $7, waiting = $8,
+           updated_at = now()",
+    )
+    .bind(int(pipeline))
+    .bind(int32(index))
+    .bind(id)
+    .bind(Json(&job.state))
+    .bind(&job.agent_id)
+    .bind(&job.agent)
+    .bind(int32(job.attempts))
+    .bind(&job.waiting)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// A throwaway PostgreSQL in Docker, for tests and local trials: started on a free
+/// local port, removed when dropped.
+pub mod scratch {
+    use std::process::Command;
+
+    pub struct Postgres {
+        container: String,
+        /// `postgres://…` to connect to it.
+        pub url: String,
+    }
+
+    /// The image used, the latest major version of PostgreSQL.
+    pub const IMAGE: &str = "postgres:18-alpine";
+
+    impl Postgres {
+        /// `Err` with the reason when Docker is not there or the database does not start.
+        pub fn start() -> Result<Postgres, String> {
+            let out = Command::new("docker")
+                .args([
+                    "run",
+                    "--detach",
+                    "--rm",
+                    "--label",
+                    "runix=scratch-db",
+                    "--env",
+                    "POSTGRES_PASSWORD=runix",
+                    "--env",
+                    "POSTGRES_USER=runix",
+                    "--publish",
+                    "127.0.0.1::5432",
+                    IMAGE,
+                ])
+                .output()
+                .map_err(|e| format!("docker: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            }
+            let container = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let mut db = Postgres {
+                container,
+                url: String::new(),
+            };
+            let out = Command::new("docker")
+                .args(["port", &db.container, "5432/tcp"])
+                .output()
+                .map_err(|e| format!("docker: {e}"))?;
+            let port = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .and_then(|l| l.rsplit(':').next().map(str::to_owned))
+                .ok_or("no port published")?;
+            // Ready when it accepts connections over TCP (not during its first start).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let ready = Command::new("docker")
+                    .args([
+                        "exec",
+                        &db.container,
+                        "pg_isready",
+                        "--host=127.0.0.1",
+                        "--username=runix",
+                    ])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if ready {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    return Err("PostgreSQL did not start in 60 s".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            db.url = format!("postgres://runix:runix@127.0.0.1:{port}/runix");
+            Ok(db)
+        }
+    }
+
+    impl Drop for Postgres {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["rm", "--force", &self.container])
+                .output();
+        }
+    }
+}

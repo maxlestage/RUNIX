@@ -26,7 +26,16 @@ fn token(given: Option<String>, paint: &Paint) -> Option<String> {
     token
 }
 
-pub fn server(listen: &str, offline_after: u64, given: Option<String>, paint: &Paint) -> ExitCode {
+pub fn server(
+    listen: &str,
+    offline_after: u64,
+    given: Option<String>,
+    database: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let database = database
+        .or_else(|| std::env::var("RUNIX_DATABASE_URL").ok())
+        .filter(|d| !d.is_empty());
     let Some(token) = token(given, paint) else {
         return ExitCode::FAILURE;
     };
@@ -51,13 +60,24 @@ pub fn server(listen: &str, offline_after: u64, given: Option<String>, paint: &P
             "  agents: runix agent run --server http://{address}   (with RUNIX_TOKEN set)"
         );
     };
-    match runix_api::run(listen, config, ready) {
+    if database.is_none() {
+        let _ = writeln_err(
+            paint,
+            "no database (--database or RUNIX_DATABASE_URL): the state is lost when the server stops",
+        );
+    }
+    match runix_api::run(listen, config, database.as_deref(), ready) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{} cannot serve on {listen}: {e}", paint.err("✗"));
             ExitCode::FAILURE
         }
     }
+}
+
+fn writeln_err(paint: &Paint, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    writeln!(std::io::stderr(), "{} {text}", paint.wrap("33", "!"))
 }
 
 pub struct AgentRun {

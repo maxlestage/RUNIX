@@ -133,10 +133,11 @@ pub struct Submitted {
 }
 
 /// Where a job of a pipeline is.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "detail")]
 pub enum JobState {
     /// Waiting for its dependencies, or for a machine that can run it.
+    #[default]
     Queued,
     Running,
     Done(Status),
