@@ -16,6 +16,7 @@ fn start() -> String {
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
         offline_after: Duration::from_secs(30),
+        webhook_secret: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

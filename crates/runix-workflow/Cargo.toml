@@ -8,6 +8,7 @@ description = "RUNIX workflows: the YAML format, its validation and its plan as 
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+globset = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"

@@ -21,6 +21,7 @@
 pub mod condition;
 pub mod model;
 mod plan;
+pub mod trigger;
 pub mod units;
 
 use std::collections::HashSet;
@@ -32,6 +33,7 @@ pub use condition::Context;
 pub use model::RetryReason;
 pub use model::{Execution, Job, Step};
 pub use plan::{Action, Plan, PlannedJob, RetryPolicy, Skip, normalize_arch, plan};
+pub use trigger::{GitEvent, starts};
 
 /// The workflow format this version of RUNIX reads.
 pub const VERSION: u32 = 1;
@@ -120,6 +122,9 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         jobs,
     };
     check(&workflow, &mut problems);
+    if let Some(trigger) = &workflow.trigger {
+        trigger::check(trigger, &mut problems);
+    }
     if problems.is_empty() {
         Ok(workflow)
     } else {

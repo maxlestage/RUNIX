@@ -121,6 +121,11 @@ enum Command {
         /// is in memory only.
         #[arg(long)]
         database: Option<String>,
+        /// The secret shared with the Git forge that signs its webhooks (better:
+        /// RUNIX_WEBHOOK_SECRET). A push then starts the pipeline of the repository:
+        /// point the forge at /api/v1/hooks/git.
+        #[arg(long)]
+        webhook_secret: Option<String>,
     },
 }
 
@@ -755,7 +760,15 @@ fn main() -> ExitCode {
             offline_after,
             token,
             database,
-        } => remote::server(&listen, offline_after, token, database, &paint),
+            webhook_secret,
+        } => remote::server(
+            &listen,
+            offline_after,
+            token,
+            database,
+            webhook_secret,
+            &paint,
+        ),
         Command::Pipeline {
             command:
                 PipelineCommand::Submit {

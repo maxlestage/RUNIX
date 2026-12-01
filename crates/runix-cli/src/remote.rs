@@ -31,8 +31,19 @@ pub fn server(
     offline_after: u64,
     given: Option<String>,
     database: Option<String>,
+    webhook_secret: Option<String>,
     paint: &Paint,
 ) -> ExitCode {
+    let webhook_secret = webhook_secret
+        .or_else(|| std::env::var("RUNIX_WEBHOOK_SECRET").ok())
+        .filter(|s| !s.is_empty());
+    if webhook_secret.as_ref().is_some_and(|s| s.len() < 16) {
+        eprintln!(
+            "{} the webhook secret must be at least 16 characters long",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
     let database = database
         .or_else(|| std::env::var("RUNIX_DATABASE_URL").ok())
         .filter(|d| !d.is_empty());
@@ -46,9 +57,11 @@ pub fn server(
         );
         return ExitCode::FAILURE;
     }
+    let hooks = webhook_secret.is_some();
     let config = runix_api::Config {
         tokens: vec![token],
         offline_after: Duration::from_secs(offline_after.max(1)),
+        webhook_secret,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {
@@ -59,6 +72,10 @@ pub fn server(
             out,
             "  agents: runix agent run --server http://{address}   (with RUNIX_TOKEN set)"
         );
+        let _ = writeln!(out, "  web: http://{address}/");
+        if hooks {
+            let _ = writeln!(out, "  git webhooks: http://{address}/api/v1/hooks/git");
+        }
     };
     if database.is_none() {
         let _ = writeln_err(
