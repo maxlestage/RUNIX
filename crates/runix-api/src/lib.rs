@@ -16,6 +16,7 @@
 
 mod artifacts;
 mod hooks;
+mod replay;
 mod secrets;
 mod ui;
 
@@ -94,6 +95,8 @@ struct Job {
     masks: Vec<String>,
     /// What it kept, on the server.
     artifacts: Vec<runix_artifacts::StoredArtifact>,
+    /// The system and the tools of the machine that ran it.
+    tools: Vec<protocol::Tool>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -109,6 +112,7 @@ impl Job {
             attempts: self.attempts,
             waiting: self.waiting.clone(),
             artifacts: self.artifacts.clone(),
+            tools: self.tools.clone(),
         }
     }
 }
@@ -118,6 +122,8 @@ struct Pipeline {
     source: Source,
     /// The branch it runs for, if any: secrets scoped to branches depend on it.
     branch: Option<String>,
+    /// The pipeline it replays.
+    replay_of: Option<u64>,
     plan: Plan,
     approve: Vec<String>,
     jobs: Vec<Job>,
@@ -131,6 +137,7 @@ impl Pipeline {
             id: self.id,
             source: self.source.clone(),
             branch: self.branch.clone(),
+            replay_of: self.replay_of,
             plan: self.plan.clone(),
             approve: self.approve.clone(),
         }
@@ -238,6 +245,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 waiting: row.waiting.clone(),
                 masks,
                 artifacts: row.artifacts.clone(),
+                tools: row.tools.clone(),
                 saved: Some(row),
             });
         }
@@ -245,6 +253,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             id,
             source: stored.pipeline.source,
             branch: stored.pipeline.branch,
+            replay_of: stored.pipeline.replay_of,
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
             jobs,
@@ -271,6 +280,8 @@ fn routes(server: Server) -> Router {
         .route(protocol::AGENTS, get(agents))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
+        .route("/api/v1/pipelines/{pipeline}/replay", post(replay::replay))
+        .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route(protocol::BLOBS_MISSING, post(artifacts::missing))
         .route(
@@ -294,6 +305,7 @@ fn routes(server: Server) -> Router {
         .route("/login", get(ui::login_form).post(ui::login))
         .route("/logout", post(ui::logout))
         .route("/pipelines/{pipeline}", get(ui::pipeline))
+        .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
@@ -538,6 +550,26 @@ impl Inner {
     }
 }
 
+/// The system of a machine and its tools, with their versions: what a replay compares.
+fn tools_of(profile: &Profile) -> Vec<protocol::Tool> {
+    let m = &profile.machine;
+    let mut tools = vec![protocol::Tool {
+        name: "system".into(),
+        version: format!("{} {}", m.os_version, m.architecture),
+    }];
+    tools.extend(
+        profile
+            .capabilities
+            .iter()
+            .filter(|c| c.available)
+            .map(|c| protocol::Tool {
+                name: c.name.clone(),
+                version: c.detail.clone(),
+            }),
+    );
+    tools
+}
+
 /// Every job of the pipeline whose fate is known without running it.
 fn settle(pipeline: &mut Pipeline) {
     let mut changed = true;
@@ -730,6 +762,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                     job.attempts += 1;
                     job.waiting = None;
                     job.masks = given.iter().map(|(_, v)| v.0.clone()).collect();
+                    job.tools = tools_of(&agent.profile);
                     agent.running.push(task);
                     let assignment = Assignment {
                         task,
@@ -877,6 +910,7 @@ impl Server {
             id,
             source,
             branch: context.branch.clone(),
+            replay_of: None,
             plan,
             approve,
             jobs,
@@ -924,8 +958,10 @@ fn view(p: &Pipeline) -> PipelineView {
                 attempts: job.attempts,
                 waiting: job.waiting.clone(),
                 artifacts: job.artifacts.clone(),
+                tools: job.tools.clone(),
             })
             .collect(),
+        replay_of: p.replay_of,
     }
 }
 

@@ -47,6 +47,7 @@ fn job(state: JobState) -> JobRow {
         attempts: 0,
         waiting: None,
         artifacts: Vec::new(),
+        tools: Vec::new(),
     }
 }
 
@@ -79,6 +80,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         plan: runix_workflow::plan(&workflow, &Context::default()),
         approve: vec!["deploy".into()],
         branch: Some("main".into()),
+        replay_of: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
@@ -92,6 +94,10 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         attempts: 1,
         waiting: None,
         artifacts: Vec::new(),
+        tools: vec![runix_runner::protocol::Tool {
+            name: "cargo".into(),
+            version: "cargo 1.91.0".into(),
+        }],
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![

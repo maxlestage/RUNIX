@@ -514,3 +514,93 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
         }
     }
 }
+
+/// `runix pipeline replay`.
+pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &Paint) -> ExitCode {
+    let Some(token) = self::token(token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let server = server.trim_end_matches('/');
+    let auth = format!("Bearer {token}");
+    let started = http()
+        .post(format!("{server}{}", protocol::replay(id)))
+        .header("Authorization", &auth)
+        .send_empty();
+    let submitted: Submitted = match started {
+        Ok(mut r) if r.status() == 201 => match r.body_mut().read_json() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        },
+        Ok(mut r) => {
+            eprintln!(
+                "{} refused ({}): {}",
+                paint.err("✗"),
+                r.status(),
+                r.body_mut().read_to_string().unwrap_or_default()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "{} pipeline #{} replays #{id} · {} jobs",
+        paint.ok("✓"),
+        submitted.pipeline,
+        submitted.jobs
+    );
+    if !wait {
+        return ExitCode::SUCCESS;
+    }
+    let comparison = loop {
+        let got = http()
+            .get(format!("{server}{}", protocol::compare(submitted.pipeline)))
+            .header("Authorization", &auth)
+            .call()
+            .map_err(|e| e.to_string())
+            .and_then(|mut r| {
+                r.body_mut()
+                    .read_json::<protocol::Comparison>()
+                    .map_err(|e| e.to_string())
+            });
+        match got {
+            Ok(c) if c.reproducible.is_some() => break c,
+            Ok(_) => std::thread::sleep(Duration::from_millis(500)),
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    for job in &comparison.jobs {
+        let mark = match job.verdict {
+            protocol::Verdict::Identical => paint.ok("="),
+            protocol::Verdict::Different => paint.err("≠"),
+            protocol::Verdict::Pending => paint.dim("…"),
+        };
+        println!("{mark} {}", job.id);
+        for difference in &job.differences {
+            println!("    {}", paint.dim(difference));
+        }
+    }
+    if comparison.reproducible == Some(true) {
+        println!(
+            "{} #{} reproduces #{id}",
+            paint.ok("✓"),
+            comparison.pipeline
+        );
+        ExitCode::SUCCESS
+    } else {
+        println!(
+            "{} #{} does not reproduce #{id}",
+            paint.err("✗"),
+            comparison.pipeline
+        );
+        ExitCode::FAILURE
+    }
+}

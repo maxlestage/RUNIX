@@ -224,6 +224,56 @@ pub struct JobView {
     /// The artifacts it kept, on the server.
     #[serde(default)]
     pub artifacts: Vec<StoredArtifact>,
+    /// The system and the tools of the machine that ran it, with their versions.
+    #[serde(default)]
+    pub tools: Vec<Tool>,
+}
+
+/// A tool of the machine that ran a job (or its system), and its version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tool {
+    pub name: String,
+    pub version: String,
+}
+
+/// `POST`: replays a pipeline: the same commit, the same plan (declared inputs,
+/// matrix, conditions as they were), a new run. Answer [`Submitted`].
+pub fn replay(id: u64) -> String {
+    format!("{PIPELINES}/{id}/replay")
+}
+
+/// `GET`: how a replay compares with the pipeline it replays, a [`Comparison`].
+pub fn compare(id: u64) -> String {
+    format!("{PIPELINES}/{id}/compare")
+}
+
+/// Whether a job of a replay did the same as in the original.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// The same result and the same artifacts, byte for byte.
+    Identical,
+    /// Not the same: see the differences.
+    Different,
+    /// Not done yet, in one of the two.
+    Pending,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobComparison {
+    pub id: String,
+    pub verdict: Verdict,
+    /// What differs: the result, the artifacts (by SHA-256), the tools and system.
+    pub differences: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Comparison {
+    pub pipeline: u64,
+    pub original: u64,
+    /// Once every job is done in both: whether every job is identical.
+    pub reproducible: Option<bool>,
+    pub jobs: Vec<JobComparison>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,6 +284,9 @@ pub struct PipelineView {
     /// Once every job is done.
     pub outcome: Option<Outcome>,
     pub jobs: Vec<JobView>,
+    /// The pipeline it replays.
+    #[serde(default)]
+    pub replay_of: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
