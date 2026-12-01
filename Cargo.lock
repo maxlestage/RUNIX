@@ -1890,6 +1890,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "runix-cache"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "runix-cli"
 version = "0.1.0"
 dependencies = [
@@ -1922,6 +1932,7 @@ dependencies = [
 name = "runix-executor"
 version = "0.1.0"
 dependencies = [
+ "runix-cache",
  "runix-runner-agent",
  "runix-scheduler",
  "runix-workflow",

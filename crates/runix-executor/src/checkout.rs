@@ -64,14 +64,19 @@ fn git_files(project: &Path) -> Option<Vec<PathBuf>> {
 
 /// The logs and artifacts of the runs, never copied into a job.
 fn is_run_output(project: &Path, path: &Path) -> bool {
-    [crate::RUNS_DIR, crate::ARTIFACTS_DIR]
+    [crate::RUNS_DIR, crate::ARTIFACTS_DIR, runix_cache::DIR]
         .iter()
         .any(|dir| path.starts_with(project.join(dir)))
 }
 
+/// The files of the project that a job sees.
+pub fn files(project: &Path) -> Vec<PathBuf> {
+    git_files(project).unwrap_or_else(|| walk(project))
+}
+
 /// Copies the project into `workdir`; returns the number of files copied.
 pub fn copy_project(project: &Path, workdir: &Path) -> std::io::Result<usize> {
-    let files = git_files(project).unwrap_or_else(|| walk(project));
+    let files = files(project);
     for file in &files {
         let inside = file.strip_prefix(project).map_err(std::io::Error::other)?;
         let target = workdir.join(inside);

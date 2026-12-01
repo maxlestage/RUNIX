@@ -426,3 +426,104 @@ fn the_scheduler_keeps_jobs_off_a_machine_that_cannot_run_them() {
     );
     assert_eq!(report.outcome, Outcome::Failed);
 }
+
+/// The lines RUNIX wrote in the log of a job of a run.
+fn notes(report: &Report, job: &str) -> String {
+    let log = report
+        .jobs
+        .iter()
+        .find(|j| j.id == job)
+        .unwrap()
+        .log
+        .clone()
+        .unwrap();
+    std::fs::read_to_string(log).unwrap()
+}
+
+#[test]
+fn the_cache_reuses_a_result_and_says_why() {
+    let dir = project("cache");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/a.txt"), "one\n").unwrap();
+    std::fs::write(dir.join("README.md"), "docs\n").unwrap();
+    let os = std::env::consts::OS;
+    let workflow = |command: &str| {
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    cache:\n      inputs: ['src/**']\n    steps:\n      - checkout\n      - run: {command}\n      - artifact: {{ upload: out.txt, name: out }}\n  plain:\n    runner: {os}\n    steps:\n      - run: echo always\n"
+        )
+    };
+    let build = workflow("cat src/a.txt > out.txt && echo built");
+
+    let (first, lines) = go(&dir, &build, |_| {});
+    assert_eq!(status(&first, "build"), &Status::Passed);
+    assert!(lines.contains(&("build".into(), "built".into())));
+    let log = notes(&first, "build");
+    assert!(
+        log.contains("cache miss: no earlier result of this job on this machine"),
+        "{log}"
+    );
+    assert!(log.contains("cache: result recorded"), "{log}");
+
+    // Nothing it reads changed (README.md is not an input): reused, with its artifact.
+    std::fs::write(dir.join("README.md"), "more docs\n").unwrap();
+    let (second, lines) = go(&dir, &build, |_| {});
+    assert_eq!(status(&second, "build"), &Status::Reused(first.run));
+    assert_eq!(second.outcome, Outcome::Passed);
+    assert!(!lines.contains(&("build".into(), "built".into())));
+    let log = notes(&second, "build");
+    assert!(
+        log.contains(&format!(
+            "cache hit: same steps, inputs unchanged since run #{}",
+            first.run
+        )),
+        "{log}"
+    );
+    let artifact = &second
+        .jobs
+        .iter()
+        .find(|j| j.id == "build")
+        .unwrap()
+        .artifacts[0];
+    assert_eq!(
+        std::fs::read_to_string(artifact.dir.join("out.txt")).unwrap(),
+        "one\n"
+    );
+    // A job without `cache:` always runs.
+    assert_eq!(status(&second, "plain"), &Status::Passed);
+
+    // An input changed: it runs, and says which.
+    std::fs::write(dir.join("src/a.txt"), "two\n").unwrap();
+    let (third, _) = go(&dir, &build, |_| {});
+    assert_eq!(status(&third, "build"), &Status::Passed);
+    assert!(notes(&third, "build").contains("cache miss: src/a.txt changed"));
+
+    // Its steps changed.
+    let (fourth, _) = go(
+        &dir,
+        &workflow("cat src/a.txt > out.txt && echo rebuilt"),
+        |_| {},
+    );
+    assert_eq!(status(&fourth, "build"), &Status::Passed);
+    assert!(notes(&fourth, "build").contains("its steps changed since run"));
+
+    // A failed run is not recorded: the next run does not reuse it.
+    std::fs::write(dir.join("src/b.txt"), "new\n").unwrap();
+    let failing = workflow("exit 1");
+    let (fifth, _) = go(&dir, &failing, |_| {});
+    assert!(matches!(status(&fifth, "build"), Status::Failed { .. }));
+    let (sixth, _) = go(&dir, &failing, |_| {});
+    assert!(matches!(status(&sixth, "build"), Status::Failed { .. }));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_invalid_cache_pattern_is_refused_when_the_workflow_is_read() {
+    let error = parse("jobs:\n  a:\n    runner: linux\n    cache:\n      inputs: ['src/[']\n    steps:\n      - run: 'true'\n")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("job `a`: cache: pattern `src/[`"),
+        "{error}"
+    );
+}

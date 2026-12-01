@@ -32,7 +32,7 @@ use indexmap::IndexMap;
 pub use condition::Context;
 pub use model::RetryReason;
 pub use model::{Execution, Job, Step};
-pub use plan::{Action, Plan, PlannedJob, RetryPolicy, Skip, normalize_arch, plan};
+pub use plan::{Action, CacheRule, Plan, PlannedJob, RetryPolicy, Skip, normalize_arch, plan};
 pub use trigger::{GitEvent, starts};
 
 /// The workflow format this version of RUNIX reads.
@@ -211,6 +211,13 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
     }
     for (id, job) in &workflow.jobs {
         let mut say = |message: String| problems.push(format!("job `{id}`: {message}"));
+        if let Some(model::Cache::Spec(spec)) = &job.cache {
+            for pattern in &spec.inputs {
+                if let Err(e) = trigger::glob(pattern) {
+                    say(format!("cache: {e}"));
+                }
+            }
+        }
         if id.is_empty()
             || id.len() > 64
             || !id

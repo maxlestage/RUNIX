@@ -35,6 +35,12 @@ pub enum Action {
     Artifact { upload: String, name: String },
 }
 
+/// What a cached job reads: globs of files of the project, all of them when empty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheRule {
+    pub inputs: Vec<String>,
+}
+
 /// When a failed job runs again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RetryPolicy {
@@ -78,6 +84,9 @@ pub struct PlannedJob {
     pub retry: Option<RetryPolicy>,
     pub resources: Option<Resources>,
     pub skip: Option<Skip>,
+    /// Its result may be reused when its steps and inputs are unchanged.
+    #[serde(default)]
+    pub cache: Option<CacheRule>,
 }
 
 /// The jobs of a pipeline, in stages.
@@ -287,6 +296,13 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     on: r.on.clone(),
                 }),
                 resources: job.resources.clone(),
+                cache: match &job.cache {
+                    Some(crate::model::Cache::On(true)) => Some(CacheRule { inputs: Vec::new() }),
+                    Some(crate::model::Cache::Spec(spec)) => Some(CacheRule {
+                        inputs: spec.inputs.clone(),
+                    }),
+                    _ => None,
+                },
                 matrix: values,
                 needs: Vec::new(),
                 stage: 0,
