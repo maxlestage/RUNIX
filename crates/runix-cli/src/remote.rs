@@ -604,3 +604,81 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
         ExitCode::FAILURE
     }
 }
+
+/// `runix simulator run`.
+pub fn simulator(command: crate::SimulatorCommand, paint: &Paint) -> ExitCode {
+    let crate::SimulatorCommand::Run {
+        server,
+        profile,
+        token,
+        capacity,
+        step_ms,
+        failure_rate,
+        seed,
+    } = command;
+    let Some(token) = self::token(token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let machine = match runix_simulator::built_in(&profile) {
+        Some(p) => Ok(p),
+        None => std::fs::read_to_string(&profile)
+            .map_err(|e| {
+                format!(
+                    "{profile}: {e} (built-in profiles: {})",
+                    runix_simulator::BUILT_IN.join(", ")
+                )
+            })
+            .and_then(|text| runix_simulator::parse_profile(&text)),
+    };
+    let machine = match machine {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if !(0.0..=1.0).contains(&failure_rate) {
+        eprintln!("{} the failure rate is between 0 and 1", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
+    let config = runix_runner::Config {
+        server,
+        token,
+        name: machine.machine.name.clone(),
+        capacity: capacity.max(1),
+        work: std::env::temp_dir().join("runix-simulator"),
+        poll: Duration::from_secs(1),
+        keep: false,
+    };
+    println!(
+        "{} simulated machine {} · {} {} · pools [{}] · only jobs marked simulated",
+        paint.wrap("35", "◇"),
+        config.name,
+        machine.machine.platform,
+        machine.machine.architecture,
+        machine.pools.join(", ")
+    );
+    let settings = runix_simulator::Settings {
+        step: Duration::from_millis(step_ms),
+        failure_rate,
+        seed,
+    };
+    let stop = AtomicBool::new(false);
+    let say = |text: &str| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
+    };
+    match runix_runner::serve_with(
+        &config,
+        &machine,
+        &stop,
+        &say,
+        runix_simulator::player(settings),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}

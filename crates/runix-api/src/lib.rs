@@ -524,30 +524,61 @@ impl Inner {
     /// Says, for every job ready to run, why no agent has it yet: every compatible
     /// machine is busy, or no machine can run it, and why, machine by machine.
     fn explain(&mut self) {
-        let slots: Vec<Slot> = self
-            .agents
-            .iter()
-            .map(|a| Slot {
-                profile: a.profile.clone(),
-                online: a.online,
-                running: a.running.len(),
-                capacity: a.capacity,
-            })
-            .collect();
+        let slots = |simulated: bool| -> Vec<Slot> {
+            self.agents
+                .iter()
+                .filter(|a| is_simulated(a) == simulated)
+                .map(|a| Slot {
+                    profile: a.profile.clone(),
+                    online: a.online,
+                    running: a.running.len(),
+                    capacity: a.capacity,
+                })
+                .collect()
+        };
+        let (real, simulated) = (slots(false), slots(true));
         for pipeline in &mut self.pipelines {
-            for i in 0..pipeline.jobs.len() {
-                if !ready(pipeline, i) {
-                    continue;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for i in 0..pipeline.jobs.len() {
+                    if !ready(pipeline, i) {
+                        continue;
+                    }
+                    let planned = &pipeline.plan.jobs[i];
+                    let simulation = planned.execution == Execution::Simulated;
+                    let need = Need::of(planned);
+                    let placement =
+                        runix_scheduler::place(&need, if simulation { &simulated } else { &real });
+                    pipeline.jobs[i].waiting = match placement {
+                        Placement::On(_) => None,
+                        Placement::Wait(reason) => Some(reason),
+                        // No simulated machine of this kind: the job is marked simulated
+                        // without being played, as it always was.
+                        Placement::Nowhere(_) if simulation => {
+                            let job = &mut pipeline.jobs[i];
+                            job.state = JobState::Done(Status::Simulated);
+                            job.log.push(Line {
+                                stream: Stream::Runix,
+                                text: "[simulated] no simulated machine of this kind is registered: marked simulated without being played".into(),
+                            });
+                            changed = true;
+                            None
+                        }
+                        Placement::Nowhere(reasons) => Some(reasons.join("; ")),
+                    };
                 }
-                let need = Need::of(&pipeline.plan.jobs[i]);
-                pipeline.jobs[i].waiting = match runix_scheduler::place(&need, &slots) {
-                    Placement::On(_) => None,
-                    Placement::Wait(reason) => Some(reason),
-                    Placement::Nowhere(reasons) => Some(reasons.join("; ")),
-                };
+                if changed {
+                    settle(pipeline);
+                }
             }
         }
     }
+}
+
+/// An agent of a machine that is not there: it only plays simulated jobs.
+fn is_simulated(agent: &Agent) -> bool {
+    agent.profile.machine.execution == "simulated"
 }
 
 /// The system of a machine and its tools, with their versions: what a replay compares.
@@ -588,9 +619,6 @@ fn settle(pipeline: &mut Pipeline) {
                 None => match needs(pipeline, i) {
                     Needs::NotYet => None,
                     Needs::Blocked(status) => Some(status),
-                    Needs::Met if planned.execution == Execution::Simulated => {
-                        Some(Status::Simulated)
-                    }
                     Needs::Met
                         if planned.manual
                             && !pipeline
@@ -712,8 +740,13 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         return StatusCode::NO_CONTENT.into_response();
     }
     // The agent that asks comes first: between machines equally loaded, it gets the job.
+    // A simulated agent only competes with simulated ones, for simulated jobs; a real
+    // one with real ones, for real jobs.
+    let mine = is_simulated(&inner.agents[me]);
     let mut order: Vec<usize> = vec![me];
-    order.extend((0..inner.agents.len()).filter(|&i| i != me));
+    order.extend(
+        (0..inner.agents.len()).filter(|&i| i != me && is_simulated(&inner.agents[i]) == mine),
+    );
     let slots: Vec<Slot> = order
         .iter()
         .map(|&i| {
@@ -732,6 +765,9 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                 continue;
             }
             let planned = &pipeline.plan.jobs[i];
+            if (planned.execution == Execution::Simulated) != mine {
+                continue;
+            }
             match runix_scheduler::place(&Need::of(planned), &slots) {
                 Placement::On(0) => {
                     let given = secrets::given(
@@ -836,9 +872,13 @@ async fn finish(
         Err(refusal) => return refusal.into_response(),
     };
     inner.agents[me].running.retain(|t| *t != task);
+    // An agent ran the job: only a result of a job that ran is accepted from it. A
+    // simulated agent never reports a real success: what it passes is simulated.
+    let simulated = is_simulated(&inner.agents[me]);
     if let Some(p) = inner.pipeline(pipeline) {
-        // An agent ran the job: only a result of a job that ran is accepted from it.
         let status = match result.status {
+            Status::Passed if simulated => Status::Simulated,
+            Status::Simulated if simulated => Status::Simulated,
             s @ (Status::Passed | Status::Failed { .. } | Status::TimedOut { .. }) => s,
             other => {
                 p.jobs[job].log.push(Line {
@@ -1031,6 +1071,7 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
             .map(|a| AgentView {
                 id: a.id.clone(),
                 name: a.name.clone(),
+                execution: a.profile.machine.execution.clone(),
                 platform: a.profile.machine.platform.clone(),
                 architecture: a.profile.machine.architecture.clone(),
                 pools: a.profile.pools.clone(),

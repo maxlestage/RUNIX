@@ -364,6 +364,9 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
                     ("off", "offline")
                 },
             );
+            if a.profile.machine.execution == "simulated" {
+                badge(&mut body, ("sim", "simulated"));
+            }
             let pools = if a.profile.pools.is_empty() {
                 "no pool".to_owned()
             } else {

@@ -237,6 +237,23 @@ pub fn serve(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
+    serve_with(config, profile, stop, say, Arc::new(execute))
+}
+
+/// How an agent plays a job handed to it: its assignment, its folder, whether to keep
+/// the folder, and where to put the lines it writes. The real agent runs it with the
+/// executor; a simulated agent plays it.
+pub type Play =
+    Arc<dyn Fn(&Assignment, &Path, bool, Arc<Mutex<Vec<Line>>>) -> JobResult + Send + Sync>;
+
+/// [`serve`], with another way to play the jobs.
+pub fn serve_with(
+    config: &Config,
+    profile: &Profile,
+    stop: &AtomicBool,
+    say: &dyn Fn(&str),
+    play: Play,
+) -> Result<(), Error> {
     let mut client = Client::new(&config.server);
     let register = Register {
         token: config.token.clone(),
@@ -339,7 +356,8 @@ pub fn serve(
                     let lines = lines.clone();
                     let dir = dir.clone();
                     let keep = config.keep;
-                    std::thread::spawn(move || execute(&assignment, &dir, keep, lines))
+                    let play = play.clone();
+                    std::thread::spawn(move || play(&assignment, &dir, keep, lines))
                 };
                 running.insert(task, Running { handle, lines, dir });
             }

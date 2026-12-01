@@ -1,0 +1,17 @@
+[package]
+name = "runix-simulator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "RUNIX LAB machine simulator: simulated agents that stand for machines that are not there (a Mac, an ARM box), take only the jobs marked simulated, and play them with logs marked as simulated."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+runix-executor = { path = "../runix-executor" }
+runix-runner = { path = "../runix-runner" }
+runix-runner-agent = { path = "../runix-runner-agent" }
+runix-workflow = { path = "../runix-workflow" }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "2"
+sha2 = "0.11"
