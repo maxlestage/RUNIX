@@ -18,6 +18,7 @@ mod artifacts;
 mod hooks;
 mod replay;
 mod secrets;
+mod tests;
 mod ui;
 
 use std::sync::Arc;
@@ -97,6 +98,8 @@ struct Job {
     artifacts: Vec<runix_artifacts::StoredArtifact>,
     /// The system and the tools of the machine that ran it.
     tools: Vec<protocol::Tool>,
+    /// The tests of its reports.
+    tests: Vec<runix_tests::TestCase>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -113,6 +116,7 @@ impl Job {
             waiting: self.waiting.clone(),
             artifacts: self.artifacts.clone(),
             tools: self.tools.clone(),
+            tests: self.tests.clone(),
         }
     }
 }
@@ -246,6 +250,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 masks,
                 artifacts: row.artifacts.clone(),
                 tools: row.tools.clone(),
+                tests: row.tests.clone(),
                 saved: Some(row),
             });
         }
@@ -294,6 +299,7 @@ fn routes(server: Server) -> Router {
         )
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/hooks/git", post(hooks::git))
+        .route(protocol::TESTS, get(tests::api))
         .route(protocol::SECRETS, get(secrets::list))
         .route(
             "/api/v1/secrets/{name}",
@@ -306,6 +312,7 @@ fn routes(server: Server) -> Router {
         .route("/logout", post(ui::logout))
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
+        .route("/tests", get(ui::tests))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
@@ -895,6 +902,10 @@ async fn finish(
             let kept = artifacts::accept(&server, artifacts, &mut p.jobs[job].log);
             p.jobs[job].artifacts = kept;
         }
+        // The tests of a job that really ran, failed or not.
+        if !simulated {
+            p.jobs[job].tests = result.tests;
+        }
         p.jobs[job].state = JobState::Done(status);
         settle(p);
     }
@@ -1000,6 +1011,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 waiting: job.waiting.clone(),
                 artifacts: job.artifacts.clone(),
                 tools: job.tools.clone(),
+                tests: job.tests.clone(),
             })
             .collect(),
         replay_of: p.replay_of,

@@ -22,6 +22,9 @@ pub const HEARTBEAT: &str = "/api/v1/agents/heartbeat";
 pub const NEXT: &str = "/api/v1/agents/jobs/next";
 /// `POST` / `GET`: the pipelines. Body [`Submit`], answer [`Submitted`]; or the list.
 pub const PIPELINES: &str = "/api/v1/pipelines";
+/// `GET`: what the server remembers of the tests (`?branch=&runner=&platform=&runs=`),
+/// a `runix_tests::Report`.
+pub const TESTS: &str = "/api/v1/tests";
 /// `GET`: the agents and their state, a list of [`AgentView`].
 pub const AGENTS: &str = "/api/v1/agents";
 
@@ -227,6 +230,9 @@ pub struct JobView {
     /// The system and the tools of the machine that ran it, with their versions.
     #[serde(default)]
     pub tools: Vec<Tool>,
+    /// The tests of its reports.
+    #[serde(default)]
+    pub tests: Vec<runix_tests::TestCase>,
 }
 
 /// A tool of the machine that ran a job (or its system), and its version.

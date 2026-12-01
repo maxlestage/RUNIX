@@ -52,6 +52,8 @@ a.card:hover{border-color:#27353e}
 .ok{color:var(--green)}.bad{color:var(--red)}.run{color:var(--blue)}.wait{color:var(--amber)}.sim{color:var(--violet)}.off{color:var(--dim)}.warn{color:var(--orange)}.reuse{color:var(--teal)}
 .empty{padding:18px;border:1px dashed var(--line);border-radius:14px;color:var(--muted)}
 .log{margin:14px 0 0;padding:14px;border:1px solid var(--line);border-radius:14px;background:#030506;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.nav{display:flex;align-items:center;gap:14px}.nav a{color:var(--muted);text-decoration:none}
+form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.filters{grid-template-columns:repeat(3,1fr) auto;align-items:end}}
 .actions{margin-top:24px;display:grid;gap:8px;justify-items:start}
 .files{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:6px}.files a{color:var(--teal)}
 .log .runix{color:var(--teal)}.log .err{color:var(--red)}
@@ -96,7 +98,7 @@ fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &st
         esc(title)
     );
     if signed_in {
-        html.push_str("<form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form>");
+        html.push_str("<nav class=\"nav\"><a href=\"/tests\">Tests</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
     }
     let _ = write!(html, "</header><main>{body}</main></body></html>");
     let mut response = (code, html).into_response();
@@ -289,6 +291,105 @@ pub(crate) async fn download(
         return to_login();
     }
     crate::artifacts::download(&server, pipeline, job, &name, &path).await
+}
+
+fn secs(d: std::time::Duration) -> String {
+    format!("{:.2}s", d.as_secs_f64())
+}
+
+/// The memory of the tests: failed, slowest, flaky, slower than before.
+pub(crate) async fn tests(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Query(filter): axum::extract::Query<crate::tests::Filter>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let report = runix_tests::analyze(&crate::tests::memory(&inner, &filter), 8);
+    let value = |v: &Option<String>| esc(v.as_deref().unwrap_or(""));
+    let mut body = format!(
+        "<h1>Tests</h1><p class=\"sub\">The memory of the tests of the pipelines: flaky tests passed and failed on the same commit.</p><form class=\"filters\" method=\"get\" action=\"/tests\"><label>Branch<input name=\"branch\" value=\"{}\"></label><label>Runner<input name=\"runner\" value=\"{}\"></label><label>Platform<input name=\"platform\" value=\"{}\"></label><button>Filter</button></form>",
+        value(&filter.branch),
+        value(&filter.runner),
+        value(&filter.platform)
+    );
+    let Some(run) = report.run else {
+        body.push_str(
+            "<p class=\"empty\">No test report yet: add a <code>tests:</code> step to a job.</p>",
+        );
+        return page(StatusCode::OK, "Tests", false, true, &body);
+    };
+    let s = report.summary;
+    let _ = write!(
+        body,
+        "<h2>Latest · <a href=\"/pipelines/{run}\">#{run}</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{} tests</span>",
+        s.passed + s.failed + s.skipped
+    );
+    badge(&mut body, ("ok", &format!("{} passed", s.passed)));
+    if s.failed > 0 {
+        badge(&mut body, ("bad", &format!("{} failed", s.failed)));
+    }
+    if s.skipped > 0 {
+        badge(&mut body, ("off", &format!("{} skipped", s.skipped)));
+    }
+    body.push_str("</div><ul class=\"files\">");
+    for case in &report.failed {
+        let _ = write!(body, "<li><span class=\"name\">{}</span>", esc(&case.key()));
+        if let Some(m) = &case.message {
+            let _ = write!(body, "<p class=\"why\">{}</p>", esc(m));
+        }
+        body.push_str("</li>");
+    }
+    body.push_str("</ul></div>");
+    let _ = write!(body, "<h2>Flaky · last {} runs</h2>", report.runs);
+    if report.flaky.is_empty() {
+        body.push_str("<p class=\"empty\">No flaky test.</p>");
+    } else {
+        body.push_str("<ul class=\"list\">");
+        for f in &report.flaky {
+            let runs = |list: &[u32]| {
+                list.iter()
+                    .map(|r| format!("<a href=\"/pipelines/{r}\">#{r}</a>"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let _ = write!(
+                body,
+                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span><span class=\"badge wait\">flaky</span></div><p class=\"meta\">commit {} · passed in {} · failed in {}</p></li>",
+                esc(&f.test),
+                esc(&f.commit[..f.commit.len().min(10)]),
+                runs(&f.passed_in),
+                runs(&f.failed_in)
+            );
+        }
+        body.push_str("</ul>");
+    }
+    body.push_str("<h2>Slowest</h2><ul class=\"list\">");
+    for case in &report.slowest {
+        let _ = write!(
+            body,
+            "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span><span class=\"meta\">{}</span></div></li>",
+            esc(&case.key()),
+            secs(case.duration)
+        );
+    }
+    body.push_str("</ul>");
+    if !report.regressions.is_empty() {
+        body.push_str("<h2>Slower than before</h2><ul class=\"list\">");
+        for r in &report.regressions {
+            let _ = write!(
+                body,
+                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span><span class=\"badge warn\">{} → {}</span></div></li>",
+                esc(&r.test),
+                secs(r.before),
+                secs(r.now)
+            );
+        }
+        body.push_str("</ul>");
+    }
+    page(StatusCode::OK, "Tests", false, true, &body)
 }
 
 fn short(revision: &str) -> &str {
@@ -551,6 +652,34 @@ pub(crate) async fn job(
     body.push_str("</div>");
     if let Some(agent) = &job.agent {
         let _ = write!(body, "<p class=\"sub\">on {}</p>", esc(agent));
+    }
+    if !job.tests.is_empty() {
+        let s = runix_tests::summary(&job.tests);
+        let _ = write!(
+            body,
+            "<h2>Tests</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{} tests</span>",
+            job.tests.len()
+        );
+        badge(&mut body, ("ok", &format!("{} passed", s.passed)));
+        if s.failed > 0 {
+            badge(&mut body, ("bad", &format!("{} failed", s.failed)));
+        }
+        if s.skipped > 0 {
+            badge(&mut body, ("off", &format!("{} skipped", s.skipped)));
+        }
+        body.push_str("</div><ul class=\"files\">");
+        for case in job
+            .tests
+            .iter()
+            .filter(|c| c.outcome == runix_tests::Outcome::Failed)
+        {
+            let _ = write!(body, "<li><span class=\"name\">{}</span>", esc(&case.key()));
+            if let Some(m) = &case.message {
+                let _ = write!(body, "<p class=\"why\">{}</p>", esc(m));
+            }
+            body.push_str("</li>");
+        }
+        body.push_str("</ul></div>");
     }
     if !job.artifacts.is_empty() {
         body.push_str("<h2>Artifacts</h2><ul class=\"list\">");

@@ -234,6 +234,7 @@ mod tests {
                     version: v.to_string(),
                 })
                 .collect(),
+            tests: Vec::new(),
         }
     }
 

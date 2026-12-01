@@ -152,7 +152,7 @@ fn case(tag: &BytesStart, suites: &[String]) -> TestCase {
 }
 
 /// How many tests passed, failed, were skipped.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub passed: usize,
     pub failed: usize,
@@ -181,7 +181,7 @@ pub struct Run {
 }
 
 /// A test that passed and failed on the same code.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flaky {
     pub test: String,
     pub commit: String,
@@ -231,7 +231,7 @@ pub fn slowest(cases: &[TestCase], count: usize) -> Vec<&TestCase> {
 }
 
 /// A test now much slower than it used to be.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Regression {
     pub test: String,
     /// The median of its earlier durations.
@@ -277,6 +277,42 @@ pub fn regressions(runs: &[Run]) -> Vec<Regression> {
         }
     }
     out
+}
+
+/// What the memory of the tests says, over some runs (the latest first).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// How many runs with tests were looked at.
+    pub runs: usize,
+    /// The latest of them.
+    pub run: Option<u32>,
+    /// Its tests.
+    pub summary: Summary,
+    pub failed: Vec<TestCase>,
+    pub slowest: Vec<TestCase>,
+    pub flaky: Vec<Flaky>,
+    pub regressions: Vec<Regression>,
+}
+
+/// The report of `runs`, the latest first.
+pub fn analyze(runs: &[Run], slow: usize) -> Report {
+    let Some(latest) = runs.first() else {
+        return Report::default();
+    };
+    Report {
+        runs: runs.len(),
+        run: Some(latest.run),
+        summary: summary(&latest.cases),
+        failed: latest
+            .cases
+            .iter()
+            .filter(|c| c.outcome == Outcome::Failed)
+            .cloned()
+            .collect(),
+        slowest: slowest(&latest.cases, slow).into_iter().cloned().collect(),
+        flaky: flaky(runs),
+        regressions: regressions(runs),
+    }
 }
 
 #[cfg(test)]

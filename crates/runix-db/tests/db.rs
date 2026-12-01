@@ -48,6 +48,7 @@ fn job(state: JobState) -> JobRow {
         waiting: None,
         artifacts: Vec::new(),
         tools: Vec::new(),
+        tests: Vec::new(),
     }
 }
 
@@ -97,6 +98,13 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         tools: vec![runix_runner::protocol::Tool {
             name: "cargo".into(),
             version: "cargo 1.91.0".into(),
+        }],
+        tests: vec![runix_tests::TestCase {
+            suite: "app".into(),
+            name: "login".into(),
+            outcome: runix_tests::Outcome::Failed,
+            duration: std::time::Duration::from_millis(420),
+            message: Some("timeout".into()),
         }],
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
