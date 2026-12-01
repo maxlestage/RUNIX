@@ -1,0 +1,194 @@
+//! The web interface, through HTTP, as a browser uses it.
+
+use std::time::Duration;
+
+use runix_executor::Stream;
+use runix_runner::Client;
+use runix_runner::protocol::{self, Line, Register, Source, Submit};
+use runix_runner_agent::{Machine, Profile};
+
+const TOKEN: &str = "ui-test-token-0123456789";
+
+fn start() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, runix_api::router(config)).await
+            })
+    });
+    format!("http://{address}")
+}
+
+/// A browser that does not follow redirects, to see them.
+fn browser() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
+fn get(url: &str, cookie: Option<&str>) -> (u16, String, ureq::http::HeaderMap) {
+    let mut request = browser().get(url);
+    if let Some(cookie) = cookie {
+        request = request.header("Cookie", cookie);
+    }
+    let mut response = request.call().unwrap();
+    let headers = response.headers().clone();
+    (
+        response.status().as_u16(),
+        response.body_mut().read_to_string().unwrap_or_default(),
+        headers,
+    )
+}
+
+fn sign_in(server: &str, token: &str) -> (u16, Option<String>) {
+    let response = browser()
+        .post(format!("{server}/login"))
+        .send_form([("token", token)])
+        .unwrap();
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .map(|v| v.to_str().unwrap().to_owned());
+    (response.status().as_u16(), cookie)
+}
+
+fn profile() -> Profile {
+    Profile {
+        machine: Machine {
+            name: "box".into(),
+            platform: "linux".into(),
+            execution: "real".into(),
+            architecture: "x86_64".into(),
+            os_version: String::new(),
+            cpus: 2,
+            memory: 1 << 30,
+            disk_free: 1 << 30,
+        },
+        capabilities: Vec::new(),
+        simulators: Vec::new(),
+        pools: vec!["linux-general".into()],
+    }
+}
+
+#[test]
+fn signing_in_then_following_a_pipeline_down_to_its_log() {
+    let server = start();
+
+    // Signed out: every page leads to the sign-in page.
+    let (code, _, headers) = get(&format!("{server}/"), None);
+    assert_eq!(code, 303);
+    assert_eq!(headers.get("location").unwrap(), "/login");
+    let (code, html, headers) = get(&format!("{server}/login"), None);
+    assert_eq!(code, 200);
+    assert!(html.contains("type=\"password\""));
+    let csp = headers
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'"));
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+
+    let (code, cookie) = sign_in(&server, "not-the-token");
+    assert_eq!((code, cookie), (401, None));
+    let (code, cookie) = sign_in(&server, TOKEN);
+    assert_eq!(code, 303);
+    let cookie = cookie.unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    let session = cookie.split(';').next().unwrap().to_owned();
+    // A made-up session is not one.
+    assert_eq!(
+        get(&format!("{server}/"), Some("runix_session=forged")).0,
+        303
+    );
+
+    let (code, html, _) = get(&format!("{server}/"), Some(&session));
+    assert_eq!(code, 200);
+    assert!(html.contains("Nothing yet"), "{html}");
+
+    // An agent and a pipeline, with a job that prints markup.
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            profile: profile(),
+        })
+        .unwrap();
+    let submitted = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "pipeline:\n  name: web <b>app</b>\n  jobs:\n    build:\n      runner: linux\n      steps:\n        - run: make\n    ios:\n      runner: macos\n      steps:\n        - run: xcodebuild\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(submitted.status(), 200);
+    let build = agent.next().unwrap().unwrap();
+    agent
+        .lines(
+            build.task,
+            &[Line {
+                stream: Stream::Stderr,
+                text: "<script>alert(1)</script>".into(),
+            }],
+        )
+        .unwrap();
+
+    let (_, html, _) = get(&format!("{server}/"), Some(&session));
+    assert!(html.contains("#1 web &lt;b&gt;app&lt;/b&gt;"), "{html}");
+    assert!(html.contains("0/2 jobs done"));
+    assert!(html.contains("0123456789"));
+    assert!(!html.contains("0123456789abcdef"));
+    assert!(html.contains("box") && html.contains("online") && html.contains("1/1 running"));
+    // Something runs: the page reloads itself.
+    assert!(html.contains("http-equiv=\"refresh\""));
+
+    let (code, html, _) = get(&format!("{server}/pipelines/1"), Some(&session));
+    assert_eq!(code, 200);
+    assert!(html.contains("badge run\">running"), "{html}");
+    assert!(html.contains("on box"));
+    // No macOS machine: the job says why it waits.
+    assert!(html.contains("needs macos"), "{html}");
+
+    let (code, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert_eq!(code, 200);
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>"));
+    assert_eq!(
+        get(&format!("{server}/pipelines/1/jobs/9"), Some(&session)).0,
+        404
+    );
+    assert_eq!(get(&format!("{server}/pipelines/7"), Some(&session)).0, 404);
+
+    // Signing out ends the session.
+    let response = browser()
+        .post(format!("{server}/logout"))
+        .header("Cookie", &session)
+        .send_empty()
+        .unwrap();
+    assert_eq!(response.status(), 303);
+    assert_eq!(get(&format!("{server}/"), Some(&session)).0, 303);
+    assert_eq!(get(&format!("{server}/ui.css"), None).0, 200);
+}

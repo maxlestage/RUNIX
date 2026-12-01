@@ -1,0 +1,510 @@
+//! The web interface of the server: the pipelines, their jobs, their logs and the
+//! agents, rendered as HTML by the server itself. No JavaScript: a page that shows
+//! something still running reloads itself every few seconds. Mobile first, nothing
+//! wider than the screen.
+//!
+//! One signs in with a token of the server; the session is a random secret in an
+//! `HttpOnly`, `SameSite=Strict` cookie, of which the server keeps only the SHA-256.
+
+use std::fmt::Write;
+use std::time::{Duration, Instant};
+
+use axum::Form;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use runix_executor::{Outcome, Status, Stream};
+use runix_runner::protocol::{JobState, PipelineView};
+
+use crate::{Inner, Shared, hash, same, secret, view};
+
+/// How long a session lasts.
+const SESSION: Duration = Duration::from_secs(12 * 3600);
+const COOKIE: &str = "runix_session";
+
+pub(crate) struct Session {
+    secret: [u8; 32],
+    until: Instant,
+}
+
+const CSS: &str = r#":root{--bg:#06090b;--panel:#0e1418;--line:#1a252c;--fg:#e8f1f2;--muted:#93a4ae;--dim:#7a8c96;--green:#00ff9d;--teal:#19e3d2;--amber:#ffc24b;--red:#ff5468;--blue:#5aa9ff;--violet:#b48cff;--orange:#ff9d5c;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:dark}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%;background:var(--bg)}
+body{margin:0;min-width:0;font:400 16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--fg);background:var(--bg);overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--green);outline-offset:3px;border-radius:6px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line)}
+.brand{font-weight:700;letter-spacing:.08em;text-decoration:none;background:linear-gradient(100deg,#00ff9d,#19e3d2);-webkit-background-clip:text;background-clip:text;color:transparent}
+main{width:100%;max-width:960px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:1.4rem;line-height:1.25;margin:0 0 6px}
+h2{font-size:1rem;margin:28px 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
+p{margin:0}
+.sub{color:var(--muted);font-size:.9rem}
+.back{display:inline-block;margin-bottom:12px;color:var(--muted);text-decoration:none}
+.list{display:grid;gap:10px;margin:0;padding:0;list-style:none}
+.card{display:block;min-width:0;padding:14px;border:1px solid var(--line);border-radius:14px;background:var(--panel);text-decoration:none}
+a.card:hover{border-color:#27353e}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0}
+.name{font-weight:600;min-width:0}
+.meta{margin-top:6px;color:var(--dim);font-size:.85rem}
+.why{margin-top:6px;color:var(--muted);font-size:.9rem}
+.badge{display:inline-block;padding:1px 9px;border-radius:99px;border:1px solid currentColor;font-size:.78rem;font-weight:600;white-space:nowrap}
+.ok{color:var(--green)}.bad{color:var(--red)}.run{color:var(--blue)}.wait{color:var(--amber)}.sim{color:var(--violet)}.off{color:var(--dim)}.warn{color:var(--orange)}.reuse{color:var(--teal)}
+.empty{padding:18px;border:1px dashed var(--line);border-radius:14px;color:var(--muted)}
+.log{margin:14px 0 0;padding:14px;border:1px solid var(--line);border-radius:14px;background:#030506;font:13px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.log .runix{color:var(--teal)}.log .err{color:var(--red)}
+form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}
+label{color:var(--muted);font-size:.9rem}
+input{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}
+button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
+button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
+.error{color:var(--red)}
+@media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
+@media (prefers-reduced-motion:no-preference){.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
+"#;
+
+const ICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2306090b'/%3E%3Cpath d='M9 23V9h8a4 4 0 0 1 0 8h-8m8 0 6 6' stroke='%2300ff9d' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
+
+/// Text made safe for HTML.
+pub(crate) fn esc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A page, with the headers every page of the interface carries.
+fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &str) -> Response {
+    let mut html = String::from("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    if refresh {
+        html.push_str("<meta http-equiv=\"refresh\" content=\"3\">");
+    }
+    let _ = write!(
+        html,
+        "<title>{} · RUNIX</title><link rel=\"icon\" href=\"{ICON}\"><link rel=\"stylesheet\" href=\"/ui.css\"></head><body><header class=\"top\"><a class=\"brand\" href=\"/\">RUNIX</a>",
+        esc(title)
+    );
+    if signed_in {
+        html.push_str("<form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form>");
+    }
+    let _ = write!(html, "</header><main>{body}</main></body></html>");
+    let mut response = (code, html).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'self'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub(crate) async fn css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        CSS,
+    )
+        .into_response()
+}
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+/// Whether the request comes with a valid session.
+fn signed_in(inner: &mut Inner, headers: &HeaderMap) -> bool {
+    let now = Instant::now();
+    inner.sessions.retain(|s| s.until > now);
+    cookie(headers).is_some_and(|value| {
+        let given = hash(value);
+        inner.sessions.iter().any(|s| same(&s.secret, &given))
+    })
+}
+
+fn to_login() -> Response {
+    Redirect::to("/login").into_response()
+}
+
+fn login_page(code: StatusCode, error: Option<&str>) -> Response {
+    let mut body = String::from(
+        "<form class=\"login\" method=\"post\" action=\"/login\"><h1>Sign in</h1><p class=\"sub\">With a token of this RUNIX server.</p>",
+    );
+    if let Some(error) = error {
+        let _ = write!(body, "<p class=\"error\" role=\"alert\">{}</p>", esc(error));
+    }
+    body.push_str("<label for=\"token\">Token</label><input id=\"token\" name=\"token\" type=\"password\" autocomplete=\"current-password\" required autofocus><button>Sign in</button></form>");
+    page(code, "Sign in", false, false, &body)
+}
+
+pub(crate) async fn login_form() -> Response {
+    login_page(StatusCode::OK, None)
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Login {
+    token: String,
+}
+
+pub(crate) async fn login(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<Login>,
+) -> Response {
+    if !server.token_ok(&form.token) {
+        return login_page(
+            StatusCode::UNAUTHORIZED,
+            Some("This token is not valid here."),
+        );
+    }
+    let Ok(value) = secret() else {
+        return login_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("No randomness on this server."),
+        );
+    };
+    server.inner.lock().await.sessions.push(Session {
+        secret: hash(&value),
+        until: Instant::now() + SESSION,
+    });
+    // Secure when the server is reached over HTTPS through a proxy.
+    let secure = headers
+        .get("x-forwarded-proto")
+        .is_some_and(|v| v.as_bytes() == b"https");
+    let set = format!(
+        "{COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        SESSION.as_secs(),
+        if secure { "; Secure" } else { "" }
+    );
+    let mut response = Redirect::to("/").into_response();
+    if let Ok(v) = HeaderValue::from_str(&set) {
+        response.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    response
+}
+
+pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Some(value) = cookie(&headers) {
+        let given = hash(value);
+        server
+            .inner
+            .lock()
+            .await
+            .sessions
+            .retain(|s| !same(&s.secret, &given));
+    }
+    let mut response = Redirect::to("/login").into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("runix_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+    );
+    response
+}
+
+/// The class and the word of a job state.
+fn state_badge(state: &JobState) -> (&'static str, &'static str) {
+    match state {
+        JobState::Queued => ("off", "queued"),
+        JobState::Running => ("run", "running"),
+        JobState::Done(status) => match status {
+            Status::Passed => ("ok", "passed"),
+            Status::Failed { .. } => ("bad", "failed"),
+            Status::TimedOut { .. } => ("bad", "timed out"),
+            Status::Simulated => ("sim", "simulated"),
+            Status::Skipped(_) => ("off", "skipped"),
+            Status::Unavailable(_) => ("warn", "unavailable"),
+            Status::WaitingApproval => ("wait", "waiting for approval"),
+            Status::Reused(_) => ("reuse", "reused"),
+        },
+    }
+}
+
+fn outcome_badge(outcome: Option<Outcome>) -> (&'static str, &'static str) {
+    match outcome {
+        None => ("run", "running"),
+        Some(Outcome::Passed) => ("ok", "passed"),
+        Some(Outcome::Failed) => ("bad", "failed"),
+        Some(Outcome::Hybrid) => ("sim", "hybrid"),
+        Some(Outcome::Waiting) => ("wait", "waiting for approval"),
+    }
+}
+
+fn badge(out: &mut String, (class, word): (&str, &str)) {
+    let _ = write!(out, "<span class=\"badge {class}\">{word}</span>");
+}
+
+fn short(revision: &str) -> &str {
+    &revision[..revision.len().min(10)]
+}
+
+pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    inner.sweep(server.config.offline_after);
+    server.persist(&mut inner).await;
+    let views: Vec<PipelineView> = inner.pipelines.iter().rev().map(view).collect();
+    let mut body = String::from("<h1>Pipelines</h1>");
+    let agents = inner.agents.len();
+    let _ = write!(
+        body,
+        "<p class=\"sub\">{} submitted · {agents} agent{}</p>",
+        views.len(),
+        if agents == 1 { "" } else { "s" }
+    );
+    body.push_str("<h2>Latest</h2>");
+    if views.is_empty() {
+        body.push_str(
+            "<p class=\"empty\">Nothing yet: <code>runix pipeline submit --server …</code></p>",
+        );
+    } else {
+        body.push_str("<ul class=\"list\">");
+        for v in views.iter().take(100) {
+            let done = v
+                .jobs
+                .iter()
+                .filter(|j| matches!(j.state, JobState::Done(_)))
+                .count();
+            let _ = write!(
+                body,
+                "<li><a class=\"card\" href=\"/pipelines/{}\"><div class=\"row\"><span class=\"name\">#{} {}</span>",
+                v.id,
+                v.id,
+                esc(&v.name)
+            );
+            badge(&mut body, outcome_badge(v.outcome));
+            let _ = write!(
+                body,
+                "</div><p class=\"meta\">{done}/{} jobs done · {} @ {}</p></a></li>",
+                v.jobs.len(),
+                esc(&v.source.repository),
+                esc(short(&v.source.revision))
+            );
+        }
+        body.push_str("</ul>");
+    }
+    body.push_str("<h2>Agents</h2>");
+    if inner.agents.is_empty() {
+        body.push_str(
+            "<p class=\"empty\">No agent yet: <code>runix agent run --server …</code></p>",
+        );
+    } else {
+        body.push_str("<ul class=\"list two\">");
+        let now = Instant::now();
+        for a in &inner.agents {
+            let _ = write!(
+                body,
+                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+                esc(&a.name)
+            );
+            badge(
+                &mut body,
+                if a.online {
+                    ("ok", "online")
+                } else {
+                    ("off", "offline")
+                },
+            );
+            let pools = if a.profile.pools.is_empty() {
+                "no pool".to_owned()
+            } else {
+                a.profile.pools.join(", ")
+            };
+            let _ = write!(
+                body,
+                "</div><p class=\"meta\">{} {} · {} · {}/{} running · seen {}s ago</p></li>",
+                esc(&a.profile.machine.platform),
+                esc(&a.profile.machine.architecture),
+                esc(&pools),
+                a.running.len(),
+                a.capacity,
+                now.duration_since(a.last_seen).as_secs()
+            );
+        }
+        body.push_str("</ul>");
+    }
+    let running = views.iter().any(|v| v.outcome.is_none());
+    page(StatusCode::OK, "Pipelines", running, true, &body)
+}
+
+fn not_found(what: &str) -> Response {
+    page(
+        StatusCode::NOT_FOUND,
+        "Not found",
+        false,
+        true,
+        &format!(
+            "<a class=\"back\" href=\"/\">← Pipelines</a><h1>{}</h1>",
+            esc(what)
+        ),
+    )
+}
+
+pub(crate) async fn pipeline(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    inner.sweep(server.config.offline_after);
+    server.persist(&mut inner).await;
+    let Some(v) = inner.pipelines.iter().find(|p| p.id == id).map(view) else {
+        return not_found("No such pipeline");
+    };
+    let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a>");
+    let _ = write!(
+        body,
+        "<div class=\"row\"><h1>#{} {}</h1>",
+        v.id,
+        esc(&v.name)
+    );
+    badge(&mut body, outcome_badge(v.outcome));
+    let _ = write!(
+        body,
+        "</div><p class=\"sub\">{} @ {}</p><h2>Jobs</h2><ul class=\"list\">",
+        esc(&v.source.repository),
+        esc(short(&v.source.revision))
+    );
+    for (index, job) in v.jobs.iter().enumerate() {
+        let _ = write!(
+            body,
+            "<li><a class=\"card\" href=\"/pipelines/{id}/jobs/{index}\"><div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&job.id)
+        );
+        badge(&mut body, state_badge(&job.state));
+        body.push_str("</div>");
+        let mut meta = Vec::new();
+        if let Some(agent) = &job.agent {
+            meta.push(format!("on {}", esc(agent)));
+        }
+        if job.attempts > 1 {
+            meta.push(format!("{} attempts", job.attempts));
+        }
+        if !meta.is_empty() {
+            let _ = write!(body, "<p class=\"meta\">{}</p>", meta.join(" · "));
+        }
+        let why = match &job.state {
+            JobState::Done(Status::Failed { step, code }) => Some(match code {
+                Some(code) => format!("step {step}, exit code {code}"),
+                None => format!("step {step}"),
+            }),
+            JobState::Done(Status::TimedOut { step }) => {
+                Some(format!("out of time at step {step}"))
+            }
+            JobState::Done(Status::Skipped(why) | Status::Unavailable(why)) => Some(why.clone()),
+            JobState::Done(Status::Reused(run)) => Some(format!("passed in run #{run}")),
+            JobState::Queued => job.waiting.clone(),
+            _ => None,
+        };
+        if let Some(why) = why {
+            let _ = write!(body, "<p class=\"why\">{}</p>", esc(&why));
+        }
+        body.push_str("</a></li>");
+    }
+    body.push_str("</ul>");
+    page(StatusCode::OK, &v.name, v.outcome.is_none(), true, &body)
+}
+
+pub(crate) async fn job(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
+        return not_found("No such pipeline");
+    };
+    let (Some(planned), Some(job)) = (p.plan.jobs.get(index), p.jobs.get(index)) else {
+        return not_found("No such job");
+    };
+    let mut body = format!(
+        "<a class=\"back\" href=\"/pipelines/{id}\">← #{id} {}</a><div class=\"row\"><h1>{}</h1>",
+        esc(&p.plan.name),
+        esc(&planned.id)
+    );
+    badge(&mut body, state_badge(&job.state));
+    body.push_str("</div>");
+    if let Some(agent) = &job.agent {
+        let _ = write!(body, "<p class=\"sub\">on {}</p>", esc(agent));
+    }
+    if job.log.is_empty() {
+        body.push_str("<p class=\"empty\">No output yet.</p>");
+    } else {
+        body.push_str("<pre class=\"log\">");
+        for line in &job.log {
+            let class = match line.stream {
+                Stream::Runix => "runix",
+                Stream::Stdout => "out",
+                Stream::Stderr => "err",
+            };
+            let _ = writeln!(body, "<span class=\"{class}\">{}</span>", esc(&line.text));
+        }
+        body.push_str("</pre>");
+    }
+    let running = !matches!(job.state, JobState::Done(_));
+    page(StatusCode::OK, &planned.id, running, true, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_escaped() {
+        assert_eq!(
+            esc("<script>alert('x') & \"y\"</script>"),
+            "&lt;script&gt;alert(&#39;x&#39;) &amp; &quot;y&quot;&lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn the_session_cookie_is_found_among_others() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; runix_session=abc; b=2"),
+        );
+        assert_eq!(cookie(&headers), Some("abc"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("runix_sessionx=no"),
+        );
+        assert_eq!(cookie(&headers), None);
+    }
+}
