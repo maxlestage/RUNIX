@@ -338,6 +338,60 @@ pub fn deployment(id: u64) -> String {
     format!("/api/v1/deployments/{id}")
 }
 
+/// `GET` (the faults in force), `POST` (a [`FaultRequest`]), `DELETE` (clear them):
+/// the faults of RUNIX LAB, on a server started with `--lab` only.
+pub const FAULTS: &str = "/api/v1/lab/faults";
+
+/// What a fault does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FaultKind {
+    /// An agent is no longer heard: its requests are lost, it gets no job, and it is
+    /// counted lost after the usual delay (its jobs go back to the queue, or fail).
+    MachineOffline,
+    /// An agent is heard but gets no new job.
+    MachineUnhealthy,
+    /// Every answer of the server comes `ms` milliseconds late.
+    NetworkLatency,
+    /// The jobs of that name run out of time.
+    JobTimeout,
+    /// The jobs of that name fail, with exit code `code`.
+    JobFail,
+    /// The artifact store refuses every file.
+    DiskFull,
+}
+
+/// A fault to inject.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FaultRequest {
+    pub kind: FaultKind,
+    /// The agent (by name) of a machine fault, or the job (by name or id) of a job fault.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// The latency, in milliseconds.
+    #[serde(default)]
+    pub ms: Option<u64>,
+    /// The exit code of a failing job.
+    #[serde(default)]
+    pub code: Option<i32>,
+    /// How long it lasts (`30s`, `5m`); until cleared when absent.
+    #[serde(default)]
+    pub duration: Option<String>,
+}
+
+/// A fault in force.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fault {
+    pub id: u64,
+    pub kind: FaultKind,
+    pub target: Option<String>,
+    pub ms: Option<u64>,
+    pub code: Option<i32>,
+    /// Since when, and until when (seconds since 1970).
+    pub since: u64,
+    pub until: Option<u64>,
+}
+
 /// A tool of the machine that ran a job (or its system), and its version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {

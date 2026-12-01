@@ -10,6 +10,7 @@
 //! runix job logs JOB [--run N]     the log of a job
 //! runix tests                     failed, slowest and flaky tests, across runs
 //! runix affected [--since REF]     monorepo: what a change really touches
+//! runix lab fault …                RUNIX LAB: inject faults into a --lab server
 //! runix agent status [--json]      what this machine is and what it can run
 //! runix agent run --server URL     join a RUNIX server: take its jobs and run them
 //! runix simulator run --server URL a simulated machine of RUNIX LAB
@@ -179,6 +180,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// RUNIX LAB, on a server started with --lab.
+    Lab {
+        #[command(subcommand)]
+        command: LabCommand,
+    },
     /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
     /// them, masked in the logs.
     Secret {
@@ -211,6 +217,10 @@ enum Command {
         /// Where the server keeps its files (the artifacts).
         #[arg(long, default_value = "runix-data")]
         data: PathBuf,
+        /// RUNIX LAB: allow faults to be injected (`runix lab fault …`). Never on a
+        /// server that runs real work.
+        #[arg(long)]
+        lab: bool,
     },
 }
 
@@ -393,6 +403,32 @@ pub(crate) enum EnvCommand {
     /// Cancel a deployment that waits for an approval.
     Cancel {
         deployment: u64,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum LabCommand {
+    /// Inject a fault, with real effects: `machine offline NAME`, `machine unhealthy
+    /// NAME`, `network latency`, `job timeout --job NAME`, `job fail --job NAME`,
+    /// `storage disk-full`; or `clear`, `list`.
+    Fault {
+        words: Vec<String>,
+        /// The job of a job fault (its name, or its id in a matrix).
+        #[arg(long)]
+        job: Option<String>,
+        /// The latency, in milliseconds.
+        #[arg(long)]
+        ms: Option<u64>,
+        /// The exit code of a failing job.
+        #[arg(long)]
+        code: Option<i32>,
+        /// How long it lasts (30s, 5m); until cleared otherwise.
+        #[arg(long)]
+        duration: Option<String>,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -1118,6 +1154,18 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Lab {
+            command:
+                LabCommand::Fault {
+                    words,
+                    job,
+                    ms,
+                    code,
+                    duration,
+                    server,
+                    token,
+                },
+        } => remote::lab_fault(&words, job, ms, code, duration, &server, token, &paint),
         Command::Affected { since, graph, json } => affected_report(&since, graph, json, &paint),
         Command::Env { command } => remote::env(command, &paint),
         Command::Deploy {
@@ -1154,6 +1202,7 @@ fn main() -> ExitCode {
             database,
             webhook_secret,
             data,
+            lab,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1162,6 +1211,7 @@ fn main() -> ExitCode {
                 database,
                 webhook_secret,
                 data,
+                lab,
             },
             &paint,
         ),

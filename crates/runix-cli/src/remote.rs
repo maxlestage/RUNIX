@@ -33,6 +33,7 @@ pub struct ServerOptions {
     pub database: Option<String>,
     pub webhook_secret: Option<String>,
     pub data: PathBuf,
+    pub lab: bool,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -43,6 +44,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         database,
         webhook_secret,
         data,
+        lab,
     } = options;
     let listen = listen.as_str();
     let webhook_secret = webhook_secret
@@ -74,6 +76,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         offline_after: Duration::from_secs(offline_after.max(1)),
         webhook_secret,
         data,
+        lab,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {
@@ -1199,4 +1202,98 @@ pub fn deploy(
             S::Running | S::WaitingApproval => {}
         }
     }
+}
+
+/// `runix lab fault …`, as RUNIX LAB writes it: `machine offline NAME`, `machine
+/// unhealthy NAME`, `network latency`, `job timeout --job NAME`, `job fail --job NAME`,
+/// `storage disk-full`, `clear`, `list`.
+#[allow(clippy::too_many_arguments)]
+pub fn lab_fault(
+    words: &[String],
+    job: Option<String>,
+    ms: Option<u64>,
+    code: Option<i32>,
+    duration: Option<String>,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    use protocol::FaultKind as K;
+    let Some(api) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let request = |kind, target: Option<String>| protocol::FaultRequest {
+        kind,
+        target,
+        ms,
+        code,
+        duration: duration.clone(),
+    };
+    let request = match words.as_slice() {
+        ["clear"] => {
+            return done(
+                api.answer(
+                    http()
+                        .delete(format!("{}{}", api.server, protocol::FAULTS))
+                        .header("Authorization", &api.auth)
+                        .call(),
+                )
+                .map(|_| println!("{} every fault cleared", paint.ok("✓"))),
+                paint,
+            );
+        }
+        ["list"] => {
+            return done(
+                api.get(protocol::FAULTS)
+                    .and_then(parse::<Vec<protocol::Fault>>)
+                    .map(|list| {
+                        if list.is_empty() {
+                            println!("no fault");
+                        }
+                        for f in list {
+                            println!(
+                                "#{} {:?}{}{}{}",
+                                f.id,
+                                f.kind,
+                                f.target.map(|t| format!(" {t}")).unwrap_or_default(),
+                                f.ms.map(|m| format!(" {m} ms")).unwrap_or_default(),
+                                f.code.map(|c| format!(" exit {c}")).unwrap_or_default()
+                            );
+                        }
+                    }),
+                paint,
+            );
+        }
+        ["machine", "offline", name] => request(K::MachineOffline, Some(name.to_string())),
+        ["machine", "unhealthy", name] => request(K::MachineUnhealthy, Some(name.to_string())),
+        ["network", "latency"] => request(K::NetworkLatency, None),
+        ["job", "timeout"] => request(K::JobTimeout, job.clone()),
+        ["job", "fail"] => request(K::JobFail, job.clone()),
+        ["storage", "disk-full"] => request(K::DiskFull, None),
+        _ => {
+            eprintln!(
+                "{} a fault is: machine offline NAME · machine unhealthy NAME · network latency [--ms 500] · job timeout --job NAME · job fail --job NAME [--code 1] · storage disk-full · clear · list (with --duration 30s to end by itself)",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    done(
+        api.post(protocol::FAULTS, &request)
+            .and_then(parse::<protocol::Fault>)
+            .map(|f| {
+                println!(
+                    "{} fault #{} injected: {:?}{}{}",
+                    paint.wrap("33", "⚡"),
+                    f.id,
+                    f.kind,
+                    f.target.map(|t| format!(" {t}")).unwrap_or_default(),
+                    f.until
+                        .map(|_| format!(" for {}", duration.clone().unwrap_or_default()))
+                        .unwrap_or_else(|| " until cleared".into())
+                );
+            }),
+        paint,
+    )
 }
