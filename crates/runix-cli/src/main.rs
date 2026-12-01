@@ -9,6 +9,9 @@
 //! runix pipeline retry [--run N]   run again what did not pass
 //! runix job logs JOB [--run N]     the log of a job
 //! runix agent status [--json]      what this machine is and what it can run
+//! runix agent run --server URL     join a RUNIX server: take its jobs and run them
+//! runix server [--listen ADDR]     a RUNIX server: the queue, the agents, the API
+//! runix pipeline submit [FILE]     send a pipeline to a server, and follow it (--wait)
 //! ```
 
 use std::io::IsTerminal;
@@ -16,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod remote;
 
 use clap::{Parser, Subcommand};
 use runix_executor::{Event, Options, Outcome, Status, Stream};
@@ -98,6 +103,20 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// Run a RUNIX server: agents register with it and take its jobs; pipelines are
+    /// submitted to it. The token comes from RUNIX_TOKEN (at least 16 characters).
+    Server {
+        /// The address to listen on.
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        listen: String,
+        /// Seconds without news after which an agent is lost and its jobs go back to
+        /// the queue (when their retry allows it).
+        #[arg(long, default_value_t = 30)]
+        offline_after: u64,
+        /// The token (better: RUNIX_TOKEN, which stays out of the list of processes).
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -108,6 +127,28 @@ enum AgentCommand {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+    },
+    /// Join a RUNIX server: register this machine with what it really is, take the jobs
+    /// it can run, run them for real (a fresh clone of the source for each) and report.
+    Run {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The registration token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// The name of this agent (by default, the name of the machine).
+        #[arg(long)]
+        name: Option<String>,
+        /// Jobs it runs at the same time.
+        #[arg(long, default_value_t = 1)]
+        capacity: usize,
+        /// Where the sources of the jobs go while they run.
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// Keep the sources and working directories after the jobs.
+        #[arg(long)]
+        keep: bool,
     },
 }
 
@@ -171,6 +212,41 @@ enum PipelineCommand {
         /// Keep the working directories of the jobs.
         #[arg(long)]
         keep: bool,
+    },
+    /// Send the pipeline to a RUNIX server, which hands its jobs to the agents of the
+    /// machines that can run them. The source is this repository at its current commit.
+    Submit {
+        /// The workflow file.
+        #[arg(default_value = DEFAULT_FILE)]
+        file: PathBuf,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// The Git repository the agents clone (by default, this one).
+        #[arg(long)]
+        repository: Option<String>,
+        /// The commit, branch or tag (by default, the current commit).
+        #[arg(long)]
+        revision: Option<String>,
+        /// The branch the pipeline runs for (by default, the current Git branch).
+        #[arg(long)]
+        branch: Option<String>,
+        /// The tag the pipeline runs for.
+        #[arg(long)]
+        tag: Option<String>,
+        /// What started it.
+        #[arg(long, default_value = "manual")]
+        event: String,
+        /// Approve a manual job in advance (its name, or `all`). Repeatable.
+        #[arg(long)]
+        approve: Vec<String>,
+        /// Follow the pipeline until it ends. Exit code: 0 passed (or hybrid), 1 failed,
+        /// 3 waiting for an approval.
+        #[arg(long)]
+        wait: bool,
     },
     /// The runs of the project, the latest first.
     List,
@@ -648,6 +724,61 @@ fn main() -> ExitCode {
         Command::Agent {
             command: AgentCommand::Status { json },
         } => agent_status(json, &paint),
+        Command::Agent {
+            command:
+                AgentCommand::Run {
+                    server,
+                    token,
+                    name,
+                    capacity,
+                    work,
+                    keep,
+                },
+        } => remote::agent_run(
+            remote::AgentRun {
+                server,
+                token,
+                name,
+                capacity,
+                work,
+                keep,
+            },
+            &paint,
+        ),
+        Command::Server {
+            listen,
+            offline_after,
+            token,
+        } => remote::server(&listen, offline_after, token, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Submit {
+                    file,
+                    server,
+                    token,
+                    repository,
+                    revision,
+                    branch,
+                    tag,
+                    event,
+                    approve,
+                    wait,
+                },
+        } => remote::submit(
+            remote::SubmitOptions {
+                file,
+                server,
+                token,
+                repository,
+                revision,
+                branch,
+                tag,
+                event,
+                approve,
+                wait,
+            },
+            &paint,
+        ),
     }
 }
 

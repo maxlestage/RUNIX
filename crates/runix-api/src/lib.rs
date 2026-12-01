@@ -1,0 +1,660 @@
+//! The RUNIX server. People and tools submit pipelines; the agents of the machines
+//! register, ask for work, and get the jobs their machine can run: the scheduler picks
+//! the least loaded compatible machine, so a job for a Mac only ever goes to a Mac, and
+//! a job that no machine can run says why instead of waiting silently.
+//!
+//! An agent that stops answering is counted as lost: its jobs go back to the queue when
+//! their `retry:` allows it (`on: [runner_lost]`), and fail with the reason otherwise.
+//!
+//! The state is kept in memory for now; the database comes with `runix-db`.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use runix_executor::{JobResult, Status, Stream};
+use runix_runner::protocol::{
+    self, AgentView, Assignment, Finish, Heartbeat, JobState, JobView, Line, PipelineView,
+    Register, Registered, Source, Submit, Submitted, Task,
+};
+use runix_runner_agent::Profile;
+use runix_scheduler::{Need, Placement, Slot};
+use runix_workflow::{Context, Execution, Plan, RetryReason, Skip};
+use sha2::{Digest, Sha256};
+
+/// How the server works.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The tokens that let an agent register, and a person or a tool use the API.
+    pub tokens: Vec<String>,
+    /// An agent is lost after this long without a request.
+    pub offline_after: Duration,
+}
+
+struct Agent {
+    id: String,
+    name: String,
+    /// SHA-256 of its secret.
+    secret: [u8; 32],
+    profile: Profile,
+    capacity: usize,
+    running: Vec<Task>,
+    last_seen: Instant,
+    online: bool,
+}
+
+struct Job {
+    state: JobState,
+    agent: Option<String>,
+    attempts: u32,
+    log: Vec<Line>,
+    waiting: Option<String>,
+}
+
+struct Pipeline {
+    id: u64,
+    source: Source,
+    plan: Plan,
+    approve: Vec<String>,
+    jobs: Vec<Job>,
+}
+
+#[derive(Default)]
+struct Inner {
+    agents: Vec<Agent>,
+    pipelines: Vec<Pipeline>,
+    registered: u64,
+}
+
+struct Server {
+    config: Config,
+    inner: Mutex<Inner>,
+}
+
+type Shared = Arc<Server>;
+
+/// The routes of the API.
+pub fn router(config: Config) -> Router {
+    let server = Arc::new(Server {
+        config,
+        inner: Mutex::new(Inner::default()),
+    });
+    Router::new()
+        .route(protocol::REGISTER, post(register))
+        .route(protocol::HEARTBEAT, post(heartbeat))
+        .route(protocol::NEXT, post(next))
+        .route("/api/v1/agents/jobs/{pipeline}/{job}/lines", post(lines))
+        .route("/api/v1/agents/jobs/{pipeline}/{job}/finish", post(finish))
+        .route(protocol::AGENTS, get(agents))
+        .route(protocol::PIPELINES, post(submit).get(pipelines))
+        .route("/api/v1/pipelines/{pipeline}", get(pipeline))
+        .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(server)
+}
+
+/// Serves the API on `listener` until Ctrl-C.
+pub async fn serve(listener: tokio::net::TcpListener, config: Config) -> std::io::Result<()> {
+    axum::serve(listener, router(config))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+}
+
+/// Listens on `address` and serves the API until Ctrl-C, on a runtime of its own.
+/// `ready` receives the address actually bound (useful with port 0).
+pub fn run(
+    address: &str,
+    config: Config,
+    ready: impl FnOnce(std::net::SocketAddr),
+) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        ready(listener.local_addr()?);
+        serve(listener, config).await
+    })
+}
+
+fn hash(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+/// The same bytes, compared in a time that does not depend on where they differ.
+fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+/// A request refused, with its status and why.
+struct Refusal(StatusCode, String);
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.0, self.1).into_response()
+    }
+}
+
+fn refuse(code: StatusCode, message: impl Into<String>) -> Refusal {
+    Refusal(code, message.into())
+}
+
+impl Server {
+    fn token_ok(&self, token: &str) -> bool {
+        let given = hash(token);
+        self.config
+            .tokens
+            .iter()
+            .any(|t| !t.is_empty() && same(&hash(t), &given))
+    }
+
+    /// A person or a tool with a token of the server.
+    fn user(&self, headers: &HeaderMap) -> Result<(), Refusal> {
+        match bearer(headers) {
+            Some(token) if self.token_ok(token) => Ok(()),
+            _ => Err(refuse(
+                StatusCode::UNAUTHORIZED,
+                "a token of the server is needed",
+            )),
+        }
+    }
+}
+
+impl Inner {
+    /// The agent that sent the request; it is seen now.
+    fn agent(&mut self, headers: &HeaderMap) -> Result<usize, Refusal> {
+        let secret = bearer(headers).map(hash);
+        let found = secret.and_then(|s| self.agents.iter().position(|a| same(&a.secret, &s)));
+        match found {
+            Some(i) => {
+                self.agents[i].last_seen = Instant::now();
+                self.agents[i].online = true;
+                Ok(i)
+            }
+            None => Err(refuse(StatusCode::UNAUTHORIZED, "unknown agent")),
+        }
+    }
+
+    fn pipeline(&mut self, id: u64) -> Option<&mut Pipeline> {
+        self.pipelines.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Agents that stopped answering are lost: their jobs go back to the queue when
+    /// their retry allows it, and fail otherwise.
+    fn sweep(&mut self, offline_after: Duration) {
+        let now = Instant::now();
+        let mut lost = Vec::new();
+        for agent in &mut self.agents {
+            if agent.online && now.duration_since(agent.last_seen) > offline_after {
+                agent.online = false;
+                for task in agent.running.drain(..) {
+                    lost.push((task, agent.name.clone()));
+                }
+            }
+        }
+        for (task, name) in lost {
+            let Some(pipeline) = self.pipeline(task.pipeline) else {
+                continue;
+            };
+            let planned = &pipeline.plan.jobs[task.job];
+            let job = &mut pipeline.jobs[task.job];
+            if job.state != JobState::Running {
+                continue;
+            }
+            let again = planned.retry.as_ref().is_some_and(|r| {
+                (r.on.is_empty() || r.on.contains(&RetryReason::RunnerLost))
+                    && job.attempts <= r.max
+            });
+            let text = if again {
+                job.state = JobState::Queued;
+                job.agent = None;
+                format!("agent {name} stopped answering: the job goes back to the queue")
+            } else {
+                job.state = JobState::Done(Status::Unavailable(format!(
+                    "agent {name} stopped answering"
+                )));
+                format!("agent {name} stopped answering")
+            };
+            job.log.push(Line {
+                stream: Stream::Runix,
+                text,
+            });
+            settle(pipeline);
+        }
+    }
+}
+
+/// Every job of the pipeline whose fate is known without running it.
+fn settle(pipeline: &mut Pipeline) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..pipeline.jobs.len() {
+            if pipeline.jobs[i].state != JobState::Queued {
+                continue;
+            }
+            let planned = &pipeline.plan.jobs[i];
+            let status = match &planned.skip {
+                Some(Skip::Condition(c)) => Some(Status::Skipped(format!("if {c}"))),
+                Some(Skip::Dependency(other)) => {
+                    Some(Status::Skipped(format!("{other} will not run")))
+                }
+                None => match needs(pipeline, i) {
+                    Needs::NotYet => None,
+                    Needs::Blocked(status) => Some(status),
+                    Needs::Met if planned.execution == Execution::Simulated => {
+                        Some(Status::Simulated)
+                    }
+                    Needs::Met
+                        if planned.manual
+                            && !pipeline
+                                .approve
+                                .iter()
+                                .any(|a| a == "all" || *a == planned.job || *a == planned.id) =>
+                    {
+                        Some(Status::WaitingApproval)
+                    }
+                    Needs::Met => None,
+                },
+            };
+            if let Some(status) = status {
+                pipeline.jobs[i].state = JobState::Done(status);
+                pipeline.jobs[i].waiting = None;
+                changed = true;
+            }
+        }
+    }
+}
+
+/// Where the jobs a job depends on are.
+enum Needs {
+    /// Some are still to run.
+    NotYet,
+    /// One will never let it through: it will not run.
+    Blocked(Status),
+    /// All passed.
+    Met,
+}
+
+fn needs(pipeline: &Pipeline, i: usize) -> Needs {
+    let mut all = true;
+    for &n in &pipeline.plan.jobs[i].needs {
+        match &pipeline.jobs[n].state {
+            JobState::Done(s) if s.lets_through() => {}
+            JobState::Done(s) => {
+                let other = &pipeline.plan.jobs[n].id;
+                return Needs::Blocked(Status::Skipped(match s {
+                    Status::WaitingApproval => format!("{other} waits for an approval"),
+                    _ => format!("{other} did not pass"),
+                }));
+            }
+            _ => all = false,
+        }
+    }
+    if all { Needs::Met } else { Needs::NotYet }
+}
+
+/// The job may be handed to an agent: queued, and everything it needs has passed.
+fn ready(pipeline: &Pipeline, i: usize) -> bool {
+    pipeline.jobs[i].state == JobState::Queued && matches!(needs(pipeline, i), Needs::Met)
+}
+
+fn secret() -> Result<String, Refusal> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| {
+        refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("no randomness: {e}"),
+        )
+    })?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+async fn register(State(server): State<Shared>, Json(request): Json<Register>) -> Response {
+    if !server.token_ok(&request.token) {
+        return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
+    }
+    let secret = match secret() {
+        Ok(s) => s,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let mut inner = server.inner.lock().expect("state");
+    inner.registered += 1;
+    let id = format!("agent-{}", inner.registered);
+    inner.agents.push(Agent {
+        id: id.clone(),
+        name: request.name,
+        secret: hash(&secret),
+        profile: request.profile,
+        capacity: request.capacity.max(1),
+        running: Vec::new(),
+        last_seen: Instant::now(),
+        online: true,
+    });
+    Json(Registered {
+        agent: id,
+        secret,
+        offline_after: server.config.offline_after.as_secs().max(1),
+    })
+    .into_response()
+}
+
+async fn heartbeat(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Json(_beat): Json<Heartbeat>,
+) -> Response {
+    let mut inner = server.inner.lock().expect("state");
+    match inner.agent(&headers) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let mut guard = server.inner.lock().expect("state");
+    let inner = &mut *guard;
+    inner.sweep(server.config.offline_after);
+    let me = match inner.agent(&headers) {
+        Ok(i) => i,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if inner.agents[me].running.len() >= inner.agents[me].capacity {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    // The agent that asks comes first: between machines equally loaded, it gets the job.
+    let mut order: Vec<usize> = vec![me];
+    order.extend((0..inner.agents.len()).filter(|&i| i != me));
+    let slots: Vec<Slot> = order
+        .iter()
+        .map(|&i| {
+            let a = &inner.agents[i];
+            Slot {
+                profile: a.profile.clone(),
+                online: a.online,
+                running: a.running.len(),
+                capacity: a.capacity,
+            }
+        })
+        .collect();
+    for pipeline in &mut inner.pipelines {
+        for i in 0..pipeline.jobs.len() {
+            if !ready(pipeline, i) {
+                continue;
+            }
+            let planned = &pipeline.plan.jobs[i];
+            match runix_scheduler::place(&Need::of(planned), &slots) {
+                Placement::On(0) => {
+                    let agent = &mut inner.agents[me];
+                    let task = Task {
+                        pipeline: pipeline.id,
+                        job: i,
+                    };
+                    let job = &mut pipeline.jobs[i];
+                    job.state = JobState::Running;
+                    job.agent = Some(agent.name.clone());
+                    job.attempts += 1;
+                    job.waiting = None;
+                    agent.running.push(task);
+                    return Json(Assignment {
+                        task,
+                        pipeline: pipeline.plan.name.clone(),
+                        source: pipeline.source.clone(),
+                        job: planned.clone(),
+                        attempt: job.attempts,
+                    })
+                    .into_response();
+                }
+                Placement::On(_) => pipeline.jobs[i].waiting = None,
+                Placement::Wait(reason) => pipeline.jobs[i].waiting = Some(reason),
+                Placement::Nowhere(reasons) => {
+                    pipeline.jobs[i].waiting = Some(reasons.join("; "));
+                }
+            }
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The job is running on the agent that sent the request.
+fn running_on(inner: &mut Inner, headers: &HeaderMap, task: Task) -> Result<usize, Refusal> {
+    let me = inner.agent(headers)?;
+    if inner.agents[me].running.contains(&task) {
+        Ok(me)
+    } else {
+        Err(refuse(
+            StatusCode::CONFLICT,
+            "this job is not running on this agent",
+        ))
+    }
+}
+
+async fn lines(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((pipeline, job)): Path<(u64, usize)>,
+    Json(lines): Json<Vec<Line>>,
+) -> Response {
+    let task = Task { pipeline, job };
+    let mut inner = server.inner.lock().expect("state");
+    if let Err(refusal) = running_on(&mut inner, &headers, task) {
+        return refusal.into_response();
+    }
+    if let Some(p) = inner.pipeline(pipeline) {
+        p.jobs[job].log.extend(lines);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn finish(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((pipeline, job)): Path<(u64, usize)>,
+    Json(Finish { result }): Json<Finish>,
+) -> Response {
+    let task = Task { pipeline, job };
+    let mut inner = server.inner.lock().expect("state");
+    let me = match running_on(&mut inner, &headers, task) {
+        Ok(me) => me,
+        Err(refusal) => return refusal.into_response(),
+    };
+    inner.agents[me].running.retain(|t| *t != task);
+    if let Some(p) = inner.pipeline(pipeline) {
+        // An agent ran the job: only a result of a job that ran is accepted from it.
+        let status = match result.status {
+            s @ (Status::Passed | Status::Failed { .. } | Status::TimedOut { .. }) => s,
+            other => {
+                p.jobs[job].log.push(Line {
+                    stream: Stream::Runix,
+                    text: format!("the agent reported {other:?}, not the result of a job that ran"),
+                });
+                Status::Failed {
+                    step: 0,
+                    code: None,
+                }
+            }
+        };
+        p.jobs[job].state = JobState::Done(status);
+        settle(p);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn submit(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<Submit>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let workflow = match runix_workflow::parse(&request.workflow) {
+        Ok(w) => w,
+        Err(e) => {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, e.problems().join("\n"))
+                .into_response();
+        }
+    };
+    let context = Context {
+        branch: request.branch,
+        tag: request.tag,
+        event: request.event,
+    };
+    let plan = runix_workflow::plan(&workflow, &context);
+    let jobs = plan
+        .jobs
+        .iter()
+        .map(|_| Job {
+            state: JobState::Queued,
+            agent: None,
+            attempts: 0,
+            log: Vec::new(),
+            waiting: None,
+        })
+        .collect();
+    let mut inner = server.inner.lock().expect("state");
+    let id = inner.pipelines.last().map_or(1, |p| p.id + 1);
+    let mut pipeline = Pipeline {
+        id,
+        source: request.source,
+        plan,
+        approve: request.approve,
+        jobs,
+    };
+    settle(&mut pipeline);
+    let count = pipeline.jobs.len();
+    inner.pipelines.push(pipeline);
+    Json(Submitted {
+        pipeline: id,
+        jobs: count,
+    })
+    .into_response()
+}
+
+fn view(p: &Pipeline) -> PipelineView {
+    let done = p
+        .jobs
+        .iter()
+        .zip(&p.plan.jobs)
+        .map(|(job, planned)| match &job.state {
+            JobState::Done(status) => Some(JobResult {
+                id: planned.id.clone(),
+                status: status.clone(),
+                attempts: job.attempts,
+                duration: Duration::ZERO,
+                log: None,
+                artifacts: Vec::new(),
+            }),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    PipelineView {
+        id: p.id,
+        name: p.plan.name.clone(),
+        source: p.source.clone(),
+        outcome: done.map(|jobs| runix_executor::outcome(&jobs)),
+        jobs: p
+            .jobs
+            .iter()
+            .zip(&p.plan.jobs)
+            .map(|(job, planned)| JobView {
+                id: planned.id.clone(),
+                state: job.state.clone(),
+                agent: job.agent.clone(),
+                attempts: job.attempts,
+                waiting: job.waiting.clone(),
+            })
+            .collect(),
+    }
+}
+
+async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().expect("state");
+    inner.sweep(server.config.offline_after);
+    Json(inner.pipelines.iter().map(view).collect::<Vec<_>>()).into_response()
+}
+
+async fn pipeline(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().expect("state");
+    inner.sweep(server.config.offline_after);
+    match inner.pipeline(id) {
+        Some(p) => Json(view(p)).into_response(),
+        None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
+    }
+}
+
+async fn log(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, job)): Path<(u64, usize)>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().expect("state");
+    let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
+        return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
+    };
+    let mut text = String::new();
+    for line in &p.jobs[job].log {
+        let mark = match line.stream {
+            Stream::Runix => "runix",
+            Stream::Stdout => "out",
+            Stream::Stderr => "err",
+        };
+        text.push_str(&format!("{mark:>5} | {}\n", line.text));
+    }
+    text.into_response()
+}
+
+async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().expect("state");
+    inner.sweep(server.config.offline_after);
+    let now = Instant::now();
+    Json(
+        inner
+            .agents
+            .iter()
+            .map(|a| AgentView {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                platform: a.profile.machine.platform.clone(),
+                architecture: a.profile.machine.architecture.clone(),
+                pools: a.profile.pools.clone(),
+                capacity: a.capacity,
+                running: a.running.len(),
+                online: a.online,
+                last_seen: now.duration_since(a.last_seen).as_secs(),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
+}

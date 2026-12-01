@@ -1,0 +1,352 @@
+//! `runix server`, `runix agent run` and `runix pipeline submit`: a RUNIX server, the
+//! agents of the machines, and the pipelines sent to it.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use runix_executor::{Outcome, Status};
+use runix_runner::protocol::{self, JobState, PipelineView, Source, Submit, Submitted, Task};
+
+use crate::Paint;
+
+/// The token, from the option or from `RUNIX_TOKEN` (better: it stays out of the list
+/// of processes).
+fn token(given: Option<String>, paint: &Paint) -> Option<String> {
+    let token = given
+        .or_else(|| std::env::var("RUNIX_TOKEN").ok())
+        .filter(|t| !t.is_empty());
+    if token.is_none() {
+        eprintln!(
+            "{} a token is needed: set RUNIX_TOKEN (or pass --token)",
+            paint.err("✗")
+        );
+    }
+    token
+}
+
+pub fn server(listen: &str, offline_after: u64, given: Option<String>, paint: &Paint) -> ExitCode {
+    let Some(token) = token(given, paint) else {
+        return ExitCode::FAILURE;
+    };
+    if token.len() < 16 {
+        eprintln!(
+            "{} the token must be at least 16 characters long",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    let config = runix_api::Config {
+        tokens: vec![token],
+        offline_after: Duration::from_secs(offline_after.max(1)),
+    };
+    // Written without failing: nobody may be reading the output of a server.
+    let ready = |address| {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{} RUNIX server on http://{address}", paint.ok("✓"));
+        let _ = writeln!(
+            out,
+            "  agents: runix agent run --server http://{address}   (with RUNIX_TOKEN set)"
+        );
+    };
+    match runix_api::run(listen, config, ready) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} cannot serve on {listen}: {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub struct AgentRun {
+    pub server: String,
+    pub token: Option<String>,
+    pub name: Option<String>,
+    pub capacity: usize,
+    pub work: Option<PathBuf>,
+    pub keep: bool,
+}
+
+pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
+    let Some(token) = token(options.token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let work = options
+        .work
+        .unwrap_or_else(|| std::env::temp_dir().join("runix-agent"));
+    if let Err(e) = std::fs::create_dir_all(&work) {
+        eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
+        return ExitCode::FAILURE;
+    }
+    let profile = runix_runner_agent::detect(&work);
+    let config = runix_runner::Config {
+        server: options.server,
+        token,
+        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
+        capacity: options.capacity.max(1),
+        work,
+        poll: Duration::from_secs(1),
+        keep: options.keep,
+    };
+    println!(
+        "{} agent {} · {} {} · pools [{}] · {} at a time",
+        paint.ok("●"),
+        config.name,
+        profile.machine.platform,
+        profile.machine.architecture,
+        profile.pools.join(", "),
+        config.capacity
+    );
+    let stop = AtomicBool::new(false);
+    let say = |text: &str| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
+    };
+    match runix_runner::serve(&config, &profile, &stop, &say) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub struct SubmitOptions {
+    pub file: PathBuf,
+    pub server: String,
+    pub token: Option<String>,
+    pub repository: Option<String>,
+    pub revision: Option<String>,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
+    pub event: String,
+    pub approve: Vec<String>,
+    pub wait: bool,
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn view(server: &str, token: &str, id: u64) -> Result<PipelineView, String> {
+    let mut response = http()
+        .get(format!("{server}{}", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .map_err(|e| e.to_string())?;
+    if response.status() != 200 {
+        return Err(response.body_mut().read_to_string().unwrap_or_default());
+    }
+    response.body_mut().read_json().map_err(|e| e.to_string())
+}
+
+fn remote_log(server: &str, token: &str, task: Task) -> String {
+    http()
+        .get(format!("{server}{}", protocol::log(task)))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .ok()
+        .and_then(|mut r| r.body_mut().read_to_string().ok())
+        .unwrap_or_default()
+}
+
+pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
+    let Some(token) = token(options.token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let workflow = match std::fs::read_to_string(&options.file) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!(
+                "{} cannot read {}: {e}",
+                paint.err("✗"),
+                options.file.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    // By default: this repository, at its current commit.
+    let repository = options
+        .repository
+        .or_else(|| git(&["rev-parse", "--show-toplevel"]));
+    let revision = options.revision.or_else(|| git(&["rev-parse", "HEAD"]));
+    let (Some(repository), Some(revision)) = (repository, revision) else {
+        eprintln!(
+            "{} not in a Git repository with a commit: pass --repository and --revision",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    };
+    if Path::new(&repository).exists()
+        && git(&["-C", &repository, "status", "--porcelain"]).is_some()
+    {
+        println!(
+            "{} uncommitted changes are not part of the pipeline: it runs commit {}",
+            paint.wrap("33", "!"),
+            &revision[..revision.len().min(12)]
+        );
+    }
+    let server = options.server.trim_end_matches('/').to_owned();
+    let request = Submit {
+        workflow,
+        source: Source {
+            repository,
+            revision,
+        },
+        branch: options
+            .branch
+            .or_else(|| git(&["rev-parse", "--abbrev-ref", "HEAD"])),
+        tag: options.tag,
+        event: Some(options.event),
+        approve: options.approve,
+    };
+    let response = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {token}"))
+        .send_json(&request);
+    let submitted: Submitted = match response {
+        Ok(mut r) if r.status() == 200 => match r.body_mut().read_json() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        },
+        Ok(mut r) => {
+            let status = r.status();
+            let text = r.body_mut().read_to_string().unwrap_or_default();
+            eprintln!("{} refused by the server ({status}):", paint.err("✗"));
+            for line in text.lines() {
+                eprintln!("  - {line}");
+            }
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "{} pipeline #{} submitted · {} jobs",
+        paint.ok("✓"),
+        submitted.pipeline,
+        submitted.jobs
+    );
+    if !options.wait {
+        return ExitCode::SUCCESS;
+    }
+    follow(&server, &token, submitted.pipeline, paint)
+}
+
+/// Prints each job as its state changes, until the pipeline ends.
+fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
+    let mut seen: Vec<Option<(JobState, Option<String>)>> = Vec::new();
+    loop {
+        let view = match view(server, token, id) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        };
+        seen.resize(view.jobs.len(), None);
+        for (i, job) in view.jobs.iter().enumerate() {
+            let now = Some((job.state.clone(), job.waiting.clone()));
+            if seen[i] == now {
+                continue;
+            }
+            seen[i] = now;
+            let on = job
+                .agent
+                .as_deref()
+                .map(|a| format!(" on {a}"))
+                .unwrap_or_default();
+            let line = match &job.state {
+                JobState::Queued => match &job.waiting {
+                    Some(why) => format!("{} {} waits: {why}", paint.dim("…"), job.id),
+                    None => continue,
+                },
+                JobState::Running => format!("{} {} running{on}", paint.wrap("36", "▶"), job.id),
+                JobState::Done(status) => match status {
+                    Status::Passed => format!("{} {} passed{on}", paint.ok("✓"), job.id),
+                    Status::Failed { step, code } => format!(
+                        "{} {} failed at step {step}{}{on}",
+                        paint.err("✗"),
+                        job.id,
+                        code.map(|c| format!(" (exit code {c})"))
+                            .unwrap_or_default()
+                    ),
+                    Status::TimedOut { step } => {
+                        format!(
+                            "{} {} ran out of time at step {step}{on}",
+                            paint.err("✗"),
+                            job.id
+                        )
+                    }
+                    Status::Simulated => format!("{} {} simulated", paint.wrap("35", "◇"), job.id),
+                    Status::Skipped(why) => format!("{} {} skipped: {why}", paint.dim("○"), job.id),
+                    Status::Unavailable(why) => {
+                        format!("{} {} unavailable: {why}", paint.err("⊘"), job.id)
+                    }
+                    Status::WaitingApproval => {
+                        format!("{} {} waits for an approval", paint.wrap("33", "‖"), job.id)
+                    }
+                    Status::Reused(run) => {
+                        format!("{} {} reused from #{run}", paint.ok("↺"), job.id)
+                    }
+                },
+            };
+            println!("{line}");
+            if matches!(
+                job.state,
+                JobState::Done(Status::Failed { .. } | Status::TimedOut { .. })
+            ) {
+                let log = remote_log(
+                    server,
+                    token,
+                    Task {
+                        pipeline: id,
+                        job: i,
+                    },
+                );
+                for text in log
+                    .lines()
+                    .rev()
+                    .take(20)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    println!("  {}", paint.dim(text));
+                }
+            }
+        }
+        if let Some(outcome) = view.outcome {
+            let (mark, word, code) = match outcome {
+                Outcome::Passed => (paint.ok("✓"), "passed", ExitCode::SUCCESS),
+                Outcome::Hybrid => (paint.wrap("35", "◐"), "hybrid", ExitCode::SUCCESS),
+                Outcome::Failed => (paint.err("✗"), "failed", ExitCode::FAILURE),
+                Outcome::Waiting => (
+                    paint.wrap("33", "‖"),
+                    "waiting for an approval",
+                    ExitCode::from(3),
+                ),
+            };
+            println!("{mark} pipeline #{id} {word}");
+            return code;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}

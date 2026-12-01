@@ -68,12 +68,12 @@ fn version(program: &str, args: &[&str]) -> Option<String> {
 fn capability(name: &'static str, found: Option<String>, missing: &str) -> Capability {
     match found {
         Some(detail) => Capability {
-            name,
+            name: name.to_owned(),
             available: true,
             detail,
         },
         None => Capability {
-            name,
+            name: name.to_owned(),
             available: false,
             detail: missing.to_owned(),
         },

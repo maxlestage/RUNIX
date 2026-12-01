@@ -234,3 +234,126 @@ fn an_invalid_workflow_lists_every_problem_and_fails() {
     assert!(stderr.contains("cycle: a → b → a"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_server_needs_a_long_enough_token() {
+    let dir = folder("server-token");
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["server", "--listen", "127.0.0.1:0"])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env_remove("RUNIX_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("RUNIX_TOKEN"));
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["server", "--listen", "127.0.0.1:0"])
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", "short")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("at least 16"));
+}
+
+/// Kills the process when the test ends, passed or not.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_server_an_agent_and_a_submitted_pipeline() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-test-token-0123456789";
+    let dir = folder("remote");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut server = spawn(&["server", "--listen", "127.0.0.1:0"]);
+    let mut first = String::new();
+    // Kept open until the end: the server keeps writing to it.
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("remote-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - checkout\n      - run: cat .runix/pipeline.yml\n  test:\n    runner: {os}\n    needs: [build]\n    steps:\n      - run: echo ok\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["pipeline", "submit", "--server", &address, "--wait"])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(
+        stdout.contains("pipeline #1 submitted · 2 jobs"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("✓ build passed on"), "{stdout}");
+    assert!(stdout.contains("✓ test passed on"), "{stdout}");
+    assert!(stdout.ends_with("✓ pipeline #1 passed\n"), "{stdout}");
+
+    // A wrong token is refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["pipeline", "submit", "--server", &address])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", "not-the-token-of-this-server")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("401"), "{}", text(&out.stderr));
+}

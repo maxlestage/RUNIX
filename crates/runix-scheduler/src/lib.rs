@@ -159,7 +159,7 @@ mod tests {
         let capabilities: Vec<Capability> = caps
             .iter()
             .map(|&name| Capability {
-                name,
+                name: name.to_owned(),
                 available: true,
                 detail: "test".to_owned(),
             })

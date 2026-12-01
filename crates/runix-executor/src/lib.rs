@@ -115,7 +115,8 @@ pub struct Report {
 }
 
 /// Which output a line came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Stream {
     /// What RUNIX itself says (`$ cargo test`, notes).
     Runix,
@@ -436,7 +437,8 @@ fn decide(
     None
 }
 
-fn outcome(jobs: &[JobResult]) -> Outcome {
+/// The outcome of a pipeline, from the results of its jobs.
+pub fn outcome(jobs: &[JobResult]) -> Outcome {
     let any = |f: fn(&Status) -> bool| jobs.iter().any(|j| f(&j.status));
     if any(|s| {
         matches!(
@@ -452,6 +454,36 @@ fn outcome(jobs: &[JobResult]) -> Outcome {
     } else {
         Outcome::Passed
     }
+}
+
+/// Where one job runs, when it is handed over on its own (by a RUNIX server to an
+/// agent) instead of as part of a whole pipeline.
+pub struct Single {
+    /// The number of the run, given to the steps as `RUNIX_RUN`.
+    pub run: u32,
+    pub pipeline: String,
+    /// The source of the job: what `checkout` copies, and where its artifacts are kept.
+    pub project: PathBuf,
+    /// Where its log is written.
+    pub dir: PathBuf,
+    pub keep: bool,
+    pub on_event: Arc<dyn Fn(&Event) + Send + Sync>,
+}
+
+/// Runs one job, its retries included, and returns its result. The caller has already
+/// decided that it should run (dependencies, conditions, machine).
+pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
+    let context = RunContext {
+        run: single.run,
+        dir: single.dir.clone(),
+        pipeline: single.pipeline.clone(),
+        project: single.project.clone(),
+        keep: single.keep,
+        emit: single.on_event.clone(),
+    };
+    let result = run_job(job, &context);
+    (context.emit)(&Event::Finished(result.clone()));
+    result
 }
 
 /// What every job of a run shares.
