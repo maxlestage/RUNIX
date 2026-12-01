@@ -47,6 +47,34 @@ pub fn encode(segment: &str) -> String {
     out
 }
 
+/// `PUT` (a [`SetSecret`]), `DELETE` (`?repository=`): a secret of the server.
+pub fn secret(name: &str) -> String {
+    format!("{SECRETS}/{}", encode(name))
+}
+
+/// `GET`: the secrets, without their values (a list of [`SecretView`]).
+pub const SECRETS: &str = "/api/v1/secrets";
+
+/// A secret to set, or to replace (rotation).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SetSecret {
+    /// The repository whose pipelines get it, as their source says.
+    pub repository: String,
+    /// The branches it is given to (globs); every branch when empty.
+    #[serde(default)]
+    pub branches: Vec<String>,
+    pub value: runix_secrets::Value,
+}
+
+/// A secret as it is listed: never its value.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecretView {
+    pub name: String,
+    pub repository: String,
+    pub branches: Vec<String>,
+    pub updated_at: u64,
+}
+
 /// `GET`: a file of an artifact of a job, as bytes.
 pub fn artifact_file(task: Task, name: &str, path: &str) -> String {
     let path: Vec<String> = path.split('/').map(encode).collect();
@@ -131,6 +159,9 @@ pub struct Assignment {
     pub job: PlannedJob,
     /// Which attempt this is: more than 1 when the agent that ran it before was lost.
     pub attempt: u32,
+    /// The secrets the job asked for (never shown in debug output).
+    #[serde(default)]
+    pub secrets: Vec<(String, runix_secrets::Value)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

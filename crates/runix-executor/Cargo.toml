@@ -11,6 +11,7 @@ repository = "https://github.com/maxlestage/RUNIX"
 runix-cache = { path = "../runix-cache" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-scheduler = { path = "../runix-scheduler" }
+runix-secrets = { path = "../runix-secrets" }
 runix-workflow = { path = "../runix-workflow" }
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }

@@ -461,6 +461,7 @@ fn execute(
         dir: logs,
         keep,
         on_event,
+        secrets: assignment.secrets.clone(),
     };
     // The folder is removed by the agent, once the artifacts are sent.
     runix_executor::run_one(&assignment.job, &single)

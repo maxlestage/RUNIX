@@ -162,6 +162,8 @@ pub struct Options {
     /// What this machine is (detected by its agent): the scheduler checks every job
     /// against it. Without it, only the operating system and Docker are checked.
     pub machine: Option<runix_runner_agent::Profile>,
+    /// The secrets available to this run, by name. A job gets only those it names.
+    pub secrets: Vec<(String, runix_secrets::Value)>,
 }
 
 impl Options {
@@ -177,6 +179,7 @@ impl Options {
             source: None,
             retry: None,
             machine: None,
+            secrets: Vec::new(),
         }
     }
 
@@ -243,6 +246,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         project: options.project.clone(),
         keep: options.keep,
         emit: emit.clone(),
+        secrets: options.secrets.clone(),
     });
 
     loop {
@@ -431,6 +435,15 @@ fn decide(
             options.os
         )));
     }
+    if let Some(name) = job
+        .secrets
+        .iter()
+        .find(|n| !options.secrets.iter().any(|(have, _)| have == *n))
+    {
+        return Some(Status::Unavailable(format!(
+            "secret {name} is not available to this run"
+        )));
+    }
     if job.manual && !options.approved(job) {
         return Some(Status::WaitingApproval);
     }
@@ -468,6 +481,8 @@ pub struct Single {
     pub dir: PathBuf,
     pub keep: bool,
     pub on_event: Arc<dyn Fn(&Event) + Send + Sync>,
+    /// The secrets the job asked for, given by the server.
+    pub secrets: Vec<(String, runix_secrets::Value)>,
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -480,6 +495,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         project: single.project.clone(),
         keep: single.keep,
         emit: single.on_event.clone(),
+        secrets: single.secrets.clone(),
     };
     let result = run_job(job, &context);
     (context.emit)(&Event::Finished(result.clone()));
@@ -494,17 +510,33 @@ struct RunContext {
     project: PathBuf,
     keep: bool,
     emit: Arc<dyn Fn(&Event) + Send + Sync>,
+    secrets: Vec<(String, runix_secrets::Value)>,
 }
 
-/// Writes to the log of a job and tells the caller.
+impl RunContext {
+    /// The secrets a job asked for that this run has.
+    fn secrets_of(&self, job: &PlannedJob) -> Vec<(String, String)> {
+        self.secrets
+            .iter()
+            .filter(|(name, _)| job.secrets.contains(name))
+            .map(|(name, value)| (name.clone(), value.0.clone()))
+            .collect()
+    }
+}
+
+/// Writes to the log of a job and tells the caller, secrets masked.
 struct Output {
     job: String,
     log: Mutex<File>,
     emit: Arc<dyn Fn(&Event) + Send + Sync>,
+    /// The values of the secrets of the job, never written.
+    masks: Vec<String>,
 }
 
 impl Output {
     fn line(&self, stream: Stream, text: &str) {
+        let masked = runix_secrets::mask(text, &self.masks);
+        let text = masked.as_str();
         if let Ok(mut log) = self.log.lock() {
             let mark = match stream {
                 Stream::Runix => "runix",
@@ -536,6 +568,11 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             job: job.id.clone(),
             log: Mutex::new(file),
             emit: context.emit.clone(),
+            masks: context
+                .secrets_of(job)
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect(),
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -730,6 +767,8 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
     ];
+    // The secrets it asked for, as environment variables.
+    env.extend(context.secrets_of(job));
     for (axis, value) in &job.matrix {
         env.push((format!("RUNIX_MATRIX_{}", variable(axis)), value.clone()));
     }

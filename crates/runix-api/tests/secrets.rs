@@ -1,0 +1,286 @@
+//! Secrets through a real server and a real agent: scoped, given by name, masked.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use runix_executor::{Outcome, Status};
+use runix_runner::protocol::{
+    self, JobState, PipelineView, SecretView, SetSecret, Source, Submit, Task,
+};
+use runix_secrets::Value;
+
+const TOKEN: &str = "secrets-test-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-sec-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn start(data: PathBuf) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data,
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, runix_api::router(config)).await
+            })
+    });
+    format!("http://{address}")
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &str) -> u16 {
+    http()
+        .put(format!("{server}{}", protocol::secret(name)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(SetSecret {
+            repository: repository.into(),
+            branches: branches.iter().map(|b| b.to_string()).collect(),
+            value: Value(value.into()),
+        })
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+fn view(server: &str, id: u64) -> PipelineView {
+    http()
+        .get(format!("{server}{}", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap()
+}
+
+fn log(server: &str, id: u64, job: usize) -> String {
+    http()
+        .get(format!(
+            "{server}{}",
+            protocol::log(Task { pipeline: id, job })
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap()
+}
+
+#[test]
+fn secrets_are_scoped_given_by_name_and_masked() {
+    let data = temp("data");
+    let server = start(data.clone());
+    let repo = temp("repo");
+    let repository = repo.display().to_string();
+
+    // Set, then replaced (rotation); scoped to main; another one for release/* only.
+    assert_eq!(
+        set(
+            &server,
+            "DEPLOY_TOKEN",
+            &repository,
+            &["main"],
+            "old-value-1"
+        ),
+        201
+    );
+    assert_eq!(
+        set(
+            &server,
+            "DEPLOY_TOKEN",
+            &repository,
+            &["main"],
+            "dt-9f8e7d6c"
+        ),
+        200
+    );
+    assert_eq!(
+        set(
+            &server,
+            "RELEASE_KEY",
+            &repository,
+            &["release/*"],
+            "rk-5555"
+        ),
+        201
+    );
+    assert_eq!(set(&server, "bad-name", &repository, &[], "x"), 400);
+    let mut listed = http()
+        .get(format!("{server}{}", protocol::SECRETS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let text = listed.body_mut().read_to_string().unwrap();
+    assert!(
+        !text.contains("dt-9f8e7d6c") && !text.contains("rk-5555"),
+        "{text}"
+    );
+    let list: Vec<SecretView> = serde_json::from_str(&text).unwrap();
+    assert_eq!(list.len(), 2);
+    // Without a token: nothing.
+    assert_eq!(
+        http()
+            .get(format!("{server}{}", protocol::SECRETS))
+            .call()
+            .unwrap()
+            .status(),
+        401
+    );
+    // Nothing in clear on disk: the key and the values are not side by side in text.
+    for entry in walk(&data) {
+        let bytes = std::fs::read(&entry).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("dt-9f8e7d6c"),
+            "{entry:?}"
+        );
+    }
+
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    std::fs::write(
+        repo.join(".runix/pipeline.yml"),
+        format!(
+            r#"pipeline:
+  name: deploy
+  jobs:
+    deploy:
+      runner: {os}
+      secrets: [DEPLOY_TOKEN]
+      steps:
+        - run: 'echo "using $DEPLOY_TOKEN" && test "$DEPLOY_TOKEN" = dt-9f8e7d6c && test -z "$RELEASE_KEY"'
+    release:
+      runner: {os}
+      secrets: [RELEASE_KEY]
+      steps:
+        - run: echo "$RELEASE_KEY"
+"#
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "deploy"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let workflow = std::fs::read_to_string(repo.join(".runix/pipeline.yml")).unwrap();
+    let id = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow,
+            source: Source {
+                repository: repository.clone(),
+                revision: commit,
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: Some("push".into()),
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json::<protocol::Submitted>()
+        .unwrap()
+        .pipeline;
+
+    let work = temp("work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let started = Instant::now();
+    while view(&server, id).outcome.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+
+    let v = view(&server, id);
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed));
+    let deploy = log(&server, id, 0);
+    assert!(deploy.contains("using ***"), "{deploy}");
+    assert!(!deploy.contains("dt-9f8e7d6c"));
+    // On main, the release secret is out of its scope: the job does not run.
+    match &v.jobs[1].state {
+        JobState::Done(Status::Unavailable(why)) => {
+            assert!(
+                why.contains("RELEASE_KEY") && why.contains("branch main"),
+                "{why}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(v.outcome, Some(Outcome::Failed));
+
+    // Revocation.
+    let removed = http()
+        .delete(format!(
+            "{server}{}?repository={}",
+            protocol::secret("DEPLOY_TOKEN"),
+            protocol::encode(&repository)
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(removed.status(), 204);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        if entry.path().is_dir() {
+            out.extend(walk(&entry.path()));
+        } else {
+            out.push(entry.path());
+        }
+    }
+    out
+}

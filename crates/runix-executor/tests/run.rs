@@ -527,3 +527,35 @@ fn an_invalid_cache_pattern_is_refused_when_the_workflow_is_read() {
         "{error}"
     );
 }
+
+#[test]
+fn a_job_gets_only_the_secrets_it_names_masked_in_its_log() {
+    let dir = project("secrets");
+    let os = std::env::consts::OS;
+    let workflow = format!(
+        "jobs:\n  deploy:\n    runner: {os}\n    secrets: [DEPLOY_TOKEN]\n    steps:\n      - run: 'echo \"token=$DEPLOY_TOKEN\" && test \"$DEPLOY_TOKEN\" = \"tk-123456\" && test -z \"$OTHER_SECRET\"'\n  other:\n    runner: {os}\n    secrets: [MISSING_ONE]\n    steps:\n      - run: echo never\n"
+    );
+    let (report, lines) = go(&dir, &workflow, |o| {
+        o.secrets = vec![
+            (
+                "DEPLOY_TOKEN".into(),
+                runix_secrets::Value("tk-123456".into()),
+            ),
+            (
+                "OTHER_SECRET".into(),
+                runix_secrets::Value("not-for-deploy".into()),
+            ),
+        ];
+    });
+    assert_eq!(status(&report, "deploy"), &Status::Passed);
+    assert!(
+        lines.contains(&("deploy".into(), "token=***".into())),
+        "{lines:?}"
+    );
+    assert!(!notes(&report, "deploy").contains("tk-123456"));
+    assert_eq!(
+        status(&report, "other"),
+        &Status::Unavailable("secret MISSING_ONE is not available to this run".into())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

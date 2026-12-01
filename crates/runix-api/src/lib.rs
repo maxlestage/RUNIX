@@ -16,6 +16,7 @@
 
 mod artifacts;
 mod hooks;
+mod secrets;
 mod ui;
 
 use std::sync::Arc;
@@ -89,6 +90,8 @@ struct Job {
     attempts: u32,
     log: Vec<Line>,
     waiting: Option<String>,
+    /// The values of the secrets it was given, masked in the lines it sends.
+    masks: Vec<String>,
     /// What it kept, on the server.
     artifacts: Vec<runix_artifacts::StoredArtifact>,
     /// As it was last written to the database.
@@ -113,6 +116,8 @@ impl Job {
 struct Pipeline {
     id: u64,
     source: Source,
+    /// The branch it runs for, if any: secrets scoped to branches depend on it.
+    branch: Option<String>,
     plan: Plan,
     approve: Vec<String>,
     jobs: Vec<Job>,
@@ -125,6 +130,7 @@ impl Pipeline {
         PipelineRow {
             id: self.id,
             source: self.source.clone(),
+            branch: self.branch.clone(),
             plan: self.plan.clone(),
             approve: self.approve.clone(),
         }
@@ -138,9 +144,13 @@ struct Inner {
     registered: u64,
     /// The sessions of the web interface.
     sessions: Vec<ui::Session>,
+    /// The secrets, sealed.
+    secrets: Vec<runix_secrets::Sealed>,
 }
 
 struct Server {
+    /// The key of the secrets, or why there is none.
+    vault: Result<runix_secrets::Vault, String>,
     config: Config,
     inner: Mutex<Inner>,
     db: Option<Db>,
@@ -153,6 +163,7 @@ type Shared = Arc<Server>;
 pub fn router(config: Config) -> Router {
     routes(Server {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
+        vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         config,
         inner: Mutex::new(Inner::default()),
         db: None,
@@ -179,10 +190,33 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             stored: true,
         });
     }
+    inner.secrets = db.secrets().await?;
+    let vault = runix_secrets::Vault::open(&config.data.join("secrets.key"));
     for stored in db.pipelines().await? {
         let id = stored.pipeline.id;
         let mut jobs = Vec::with_capacity(stored.jobs.len());
         for (index, (row, log)) in stored.jobs.into_iter().enumerate() {
+            // The values to mask in what a running job still sends.
+            let masks = if row.state == JobState::Running {
+                let names = stored
+                    .pipeline
+                    .plan
+                    .jobs
+                    .get(index)
+                    .map(|j| j.secrets.clone())
+                    .unwrap_or_default();
+                secrets::given(
+                    vault.as_ref(),
+                    &inner.secrets,
+                    &stored.pipeline.source.repository,
+                    stored.pipeline.branch.as_deref(),
+                    &names,
+                )
+                .map(|given| given.into_iter().map(|(_, v)| v.0).collect())
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if row.state == JobState::Running
                 && let Some(agent) = inner
                     .agents
@@ -202,6 +236,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 saved_lines: log.len(),
                 log,
                 waiting: row.waiting.clone(),
+                masks,
                 artifacts: row.artifacts.clone(),
                 saved: Some(row),
             });
@@ -209,6 +244,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         inner.pipelines.push(Pipeline {
             id,
             source: stored.pipeline.source,
+            branch: stored.pipeline.branch,
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
             jobs,
@@ -217,6 +253,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     }
     Ok(routes(Server {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
+        vault,
         config,
         inner: Mutex::new(inner),
         db: Some(db),
@@ -246,6 +283,11 @@ fn routes(server: Server) -> Router {
         )
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/hooks/git", post(hooks::git))
+        .route(protocol::SECRETS, get(secrets::list))
+        .route(
+            "/api/v1/secrets/{name}",
+            axum::routing::put(secrets::set).delete(secrets::remove),
+        )
         // The web interface.
         .route("/", get(ui::home))
         .route("/ui.css", get(ui::css))
@@ -660,6 +702,22 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             let planned = &pipeline.plan.jobs[i];
             match runix_scheduler::place(&Need::of(planned), &slots) {
                 Placement::On(0) => {
+                    let given = secrets::given(
+                        server.vault.as_ref(),
+                        &inner.secrets,
+                        &pipeline.source.repository,
+                        pipeline.branch.as_deref(),
+                        &planned.secrets,
+                    );
+                    let given = match given {
+                        Ok(given) => given,
+                        Err(reason) => {
+                            pipeline.jobs[i].state = JobState::Done(Status::Unavailable(reason));
+                            pipeline.jobs[i].waiting = None;
+                            settle(pipeline);
+                            continue;
+                        }
+                    };
                     let agent = &mut inner.agents[me];
                     let task = Task {
                         pipeline: pipeline.id,
@@ -671,6 +729,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                     job.agent_id = Some(agent.id.clone());
                     job.attempts += 1;
                     job.waiting = None;
+                    job.masks = given.iter().map(|(_, v)| v.0.clone()).collect();
                     agent.running.push(task);
                     let assignment = Assignment {
                         task,
@@ -678,6 +737,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         source: pipeline.source.clone(),
                         job: planned.clone(),
                         attempt: job.attempts,
+                        secrets: given,
                     };
                     server.persist(inner).await;
                     return Json(assignment).into_response();
@@ -719,7 +779,12 @@ async fn lines(
         return refusal.into_response();
     }
     if let Some(p) = inner.pipeline(pipeline) {
-        p.jobs[job].log.extend(lines);
+        // A second guard, after the agent's: no secret value is ever kept in a log.
+        let masks = p.jobs[job].masks.clone();
+        p.jobs[job].log.extend(lines.into_iter().map(|line| Line {
+            text: runix_secrets::mask(&line.text, &masks),
+            ..line
+        }));
     }
     server.persist(&mut inner).await;
     StatusCode::NO_CONTENT.into_response()
@@ -811,6 +876,7 @@ impl Server {
         let mut pipeline = Pipeline {
             id,
             source,
+            branch: context.branch.clone(),
             plan,
             approve,
             jobs,

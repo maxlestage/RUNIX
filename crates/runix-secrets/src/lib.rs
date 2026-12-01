@@ -1,0 +1,354 @@
+//! The secrets of RUNIX.
+//!
+//! - **Encrypted at rest** with AES-256-GCM: a random nonce for every encryption, and
+//!   the repository and the name as associated data, so that a ciphertext moved to
+//!   another secret no longer opens. The key is the server's (`RUNIX_SECRETS_KEY`, or a
+//!   key file created once in its data folder).
+//! - **Scoped** to a repository, and optionally to some of its branches (globs).
+//! - **Given only to the jobs that ask** for them by name (`secrets: [DEPLOY_TOKEN]`).
+//! - **Masked** in the logs: every line a job writes has their values replaced.
+
+use std::path::Path;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use serde::{Deserialize, Serialize};
+
+/// What replaces a secret in a log.
+pub const MASK: &str = "***";
+
+/// A secret as it is kept: never its value in clear.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sealed {
+    pub repository: String,
+    pub name: String,
+    /// The branches it is given to (globs); every branch and tag when empty.
+    pub branches: Vec<String>,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    /// When it was last set, in seconds since 1970.
+    pub updated_at: u64,
+}
+
+impl std::fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sealed")
+            .field("repository", &self.repository)
+            .field("name", &self.name)
+            .field("branches", &self.branches)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A value that never shows in `Debug` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Value(pub String);
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(MASK)
+    }
+}
+
+/// A name a secret can have: `DEPLOY_TOKEN`, as an environment variable.
+pub fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('A'..='Z' | '_'))
+        && chars.all(|c| matches!(c, 'A'..='Z' | '0'..='9' | '_'))
+        && name.len() <= 128
+        && !name.starts_with("RUNIX")
+}
+
+/// The key that seals and opens the secrets.
+pub struct Vault {
+    cipher: Aes256Gcm,
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Vault {
+    /// From 32 bytes written in hexadecimal (64 digits).
+    pub fn from_hex(text: &str) -> Result<Vault, String> {
+        let bytes = unhex(text).filter(|b| b.len() == 32).ok_or(
+            "the secrets key must be 32 bytes in hexadecimal (64 digits): openssl rand -hex 32",
+        )?;
+        let key: &Key<Aes256Gcm> = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "the secrets key must be 32 bytes".to_owned())?;
+        Ok(Vault {
+            cipher: Aes256Gcm::new(key),
+        })
+    }
+
+    /// The key in `RUNIX_SECRETS_KEY` if set, else the one in `file`, created once
+    /// (readable by its owner only).
+    pub fn open(file: &Path) -> Result<Vault, String> {
+        if let Ok(text) = std::env::var("RUNIX_SECRETS_KEY")
+            && !text.is_empty()
+        {
+            return Vault::from_hex(&text);
+        }
+        if let Ok(text) = std::fs::read_to_string(file) {
+            return Vault::from_hex(&text);
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+        let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        write_private(file, &text).map_err(|e| format!("{}: {e}", file.display()))?;
+        Vault::from_hex(&text)
+    }
+
+    fn aad(repository: &str, name: &str) -> Vec<u8> {
+        format!("runix-secret\n{repository}\n{name}").into_bytes()
+    }
+
+    /// Seals a value.
+    pub fn seal(
+        &self,
+        repository: &str,
+        name: &str,
+        branches: Vec<String>,
+        value: &str,
+    ) -> Result<Sealed, String> {
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+        let aad = Vault::aad(repository, name);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: value.as_bytes(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "encryption failed".to_owned())?;
+        Ok(Sealed {
+            repository: repository.to_owned(),
+            name: name.to_owned(),
+            branches,
+            nonce: nonce.to_vec(),
+            ciphertext,
+            updated_at: now(),
+        })
+    }
+
+    /// Opens a sealed secret; an error if it was altered, moved or sealed with another key.
+    pub fn open_secret(&self, sealed: &Sealed) -> Result<Value, String> {
+        let nonce: [u8; 12] = sealed
+            .nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid nonce".to_owned())?;
+        let aad = Vault::aad(&sealed.repository, &sealed.name);
+        let clear = self
+            .cipher
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &sealed.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| format!("secret {} cannot be opened with this key", sealed.name))?;
+        String::from_utf8(clear)
+            .map(Value)
+            .map_err(|_| "not text".to_owned())
+    }
+}
+
+#[cfg(unix)]
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)?;
+    f.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(file, text)
+}
+
+/// The secret is given to a pipeline of `repository` for `branch` (or a tag).
+pub fn in_scope(sealed: &Sealed, repository: &str, branch: Option<&str>) -> bool {
+    if sealed.repository != repository {
+        return false;
+    }
+    if sealed.branches.is_empty() {
+        return true;
+    }
+    let Some(branch) = branch else { return false };
+    sealed.branches.iter().any(|pattern| {
+        globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .is_ok_and(|g| g.compile_matcher().is_match(branch))
+    })
+}
+
+/// The text with every value replaced by [`MASK`]; the longest first, so that a value
+/// containing another is masked whole. Values shorter than 4 characters are not
+/// masked (they would hide ordinary words, and protect nothing).
+pub fn mask(text: &str, values: &[String]) -> String {
+    let mut values: Vec<&str> = values
+        .iter()
+        .flat_map(|v| v.lines())
+        .map(str::trim)
+        .filter(|v| v.chars().count() >= 4)
+        .collect();
+    if values.is_empty() {
+        return text.to_owned();
+    }
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_owned();
+    for value in values {
+        if out.contains(value) {
+            out = out.replace(value, MASK);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault() -> Vault {
+        Vault::from_hex(&"2a".repeat(32)).unwrap()
+    }
+
+    #[test]
+    fn sealed_values_open_only_where_they_were_sealed() {
+        let v = vault();
+        let sealed = v
+            .seal(
+                "https://example.org/app.git",
+                "DEPLOY_TOKEN",
+                vec![],
+                "s3cr3t-value",
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&sealed.ciphertext).contains("s3cr3t"));
+        assert_eq!(
+            v.open_secret(&sealed).unwrap(),
+            Value("s3cr3t-value".into())
+        );
+        // Two seals of the same value differ (random nonce).
+        let again = v
+            .seal(
+                "https://example.org/app.git",
+                "DEPLOY_TOKEN",
+                vec![],
+                "s3cr3t-value",
+            )
+            .unwrap();
+        assert_ne!(sealed.ciphertext, again.ciphertext);
+        // Moved to another secret or repository, altered, or another key: refused.
+        let moved = Sealed {
+            name: "OTHER".into(),
+            ..sealed.clone()
+        };
+        assert!(v.open_secret(&moved).is_err());
+        let elsewhere = Sealed {
+            repository: "https://evil.example/x.git".into(),
+            ..sealed.clone()
+        };
+        assert!(v.open_secret(&elsewhere).is_err());
+        let mut altered = sealed.clone();
+        altered.ciphertext[0] ^= 1;
+        assert!(v.open_secret(&altered).is_err());
+        assert!(
+            Vault::from_hex(&"07".repeat(32))
+                .unwrap()
+                .open_secret(&sealed)
+                .is_err()
+        );
+        // Never in debug output.
+        assert!(!format!("{sealed:?} {:?}", Value("s3cr3t-value".into())).contains("s3cr3t"));
+    }
+
+    #[test]
+    fn keys_and_names() {
+        assert!(Vault::from_hex("short").is_err());
+        assert!(Vault::from_hex(&"zz".repeat(32)).is_err());
+        assert!(valid_name("DEPLOY_TOKEN") && valid_name("_X1"));
+        for bad in ["deploy", "1TOKEN", "A-B", "", "RUNIX_TOKEN", "A B"] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        let dir = std::env::temp_dir().join(format!("runix-secrets-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("secrets.key");
+        // SAFETY of the test: the variable is not set by this process.
+        if std::env::var("RUNIX_SECRETS_KEY").is_err() {
+            let first = Vault::open(&file).unwrap();
+            let sealed = first.seal("r", "N", vec![], "value").unwrap();
+            let second = Vault::open(&file).unwrap();
+            assert_eq!(second.open_secret(&sealed).unwrap().0, "value");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scope_follows_the_repository_and_the_branches() {
+        let v = vault();
+        let all = v.seal("repo", "A", vec![], "x").unwrap();
+        assert!(in_scope(&all, "repo", Some("feature/x")));
+        assert!(in_scope(&all, "repo", None));
+        assert!(!in_scope(&all, "other", Some("main")));
+        let main = v
+            .seal("repo", "A", vec!["main".into(), "release/*".into()], "x")
+            .unwrap();
+        assert!(in_scope(&main, "repo", Some("main")));
+        assert!(in_scope(&main, "repo", Some("release/2.0")));
+        assert!(!in_scope(&main, "repo", Some("feature/x")));
+        assert!(!in_scope(&main, "repo", None));
+    }
+
+    #[test]
+    fn values_are_masked() {
+        let values = vec![
+            "s3cr3t-token".to_owned(),
+            "abc".to_owned(),
+            "line one\nline two".to_owned(),
+        ];
+        assert_eq!(
+            mask("token=s3cr3t-token; again s3cr3t-token", &values),
+            "token=***; again ***"
+        );
+        // Too short to mask.
+        assert_eq!(mask("abc", &values), "abc");
+        assert_eq!(mask("got line two", &values), "got ***");
+        assert_eq!(mask("nothing here", &[]), "nothing here");
+    }
+}

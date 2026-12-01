@@ -87,6 +87,9 @@ pub struct PlannedJob {
     /// Its result may be reused when its steps and inputs are unchanged.
     #[serde(default)]
     pub cache: Option<CacheRule>,
+    /// The secrets it asks for, by name.
+    #[serde(default)]
+    pub secrets: Vec<String>,
 }
 
 /// The jobs of a pipeline, in stages.
@@ -296,6 +299,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     on: r.on.clone(),
                 }),
                 resources: job.resources.clone(),
+                secrets: job.secrets.clone(),
                 cache: match &job.cache {
                     Some(crate::model::Cache::On(true)) => Some(CacheRule { inputs: Vec::new() }),
                     Some(crate::model::Cache::Spec(spec)) => Some(CacheRule {

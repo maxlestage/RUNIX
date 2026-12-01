@@ -78,6 +78,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         },
         plan: runix_workflow::plan(&workflow, &Context::default()),
         approve: vec!["deploy".into()],
+        branch: Some("main".into()),
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
@@ -167,4 +168,25 @@ async fn the_database_refuses_what_makes_no_sense() {
         text: "?".into(),
     }];
     assert!(db.add_lines(42, 0, 0, &orphan).await.is_err());
+}
+
+#[tokio::test]
+async fn secrets_are_kept_sealed_and_replaced() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let vault = runix_secrets::Vault::from_hex(&"11".repeat(32)).unwrap();
+    let sealed = vault
+        .seal("repo", "DEPLOY_TOKEN", vec!["main".into()], "first-value")
+        .unwrap();
+    db.save_secret(&sealed).await.unwrap();
+    let rotated = vault
+        .seal("repo", "DEPLOY_TOKEN", vec![], "second-value")
+        .unwrap();
+    db.save_secret(&rotated).await.unwrap();
+    let all = db.secrets().await.unwrap();
+    assert_eq!(all, vec![rotated.clone()]);
+    assert_eq!(vault.open_secret(&all[0]).unwrap().0, "second-value");
+    assert!(db.delete_secret("repo", "DEPLOY_TOKEN").await.unwrap());
+    assert!(!db.delete_secret("repo", "DEPLOY_TOKEN").await.unwrap());
+    assert!(db.secrets().await.unwrap().is_empty());
 }

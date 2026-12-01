@@ -127,6 +127,9 @@ pub struct Job {
     /// Reuse its earlier result when its steps and inputs are unchanged.
     #[serde(default)]
     pub cache: Option<Cache>,
+    /// The secrets it is given, by name, as environment variables; masked in its log.
+    #[serde(default)]
+    pub secrets: Vec<String>,
 }
 
 /// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job
