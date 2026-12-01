@@ -231,6 +231,9 @@ pub enum Step {
     Run(RunStep),
     /// `artifact: { upload: target/release, name: release-build }`.
     Artifact(ArtifactStep),
+    /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML), read even when
+    /// a step before it failed.
+    Tests(TestsStep),
     /// Anything else: reported by the validation, with its keys.
     Unknown(IndexMap<String, IgnoredAny>),
 }
@@ -243,6 +246,13 @@ pub struct RunStep {
     pub name: Option<String>,
     #[serde(default)]
     pub with: IndexMap<String, Scalar>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TestsStep {
+    /// A report file, or a folder of `.xml` reports, in the working directory.
+    pub tests: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

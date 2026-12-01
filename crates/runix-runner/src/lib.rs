@@ -295,6 +295,7 @@ pub fn serve_with(
                     duration: Duration::ZERO,
                     log: None,
                     artifacts: Vec::new(),
+                    tests: Vec::new(),
                 });
                 // The files of its artifacts go to the server first.
                 let mut stored = Vec::new();
@@ -457,6 +458,7 @@ fn execute(
             duration: Duration::ZERO,
             log: None,
             artifacts: Vec::new(),
+            tests: Vec::new(),
         };
     }
     let on_event: Arc<dyn Fn(&Event) + Send + Sync> = {

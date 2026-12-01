@@ -281,10 +281,14 @@ pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line
                                 duration: started.elapsed(),
                                 log: None,
                                 artifacts: Vec::new(),
+                                tests: Vec::new(),
                             };
                         }
                     }
                 }
+            }
+            Action::Tests { report } => {
+                say(format!("$ tests {report} (simulated: no report read)"));
             }
             Action::Artifact { upload, name } => {
                 say(format!(
@@ -306,6 +310,7 @@ pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line
                 duration: started.elapsed(),
                 log: None,
                 artifacts: Vec::new(),
+                tests: Vec::new(),
             };
         }
     }
@@ -320,6 +325,7 @@ pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line
         duration: started.elapsed(),
         log: None,
         artifacts: Vec::new(),
+        tests: Vec::new(),
     }
 }
 

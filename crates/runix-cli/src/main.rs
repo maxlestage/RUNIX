@@ -8,6 +8,7 @@
 //! runix pipeline list             the runs of the project
 //! runix pipeline retry [--run N]   run again what did not pass
 //! runix job logs JOB [--run N]     the log of a job
+//! runix tests                     failed, slowest and flaky tests, across runs
 //! runix agent status [--json]      what this machine is and what it can run
 //! runix agent run --server URL     join a RUNIX server: take its jobs and run them
 //! runix simulator run --server URL a simulated machine of RUNIX LAB
@@ -110,6 +111,14 @@ enum Command {
     Simulator {
         #[command(subcommand)]
         command: SimulatorCommand,
+    },
+    /// The tests of the last run that had test reports, and their memory across runs:
+    /// failed tests, the slowest, flaky tests (passed and failed on the same commit),
+    /// duration regressions.
+    Tests {
+        /// How many runs to look back on.
+        #[arg(long, default_value_t = 20)]
+        runs: usize,
     },
     /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
     /// them, masked in the logs.
@@ -685,6 +694,7 @@ fn run_pipeline(
     let mut names: Vec<&String> = plan.jobs.iter().flat_map(|j| &j.secrets).collect();
     names.sort();
     names.dedup();
+    options.commit = clean_commit();
     options.secrets = names
         .into_iter()
         .filter_map(|name| {
@@ -867,6 +877,7 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Tests { runs } => tests_report(runs, &paint),
         Command::Simulator { command } => remote::simulator(command, &paint),
         Command::Pipeline {
             command:
@@ -1030,6 +1041,127 @@ fn ago(started_at: u64) -> String {
         60..3600 => format!("{} min ago", s / 60),
         3600..86400 => format!("{} h ago", s / 3600),
         _ => format!("{} d ago", s / 86400),
+    }
+}
+
+/// The commit of the project, when nothing is uncommitted (the runs of `.runix/` aside).
+fn clean_commit() -> Option<String> {
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .output()
+        .ok()?;
+    if !status.status.success() || !status.stdout.is_empty() {
+        return None;
+    }
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    let commit = String::from_utf8(head.stdout).ok()?.trim().to_owned();
+    (head.status.success() && !commit.is_empty()).then_some(commit)
+}
+
+/// `runix tests`: the tests of the last run, and what their memory says.
+fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
+    let history = runix_executor::history(&project());
+    let with_tests: Vec<&runix_executor::Report> = history
+        .iter()
+        .filter(|r| r.jobs.iter().any(|j| !j.tests.is_empty()))
+        .take(runs.max(1))
+        .collect();
+    let Some(latest) = with_tests.first() else {
+        println!(
+            "no test report yet: add a `tests:` step to a job (a JUnit XML report), then `runix pipeline run`"
+        );
+        return ExitCode::SUCCESS;
+    };
+    // A test is followed by its job and its name: the same test in two jobs of a matrix
+    // is two tests.
+    let as_run = |report: &runix_executor::Report| runix_tests::Run {
+        run: report.run,
+        commit: report.commit.clone(),
+        cases: report
+            .jobs
+            .iter()
+            .flat_map(|job| {
+                job.tests.iter().map(move |t| runix_tests::TestCase {
+                    suite: format!("{} › {}", job.id, t.suite),
+                    ..t.clone()
+                })
+            })
+            .collect(),
+    };
+    let memory: Vec<runix_tests::Run> = with_tests.iter().map(|r| as_run(r)).collect();
+    let last = &memory[0];
+    let s = runix_tests::summary(&last.cases);
+    println!(
+        "run #{} · {} tests · {} passed · {} failed · {} skipped",
+        latest.run,
+        last.cases.len(),
+        s.passed,
+        s.failed,
+        s.skipped
+    );
+    for case in last
+        .cases
+        .iter()
+        .filter(|c| c.outcome == runix_tests::Outcome::Failed)
+    {
+        println!(
+            "  {} {}{}",
+            paint.err("✗"),
+            case.key(),
+            case.message
+                .as_deref()
+                .map(|m| paint.dim(&format!(" · {m}")))
+                .unwrap_or_default()
+        );
+    }
+    println!("slowest:");
+    for case in runix_tests::slowest(&last.cases, 5) {
+        println!("  {:>8} {}", seconds(case.duration), case.key());
+    }
+    let flaky = runix_tests::flaky(&memory);
+    if flaky.is_empty() {
+        println!(
+            "{} no flaky test in the last {} runs",
+            paint.ok("✓"),
+            memory.len()
+        );
+    } else {
+        println!(
+            "{} flaky: passed and failed on the same commit",
+            paint.wrap("33", "!")
+        );
+        for f in &flaky {
+            let runs = |list: &[u32]| {
+                list.iter()
+                    .map(|r| format!("#{r}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!(
+                "  {} · commit {} · passed in {}, failed in {}",
+                f.test,
+                &f.commit[..f.commit.len().min(10)],
+                runs(&f.passed_in),
+                runs(&f.failed_in)
+            );
+        }
+    }
+    for r in runix_tests::regressions(&memory) {
+        println!(
+            "{} slower: {} · {} → {}",
+            paint.wrap("33", "!"),
+            r.test,
+            seconds(r.before),
+            seconds(r.now)
+        );
+    }
+    if s.failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

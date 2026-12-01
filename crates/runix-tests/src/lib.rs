@@ -1,0 +1,429 @@
+//! The test engine of RUNIX.
+//!
+//! A job declares its test reports (`- tests: target/nextest/ci/junit.xml`); they are
+//! read after its steps, whatever wrote them, as long as it speaks JUnit XML (the
+//! common language of cargo-nextest, pytest, jest, go-junit-report, xcodebuild through
+//! xcbeautify…). Every test is then kept with the run: its suite, its name, its result,
+//! its duration and, when it failed, why.
+//!
+//! From that memory, across runs:
+//! - **flaky** tests: with the same code (the same commit, nothing uncommitted), they
+//!   passed once and failed another time;
+//! - **slow** tests: the slowest of the last run;
+//! - **duration regressions**: a test much slower than it used to be.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use serde::{Deserialize, Serialize};
+
+/// The result of one test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+/// A test, as a report tells it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCase {
+    pub suite: String,
+    pub name: String,
+    pub outcome: Outcome,
+    pub duration: Duration,
+    /// Why it failed (the message of the report), when it did.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl TestCase {
+    /// `suite::name`, the key a test is followed by from run to run.
+    pub fn key(&self) -> String {
+        if self.suite.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}::{}", self.suite, self.name)
+        }
+    }
+}
+
+fn attribute(tag: &BytesStart, name: &str) -> Option<String> {
+    tag.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == name)
+        .and_then(|a| {
+            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned())
+        })
+}
+
+fn seconds(text: Option<String>) -> Duration {
+    text.and_then(|t| t.trim().replace(',', "").parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(Duration::from_secs_f64)
+        .unwrap_or_default()
+}
+
+/// The tests of a JUnit XML report.
+pub fn parse_junit(xml: &str) -> Result<Vec<TestCase>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut suites: Vec<String> = Vec::new();
+    let mut cases = Vec::new();
+    let mut current: Option<TestCase> = None;
+    let mut text_of_failure = false;
+    loop {
+        let event = reader.read_event().map_err(|e| {
+            format!(
+                "not a JUnit report: {e} (at byte {})",
+                reader.error_position()
+            )
+        })?;
+        match event {
+            Event::Start(tag) | Event::Empty(tag) if matches!(tag.name().as_ref(), "testsuite") => {
+                suites.push(attribute(&tag, "name").unwrap_or_default());
+            }
+            Event::Start(tag) if tag.name().as_ref() == "testcase" => {
+                current = Some(case(&tag, &suites));
+            }
+            Event::Empty(tag) if tag.name().as_ref() == "testcase" => {
+                cases.push(case(&tag, &suites));
+            }
+            Event::Start(tag) | Event::Empty(tag)
+                if matches!(tag.name().as_ref(), "failure" | "error") =>
+            {
+                if let Some(c) = current.as_mut() {
+                    c.outcome = Outcome::Failed;
+                    c.message = attribute(&tag, "message");
+                    text_of_failure = c.message.is_none();
+                }
+            }
+            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "skipped" => {
+                if let Some(c) = current.as_mut()
+                    && c.outcome != Outcome::Failed
+                {
+                    c.outcome = Outcome::Skipped;
+                }
+            }
+            Event::Text(text) if text_of_failure => {
+                if let Some(c) = current.as_mut() {
+                    let raw = text.xml10_content();
+                    let body = quick_xml::escape::unescape(&raw)
+                        .map(|t| t.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
+                    c.message = body.lines().next().map(str::to_owned);
+                }
+                text_of_failure = false;
+            }
+            Event::End(tag) if tag.name().as_ref() == "testcase" => {
+                if let Some(c) = current.take() {
+                    cases.push(c);
+                }
+                text_of_failure = false;
+            }
+            Event::End(tag) if tag.name().as_ref() == "testsuite" => {
+                suites.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(cases)
+}
+
+fn case(tag: &BytesStart, suites: &[String]) -> TestCase {
+    let class = attribute(tag, "classname").unwrap_or_default();
+    TestCase {
+        suite: if class.is_empty() {
+            suites.last().cloned().unwrap_or_default()
+        } else {
+            class
+        },
+        name: attribute(tag, "name").unwrap_or_default(),
+        outcome: Outcome::Passed,
+        duration: seconds(attribute(tag, "time")),
+        message: None,
+    }
+}
+
+/// How many tests passed, failed, were skipped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+pub fn summary(cases: &[TestCase]) -> Summary {
+    let mut s = Summary::default();
+    for c in cases {
+        match c.outcome {
+            Outcome::Passed => s.passed += 1,
+            Outcome::Failed => s.failed += 1,
+            Outcome::Skipped => s.skipped += 1,
+        }
+    }
+    s
+}
+
+/// The tests of one past run, with what it ran on.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub run: u32,
+    /// The commit of the code, when it was a clean checkout of it (nothing uncommitted).
+    pub commit: Option<String>,
+    pub cases: Vec<TestCase>,
+}
+
+/// A test that passed and failed on the same code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flaky {
+    pub test: String,
+    pub commit: String,
+    /// The runs where it passed, and where it failed.
+    pub passed_in: Vec<u32>,
+    pub failed_in: Vec<u32>,
+}
+
+/// Flaky tests in `runs`.
+pub fn flaky(runs: &[Run]) -> Vec<Flaky> {
+    let mut seen: BTreeMap<(String, String), (Vec<u32>, Vec<u32>)> = BTreeMap::new();
+    for run in runs {
+        let Some(commit) = &run.commit else { continue };
+        for case in &run.cases {
+            let entry = seen.entry((case.key(), commit.clone())).or_default();
+            match case.outcome {
+                Outcome::Passed => entry.0.push(run.run),
+                Outcome::Failed => entry.1.push(run.run),
+                Outcome::Skipped => {}
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, (p, f))| !p.is_empty() && !f.is_empty())
+        .map(|((test, commit), (mut passed_in, mut failed_in))| {
+            passed_in.sort_unstable();
+            failed_in.sort_unstable();
+            Flaky {
+                test,
+                commit,
+                passed_in,
+                failed_in,
+            }
+        })
+        .collect()
+}
+
+/// The slowest tests of a run, at most `count`, the slowest first.
+pub fn slowest(cases: &[TestCase], count: usize) -> Vec<&TestCase> {
+    let mut sorted: Vec<&TestCase> = cases
+        .iter()
+        .filter(|c| c.outcome != Outcome::Skipped)
+        .collect();
+    sorted.sort_by(|a, b| b.duration.cmp(&a.duration).then(a.key().cmp(&b.key())));
+    sorted.truncate(count);
+    sorted
+}
+
+/// A test now much slower than it used to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Regression {
+    pub test: String,
+    /// The median of its earlier durations.
+    pub before: Duration,
+    pub now: Duration,
+}
+
+fn median(mut values: Vec<Duration>) -> Option<Duration> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort();
+    Some(values[values.len() / 2])
+}
+
+/// The tests of the latest run (the first of `runs`, the latest first) that took at
+/// least half as long again as their median before, and 100 ms more at least: a small
+/// test that varies by a few milliseconds is not a regression.
+pub fn regressions(runs: &[Run]) -> Vec<Regression> {
+    let Some((latest, earlier)) = runs.split_first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for case in latest.cases.iter().filter(|c| c.outcome == Outcome::Passed) {
+        let key = case.key();
+        let before = median(
+            earlier
+                .iter()
+                .flat_map(|r| &r.cases)
+                .filter(|c| c.outcome == Outcome::Passed && c.key() == key)
+                .map(|c| c.duration)
+                .collect(),
+        );
+        if let Some(before) = before
+            && case.duration.as_secs_f64() >= before.as_secs_f64() * 1.5
+            && case.duration >= before + Duration::from_millis(100)
+        {
+            out.push(Regression {
+                test: key,
+                before,
+                now: case.duration,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As cargo-nextest writes it.
+    const NEXTEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="4" failures="1" errors="0" uuid="x" timestamp="2026-12-01T10:00:00Z" time="1.5">
+    <testsuite name="app::api" tests="4" disabled="1" errors="0" failures="1">
+        <testcase name="routes::health" classname="app::api" timestamp="2026-12-01T10:00:00Z" time="0.012">
+        </testcase>
+        <testcase name="routes::login" classname="app::api" time="1.250">
+            <failure message="assertion `left == right` failed" type="test failure">thread 'routes::login' panicked
+  left: 401
+ right: 200</failure>
+            <system-out>trying login</system-out>
+        </testcase>
+        <testcase name="routes::ignored" classname="app::api" time="0">
+            <skipped/>
+        </testcase>
+        <testcase name="db::migrate" classname="app::api" time="0.230"/>
+    </testsuite>
+</testsuites>"#;
+
+    /// As pytest writes it, with an error written as text only.
+    const PYTEST: &str = r#"<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="1" failures="0" skipped="0" tests="2" time="0.5"><testcase classname="tests.test_app" name="test_index" time="0.004" /><testcase classname="tests.test_app" name="test_db" time="0.3"><error>ConnectionRefusedError: [Errno 111]
+more</error></testcase></testsuite></testsuites>"#;
+
+    #[test]
+    fn junit_reports_are_read() {
+        let cases = parse_junit(NEXTEST).unwrap();
+        assert_eq!(cases.len(), 4);
+        assert_eq!(cases[0].key(), "app::api::routes::health");
+        assert_eq!(cases[0].duration, Duration::from_millis(12));
+        assert_eq!(cases[1].outcome, Outcome::Failed);
+        assert_eq!(
+            cases[1].message.as_deref(),
+            Some("assertion `left == right` failed")
+        );
+        assert_eq!(cases[2].outcome, Outcome::Skipped);
+        assert_eq!(cases[3].outcome, Outcome::Passed);
+        assert_eq!(
+            summary(&cases),
+            Summary {
+                passed: 2,
+                failed: 1,
+                skipped: 1
+            }
+        );
+
+        let cases = parse_junit(PYTEST).unwrap();
+        assert_eq!(cases[1].outcome, Outcome::Failed);
+        assert_eq!(
+            cases[1].message.as_deref(),
+            Some("ConnectionRefusedError: [Errno 111]")
+        );
+        assert!(parse_junit("<testsuites><testcase").is_err());
+    }
+
+    fn case(name: &str, outcome: Outcome, ms: u64) -> TestCase {
+        TestCase {
+            suite: "s".into(),
+            name: name.into(),
+            outcome,
+            duration: Duration::from_millis(ms),
+            message: None,
+        }
+    }
+
+    #[test]
+    fn flaky_tests_are_those_that_changed_on_the_same_code() {
+        use Outcome::*;
+        let runs = vec![
+            Run {
+                run: 3,
+                commit: Some("abc".into()),
+                cases: vec![case("a", Failed, 1), case("b", Passed, 1)],
+            },
+            Run {
+                run: 2,
+                commit: Some("abc".into()),
+                cases: vec![case("a", Passed, 1), case("b", Passed, 1)],
+            },
+            // Another commit: a change of result there is not flakiness.
+            Run {
+                run: 1,
+                commit: Some("old".into()),
+                cases: vec![case("b", Failed, 1)],
+            },
+            // Uncommitted changes: not counted.
+            Run {
+                run: 4,
+                commit: None,
+                cases: vec![case("b", Failed, 1)],
+            },
+        ];
+        assert_eq!(
+            flaky(&runs),
+            vec![Flaky {
+                test: "s::a".into(),
+                commit: "abc".into(),
+                passed_in: vec![2],
+                failed_in: vec![3]
+            }]
+        );
+    }
+
+    #[test]
+    fn slow_tests_and_duration_regressions() {
+        use Outcome::*;
+        let latest = vec![
+            case("fast", Passed, 10),
+            case("slow", Passed, 900),
+            case("jitter", Passed, 60),
+        ];
+        let names: Vec<String> = slowest(&latest, 2).iter().map(|c| c.key()).collect();
+        assert_eq!(names, ["s::slow", "s::jitter"]);
+        let runs = vec![
+            Run {
+                run: 3,
+                commit: None,
+                cases: latest.clone(),
+            },
+            Run {
+                run: 2,
+                commit: None,
+                cases: vec![
+                    case("slow", Passed, 300),
+                    case("jitter", Passed, 20),
+                    case("fast", Passed, 10),
+                ],
+            },
+            Run {
+                run: 1,
+                commit: None,
+                cases: vec![case("slow", Passed, 320), case("jitter", Passed, 25)],
+            },
+        ];
+        // jitter tripled, but by 40 ms only: not a regression.
+        assert_eq!(
+            regressions(&runs),
+            vec![Regression {
+                test: "s::slow".into(),
+                before: Duration::from_millis(320),
+                now: Duration::from_millis(900)
+            }]
+        );
+    }
+}
