@@ -688,6 +688,9 @@ fn settle(pipeline: &mut Pipeline) {
             let planned = &pipeline.plan.jobs[i];
             let status = match &planned.skip {
                 Some(Skip::Condition(c)) => Some(Status::Skipped(format!("if {c}"))),
+                Some(Skip::Unaffected(why)) => {
+                    Some(Status::Skipped(format!("not affected: {why}")))
+                }
                 Some(Skip::Dependency(other)) => {
                     Some(Status::Skipped(format!("{other} will not run")))
                 }

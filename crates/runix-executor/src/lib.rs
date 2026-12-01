@@ -400,6 +400,9 @@ fn decide(
         Some(Skip::Condition(condition)) => {
             return Some(Status::Skipped(format!("if {condition}")));
         }
+        Some(Skip::Unaffected(why)) => {
+            return Some(Status::Skipped(format!("not affected: {why}")));
+        }
         Some(Skip::Dependency(other)) => {
             return Some(Status::Skipped(format!("{other} will not run")));
         }

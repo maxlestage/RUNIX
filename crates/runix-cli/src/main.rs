@@ -9,6 +9,7 @@
 //! runix pipeline retry [--run N]   run again what did not pass
 //! runix job logs JOB [--run N]     the log of a job
 //! runix tests                     failed, slowest and flaky tests, across runs
+//! runix affected [--since REF]     monorepo: what a change really touches
 //! runix agent status [--json]      what this machine is and what it can run
 //! runix agent run --server URL     join a RUNIX server: take its jobs and run them
 //! runix simulator run --server URL a simulated machine of RUNIX LAB
@@ -165,6 +166,18 @@ enum Command {
         /// Follow it to its end (exit code 0 when it succeeded).
         #[arg(long)]
         wait: bool,
+    },
+    /// Monorepo: the packages the changes since a Git reference touch (directly, or
+    /// through what depends on them), or the graph of the packages.
+    Affected {
+        /// The Git reference to compare with (a commit, a branch, a tag).
+        #[arg(long, default_value = "HEAD")]
+        since: String,
+        /// The packages and their dependencies only.
+        #[arg(long)]
+        graph: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// The secrets of a RUNIX server: encrypted there, given only to the jobs that name
     /// them, masked in the logs.
@@ -494,6 +507,10 @@ enum PipelineCommand {
         /// Say, for each job, whether this machine can run it, and why not.
         #[arg(long)]
         here: bool,
+        /// Mark the jobs whose packages the changes since this Git reference do not
+        /// touch (monorepo).
+        #[arg(long)]
+        since: Option<String>,
     },
     /// Run the pipeline on this machine: each job in its own working directory, logs in
     /// .runix/runs/. Exit code: 0 passed (or hybrid), 1 failed, 3 waiting for an approval.
@@ -519,6 +536,10 @@ enum PipelineCommand {
         /// Keep the working directories of the jobs.
         #[arg(long)]
         keep: bool,
+        /// Only the jobs whose packages the changes since this Git reference touch
+        /// (monorepo; when in doubt, every job runs).
+        #[arg(long)]
+        since: Option<String>,
     },
     /// Send the pipeline to a RUNIX server, which hands its jobs to the agents of the
     /// machines that can run them. The source is this repository at its current commit.
@@ -752,6 +773,9 @@ fn print_plan(plan: &Plan, here: Option<&runix_runner_agent::Profile>, paint: &P
                 Some(Skip::Dependency(job)) => {
                     line.push_str(&paint.dim(&format!("  skipped: {job} will not run")));
                 }
+                Some(Skip::Unaffected(why)) => {
+                    line.push_str(&paint.dim(&format!("  skipped: not affected ({why})")));
+                }
                 None => {}
             }
             println!("{line}");
@@ -793,6 +817,8 @@ struct Start {
     source: String,
     context: Context,
     retry: Option<runix_executor::Report>,
+    /// Only what the changes since this Git reference touch.
+    since: Option<String>,
 }
 
 fn run_pipeline(
@@ -807,8 +833,12 @@ fn run_pipeline(
         source,
         context,
         retry,
+        since,
     } = start;
-    let plan = runix_workflow::plan(workflow, &context);
+    let mut plan = runix_workflow::plan(workflow, &context);
+    if let Some(reference) = &since {
+        narrow(&mut plan, reference, paint);
+    }
     let width = plan
         .jobs
         .iter()
@@ -969,12 +999,16 @@ fn main() -> ExitCode {
                     event,
                     json,
                     here,
+                    since,
                 },
         } => {
             let Ok(workflow) = load(&file, &paint) else {
                 return ExitCode::FAILURE;
             };
-            let plan = runix_workflow::plan(&workflow, &Context { branch, tag, event });
+            let mut plan = runix_workflow::plan(&workflow, &Context { branch, tag, event });
+            if let Some(reference) = &since {
+                narrow(&mut plan, reference, &paint);
+            }
             if json {
                 match serde_json::to_string_pretty(&plan) {
                     Ok(text) => println!("{text}"),
@@ -999,6 +1033,7 @@ fn main() -> ExitCode {
                     approve,
                     jobs,
                     keep,
+                    since,
                 },
         } => {
             let Ok((workflow, source)) = load_with_source(&file, &paint) else {
@@ -1012,6 +1047,7 @@ fn main() -> ExitCode {
                     event: Some(event),
                 },
                 retry: None,
+                since,
             };
             run_pipeline(&workflow, start, approve, jobs, keep, &paint)
         }
@@ -1050,6 +1086,7 @@ fn main() -> ExitCode {
                     event: previous.event.clone(),
                 },
                 retry: Some(previous),
+                since: None,
             };
             run_pipeline(&workflow, start, approve, jobs, keep, &paint)
         }
@@ -1081,6 +1118,7 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Affected { since, graph, json } => affected_report(&since, graph, json, &paint),
         Command::Env { command } => remote::env(command, &paint),
         Command::Deploy {
             version,
@@ -1386,6 +1424,155 @@ pub(crate) fn print_tests(report: &runix_tests::Report, paint: &Paint) -> ExitCo
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// The files changed since a Git reference, the uncommitted and new ones included,
+/// relative to the root of the repository; `None` when Git cannot tell.
+fn changed_since(reference: &str) -> Option<(PathBuf, Vec<String>)> {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?.trim());
+    let root_text = root.to_string_lossy().into_owned();
+    let mut files: Vec<String> = git(&["-C", &root_text, "diff", "--name-only", reference, "--"])?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    files.extend(
+        git(&[
+            "-C",
+            &root_text,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ])?
+        .lines()
+        .map(str::to_owned),
+    );
+    files.sort();
+    files.dedup();
+    Some((root, files))
+}
+
+/// What the changes since `reference` touch, in the monorepo of this repository.
+fn affected_since(
+    reference: &str,
+) -> (runix_monorepo::Graph, runix_monorepo::Affected, Vec<String>) {
+    match changed_since(reference) {
+        Some((root, files)) => match runix_monorepo::detect(&root) {
+            Ok(graph) => {
+                let affected = graph.affected(Some(&files));
+                (graph, affected, files)
+            }
+            Err(e) => (
+                runix_monorepo::Graph::default(),
+                runix_monorepo::Affected::everything(e),
+                files,
+            ),
+        },
+        None => (
+            runix_monorepo::Graph::default(),
+            runix_monorepo::Affected::everything(format!(
+                "Git cannot tell what changed since {reference}"
+            )),
+            Vec::new(),
+        ),
+    }
+}
+
+/// Marks the jobs no change since `reference` touches, and says what it found.
+fn narrow(plan: &mut Plan, reference: &str, paint: &Paint) {
+    let (graph, affected, files) = affected_since(reference);
+    match &affected.all {
+        Some(why) => println!("{} every job runs: {why}", paint.dim("monorepo ·")),
+        None => println!(
+            "{} {} changed since {reference} · touches {}",
+            paint.dim("monorepo ·"),
+            plural(files.len(), "file"),
+            affected
+                .direct
+                .iter()
+                .chain(&affected.dependents)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+    runix_monorepo::apply(plan, &graph, &affected);
+}
+
+/// `runix affected`: the packages the changes since a reference touch, and why.
+fn affected_report(since: &str, graph_only: bool, json: bool, paint: &Paint) -> ExitCode {
+    let (graph, affected, files) = affected_since(since);
+    if json {
+        let value = serde_json::json!({
+            "since": since,
+            "changed": files,
+            "graph": graph,
+            "affected": affected,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+    if graph_only || !graph.packages.is_empty() {
+        println!(
+            "{} ({})",
+            plural(graph.packages.len(), "package"),
+            if graph.kinds.is_empty() {
+                "no workspace".to_owned()
+            } else {
+                graph.kinds.join(" + ")
+            }
+        );
+        if graph_only {
+            for p in &graph.packages {
+                let dir = if p.dir.is_empty() {
+                    ".".to_owned()
+                } else {
+                    p.dir.clone()
+                };
+                if p.deps.is_empty() {
+                    println!("  {} {}", p.name, paint.dim(&dir));
+                } else {
+                    println!("  {} {} → {}", p.name, paint.dim(&dir), p.deps.join(", "));
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+    }
+    println!("{} changed since {since}", plural(files.len(), "file"));
+    if let Some(why) = &affected.all {
+        println!("{} everything is affected: {why}", paint.wrap("33", "!"));
+        return ExitCode::SUCCESS;
+    }
+    for name in &affected.direct {
+        println!("  {} {name} {}", paint.ok("●"), paint.dim("changed"));
+    }
+    for name in &affected.dependents {
+        println!(
+            "  {} {name} {}",
+            paint.wrap("36", "○"),
+            paint.dim("depends on a change")
+        );
+    }
+    let untouched: Vec<&str> = graph
+        .packages
+        .iter()
+        .filter(|p| !affected.touches(&p.name))
+        .map(|p| p.name.as_str())
+        .collect();
+    println!(
+        "{} untouched: {}",
+        plural(untouched.len(), "package"),
+        untouched.join(", ")
+    );
+    ExitCode::SUCCESS
 }
 
 fn list_runs(paint: &Paint) -> ExitCode {
