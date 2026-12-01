@@ -157,6 +157,9 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
         }
         None => {}
     }
+    if let Some(container) = &job.container {
+        texts.push(container.image());
+    }
     if let Some(machine) = &job.machine {
         texts.push(machine.os.as_str());
         texts.extend(machine.pool.as_deref());
@@ -218,6 +221,33 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         }
         if job.steps.is_empty() {
             say("it has no step".to_owned());
+        }
+        if let Some(container) = &job.container {
+            let image = container.image().trim();
+            // `${{ matrix.* }}` has spaces of its own: the name around it has none.
+            let mut bare = image.to_owned();
+            while let (Some(start), Some(end)) = (bare.find("${{"), bare.find("}}")) {
+                if end < start {
+                    break;
+                }
+                bare.replace_range(start..end + 2, "x");
+            }
+            if image.is_empty() || bare.contains(char::is_whitespace) {
+                say(format!("container: `{image}` is not an image name"));
+            }
+            let os = match (&job.runner, &job.machine) {
+                (Some(model::Runner::Label(label)), _) => Some(label.as_str()),
+                (Some(model::Runner::Spec(spec)), _) => Some(spec.os.as_str()),
+                (None, Some(machine)) => Some(machine.os.as_str()),
+                _ => None,
+            };
+            if let Some(os) = os
+                && (os.starts_with("mac") || os.starts_with("windows") || os == "darwin")
+            {
+                say(format!(
+                    "container: a container runs Linux, not {os} (a Mac job needs the Mac runner)"
+                ));
+            }
         }
         for (index, step) in job.steps.iter().enumerate() {
             let n = index + 1;

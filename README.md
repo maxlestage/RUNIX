@@ -30,7 +30,7 @@ What exists today:
 | Crate | Does |
 |---|---|
 | [`crates/runix-workflow`](crates/runix-workflow) | the workflow format (YAML), its checks (unknown jobs, cycles, matrices, resources, retries, `if:` conditions), and its plan: every job, matrices expanded, in stages of a DAG |
-| [`crates/runix-executor`](crates/runix-executor) | runs a pipeline on this machine: a job starts as soon as its dependencies pass, several at once, each attempt in a new working directory (`checkout` copies the project); logs, exit codes, timeouts, retries, approvals, artifacts with their SHA-256. Simulated jobs are never run, and a job that needs another operating system is reported as unavailable |
+| [`crates/runix-executor`](crates/runix-executor) | runs a pipeline on this machine: a job starts as soon as its dependencies pass, several at once, each attempt in a new working directory (`checkout` copies the project); logs, exit codes, timeouts, retries, approvals, artifacts with their SHA-256. Simulated jobs are never run, and a job that needs another operating system is reported as unavailable. A job with `container: <image>` runs in a new Docker container, destroyed afterwards, and its resources are enforced by Docker (CPUs, memory without extra swap, processes, no network) |
 | [`crates/runix-cli`](crates/runix-cli) | the `runix` command: `init`, `validate`, `pipeline inspect` (the plan, also in JSON), `pipeline run` (exit code 0 passed or hybrid, 1 failed, 3 waiting for an approval), `pipeline list` (the runs, recorded in `.runix/runs/<n>/run.json`), `pipeline retry` (runs again what did not pass, with the workflow as it was, reusing the jobs that passed), `job logs` |
 
 ```sh

@@ -60,6 +60,7 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+/// Runs a command of the shell in `workdir`.
 pub fn run(
     command: &str,
     workdir: &Path,
@@ -69,8 +70,14 @@ pub fn run(
 ) -> End {
     let mut cmd = shell(command);
     cmd.current_dir(workdir)
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    run_command(cmd, deadline, output)
+}
+
+/// Runs a prepared command: its lines go to the output, and it is stopped at the
+/// deadline.
+pub fn run_command(mut cmd: Command, deadline: Option<Instant>, output: &Output) -> End {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]

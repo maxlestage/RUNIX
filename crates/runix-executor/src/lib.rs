@@ -11,6 +11,7 @@
 //! unavailable, and a job waiting for an approval waits.
 
 mod checkout;
+pub mod docker;
 mod process;
 
 use std::fs::{self, File};
@@ -219,6 +220,12 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         fs::write(dir.join(WORKFLOW_FILE), source)?;
     }
     let emit = options.on_event.clone();
+    // Asked once, when a job needs it.
+    let docker = plan
+        .jobs
+        .iter()
+        .any(|j| j.container.is_some())
+        .then(docker::available);
     let mut results: Vec<Option<JobResult>> = vec![None; plan.jobs.len()];
     // Jobs handed to a thread.
     let mut handed = vec![false; plan.jobs.len()];
@@ -242,7 +249,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 if results[i].is_some() || handed[i] {
                     continue;
                 }
-                let decided = decide(job, &results, plan, options);
+                let decided = decide(job, &results, plan, options, docker.as_ref());
                 if let Some(status) = decided {
                     let result = JobResult {
                         id: job.id.clone(),
@@ -365,6 +372,7 @@ fn decide(
     results: &[Option<JobResult>],
     plan: &Plan,
     options: &Options,
+    docker: Option<&Result<(), String>>,
 ) -> Option<Status> {
     match &job.skip {
         Some(Skip::Condition(condition)) => {
@@ -400,7 +408,12 @@ fn decide(
     if job.execution == Execution::Simulated {
         return Some(Status::Simulated);
     }
-    if let Some(os) = &job.os
+    if job.container.is_some() {
+        // A container runs Linux, on any machine that runs Docker.
+        if let Some(Err(e)) = docker {
+            return Some(Status::Unavailable(format!("needs Docker: {e}")));
+        }
+    } else if let Some(os) = &job.os
         && *os != options.os
     {
         return Some(Status::Unavailable(format!(
@@ -502,7 +515,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             };
         }
     };
-    if job.resources.is_some() {
+    if job.resources.is_some() && job.container.is_none() {
         output.line(
             Stream::Runix,
             "note: the resources of this job are not enforced by the local executor (that is the job of the sandbox)",
@@ -571,12 +584,40 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         };
     }
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
+    // A container of the image, when the job asks for one; removed when the attempt ends.
+    let container = match &job.container {
+        Some(image) => {
+            let name = format!(
+                "runix-{}-{}-{}-{attempt}",
+                std::process::id(),
+                context.run,
+                slug(&job.id)
+            );
+            match docker::Container::start(image, &name, job.resources.as_ref(), output) {
+                Ok(container) => Some(container),
+                Err(e) => {
+                    output.line(Stream::Runix, &e);
+                    let _ = fs::remove_dir_all(&workdir);
+                    return Attempt::Failed {
+                        step: 0,
+                        code: None,
+                    };
+                }
+            }
+        }
+        None => None,
+    };
+    let workspace = if container.is_some() {
+        docker::WORKSPACE.to_owned()
+    } else {
+        workdir.display().to_string()
+    };
     let mut env: Vec<(String, String)> = vec![
         ("RUNIX".into(), "true".into()),
         ("RUNIX_RUN".into(), context.run.to_string()),
         ("RUNIX_PIPELINE".into(), context.pipeline.clone()),
         ("RUNIX_JOB".into(), job.id.clone()),
-        ("RUNIX_WORKSPACE".into(), workdir.display().to_string()),
+        ("RUNIX_WORKSPACE".into(), workspace),
     ];
     for (axis, value) in &job.matrix {
         env.push((format!("RUNIX_MATRIX_{}", variable(axis)), value.clone()));
@@ -588,7 +629,13 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         match action {
             Action::Builtin { name } if name == "checkout" => {
                 output.line(Stream::Runix, "$ checkout");
-                match checkout::copy_project(&context.project, &workdir) {
+                let copied = checkout::copy_project(&context.project, &workdir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|count| match &container {
+                        Some(c) => c.copy_in(&workdir).map(|()| count),
+                        None => Ok(count),
+                    });
+                match copied {
                     Ok(count) => output.line(Stream::Runix, &format!("{count} files copied")),
                     Err(e) => {
                         output.line(Stream::Runix, &format!("checkout failed: {e}"));
@@ -608,7 +655,11 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 for (key, value) in with {
                     step_env.push((format!("RUNIX_WITH_{}", variable(key)), value.clone()));
                 }
-                match process::run(command, &workdir, &step_env, deadline, output) {
+                let end = match &container {
+                    Some(c) => c.run(command, &step_env, deadline, output),
+                    None => process::run(command, &workdir, &step_env, deadline, output),
+                };
+                match end {
                     process::End::Exited(0) => {}
                     process::End::Exited(code) => {
                         output.line(Stream::Runix, &format!("exit code {code}"));
@@ -640,7 +691,20 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     Stream::Runix,
                     &format!("$ artifact upload {upload} as {name}"),
                 );
-                match keep_artifact(&workdir, upload, name, context) {
+                // From a container, the files are copied out first.
+                let kept = match &container {
+                    Some(c) => safe_relative(upload).and_then(|relative| {
+                        let out = workdir.join(".runix-out");
+                        let target = out.join(relative);
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        c.copy_out(upload, &target)?;
+                        keep_artifact(&out, upload, name, context)
+                    }),
+                    None => keep_artifact(&workdir, upload, name, context),
+                };
+                match kept {
                     Ok(artifact) => {
                         output.line(
                             Stream::Runix,
@@ -685,16 +749,11 @@ fn variable(name: &str) -> String {
         .collect()
 }
 
-/// Copies `upload` (a file or a folder of the working directory) to the artifacts of
-/// the run, with the SHA-256 of every file in `SHA256SUMS`.
-fn keep_artifact(
-    workdir: &Path,
-    upload: &str,
-    name: &str,
-    context: &RunContext,
-) -> Result<Artifact, String> {
+/// `upload` as a path inside the working directory, or why it is not one.
+fn safe_relative(upload: &str) -> Result<&Path, String> {
     let relative = Path::new(upload);
-    if relative.is_absolute()
+    if upload.trim().is_empty()
+        || relative.is_absolute()
         || relative
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -703,6 +762,18 @@ fn keep_artifact(
             "`{upload}` must be a path inside the working directory"
         ));
     }
+    Ok(relative)
+}
+
+/// Copies `upload` (a file or a folder of the working directory) to the artifacts of
+/// the run, with the SHA-256 of every file in `SHA256SUMS`.
+fn keep_artifact(
+    workdir: &Path,
+    upload: &str,
+    name: &str,
+    context: &RunContext,
+) -> Result<Artifact, String> {
+    let relative = safe_relative(upload)?;
     let source = workdir.join(relative);
     if !source.exists() {
         return Err(format!("`{upload}` does not exist"));

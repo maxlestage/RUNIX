@@ -323,3 +323,28 @@ fn checks_the_axes_used_by_a_matrix_job() {
 fn an_empty_file_has_no_job() {
     assert_eq!(problems(""), vec!["the workflow has no job".to_owned()]);
 }
+
+#[test]
+fn a_container_job_runs_linux_in_the_image_given() {
+    let plan = plan(
+        &parse("jobs:\n  t:\n    matrix: { v: ['1.95', '1.100'] }\n    runner: linux\n    container: rust:${{ matrix.v }}\n    steps: [{ run: cargo test }]\n").unwrap(),
+        &Context::default(),
+    );
+    assert_eq!(plan.jobs[0].container.as_deref(), Some("rust:1.95"));
+    assert_eq!(plan.jobs[1].container.as_deref(), Some("rust:1.100"));
+    let found = problems(
+        "jobs:\n  ios:\n    machine: { os: macos }\n    container: { image: 'my image' }\n    steps: [checkout]\n",
+    );
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("`my image` is not an image name")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("a container runs Linux, not macos")),
+        "{found:?}"
+    );
+}
