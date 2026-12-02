@@ -131,6 +131,20 @@ jobs:
           expire_in: 14d
 ```
 
+An SBOM of each build, kept with it:
+
+```yaml
+jobs:
+  sbom:
+    runner: linux
+    steps:
+      - checkout
+      - run: mkdir -p sbom && runix sbom --output sbom/bom.cdx.json && runix sbom --format spdx --output sbom/bom.spdx.json
+      - artifact:
+          upload: sbom
+          name: sbom
+```
+
 ## Machines that are not there
 
 On one computer, RUNIX LAB stands in for the machines you do not have: a job marked

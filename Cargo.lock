@@ -2056,6 +2056,7 @@ dependencies = [
  "runix-runner-agent",
  "runix-scheduler",
  "runix-secrets",
+ "runix-security",
  "runix-simulator",
  "runix-tests",
  "runix-workflow",
@@ -2156,6 +2157,16 @@ dependencies = [
  "getrandom 0.4.3",
  "globset",
  "serde",
+]
+
+[[package]]
+name = "runix-security"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

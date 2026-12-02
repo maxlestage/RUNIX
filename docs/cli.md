@@ -29,7 +29,14 @@ runix affected --since main
 runix affected --graph --json
 runix agent status
 runix agent status --json
+runix sbom
+runix sbom --format spdx --output sbom.spdx.json
 ```
+
+`runix sbom` writes the software bill of materials of the project, from its lockfiles
+(`Cargo.lock`, `package-lock.json`): every third-party package, its exact version,
+package URL, checksum and dependencies, as CycloneDX 1.6 (by default) or SPDX 2.3, in
+JSON.
 
 `pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
 simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.
