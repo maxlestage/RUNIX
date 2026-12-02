@@ -111,7 +111,11 @@ impl Lab {
             .header("Authorization", format!("Bearer {TOKEN}"))
             .call()
             .unwrap();
-        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+        let bytes = r.body_mut().read_to_vec().unwrap();
+        (
+            r.status().as_u16(),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
     }
 
     fn post<T: serde::Serialize>(&self, path: &str, body: &T) -> (u16, String) {
@@ -202,8 +206,19 @@ fn walk(dir: &std::path::Path) -> usize {
 fn two_artifacts() -> String {
     let os = std::env::consts::OS;
     format!(
-        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p s l && od -An -N16 -tx1 /dev/urandom > s/file && od -An -N16 -tx1 /dev/urandom > l/file\n      - artifact: {{ upload: s, name: short }}\n      - artifact: {{ upload: l, name: long, expire_in: 1d }}\n"
+        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p s l && head -c 48 /dev/urandom > s/file && head -c 48 /dev/urandom > l/file\n      - artifact: {{ upload: s, name: short }}\n      - artifact: {{ upload: l, name: long, expire_in: 1d }}\n"
     )
+}
+
+/// The retention of the first test, long enough for a slow machine to run two
+/// pipelines before it.
+const KEEP: u64 = 8;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 #[test]
@@ -211,7 +226,7 @@ fn artifacts_expire_but_a_release_keeps_its_own() {
     let lab = Lab::start(
         "expiry",
         runix_api::Retention {
-            keep: Some(Duration::from_secs(1)),
+            keep: Some(Duration::from_secs(KEEP)),
             quota: None,
             every: Duration::from_secs(3600),
             grace: Duration::ZERO,
@@ -220,7 +235,8 @@ fn artifacts_expire_but_a_release_keeps_its_own() {
     let first = lab.run(&two_artifacts());
     let short = &first.jobs[0].artifacts[0];
     let long = &first.jobs[0].artifacts[1];
-    assert_eq!(short.expires_at, Some(short.kept_at.unwrap() + 1));
+    let kept_at = short.kept_at.unwrap();
+    assert_eq!(short.expires_at, Some(kept_at + KEEP));
     assert_eq!(long.expires_at, Some(long.kept_at.unwrap() + 86_400));
     let second = lab.run(&two_artifacts());
     let (code, body) = lab.post(
@@ -235,9 +251,14 @@ fn artifacts_expire_but_a_release_keeps_its_own() {
     assert_eq!(code, 201, "{body}");
     assert_eq!(lab.blobs(), 4);
 
-    // Nothing is due yet.
-    assert_eq!(lab.collect(), Collection::default());
-    std::thread::sleep(Duration::from_millis(2100));
+    // Nothing is due yet (unless this machine took the whole retention to get here).
+    if now() < kept_at + KEEP {
+        assert_eq!(lab.collect(), Collection::default());
+    }
+    let due = kept_at + KEEP + 1;
+    if let Some(wait) = due.checked_sub(now()) {
+        std::thread::sleep(Duration::from_secs(wait));
+    }
     let done = lab.collect();
     assert_eq!(done.expired, [format!("#{} build/short", first.id)]);
     assert_eq!(done.deleted_files, 1);
@@ -268,7 +289,7 @@ fn over_its_quota_the_store_drops_the_oldest_first() {
         "quota",
         runix_api::Retention {
             keep: None,
-            // Every artifact here is 48 bytes: room for three.
+            // Every artifact here is 48 bytes, on every system: room for three.
             quota: Some(150),
             every: Duration::from_secs(3600),
             grace: Duration::ZERO,
