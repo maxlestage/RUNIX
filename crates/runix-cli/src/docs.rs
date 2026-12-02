@@ -1,0 +1,161 @@
+//! The documentation in `docs/` checked against the code: every `runix` command line of
+//! its examples is read by the command line parser, every command is documented, and
+//! every workflow of its examples is read by the workflow parser.
+
+use std::path::PathBuf;
+
+use clap::{CommandFactory, Parser};
+
+use crate::Cli;
+
+fn pages() -> Vec<(String, String)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let mut pages: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .expect("docs/")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read_to_string(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    pages.sort();
+    assert!(pages.len() >= 5, "{pages:?}");
+    pages
+}
+
+/// The code blocks of a page in `language`.
+fn blocks(page: &str, language: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in page.lines() {
+        match &mut current {
+            None if line.trim() == format!("```{language}") => current = Some(String::new()),
+            Some(block) if line.trim() == "```" => {
+                out.push(std::mem::take(block));
+                current = None;
+            }
+            Some(block) => {
+                block.push_str(line);
+                block.push('\n');
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// The words of a command line, as a POSIX shell splits them (quotes, no expansion).
+fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.get_or_insert_default().push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (None, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// The `runix …` command lines of the shell examples, with the page they are on.
+fn command_lines() -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (name, page) in pages() {
+        for block in blocks(&page, "sh") {
+            for line in block.lines() {
+                // What a pipe feeds `runix` with is not part of its command line.
+                let line = line.rsplit(" | ").next().unwrap_or(line).trim();
+                let words = words(line);
+                if words.first().is_some_and(|w| w == "runix") {
+                    out.push((name.clone(), words));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn shell_words() {
+    assert_eq!(
+        words(r#"runix env set a --deploy "./deploy.sh x" --check './c'"#),
+        [
+            "runix",
+            "env",
+            "set",
+            "a",
+            "--deploy",
+            "./deploy.sh x",
+            "--check",
+            "./c"
+        ]
+    );
+}
+
+#[test]
+fn every_command_line_of_the_docs_is_one_runix_reads() {
+    let lines = command_lines();
+    assert!(lines.len() > 50, "{}", lines.len());
+    for (page, words) in lines {
+        if let Err(e) = Cli::try_parse_from(&words) {
+            panic!("docs/{page}: `{}`: {e}", words.join(" "));
+        }
+    }
+}
+
+#[test]
+fn every_command_is_documented() {
+    fn leaves(command: &clap::Command, path: Vec<String>, out: &mut Vec<Vec<String>>) {
+        let subcommands: Vec<&clap::Command> = command
+            .get_subcommands()
+            .filter(|c| c.get_name() != "help")
+            .collect();
+        if subcommands.is_empty() {
+            out.push(path);
+            return;
+        }
+        for sub in subcommands {
+            let mut path = path.clone();
+            path.push(sub.get_name().to_owned());
+            leaves(sub, path, out);
+        }
+    }
+    let mut all = Vec::new();
+    leaves(&Cli::command(), Vec::new(), &mut all);
+    let documented = command_lines();
+    let missing: Vec<String> = all
+        .iter()
+        .filter(|path| {
+            !documented
+                .iter()
+                .any(|(_, words)| words.len() > path.len() && words[1..=path.len()] == path[..])
+        })
+        .map(|path| format!("runix {}", path.join(" ")))
+        .collect();
+    assert!(missing.is_empty(), "not in docs/: {missing:?}");
+}
+
+#[test]
+fn every_workflow_of_the_docs_is_valid() {
+    let mut count = 0;
+    for (page, text) in pages() {
+        for block in blocks(&text, "yaml") {
+            count += 1;
+            if let Err(e) = runix_workflow::parse(&block) {
+                panic!("docs/{page}:\n{block}\n{}", e.problems().join("\n"));
+            }
+        }
+    }
+    assert!(count >= 6, "{count}");
+}

@@ -1,0 +1,74 @@
+# API
+
+The server speaks JSON over HTTP. A person or a tool sends a token of the server
+(`Authorization: Bearer TOKEN`); an agent registers with that token, then sends the
+secret the server gave it. The web interface signs in with the token and keeps a
+session in an `HttpOnly`, `SameSite=Strict` cookie.
+
+Every client address has a budget of requests and is locked out after repeated failed
+authentications (429 with `Retry-After`); every action is written to the audit trail
+(see [operations](operations.md)). In a cluster, a node on standby answers 503 to
+everything but `/api/v1/nodes`.
+
+## Routes
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run); it gets its id and secret |
+| `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs |
+| `POST` | `/api/v1/agents/jobs/next` | agent | The next job this machine can run, if any (204 otherwise) |
+| `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/lines` | agent | Lines of a job's log; `?attempt=A&from=N` numbers them, and a batch sent again is kept once |
+| `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/finish` | agent | The result of a job, with its artifacts and tests; sent again with its attempt, it is received once |
+| `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
+| `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256 |
+| `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs |
+| `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals |
+| `GET` | `/api/v1/pipelines` | token | The pipelines |
+| `GET` | `/api/v1/pipelines/{pipeline}` | token | A pipeline, its jobs and where each runs or why it waits |
+| `POST` | `/api/v1/pipelines/{pipeline}/replay` | token | Replay it at the same commit with the same plan |
+| `GET` | `/api/v1/pipelines/{pipeline}/compare` | token | A replay against its original, job by job |
+| `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/log` | token | The log of a job, as text |
+| `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | token | A file of an artifact, checked against its SHA-256 |
+| `GET` | `/api/v1/tests` | token | The tests of the pipelines: `?runs=N&branch=…&runner=…&platform=…` |
+| `GET` | `/api/v1/secrets` | token | The secrets, without their values |
+| `PUT` | `/api/v1/secrets/{name}` | token | Set or replace a secret: repository, branches, value |
+| `DELETE` | `/api/v1/secrets/{name}` | token | Remove a secret: `?repository=…` |
+| `GET` | `/api/v1/releases` | token | The releases |
+| `POST` | `/api/v1/releases` | token | Make a release (a draft) from a pipeline that is done |
+| `GET` | `/api/v1/releases/{version}` | token | A release: notes, files, checksums, provenance |
+| `GET` | `/api/v1/releases/{version}/SHA256SUMS` | token | Its checksums, as `sha256sum` writes them |
+| `POST` | `/api/v1/releases/{version}/publish` | token | Publish it |
+| `POST` | `/api/v1/releases/{version}/unpublish` | token | Unpublish it |
+| `GET` | `/api/v1/environments` | token | The environments and the version each runs |
+| `GET` | `/api/v1/environments/{name}` | token | An environment and its journal |
+| `PUT` | `/api/v1/environments/{name}` | token | Create an environment, or change how it deploys |
+| `POST` | `/api/v1/environments/{name}/deploy` | token | Deploy a release there |
+| `POST` | `/api/v1/environments/{name}/{action}` | token | `lock`, `unlock` or `rollback` |
+| `GET` | `/api/v1/deployments/{id}` | token | A deployment |
+| `POST` | `/api/v1/deployments/{id}/{action}` | token | `approve` or `cancel` a deployment that waits |
+| `POST` | `/api/v1/hooks/git` | webhook signature | A push from the Git forge (HMAC-SHA256 with the webhook secret): starts the pipeline its trigger accepts |
+| `GET` | `/api/v1/lab/faults` | token | RUNIX LAB: the faults in force (only with `--lab`) |
+| `POST` | `/api/v1/lab/faults` | token | Inject a fault |
+| `DELETE` | `/api/v1/lab/faults` | token | Clear every fault |
+| `GET` | `/api/v1/health` | token | Every service checked: database, artifact store, secrets, agents (503 when one is down) |
+| `GET` | `/api/v1/alerts` | token | The built-in alerts in force |
+| `GET` | `/api/v1/audit` | token | The audit trail, the newest first: `?limit=N` |
+| `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node) |
+| `GET` | `/metrics` | token | The metrics, in the Prometheus text format |
+| `GET` | `/health` | none | `ok`, for a load balancer |
+| `GET` | `/` | web session | The web interface: the pipelines and the agents |
+| `GET` | `/ui.css` | none | Its style sheet |
+| `GET` | `/login` | none | The sign-in page |
+| `POST` | `/login` | none | Sign in with a token |
+| `POST` | `/logout` | web session | Sign out |
+| `GET` | `/pipelines/{pipeline}` | web session | A pipeline |
+| `POST` | `/pipelines/{pipeline}/replay` | web session | Replay it |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | web session | Download a file of an artifact |
+| `GET` | `/tests` | web session | The tests |
+| `GET` | `/environments` | web session | The environments |
+| `POST` | `/deployments/{id}/{action}` | web session | Approve or cancel a deployment |
+| `GET` | `/releases` | web session | The releases |
+| `GET` | `/releases/{version}` | web session | A release |
+| `GET` | `/releases/{version}/SHA256SUMS` | web session | Its checksums |
+| `POST` | `/releases/{version}/{action}` | web session | Publish or unpublish it |

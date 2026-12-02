@@ -1,0 +1,118 @@
+# Command line
+
+`runix` is one program for everything: the project on this machine, a server, an
+agent, and the commands that talk to a server. The commands that talk to a server take
+`--server URL` and read the token from `RUNIX_TOKEN` (`--token` works, but shows the
+token in the list of processes). `runix COMMAND --help` describes every option.
+
+## The project, on this machine
+
+```sh
+runix init
+runix init --force
+runix validate
+runix validate ci/pipeline.yml
+runix pipeline inspect
+runix pipeline inspect --branch main --event push --json
+runix pipeline inspect --here
+runix pipeline run
+runix pipeline run --branch main --event push --approve deploy --jobs 4
+runix pipeline run --since main
+runix pipeline list
+runix pipeline retry
+runix pipeline retry --run 3
+runix job logs test
+runix job logs "test (linux, stable)" --run 3
+runix tests
+runix tests --runs 50
+runix affected --since main
+runix affected --graph --json
+runix agent status
+runix agent status --json
+```
+
+`pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
+simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.
+`pipeline inspect --here` says, job by job, whether this machine can run it and why
+not.
+
+## A server and its agents
+
+```sh
+runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix --data /var/lib/runix
+runix server --database postgres://runix@db/runix --node a --advertise http://10.0.0.1:7878
+runix agent run --server http://ci.example.org:7878 --capacity 2
+runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mini
+runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
+runix status --server http://127.0.0.1:7878
+runix audit --server http://127.0.0.1:7878 --limit 20
+```
+
+See [operations](operations.md) for what the server keeps and how a cluster of nodes
+fails over.
+
+## Pipelines on a server
+
+```sh
+runix pipeline submit --server http://127.0.0.1:7878 --wait
+runix pipeline submit ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --approve all
+runix pipeline replay 12 --server http://127.0.0.1:7878 --wait
+runix tests --server http://127.0.0.1:7878 --branch main --platform macos
+```
+
+`pipeline replay` runs a pipeline again at the same commit with the same plan and
+compares it with the original, job by job: the result, every artifact by its SHA-256,
+the tools of the machine.
+
+## Secrets
+
+A secret is encrypted on the server (AES-256-GCM), given only to the jobs that name it
+and whose repository (and branch, when given) it belongs to, and masked in their logs.
+Its value is read from the standard input, never from the command line:
+
+```sh
+printf %s "$REGISTRY_TOKEN" | runix secret set REGISTRY_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git --branch main
+runix secret list --server http://127.0.0.1:7878
+runix secret delete REGISTRY_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git
+```
+
+## Releases and deployments
+
+```sh
+runix release create --server http://127.0.0.1:7878 --pipeline 12 --version 1.2.0
+runix release publish 1.2.0 --server http://127.0.0.1:7878
+runix release unpublish 1.2.0 --server http://127.0.0.1:7878
+runix release list --server http://127.0.0.1:7878
+runix release show 1.2.0 --server http://127.0.0.1:7878
+runix release simulate --version 1.3.0 dist
+runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
+runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --strategy blue-green --switch "./switch.sh" --approval --published-only --auto-rollback
+runix env list --server http://127.0.0.1:7878
+runix env show production --server http://127.0.0.1:7878
+runix deploy 1.2.0 --to staging --server http://127.0.0.1:7878 --wait
+runix env approve 4 --server http://127.0.0.1:7878
+runix env cancel 4 --server http://127.0.0.1:7878
+runix env rollback production --server http://127.0.0.1:7878
+runix env lock production --server http://127.0.0.1:7878
+runix env unlock production --server http://127.0.0.1:7878
+```
+
+A deployment is a real pipeline at the commit of the release, cut by its strategy:
+`rolling`, `recreate`, `blue-green` or `canary`. The deploy and check commands get
+`RUNIX_WITH_VERSION`, `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_INSTANCE` and, in
+blue/green, `RUNIX_WITH_SLOT`.
+
+## RUNIX LAB
+
+```sh
+runix lab fault machine offline mac-mini --server http://127.0.0.1:7878 --duration 30s
+runix lab fault network latency --ms 500 --server http://127.0.0.1:7878
+runix lab fault job fail --job test --code 42 --server http://127.0.0.1:7878
+runix lab fault storage disk-full --server http://127.0.0.1:7878
+runix lab fault list --server http://127.0.0.1:7878
+runix lab fault clear --server http://127.0.0.1:7878
+runix lab benchmark scheduler
+runix lab benchmark pipeline --pipelines 100 --jobs 1000 --machines 50
+```
+
+Faults are refused by a server not started with `--lab`.

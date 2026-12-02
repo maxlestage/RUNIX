@@ -1,0 +1,166 @@
+# Workflows
+
+A project describes its pipeline in `.runix/pipeline.yml`. `runix validate` checks it
+(its format, its jobs, their dependencies, their conditions) before anything runs:
+an unknown key, a dependency on a job that does not exist, a cycle or a condition that
+does not parse is reported with where it is.
+
+## Two layouts
+
+The jobs directly under `jobs:`:
+
+```yaml
+jobs:
+  lint:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo clippy -- -D warnings
+  test:
+    runner: linux
+    depends_on: [lint]
+    steps:
+      - checkout
+      - run: cargo test
+```
+
+Or under `pipeline:`, with a name, triggers and a concurrency limit:
+
+```yaml
+version: 1
+project: app
+pipeline:
+  name: main
+  trigger:
+    push:
+      branches: [main, "release/*"]
+      paths: ["src/**"]
+    pull_request: true
+    tag: true
+    manual: true
+    cron: ["0 3 * * *"]
+  concurrency:
+    group: main
+    limit: 1
+  jobs:
+    build:
+      runner: linux
+      steps:
+        - checkout
+        - run: cargo build --release
+```
+
+Triggers: `push` (branches, tags, paths), `pull_request` and `merge_request` (`true`
+or a filter), `tag`, `release`, `manual`, `webhook`, `cron`. A push received by the
+server's Git webhook (see [operations](operations.md)) starts the pipeline when its
+trigger accepts it.
+
+## Jobs
+
+| Key | What it does |
+|---|---|
+| `runner` | Where it runs: an operating system or a label (`linux`, `macos`, `windows`), or `{ os, arch, labels }` |
+| `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one |
+| `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards |
+| `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
+| `if` | A condition on `branch`, `tag` and `event`, with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
+| `manual` | Waits for an approval (`--approve NAME` or `--approve all`, or the web interface) |
+| `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps |
+| `steps` | What it does, in order (below) |
+| `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network |
+| `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
+| `timeout` | A duration: `90s`, `30m`, `2h` |
+| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged |
+| `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
+| `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
+
+```yaml
+pipeline:
+  jobs:
+    test:
+      runner: linux
+      matrix:
+        toolchain: [stable, beta]
+      container: rust:1
+      resources:
+        cpu: 4
+        memory: 8GB
+        network: restricted
+      timeout: 30m
+      retry:
+        max: 2
+        on: [runner_lost, timeout]
+      cache:
+        inputs: ["src/**", Cargo.lock]
+      steps:
+        - checkout
+        - run: rustup default ${{ matrix.toolchain }} && cargo test
+    publish:
+      runner: linux
+      depends_on: [test]
+      if: branch == "main" && event == "push"
+      manual: true
+      secrets: [REGISTRY_TOKEN]
+      steps:
+        - checkout
+        - run: ./publish.sh
+```
+
+## Steps
+
+| Step | What it does |
+|---|---|
+| `checkout` | The built-in action: the source of the pipeline, at its commit |
+| `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code |
+| `artifact: { upload: PATH, name: NAME }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded |
+| `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
+
+```yaml
+jobs:
+  build:
+    runner: macos
+    steps:
+      - checkout
+      - run: swift build -c release
+        name: build
+      - run: swift test --xunit-output tests.xml || true
+      - tests: tests.xml
+      - artifact:
+          upload: .build/release
+          name: app
+```
+
+## Machines that are not there
+
+On one computer, RUNIX LAB stands in for the machines you do not have: a job marked
+`execution: simulated` goes only to a simulated machine (`runix simulator run`), whose
+log says on every line that it is simulated, and the pipeline is then *hybrid*, never
+passed.
+
+```yaml
+jobs:
+  ios:
+    machine:
+      os: macos
+      execution: simulated
+      pool: mac-native
+    steps:
+      - run: xcodebuild -scheme App -sdk iphonesimulator build
+```
+
+## Monorepos
+
+RUNIX reads the Cargo and npm workspaces of the project: `runix affected --since main`
+lists the packages a change touches, directly or through what depends on them, and
+`runix pipeline run --since main` runs only the jobs whose `packages` are touched (when
+in doubt, every job runs).
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    packages: [runix-api]
+    steps:
+      - checkout
+      - run: cargo test -p runix-api
+```

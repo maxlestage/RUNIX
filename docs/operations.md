@@ -1,0 +1,110 @@
+# Operations
+
+## The server
+
+`runix server` serves the API, the web interface and the queue. Its token comes from
+`RUNIX_TOKEN` (16 characters or more).
+
+```sh
+runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix --data /var/lib/runix
+```
+
+- **Database** (`--database`, or `RUNIX_DATABASE_URL`): PostgreSQL keeps the agents
+  (and their secrets, as SHA-256), the pipelines, their jobs and logs, the secrets
+  (encrypted), the releases, the environments and their journal, the nodes of a
+  cluster and the audit trail. Its schema is brought up to date when the server starts
+  (migrations in `crates/runix-db/migrations`). A server that restarts on its database
+  carries on where it was. Without a database, the state is in memory and lost when the
+  server stops.
+- **Files** (`--data`): the artifacts, stored once by SHA-256 under `artifacts/`, and the
+  key of the secrets, `secrets.key`, created on the first start. Keep it: without it,
+  the secrets cannot be decrypted.
+- **Agents** are lost after `--offline-after` seconds without a request (30 by default);
+  their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
+- **Git webhooks** (`--webhook-secret`, or `RUNIX_WEBHOOK_SECRET`): point the forge at
+  `/api/v1/hooks/git`; a push signed with that secret starts the pipeline of the
+  repository when its trigger accepts it.
+
+## Agents
+
+```sh
+runix agent status
+runix agent run --server http://ci.example.org:7878 --capacity 2
+```
+
+An agent detects what its machine is (system, architecture, CPUs, memory, disk, tools
+such as Git, Docker, Xcode, Swift, the simulators of a Mac) and sends it when it
+registers: the scheduler only gives it the jobs it can run, the least loaded machine
+first, and says why a job waits. Each job gets a fresh clone of its source. While the
+server does not answer, the agent keeps running its jobs and keeps their lines and
+results, then delivers them, once, when the server is back.
+
+## A cluster of nodes
+
+```sh
+runix server --database postgres://runix@db/runix --node a --advertise http://10.0.0.1:7878
+runix server --database postgres://runix@db/runix --node b --advertise http://10.0.0.2:7878
+runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878
+```
+
+The node that holds an advisory lock of PostgreSQL leads and serves; the others stand by
+(503, saying which node leads) and try to take the lock every half second. When the
+leader dies, its connection closes, PostgreSQL releases the lock, and a standby takes
+it, loads the state from the database and serves: within seconds, and the jobs that were
+running end at their first attempt. A leader whose lock connection stops answering
+stops serving. One node serves at a time (active/passive). The nodes share their
+`--data` folder (the artifacts and the key of the secrets).
+
+## Observability
+
+```sh
+runix status --server http://127.0.0.1:7878
+```
+
+- `GET /metrics` (with a token), in the Prometheus text format: the HTTP requests by
+  route, method and status with a histogram of their durations; the agents online and
+  offline, real and simulated, their running jobs and capacity; the jobs by state, the
+  pipelines by outcome; the placements of the scheduler and the time the jobs waited in
+  the queue; the uploads of artifacts by result; the deployments; the faults of the lab.
+- `GET /api/v1/health` checks every service for real: PostgreSQL answers a query, the
+  artifact store writes a file and reads it back, the key of the secrets opens, and the
+  agents online; 503 when a service is down.
+- `GET /api/v1/alerts`: a service down, jobs waiting with no agent online, jobs no
+  online machine can run, most of the last pipelines failed, faults in force.
+- `runix status` shows both, and exits with 1 when a service is down or an alert is
+  critical.
+
+## Limits and audit
+
+- Every client address has a budget of requests (`--rate-limit`, 200 per second by
+  default, twice as many at once): beyond, 429 with `Retry-After`, which agents wait out.
+- An address whose authentications fail 20 times in a minute (`--auth-failures`) gets
+  429 until the minute ends.
+- Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
+  jobs) is written to the audit trail: when, who (a fingerprint of the token, never the
+  token; `web`, `webhook` or `anonymous`), from which address, the route, the path and
+  the answer; in PostgreSQL when there is one.
+- Every answer says `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
+  `Referrer-Policy: no-referrer`.
+
+```sh
+runix audit --server http://127.0.0.1:7878 --limit 20
+```
+
+## RUNIX LAB
+
+A whole CI infrastructure on one computer: real Linux containers, simulated machines
+(`runix simulator run --profile mac-mini`, `mac-pro`, `arm`, or a profile file) that take
+only the jobs marked `execution: simulated`, faults with real effects on a server
+started with `--lab`, and benchmarks of the real code.
+
+```sh
+runix server --lab --listen 127.0.0.1:7878
+runix simulator run --server http://127.0.0.1:7878 --profile mac-mini
+runix lab fault machine offline mac-mini --server http://127.0.0.1:7878 --duration 30s
+runix lab benchmark api
+```
+
+A benchmark report (count, duration, throughput, median, p95 and p99 latency, peak
+memory and CPU, failures, saturation) is kept in `.runix/benchmarks/` and compared with
+the previous one.
