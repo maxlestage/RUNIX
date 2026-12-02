@@ -138,6 +138,7 @@ fn a_release_is_published_only_as_the_policies_say() {
             isolate_forks: false,
         },
         forge: runix_api::Forge::default(),
+        notify: Vec::new(),
     };
     let server = serve(runix_api::router(config));
 

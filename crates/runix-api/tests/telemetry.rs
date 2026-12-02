@@ -172,6 +172,7 @@ fn the_trace_of_a_pipeline_reaches_a_real_collector() {
         otlp: Some(collector.endpoint.clone()),
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
+        notify: Vec::new(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

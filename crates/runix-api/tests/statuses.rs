@@ -126,6 +126,7 @@ fn a_pipeline_reports_its_state_on_its_commit() {
             token: Some(FORGE_TOKEN.into()),
             public_url: Some("https://ci.example.org/".into()),
         },
+        notify: Vec::new(),
     };
     let server = serve(runix_api::router(config));
 

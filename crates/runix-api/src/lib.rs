@@ -22,6 +22,7 @@ mod forge;
 mod guard;
 mod hooks;
 mod lab;
+mod notify;
 mod observe;
 mod releases;
 mod replay;
@@ -82,6 +83,8 @@ pub struct Config {
     pub policy: Policy,
     /// The Git forge the statuses of the pipelines are reported to.
     pub forge: Forge,
+    /// Where the notifications go (`--notify`).
+    pub notify: Vec<runix_notifications::Channel>,
 }
 
 /// The security policies of the releases.
@@ -293,6 +296,10 @@ struct Server {
     metrics: Arc<std::sync::Mutex<observe::Metrics>>,
     /// The limits per address, and the audit trail when there is no database.
     guard: std::sync::Mutex<guard::Guard>,
+    /// Sends the notifications.
+    notifier: runix_notifications::Notifier,
+    /// The events already told.
+    notified: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 type Shared = Arc<Server>;
@@ -303,6 +310,8 @@ pub fn router(config: Config) -> Router {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        notifier: runix_notifications::Notifier::new(config.notify.clone()),
+        notified: Default::default(),
         config,
         inner: Mutex::new(Inner::default()),
         db: None,
@@ -416,6 +425,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
         vault,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        notifier: runix_notifications::Notifier::new(config.notify.clone()),
+        notified: std::sync::Mutex::new(notify::seed(&inner)),
         config,
         inner: Mutex::new(inner),
         db: Some(db),
@@ -702,6 +713,7 @@ impl Server {
 
     async fn persist(&self, inner: &mut Inner) {
         self.trace(inner);
+        notify::notify(self, inner);
         let Some(db) = &self.db else { return };
         let mut failed = None;
         for (i, agent) in inner.agents.iter_mut().enumerate() {
