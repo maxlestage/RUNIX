@@ -49,6 +49,19 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   updated: its result, each job with its tests and its coverage, the failed tests with
   their message, and what the scans found (credentials in the logs and the artifacts).
 
+## Diagnosis
+
+```sh
+runix doctor --server http://ci.example.org:7878 --database postgres://runix@db/runix
+```
+
+`runix doctor` says what is right and what is wrong, and only reads: this machine (its
+system, CPUs, memory, the disk free where the jobs run, Git, Docker, the tools an agent
+would announce), the workflow of the project here, a server (it answers, how fast, its
+clock against this one, the token, its version against this command's, each of its
+services) and a database (PostgreSQL, its version, the migrations of RUNIX on it, without
+applying any). Exit code 1 on a problem; `--json` for a tool.
+
 ## Backups
 
 ```sh

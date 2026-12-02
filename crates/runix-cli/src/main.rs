@@ -33,6 +33,7 @@ mod backup;
 mod bench;
 #[cfg(test)]
 mod docs;
+mod doctor;
 mod remote;
 
 use clap::{Parser, Subcommand};
@@ -172,6 +173,25 @@ enum Command {
         /// Also every commit, on every branch.
         #[arg(long)]
         history: bool,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// What is wrong, and right, with this machine (an agent's needs), the workflow of
+    /// the project, a server (--server: version, token, services, clock) and a database
+    /// (--database: PostgreSQL, migrations). It only reads. Exit code 1 on a problem.
+    Doctor {
+        /// A server to check (with RUNIX_TOKEN, or --token).
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        /// A database to check (or RUNIX_DATABASE_URL).
+        #[arg(long)]
+        database: Option<String>,
+        /// Where the jobs would run here.
+        #[arg(long, default_value = ".")]
+        work: PathBuf,
         /// As JSON.
         #[arg(long)]
         json: bool,
@@ -1681,6 +1701,30 @@ fn main() -> ExitCode {
             history,
             json,
         } => leaks(&project, history, json, &paint),
+        Command::Doctor {
+            server,
+            token,
+            database,
+            work,
+            json,
+        } => {
+            let mut checks = Vec::new();
+            doctor::machine(&work, &mut checks);
+            doctor::workflow(Path::new(".runix/pipeline.yml"), &mut checks);
+            if let Some(server) = server {
+                let token = token
+                    .or_else(|| std::env::var("RUNIX_TOKEN").ok())
+                    .filter(|t| !t.is_empty());
+                doctor::server(&server, token.as_deref(), &mut checks);
+            }
+            if let Some(url) = database
+                .or_else(|| std::env::var("RUNIX_DATABASE_URL").ok())
+                .filter(|d| !d.is_empty())
+            {
+                doctor::database(&url, &mut checks);
+            }
+            doctor::report(&checks, json, &paint)
+        }
         Command::Backup {
             database,
             data,

@@ -29,6 +29,8 @@ runix affected --since main
 runix affected --graph --json
 runix agent status
 runix agent status --json
+runix doctor
+runix doctor --server http://127.0.0.1:7878 --database postgres://runix@localhost/runix --json
 runix sbom
 runix sbom --format spdx --output sbom.spdx.json
 runix vulns
