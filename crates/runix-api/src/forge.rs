@@ -89,11 +89,21 @@ pub(crate) fn status_of(forge: &Forge, pipeline: &Pipeline) -> Status {
     }
 }
 
-/// A status to send, and where.
-struct Outgoing {
-    url: String,
-    token: String,
-    status: Status,
+/// What goes to the forge, and where.
+enum Outgoing {
+    Status {
+        url: String,
+        token: String,
+        status: Status,
+    },
+    /// The comment of a pipeline on its pull request: the one that carries `marker`,
+    /// replaced, or a new one.
+    Comment {
+        url: String,
+        token: String,
+        marker: String,
+        body: String,
+    },
 }
 
 /// The statuses go out one after the other, in the order they were made: a commit
@@ -119,7 +129,20 @@ fn queue() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Outgoing>> {
 }
 
 fn deliver(agent: &ureq::Agent, out: Outgoing) {
-    let Outgoing { url, token, status } = out;
+    let (url, token, status) = match out {
+        Outgoing::Status { url, token, status } => (url, token, status),
+        Outgoing::Comment {
+            url,
+            token,
+            marker,
+            body,
+        } => {
+            if let Err(e) = deliver_comment(agent, &url, &token, &marker, &body) {
+                eprintln!("comment not written to {url}: {e}");
+            }
+            return;
+        }
+    };
     let mut body = serde_json::json!({
         "state": status.state,
         "description": status.description,
@@ -150,12 +173,185 @@ pub(crate) fn send(forge: &Forge, url: &str, status: Status) {
         return;
     };
     if let Ok(tx) = queue().lock() {
-        let _ = tx.send(Outgoing {
+        let _ = tx.send(Outgoing::Status {
             url: url.to_owned(),
             token,
             status,
         });
     }
+}
+
+/// The comment of a pipeline on its pull request, after those made before it.
+pub(crate) fn comment(forge: &Forge, url: &str, pipeline: &str, body: String) {
+    let Some(token) = forge.token.clone() else {
+        return;
+    };
+    if let Ok(tx) = queue().lock() {
+        let _ = tx.send(Outgoing::Comment {
+            url: url.to_owned(),
+            token,
+            marker: marker(pipeline),
+            body,
+        });
+    }
+}
+
+/// What tells the comment of a pipeline from the others.
+fn marker(pipeline: &str) -> String {
+    format!("<!-- runix:{pipeline} -->")
+}
+
+fn deliver_comment(
+    agent: &ureq::Agent,
+    url: &str,
+    token: &str,
+    marker: &str,
+    body: &str,
+) -> Result<(), String> {
+    let auth = format!("Bearer {token}");
+    let answer = |r: Result<ureq::http::Response<ureq::Body>, ureq::Error>| -> Result<serde_json::Value, String> {
+        let mut r = r.map_err(|e| e.to_string())?;
+        let text = r.body_mut().read_to_string().unwrap_or_default();
+        if r.status().is_success() {
+            Ok(serde_json::from_str(&text).unwrap_or_default())
+        } else {
+            Err(format!("{}: {text}", r.status()))
+        }
+    };
+    // The comment written before, if any: replaced, so a pull request keeps one.
+    let existing = answer(
+        agent
+            .get(format!("{url}?per_page=100"))
+            .header("Authorization", &auth)
+            .header("Accept", "application/vnd.github+json")
+            .call(),
+    )?;
+    let found = existing.as_array().into_iter().flatten().find_map(|c| {
+        c["body"]
+            .as_str()
+            .filter(|b| b.contains(marker))
+            .and(c["id"].as_u64())
+    });
+    let edit = found.and_then(|id| {
+        let (base, _) = url.trim_end_matches('/').rsplit_once("/issues/")?;
+        Some(format!("{base}/issues/comments/{id}"))
+    });
+    let payload = serde_json::json!({ "body": body });
+    match edit {
+        Some(edit) => answer(
+            agent
+                .patch(&edit)
+                .header("Authorization", &auth)
+                .header("Accept", "application/vnd.github+json")
+                .send_json(&payload),
+        ),
+        None => answer(
+            agent
+                .post(url)
+                .header("Authorization", &auth)
+                .header("Accept", "application/vnd.github+json")
+                .send_json(&payload),
+        ),
+    }
+    .map(|_| ())
+}
+
+/// The comment of a pipeline that ended: its result, each job, the tests that failed,
+/// and what the scans found.
+pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
+    use std::fmt::Write;
+    let status = status_of(forge, pipeline);
+    let mut out = marker(&pipeline.plan.name);
+    let title = match &status.target {
+        Some(link) => format!("[pipeline #{}]({link})", pipeline.id),
+        None => format!("pipeline #{}", pipeline.id),
+    };
+    let word = status.description.splitn(3, ' ').nth(2).unwrap_or("");
+    let _ = write!(
+        out,
+        "\n### RUNIX · `{}` · {title} · {word}\n\n| Job | Result | Tests |\n|---|---|---|\n",
+        pipeline.plan.name
+    );
+    let mut failed_tests = Vec::new();
+    for (job, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
+        let result = match &job.state {
+            runix_runner::protocol::JobState::Done(s) => crate::replay::describe(s),
+            other => format!("{other:?}").to_lowercase(),
+        };
+        let t = runix_tests::summary(&job.tests);
+        let tests = if t.passed + t.failed + t.skipped == 0 {
+            "–".to_owned()
+        } else {
+            let mut parts = vec![format!("{} passed", t.passed)];
+            if t.failed > 0 {
+                parts.push(format!("{} failed", t.failed));
+            }
+            if t.skipped > 0 {
+                parts.push(format!("{} skipped", t.skipped));
+            }
+            parts.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {} | {tests} |",
+            planned.id,
+            result.replace('|', "/")
+        );
+        failed_tests.extend(
+            job.tests
+                .iter()
+                .filter(|c| c.outcome == runix_tests::Outcome::Failed)
+                .map(|c| (planned.id.clone(), c)),
+        );
+    }
+    if !failed_tests.is_empty() {
+        out.push_str("\n**Failed tests**\n\n");
+        for (job, case) in failed_tests.iter().take(10) {
+            let why = case
+                .message
+                .as_deref()
+                .and_then(|m| m.lines().next())
+                .map(|m| format!(" — {}", m.chars().take(200).collect::<String>()))
+                .unwrap_or_default();
+            let _ = writeln!(out, "- `{}::{}` ({job}){why}", case.suite, case.name);
+        }
+        if failed_tests.len() > 10 {
+            let _ = writeln!(out, "- … and {} more", failed_tests.len() - 10);
+        }
+    }
+    // The scans of the server: credentials in the logs and the artifacts.
+    let in_logs: Vec<&str> = pipeline
+        .jobs
+        .iter()
+        .zip(&pipeline.plan.jobs)
+        .filter(|(j, _)| {
+            j.log.iter().any(|l| {
+                l.stream == runix_executor::Stream::Runix && l.text.starts_with(crate::LEAKED)
+            })
+        })
+        .map(|(_, p)| p.id.as_str())
+        .collect();
+    let in_artifacts: Vec<String> = pipeline
+        .jobs
+        .iter()
+        .flat_map(|j| j.artifacts.iter())
+        .filter(|a| !a.leaks.is_empty())
+        .map(|a| a.name.clone())
+        .collect();
+    out.push_str("\n**Scans**: ");
+    if in_logs.is_empty() && in_artifacts.is_empty() {
+        out.push_str("no credential found in the logs and the artifacts.\n");
+    } else {
+        let mut said = Vec::new();
+        if !in_logs.is_empty() {
+            said.push(format!("in the log of {} (redacted)", in_logs.join(", ")));
+        }
+        if !in_artifacts.is_empty() {
+            said.push(format!("in the artifacts {}", in_artifacts.join(", ")));
+        }
+        let _ = writeln!(out, "credentials found {}: to revoke.", said.join(" and "));
+    }
+    out
 }
 
 #[cfg(test)]

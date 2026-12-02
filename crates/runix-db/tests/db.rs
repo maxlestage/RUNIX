@@ -87,6 +87,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         pull_request: None,
         fork: false,
         status_url: None,
+        comments_url: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
