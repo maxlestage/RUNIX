@@ -43,6 +43,7 @@ impl Lab {
             lab: false,
             limits: runix_api::Limits::default(),
             retention,
+            otlp: None,
         };
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()

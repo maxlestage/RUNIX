@@ -287,6 +287,11 @@ enum Command {
         /// The files of the releases are always kept.
         #[arg(long)]
         artifact_quota: Option<String>,
+        /// An OpenTelemetry collector the traces of the pipelines go to, over OTLP/HTTP
+        /// (e.g. http://localhost:4318; or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, or
+        /// OTEL_EXPORTER_OTLP_ENDPOINT).
+        #[arg(long)]
+        otlp_endpoint: Option<String>,
     },
 }
 
@@ -1350,6 +1355,7 @@ fn main() -> ExitCode {
             auth_failures,
             artifact_retention,
             artifact_quota,
+            otlp_endpoint,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1368,6 +1374,7 @@ fn main() -> ExitCode {
                 },
                 artifact_retention,
                 artifact_quota,
+                otlp_endpoint,
             },
             &paint,
         ),

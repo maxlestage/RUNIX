@@ -39,6 +39,7 @@ pub struct ServerOptions {
     pub limits: runix_api::Limits,
     pub artifact_retention: String,
     pub artifact_quota: Option<String>,
+    pub otlp_endpoint: Option<String>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -55,7 +56,13 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         limits,
         artifact_retention,
         artifact_quota,
+        otlp_endpoint,
     } = options;
+    // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
+    let otlp = otlp_endpoint
+        .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").ok())
+        .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok())
+        .filter(|e| !e.is_empty());
     let keep = if artifact_retention == "never" {
         None
     } else {
@@ -120,6 +127,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         lab,
         limits,
         retention,
+        otlp,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {

@@ -25,6 +25,7 @@ fn start(offline_after: Duration) -> String {
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
+        otlp: None,
     };
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -442,6 +443,7 @@ fn start_on(url: &str) -> String {
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
+        otlp: None,
     };
     let url = url.to_owned();
     let (ready, started) = std::sync::mpsc::channel();

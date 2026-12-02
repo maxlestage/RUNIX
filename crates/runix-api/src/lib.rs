@@ -25,6 +25,7 @@ mod releases;
 mod replay;
 mod retention;
 mod secrets;
+mod telemetry;
 mod tests;
 mod ui;
 
@@ -33,7 +34,7 @@ pub use guard::Limits;
 pub use retention::Retention;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
 use axum::Router;
@@ -71,6 +72,9 @@ pub struct Config {
     pub limits: Limits,
     /// How long, and how much, the artifacts are kept.
     pub retention: Retention,
+    /// An OpenTelemetry collector (`http://host:4318`) the traces of the pipelines go to,
+    /// over OTLP/HTTP; none when absent.
+    pub otlp: Option<String>,
 }
 
 struct Agent {
@@ -125,6 +129,10 @@ struct Job {
     queued_at: Option<std::time::Instant>,
     /// Lines received from the agent of the current attempt.
     received: u64,
+    /// When it was queued, taken by an agent, and done (for its span).
+    queued: Option<SystemTime>,
+    started: Option<SystemTime>,
+    ended: Option<SystemTime>,
 }
 
 impl Job {
@@ -132,6 +140,7 @@ impl Job {
     fn queued() -> Self {
         Job {
             queued_at: Some(std::time::Instant::now()),
+            queued: Some(SystemTime::now()),
             ..Job::default()
         }
     }
@@ -165,6 +174,10 @@ struct Pipeline {
     stored: bool,
     /// Every job is done (kept by `settle`).
     done: bool,
+    /// When it was created (or loaded), for its trace.
+    created: SystemTime,
+    /// Its trace was sent (or there was nothing to send it to).
+    traced: bool,
 }
 
 impl Pipeline {
@@ -209,7 +222,7 @@ struct Server {
     db: Option<Db>,
     store: runix_artifacts::Store,
     /// What is counted as it happens, for `/metrics`.
-    metrics: std::sync::Mutex<observe::Metrics>,
+    metrics: Arc<std::sync::Mutex<observe::Metrics>>,
     /// The limits per address, and the audit trail when there is no database.
     guard: std::sync::Mutex<guard::Guard>,
 }
@@ -304,6 +317,9 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 tests: row.tests.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 received: row.received,
+                queued: None,
+                started: None,
+                ended: None,
                 saved: Some(row),
             });
         }
@@ -315,6 +331,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
+            created: SystemTime::now(),
+            traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             jobs,
             stored: true,
         });
@@ -545,7 +563,46 @@ impl Server {
 
     /// Writes what changed to the database. What fails stays to write, and is tried
     /// again at the next request.
+    /// Times the jobs, and sends the trace of every pipeline that ended.
+    fn trace(&self, inner: &mut Inner) {
+        let now = SystemTime::now();
+        for pipeline in inner.pipelines.iter_mut().filter(|p| !p.traced) {
+            for job in &mut pipeline.jobs {
+                match job.state {
+                    JobState::Running if job.started.is_none() => job.started = Some(now),
+                    JobState::Done(_) if job.ended.is_none() => job.ended = Some(now),
+                    _ => {}
+                }
+            }
+            if !pipeline.done {
+                continue;
+            }
+            pipeline.traced = true;
+            let Some(endpoint) = &self.config.otlp else {
+                continue;
+            };
+            let url = telemetry::traces_url(endpoint);
+            let trace = telemetry::trace(pipeline, now);
+            let server = Arc::downgrade(&self.metrics);
+            let id = pipeline.id;
+            std::thread::spawn(move || {
+                let result = telemetry::export(&url, &trace);
+                if let Err(e) = &result {
+                    eprintln!("trace of pipeline #{id} not sent to {url}: {e}");
+                }
+                if let Some(metrics) = server.upgrade()
+                    && let Ok(mut m) = metrics.lock()
+                {
+                    *m.traces
+                        .entry(if result.is_ok() { "sent" } else { "failed" })
+                        .or_default() += 1;
+                }
+            });
+        }
+    }
+
     async fn persist(&self, inner: &mut Inner) {
+        self.trace(inner);
         let Some(db) = &self.db else { return };
         let mut failed = None;
         for (i, agent) in inner.agents.iter_mut().enumerate() {
@@ -665,6 +722,8 @@ impl Inner {
                 job.agent = None;
                 job.agent_id = None;
                 job.queued_at = Some(std::time::Instant::now());
+                job.queued = Some(SystemTime::now());
+                job.started = None;
                 format!("agent {name} stopped answering: the job goes back to the queue")
             } else {
                 job.state = JobState::Done(Status::Unavailable(format!(
@@ -1011,6 +1070,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                     job.agent_id = Some(agent.id.clone());
                     job.attempts += 1;
                     job.received = 0;
+                    job.started = Some(SystemTime::now());
                     if let Ok(mut m) = server.metrics.lock() {
                         m.placements += 1;
                         if let Some(since) = job.queued_at.take() {
@@ -1290,6 +1350,8 @@ impl Inner {
             jobs,
             stored: false,
             done: false,
+            created: SystemTime::now(),
+            traced: false,
         };
         settle(&mut pipeline);
         let count = pipeline.jobs.len();

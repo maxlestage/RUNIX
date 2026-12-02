@@ -112,6 +112,7 @@ fn every_documented_route_is_served() {
         lab: true,
         limits: runix_api::Limits::NONE,
         retention: runix_api::Retention::default(),
+        otlp: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

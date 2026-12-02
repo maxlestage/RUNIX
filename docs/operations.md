@@ -80,6 +80,17 @@ runix status --server http://127.0.0.1:7878
   online machine can run, most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
   critical.
+- **Traces**: with `--otlp-endpoint http://collector:4318` (or the standard
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`), each pipeline
+  that ends is sent to an OpenTelemetry collector over OTLP/HTTP (JSON): one trace, its
+  root span the pipeline (`service.name` `runix`, its id, repository, revision, branch,
+  outcome) and a child span per job, from when it was queued to its end (its result,
+  agent, attempts, time in the queue, real or simulated); failures have the error
+  status. `runix_traces_total` counts what was sent and what failed.
+
+```sh
+runix server --otlp-endpoint http://localhost:4318
+```
 
 ## Limits and audit
 
