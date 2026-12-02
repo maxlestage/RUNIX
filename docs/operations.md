@@ -109,6 +109,40 @@ runix status --server http://127.0.0.1:7878
 runix server --otlp-endpoint http://localhost:4318
 ```
 
+## Notifications
+
+`runix server --notify notify.yml` sends what matters where people already are:
+
+```yaml
+channels:
+  - kind: slack
+    url: https://hooks.slack.com/services/T000/B000/XXXX
+    branches: [main, "release/*"]
+  - kind: discord
+    url: https://discord.com/api/webhooks/1/abc
+    events: [failed]
+    pipelines: [main]
+  - kind: teams
+    url: https://example.webhook.office.com/workflows/abc
+    events: [deployment]
+    environments: [production]
+  - kind: matrix
+    url: https://matrix.example.org
+    room: "!abc:example.org"
+    token: "access token of the account that writes"
+  - kind: webhook
+    url: https://example.org/runix-events
+    events: [failed, passed, cancelled, approval, deployment, security]
+```
+
+Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job waits
+for one), `deployment` (a deployment succeeded or failed, rollbacks included),
+`security` (a credential found in a log or an artifact); `failed`, `approval`,
+`deployment` and `security` when a channel does not say. Each kind gets its format
+(Slack and Discord messages, a Teams Adaptive Card for a Workflows webhook, a Matrix
+message, a JSON document for a webhook), with a link to the pipeline (`--public-url`),
+each event once, in the order they happened. Email and digests are not there yet.
+
 ## Credentials in the logs and the artifacts
 
 A line of a job's log that holds the credential of a known service (the rules of

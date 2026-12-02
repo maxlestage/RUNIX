@@ -2020,6 +2020,7 @@ dependencies = [
  "runix-deploy",
  "runix-executor",
  "runix-monorepo",
+ "runix-notifications",
  "runix-runner",
  "runix-runner-agent",
  "runix-scheduler",
@@ -2065,6 +2066,7 @@ dependencies = [
  "runix-deploy",
  "runix-executor",
  "runix-monorepo",
+ "runix-notifications",
  "runix-runner",
  "runix-runner-agent",
  "runix-scheduler",
@@ -2127,6 +2129,17 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "runix-notifications"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

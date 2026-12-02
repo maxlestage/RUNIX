@@ -366,6 +366,10 @@ enum Command {
         /// The address of this server as people reach it, for the link of a status.
         #[arg(long)]
         public_url: Option<String>,
+        /// Where notifications go: a YAML file of channels (webhook, slack, discord,
+        /// teams, matrix), each with its events, pipelines, branches, environments.
+        #[arg(long)]
+        notify: Option<PathBuf>,
     },
 }
 
@@ -1721,6 +1725,7 @@ fn main() -> ExitCode {
             isolate_forks,
             forge_token,
             public_url,
+            notify,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1747,6 +1752,7 @@ fn main() -> ExitCode {
                 isolate_forks,
                 forge_token,
                 public_url,
+                notify,
             },
             &paint,
         ),

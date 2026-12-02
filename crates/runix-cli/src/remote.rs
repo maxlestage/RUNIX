@@ -47,6 +47,7 @@ pub struct ServerOptions {
     pub isolate_forks: bool,
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
+    pub notify: Option<PathBuf>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -71,7 +72,21 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         isolate_forks,
         forge_token,
         public_url,
+        notify,
     } = options;
+    let notify = match notify {
+        None => Vec::new(),
+        Some(path) => match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| runix_notifications::parse(&t))
+        {
+            Ok(channels) => channels,
+            Err(e) => {
+                eprintln!("{} {}: {e}", paint.err("✗"), path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let forge = runix_api::Forge {
         token: forge_token
             .or_else(|| std::env::var("RUNIX_FORGE_TOKEN").ok())
@@ -170,6 +185,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         otlp,
         policy,
         forge,
+        notify,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {

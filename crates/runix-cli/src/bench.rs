@@ -192,6 +192,7 @@ fn server(token: &str) -> String {
             otlp: None,
             policy: runix_api::Policy::default(),
             forge: runix_api::Forge::default(),
+            notify: Vec::new(),
         };
         let _ = runix_api::run("127.0.0.1:0", config, None, None, move |address| {
             let _ = tx.send(address);

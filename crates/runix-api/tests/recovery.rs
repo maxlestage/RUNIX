@@ -35,6 +35,7 @@ fn config() -> runix_api::Config {
         otlp: None,
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
+        notify: Vec::new(),
     }
 }
 

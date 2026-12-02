@@ -46,6 +46,7 @@ impl Lab {
             otlp: None,
             policy: runix_api::Policy::default(),
             forge: runix_api::Forge::default(),
+            notify: Vec::new(),
         };
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()

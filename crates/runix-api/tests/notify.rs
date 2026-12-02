@@ -1,0 +1,225 @@
+//! Notifications: what each channel gets, by event and by branch, in its format.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Path as UrlPath, State};
+use axum::routing::post;
+use runix_runner::protocol::{self, Source, Submit, Submitted};
+use serde_json::Value;
+
+const TOKEN: &str = "notify-test-token-0123456789";
+
+type Got = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-notify-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn serve(app: axum::Router) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app).await
+            })
+    });
+    address
+}
+
+#[test]
+fn each_channel_gets_what_it_asked_for_in_its_format() {
+    let got: Got = Arc::default();
+    let receiver = serve(
+        axum::Router::new()
+            .route(
+                "/{channel}",
+                post(
+                    |State(got): State<Got>,
+                     UrlPath(channel): UrlPath<String>,
+                     Json(body): Json<Value>| async move {
+                        got.lock().unwrap().push((channel, body));
+                        "ok"
+                    },
+                ),
+            )
+            .with_state(got.clone()),
+    );
+    let channels = runix_notifications::parse(&format!(
+        "channels:\n  - kind: slack\n    url: {receiver}/slack\n    branches: [main]\n  - kind: discord\n    url: {receiver}/discord\n    events: [passed]\n  - kind: webhook\n    url: {receiver}/hook\n    events: [failed, passed, approval]\n"
+    ))
+    .unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("data"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge {
+            token: None,
+            public_url: Some("https://ci.example.org".into()),
+        },
+        notify: channels,
+    };
+    let server = serve(runix_api::router(config));
+    let repo = temp("repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let os = std::env::consts::OS;
+    let submit = |branch: &str, jobs: &str| -> u64 {
+        ureq::post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!("pipeline:\n  name: app\n  jobs:\n{jobs}"),
+                source: source.clone(),
+                branch: Some(branch.into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json::<Submitted>()
+            .unwrap()
+            .pipeline
+    };
+    let work = temp("work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "machine-a".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let wait = |count: usize| -> Vec<(String, Value)> {
+        let started = Instant::now();
+        loop {
+            {
+                let g = got.lock().unwrap();
+                if g.len() >= count {
+                    return g.clone();
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{:?}",
+                got.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // A failure on main: Slack and the webhook; Discord only takes successes.
+    let failed = submit(
+        "main",
+        &format!("    test:\n      runner: {os}\n      steps:\n        - run: exit 2\n"),
+    );
+    let g = wait(2);
+    let channels: Vec<&str> = g.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(channels, ["slack", "hook"], "{g:?}");
+    let slack = g[0].1["text"].as_str().unwrap();
+    assert!(
+        slack.starts_with(&format!(
+            "*app #{failed} failed*\ntest: failed at step 1 (exit code 2)"
+        )),
+        "{slack}"
+    );
+    assert!(
+        slack.contains(&format!(
+            "<https://ci.example.org/pipelines/{failed}|Open in RUNIX>"
+        )),
+        "{slack}"
+    );
+    assert_eq!(g[1].1["event"], "failed");
+    assert_eq!(g[1].1["branch"], "main");
+
+    // A success: Discord and the webhook.
+    let passed = submit(
+        "main",
+        &format!("    build:\n      runner: {os}\n      steps:\n        - run: echo ok\n"),
+    );
+    let g = wait(4);
+    let channels: Vec<&str> = g[2..].iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(channels, ["discord", "hook"], "{g:?}");
+    assert!(
+        g[2].1["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("**app #{passed} passed**"))
+    );
+
+    // A job that waits for an approval: Slack and the webhook, once.
+    let waiting = submit(
+        "main",
+        &format!(
+            "    deploy:\n      runner: {os}\n      manual: true\n      steps:\n        - run: echo deploy\n"
+        ),
+    );
+    let g = wait(6);
+    let channels: Vec<&str> = g[4..].iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(channels, ["slack", "hook"], "{g:?}");
+    assert_eq!(g[5].1["event"], "approval");
+    assert_eq!(
+        g[5].1["title"],
+        format!("app #{waiting}: deploy waits for an approval")
+    );
+
+    // A failure on another branch: not for Slack (main only).
+    submit(
+        "feature/x",
+        &format!("    test:\n      runner: {os}\n      steps:\n        - run: exit 1\n"),
+    );
+    let g = wait(7);
+    assert_eq!(g[6].0, "hook", "{g:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        got.lock().unwrap().len(),
+        7,
+        "each event once: {:?}",
+        got.lock().unwrap()
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}
