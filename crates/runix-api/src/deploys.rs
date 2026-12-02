@@ -2,6 +2,11 @@
 //! the strategy of the environment, run by the agents. Approvals, locks, a journal, a
 //! way back (by hand, or by itself when a deployment fails), and what changes from the
 //! version before.
+//!
+//! Previews: an environment with `preview:` gives every pull request whose pipeline
+//! passes its own environment, deployed at its head commit; the pull request is told
+//! its address, and the preview is destroyed when it is closed or when it expires. A
+//! pull request from a fork is code from outside: it is never deployed.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_deploy::{
     DeployRequest, Deployment, DeploymentState, DeploymentView, Environment, EnvironmentView, Kind,
+    PreviewView,
 };
 use runix_executor::{Outcome, Status};
 use runix_runner::protocol::{JobState, Release, ReleaseState, Source};
@@ -24,7 +30,8 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Starts a deployment: its pipeline, at the commit of its release.
+/// Starts a deployment: its pipeline, at the commit of its release (a preview: at the
+/// commit of its pull request).
 fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
     let d = inner.deployments[index].clone();
     let env = inner
@@ -33,28 +40,56 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
         .find(|e| e.name == d.environment)
         .cloned()
         .ok_or("the environment is gone")?;
-    let release = inner
-        .releases
-        .iter()
-        .find(|r| r.version == d.version)
-        .cloned()
-        .ok_or("the release is gone")?;
-    let text = runix_deploy::workflow(&env, &d.version, d.kind);
+    let (text, source, context) = if matches!(d.kind, Kind::Preview | Kind::Teardown) {
+        if env.preview.is_none() {
+            return Err(format!("{} no longer makes previews", env.name));
+        }
+        let number = d.pull_request.ok_or("a preview without its pull request")?;
+        let repository = d
+            .repository
+            .clone()
+            .ok_or("a preview without its repository")?;
+        (
+            runix_deploy::preview_workflow(&env, number, &d.version, d.kind == Kind::Teardown),
+            Source {
+                repository,
+                revision: d.version.clone(),
+            },
+            Context {
+                branch: None,
+                tag: None,
+                event: Some("preview".into()),
+            },
+        )
+    } else {
+        let release = inner
+            .releases
+            .iter()
+            .find(|r| r.version == d.version)
+            .cloned()
+            .ok_or("the release is gone")?;
+        (
+            runix_deploy::workflow(&env, &d.version, d.kind),
+            Source {
+                repository: release.provenance.repository.clone(),
+                revision: release.provenance.commit.clone(),
+            },
+            Context {
+                branch: None,
+                tag: Some(d.version.clone()),
+                event: Some("deploy".into()),
+            },
+        )
+    };
     let workflow = runix_workflow::parse(&text).map_err(|e| e.to_string())?;
-    let source = Source {
-        repository: release.provenance.repository.clone(),
-        revision: release.provenance.commit.clone(),
-    };
-    let context = Context {
-        branch: None,
-        tag: Some(d.version.clone()),
-        event: Some("deploy".into()),
-    };
     let (pipeline, _) = inner.add_pipeline(&workflow, source, &context, Vec::new());
     let d = &mut inner.deployments[index];
     d.pipeline = Some(pipeline);
     d.state = DeploymentState::Running;
-    if env.strategy == runix_deploy::Strategy::BlueGreen {
+    if env.strategy == runix_deploy::Strategy::BlueGreen
+        && d.kind != Kind::Preview
+        && d.kind != Kind::Teardown
+    {
         d.slot = Some(env.idle_slot().to_owned());
     }
     inner.deploys_changed = true;
@@ -84,6 +119,10 @@ fn record(
         created_at: now(),
         finished_at: None,
         reason: None,
+        pull_request: None,
+        url: None,
+        repository: None,
+        comments_url: None,
     });
     inner.deploys_changed = true;
     inner.deployments.len() - 1
@@ -96,6 +135,10 @@ fn start_or_fail(inner: &mut Inner, index: usize) {
         d.state = DeploymentState::Failed;
         d.reason = Some(reason);
         d.finished_at = Some(now());
+        if d.pull_request.is_some() {
+            let id = d.id;
+            inner.preview_news.push(id);
+        }
     }
 }
 
@@ -143,7 +186,15 @@ pub(crate) fn progress(inner: &mut Inner) {
         let d = &mut inner.deployments[index];
         d.finished_at = Some(now());
         inner.deploys_changed = true;
-        let env_index = inner.environments.iter().position(|e| e.name == env_name);
+        let preview = matches!(kind, Kind::Preview | Kind::Teardown);
+        if preview {
+            inner.preview_news.push(id);
+        }
+        let env_index = inner
+            .environments
+            .iter()
+            .position(|e| e.name == env_name)
+            .filter(|_| !preview);
         if outcome == Outcome::Passed {
             d.state = DeploymentState::Succeeded;
             if let Some(e) = env_index {
@@ -169,6 +220,253 @@ pub(crate) fn progress(inner: &mut Inner) {
         let env = inner.environments[e].clone();
         let index = record(inner, &env, &previous, Kind::Rollback, Some(id));
         start_or_fail(inner, index);
+    }
+    expire(inner);
+}
+
+/// The record that says where the preview of each pull request is: the latest one
+/// that was not cancelled, of each environment, pull request and repository. A
+/// preview destroyed is not there any more.
+fn current(inner: &Inner) -> Vec<usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (index, d) in inner.deployments.iter().enumerate().rev() {
+        let Some(number) = d.pull_request else {
+            continue;
+        };
+        if d.state == DeploymentState::Cancelled {
+            continue;
+        }
+        if !seen.insert((d.environment.clone(), number, d.repository.clone())) {
+            continue;
+        }
+        if d.kind == Kind::Teardown && d.state == DeploymentState::Succeeded {
+            continue;
+        }
+        // Nothing was deployed: its pipeline never started.
+        if d.kind == Kind::Preview && d.pipeline.is_none() && d.state == DeploymentState::Failed {
+            continue;
+        }
+        out.push(index);
+    }
+    out.reverse();
+    out
+}
+
+fn expires_at(inner: &Inner, d: &Deployment) -> Option<u64> {
+    if d.kind != Kind::Preview || d.state != DeploymentState::Succeeded {
+        return None;
+    }
+    let env = inner
+        .environments
+        .iter()
+        .find(|e| e.name == d.environment)?;
+    Some(d.finished_at? + env.preview.as_ref()?.expires?)
+}
+
+/// Destroys the preview a record says is there.
+fn teardown(inner: &mut Inner, index: usize, why: &str) {
+    let d = inner.deployments[index].clone();
+    let Some(env) = inner
+        .environments
+        .iter()
+        .find(|e| e.name == d.environment)
+        .cloned()
+    else {
+        return;
+    };
+    let new = record(inner, &env, &d.version, Kind::Teardown, None);
+    let t = &mut inner.deployments[new];
+    t.from = Some(d.version.clone());
+    t.pull_request = d.pull_request;
+    t.url = d.url.clone();
+    t.repository = d.repository.clone();
+    t.comments_url = d.comments_url.clone();
+    t.reason = Some(why.to_owned());
+    // Destroying is never held back: not by an approval, nor by a lock.
+    start_or_fail(inner, new);
+}
+
+/// The previews whose time is up are destroyed.
+fn expire(inner: &mut Inner) {
+    let now = now();
+    for index in current(inner) {
+        if expires_at(inner, &inner.deployments[index]).is_some_and(|at| at <= now) {
+            teardown(inner, index, "it expired");
+        }
+    }
+}
+
+/// The pipeline of a pull request ended: when it passed, and the pull request is not
+/// from a fork, every environment that makes previews deploys one at its commit.
+pub(crate) fn previews_for(inner: &mut Inner, id: u64) {
+    let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
+        return;
+    };
+    let Some(number) = p.pull_request else {
+        return;
+    };
+    if p.fork || view(p).outcome != Some(Outcome::Passed) {
+        return;
+    }
+    let (repository, commit, comments_url) = (
+        p.source.repository.clone(),
+        p.source.revision.clone(),
+        p.comments_url.clone(),
+    );
+    let templates: Vec<Environment> = inner
+        .environments
+        .iter()
+        .filter(|e| e.preview.is_some())
+        .cloned()
+        .collect();
+    for env in templates {
+        let already = inner.deployments.iter().any(|d| {
+            d.environment == env.name
+                && d.kind == Kind::Preview
+                && d.pull_request == Some(number)
+                && d.repository.as_ref() == Some(&repository)
+                && d.version == commit
+                && matches!(
+                    d.state,
+                    DeploymentState::WaitingApproval
+                        | DeploymentState::Running
+                        | DeploymentState::Succeeded
+                )
+        });
+        if already {
+            continue;
+        }
+        let before = current(inner)
+            .into_iter()
+            .map(|i| &inner.deployments[i])
+            .find(|d| {
+                d.environment == env.name
+                    && d.pull_request == Some(number)
+                    && d.repository.as_ref() == Some(&repository)
+            })
+            .map(|d| d.version.clone());
+        let index = record(inner, &env, &commit, Kind::Preview, None);
+        let d = &mut inner.deployments[index];
+        d.from = before;
+        d.pull_request = Some(number);
+        d.url = env.preview.as_ref().map(|p| p.url_for(number));
+        d.repository = Some(repository.clone());
+        d.comments_url = comments_url.clone();
+        if env.locked {
+            d.state = DeploymentState::Cancelled;
+            d.reason = Some(format!("{} is locked: no preview", env.name));
+            d.finished_at = Some(now());
+            let id = d.id;
+            inner.preview_news.push(id);
+        } else if !env.approval {
+            start_or_fail(inner, index);
+        }
+    }
+}
+
+/// A pull request closed: its previews are destroyed, and those that wait for an
+/// approval are cancelled. The teardowns started.
+pub(crate) fn close(inner: &mut Inner, number: u64, repository: &str) -> Vec<u64> {
+    let ours = |d: &Deployment| {
+        d.pull_request == Some(number) && d.repository.as_deref() == Some(repository)
+    };
+    for d in inner.deployments.iter_mut() {
+        if ours(d) && d.state == DeploymentState::WaitingApproval {
+            d.state = DeploymentState::Cancelled;
+            d.reason = Some("the pull request was closed".into());
+            d.finished_at = Some(now());
+            inner.deploys_changed = true;
+        }
+    }
+    let mut started = Vec::new();
+    for index in current(inner) {
+        let d = &inner.deployments[index];
+        if !ours(d) || (d.kind == Kind::Teardown && d.state != DeploymentState::Failed) {
+            continue;
+        }
+        teardown(inner, index, "the pull request was closed");
+        if let Some(d) = inner.deployments.last() {
+            started.push(d.id);
+        }
+    }
+    started
+}
+
+/// The previews there are now.
+pub(crate) fn previews(inner: &Inner) -> Vec<PreviewView> {
+    current(inner)
+        .into_iter()
+        .map(|i| &inner.deployments[i])
+        .map(|d| PreviewView {
+            environment: d.environment.clone(),
+            pull_request: d.pull_request.unwrap_or_default(),
+            url: d.url.clone().unwrap_or_default(),
+            commit: d.version.clone(),
+            deployment: d.id,
+            kind: d.kind,
+            state: d.state,
+            expires_at: expires_at(inner, d),
+        })
+        .collect()
+}
+
+/// `GET /api/v1/previews`.
+pub(crate) async fn previews_route(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = server.user(&headers) {
+        return r.into_response();
+    }
+    let inner = server.inner.lock().await;
+    Json(previews(&inner)).into_response()
+}
+
+/// What a pull request is told of its preview: deployed (and where), destroyed, or why
+/// not.
+fn preview_comment(forge: &crate::Forge, d: &Deployment) -> String {
+    let number = d.pull_request.unwrap_or_default();
+    let short: String = d.version.chars().take(12).collect();
+    let mut out = crate::forge::marker(&format!("preview:{}", d.environment));
+    out.push_str(&format!(
+        "\n### RUNIX · preview `{}-pr-{number}`\n\n",
+        d.environment
+    ));
+    let pipeline = d.pipeline.map(|p| match &forge.public_url {
+        Some(base) => format!(
+            " · [pipeline #{p}]({}/pipelines/{p})",
+            base.trim_end_matches('/')
+        ),
+        None => format!(" · pipeline #{p}"),
+    });
+    let pipeline = pipeline.unwrap_or_default();
+    let url = d.url.as_deref().unwrap_or("");
+    let reason = d.reason.as_deref().unwrap_or("");
+    out.push_str(&match (d.kind, d.state) {
+        (Kind::Preview, DeploymentState::Succeeded) => {
+            format!("**Deployed**: {url} at `{short}`{pipeline}")
+        }
+        (Kind::Preview, DeploymentState::Cancelled) => format!("**Not deployed**: {reason}"),
+        (Kind::Preview, _) => format!("**Not deployed** at `{short}`: {reason}{pipeline}"),
+        (_, DeploymentState::Succeeded) => format!("**Destroyed**: {reason}{pipeline}"),
+        _ => format!("**Not destroyed**: {reason}{pipeline}"),
+    });
+    out.push('\n');
+    out
+}
+
+/// Tells the pull requests what became of their previews.
+pub(crate) fn announce(forge: &crate::Forge, inner: &mut Inner) {
+    for id in std::mem::take(&mut inner.preview_news) {
+        let Some(d) = inner.deployments.iter().find(|d| d.id == id) else {
+            continue;
+        };
+        if let Some(url) = &d.comments_url {
+            crate::forge::comment(
+                forge,
+                url,
+                &format!("preview:{}", d.environment),
+                preview_comment(forge, d),
+            );
+        }
     }
 }
 
@@ -316,11 +614,11 @@ pub(crate) fn deploy(inner: &mut Inner, name: &str, version: &str) -> Result<Dep
             format!("{name} only takes published releases, and {version} is not"),
         ));
     }
-    if inner
-        .deployments
-        .iter()
-        .any(|d| d.environment == name && matches!(d.state, DeploymentState::Running))
-    {
+    if inner.deployments.iter().any(|d| {
+        d.environment == name
+            && d.pull_request.is_none()
+            && matches!(d.state, DeploymentState::Running)
+    }) {
         return Err(refuse(
             StatusCode::CONFLICT,
             format!("a deployment to {name} is already running"),
@@ -364,7 +662,11 @@ pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refu
         .deployments
         .iter()
         .rev()
-        .filter(|d| d.environment == name && d.state == DeploymentState::Succeeded)
+        .filter(|d| {
+            d.environment == name
+                && d.pull_request.is_none()
+                && d.state == DeploymentState::Succeeded
+        })
         .map(|d| d.version.clone())
         .find(|v| Some(v) != env.active.as_ref())
         .ok_or_else(|| refuse(StatusCode::CONFLICT, format!("no version before on {name}")))?;

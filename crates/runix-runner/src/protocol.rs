@@ -406,6 +406,8 @@ pub struct SigningKeyView {
 
 /// `GET`: the environments (a list of `runix_deploy::Environment`).
 pub const ENVIRONMENTS: &str = "/api/v1/environments";
+/// The preview environments of the pull requests.
+pub const PREVIEWS: &str = "/api/v1/previews";
 
 /// `PUT` (an environment), `GET` (with its journal): an environment. With `/deploy`
 /// (`POST`, a `DeployRequest`), `/rollback`, `/lock`, `/unlock`.

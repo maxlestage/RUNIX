@@ -272,6 +272,7 @@ async fn environments_and_the_journal_are_kept() {
         auto_rollback: true,
         active: Some("1.0.0".into()),
         slot: None,
+        preview: None,
     };
     db.save_environment(&env).await.unwrap();
     let d = runix_deploy::Deployment {
@@ -288,6 +289,10 @@ async fn environments_and_the_journal_are_kept() {
         created_at: 1,
         finished_at: Some(2),
         reason: None,
+        pull_request: Some(7),
+        url: Some("https://pr-7.example.org".into()),
+        repository: Some("https://git.example.org/app.git".into()),
+        comments_url: None,
     };
     db.save_deployment(&d).await.unwrap();
     assert_eq!(db.environments().await.unwrap(), vec![env]);

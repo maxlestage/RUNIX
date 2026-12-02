@@ -548,6 +548,21 @@ pub(crate) enum ReleaseCommand {
     },
 }
 
+/// What makes an environment a template of previews.
+#[derive(clap::Args)]
+pub(crate) struct PreviewArgs {
+    /// Makes it a template of previews, one per pull request whose pipeline
+    /// passes, at this address (`{number}` is the number of the pull request).
+    #[arg(long, requires = "preview_destroy")]
+    preview_url: Option<String>,
+    /// The command that destroys a preview (when its pull request is closed).
+    #[arg(long, requires = "preview_url")]
+    preview_destroy: Option<String>,
+    /// A preview is destroyed by itself this long after it is deployed (72h…).
+    #[arg(long, requires = "preview_url")]
+    preview_expires: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum EnvCommand {
     /// Create an environment, or change how it deploys.
@@ -585,6 +600,15 @@ pub(crate) enum EnvCommand {
         /// A failed deployment goes back to the version before by itself.
         #[arg(long)]
         auto_rollback: bool,
+        #[command(flatten)]
+        preview: Box<PreviewArgs>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The preview environments of the pull requests, and their addresses.
+    Previews {
+        #[arg(long)]
+        server: String,
         #[arg(long)]
         token: Option<String>,
     },
@@ -1973,6 +1997,21 @@ fn ago(started_at: u64) -> String {
         60..3600 => format!("{} min ago", s / 60),
         3600..86400 => format!("{} h ago", s / 3600),
         _ => format!("{} d ago", s / 86400),
+    }
+}
+
+/// `in 12s`, `in 5 min`, `in 3 h`, `in 2 d`; `now` once it is past.
+pub(crate) fn within(at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let s = at.saturating_sub(now);
+    match s {
+        0 => "now".into(),
+        1..60 => format!("in {s}s"),
+        60..3600 => format!("in {} min", s / 60),
+        3600..86400 => format!("in {} h", s / 3600),
+        _ => format!("in {} d", s / 86400),
     }
 }
 

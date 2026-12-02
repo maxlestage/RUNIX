@@ -13,7 +13,8 @@
 //! For a pull request opened or updated, the pipeline runs at its head commit, from the
 //! repository it comes from, when `pull_request:` accepts its target branch. A pull
 //! request from a fork is code from outside: no secret is given to its jobs, and under
-//! `runix server --isolate-forks` they run only in a container.
+//! `runix server --isolate-forks` they run only in a container. A pull request closed
+//! (merged or not) has its preview environments destroyed.
 
 use std::path::Path;
 use std::process::Command;
@@ -272,6 +273,22 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
             .into_response();
         }
     };
+    if event.action == "closed" {
+        let pr = event.pull_request;
+        let Some(head) = pr.head.repo else {
+            return answer(
+                StatusCode::OK,
+                serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
+            );
+        };
+        let mut inner = server.inner.lock().await;
+        let teardowns = crate::deploys::close(&mut inner, pr.number, &head.clone_url);
+        server.persist(&mut inner).await;
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "closed": pr.number, "teardowns": teardowns }),
+        );
+    }
     if !matches!(
         event.action.as_str(),
         "opened" | "reopened" | "synchronize" | "synchronized" | "ready_for_review"

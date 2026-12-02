@@ -225,6 +225,7 @@ fn releases_go_to_environments_and_come_back_when_they_fail() {
         auto_rollback: true,
         active: None,
         slot: None,
+        preview: None,
     };
     let (code, body) = api.put(&protocol::environment("production"), &production);
     assert_eq!(code, 201, "{body}");

@@ -279,6 +279,8 @@ struct Inner {
     deployments: Vec<runix_deploy::Deployment>,
     /// Environments or deployments changed since they were written to the database.
     deploys_changed: bool,
+    /// Previews deployed, destroyed or failed since their pull requests were told.
+    preview_news: Vec<u64>,
     /// The faults of RUNIX LAB in force.
     faults: Vec<protocol::Fault>,
 }
@@ -491,6 +493,7 @@ fn routes(server: Server) -> Router {
             "/api/v1/environments/{name}/{action}",
             post(deploys::action),
         )
+        .route(protocol::PREVIEWS, get(deploys::previews_route))
         .route("/api/v1/deployments/{id}", get(deploys::deployment))
         .route(
             "/api/v1/deployments/{id}/{action}",
@@ -666,6 +669,7 @@ impl Server {
     /// Times the jobs, and sends the trace of every pipeline that ended.
     fn trace(&self, inner: &mut Inner) {
         let now = SystemTime::now();
+        let mut ended = Vec::new();
         for pipeline in inner.pipelines.iter_mut().filter(|p| !p.traced) {
             for job in &mut pipeline.jobs {
                 match job.state {
@@ -678,6 +682,9 @@ impl Server {
                 continue;
             }
             pipeline.traced = true;
+            if pipeline.pull_request.is_some() {
+                ended.push(pipeline.id);
+            }
             if let Some(url) = &pipeline.status_url {
                 forge::send(
                     &self.config.forge,
@@ -714,6 +721,11 @@ impl Server {
                 }
             });
         }
+        // A pull request whose pipeline passed: its previews.
+        for id in ended {
+            deploys::previews_for(inner, id);
+        }
+        deploys::announce(&self.config.forge, inner);
     }
 
     async fn persist(&self, inner: &mut Inner) {
