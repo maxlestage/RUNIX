@@ -83,6 +83,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         approve: vec!["deploy".into()],
         branch: Some("main".into()),
         replay_of: None,
+        paused: false,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await

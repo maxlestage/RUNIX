@@ -16,6 +16,7 @@
 
 mod artifacts;
 mod cluster;
+mod control;
 mod deploys;
 mod guard;
 mod hooks;
@@ -202,6 +203,8 @@ struct Pipeline {
     created: SystemTime,
     /// Its trace was sent (or there was nothing to send it to).
     traced: bool,
+    /// None of its jobs is handed out until it is resumed.
+    paused: bool,
 }
 
 impl Pipeline {
@@ -213,6 +216,7 @@ impl Pipeline {
             replay_of: self.replay_of,
             plan: self.plan.clone(),
             approve: self.approve.clone(),
+            paused: self.paused,
         }
     }
 }
@@ -357,6 +361,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             replay_of: stored.pipeline.replay_of,
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
+            paused: stored.pipeline.paused,
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
@@ -389,6 +394,13 @@ fn routes(server: Server) -> Router {
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/replay", post(replay::replay))
+        .route("/api/v1/pipelines/{pipeline}/cancel", post(control::cancel))
+        .route("/api/v1/pipelines/{pipeline}/pause", post(control::pause))
+        .route("/api/v1/pipelines/{pipeline}/resume", post(control::resume))
+        .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel",
+            post(control::cancel_one),
+        )
         .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route(protocol::BLOBS_MISSING, post(artifacts::missing))
@@ -800,6 +812,14 @@ impl Inner {
             if pipeline.done {
                 continue;
             }
+            if pipeline.paused {
+                for i in 0..pipeline.jobs.len() {
+                    if ready(pipeline, i) {
+                        pipeline.jobs[i].waiting = Some("the pipeline is paused".into());
+                    }
+                }
+                continue;
+            }
             let mut changed = true;
             while changed {
                 changed = false;
@@ -1003,7 +1023,23 @@ async fn heartbeat(
 ) -> Response {
     let mut inner = server.inner.lock().await;
     match inner.agent(&headers) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(me) => {
+            // The jobs it runs that were cancelled since: it stops them.
+            let cancel: Vec<Task> = inner.agents[me]
+                .running
+                .iter()
+                .copied()
+                .filter(|t| {
+                    inner
+                        .pipelines
+                        .iter()
+                        .find(|p| p.id == t.pipeline)
+                        .and_then(|p| p.jobs.get(t.job))
+                        .is_some_and(|j| matches!(j.state, JobState::Done(Status::Cancelled(_))))
+                })
+                .collect();
+            Json(protocol::Beat { cancel }).into_response()
+        }
         Err(refusal) => refusal.into_response(),
     }
 }
@@ -1043,8 +1079,8 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         .collect();
     let mut placed: Vec<(Need, Placement)> = Vec::new();
     for pipeline in &mut inner.pipelines {
-        // A pipeline whose every job is done has nothing to hand out.
-        if pipeline.done {
+        // A pipeline whose every job is done, or paused, has nothing to hand out.
+        if pipeline.done || pipeline.paused {
             continue;
         }
         for i in 0..pipeline.jobs.len() {
@@ -1236,6 +1272,17 @@ async fn finish(
         Err(refusal) => return refusal.into_response(),
     };
     inner.agents[me].running.retain(|t| *t != task);
+    // Cancelled while it ran: the agent stopped it; it stays cancelled.
+    if let Some(p) = inner.pipeline(pipeline)
+        && matches!(p.jobs[job].state, JobState::Done(Status::Cancelled(_)))
+    {
+        p.jobs[job].log.push(Line {
+            stream: Stream::Runix,
+            text: "the agent stopped it".into(),
+        });
+        server.persist(&mut inner).await;
+        return StatusCode::NO_CONTENT.into_response();
+    }
     // An agent ran the job: only a result of a job that ran is accepted from it. A
     // simulated agent never reports a real success: what it passes is simulated.
     let simulated = is_simulated(&inner.agents[me]);
@@ -1381,6 +1428,7 @@ impl Inner {
             done: false,
             created: SystemTime::now(),
             traced: false,
+            paused: false,
         };
         settle(&mut pipeline);
         let count = pipeline.jobs.len();

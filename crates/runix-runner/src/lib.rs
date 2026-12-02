@@ -125,9 +125,11 @@ impl Client {
         Ok(registered)
     }
 
-    pub fn heartbeat(&self, running: Vec<Task>) -> Result<(), Error> {
-        self.post::<_, serde_json::Value>(protocol::HEARTBEAT, &Heartbeat { running })
-            .map(|_| ())
+    /// Says the agent is alive, with the jobs it runs; the server answers with those of
+    /// them that were cancelled.
+    pub fn heartbeat(&self, running: Vec<Task>) -> Result<Vec<Task>, Error> {
+        self.post::<_, protocol::Beat>(protocol::HEARTBEAT, &Heartbeat { running })
+            .map(|beat| beat.map(|b| b.cancel).unwrap_or_default())
     }
 
     /// The next job for this machine, if there is one.
@@ -271,6 +273,8 @@ struct Running {
     sent: u64,
     /// Its folder: the source, the logs and what the job kept.
     dir: PathBuf,
+    /// Set when the server says it was cancelled.
+    cancel: Arc<AtomicBool>,
 }
 
 /// A job that ended, until the server has its result: kept through a server that
@@ -337,8 +341,12 @@ pub fn serve(
 /// How an agent plays a job handed to it: its assignment, its folder, whether to keep
 /// the folder, and where to put the lines it writes. The real agent runs it with the
 /// executor; a simulated agent plays it.
-pub type Play =
-    Arc<dyn Fn(&Assignment, &Path, bool, Arc<Mutex<Vec<Line>>>) -> JobResult + Send + Sync>;
+/// The flag it gets is set when the job is cancelled: it stops, and ends cancelled.
+pub type Play = Arc<
+    dyn Fn(&Assignment, &Path, bool, Arc<Mutex<Vec<Line>>>, Arc<AtomicBool>) -> JobResult
+        + Send
+        + Sync,
+>;
 
 /// [`serve`], with another way to play the jobs.
 pub fn serve_with(
@@ -474,8 +482,23 @@ pub fn serve_with(
                     let _ = std::fs::remove_dir_all(&job.dir);
                 }
             }
-            if last_beat.elapsed() >= beat {
-                client.heartbeat(running.keys().copied().collect())?;
+            // While jobs run, often enough to stop a cancelled one quickly.
+            let every = if running.is_empty() {
+                beat
+            } else {
+                beat.min(Duration::from_secs(1))
+            };
+            if last_beat.elapsed() >= every {
+                for task in client.heartbeat(running.keys().copied().collect())? {
+                    if let Some(job) = running.get(&task)
+                        && !job.cancel.swap(true, Ordering::Relaxed)
+                    {
+                        say(&format!(
+                            "pipeline #{} job {}: cancelled, stopping it",
+                            task.pipeline, task.job
+                        ));
+                    }
+                }
                 last_beat = Instant::now();
             }
             let mut took = false;
@@ -498,12 +521,14 @@ pub fn serve_with(
                     task.job,
                     runix_executor::slug(&assignment.job.id)
                 ));
+                let cancel = Arc::new(AtomicBool::new(false));
                 let handle = {
                     let lines = lines.clone();
                     let dir = dir.clone();
                     let keep = config.keep;
                     let play = play.clone();
-                    std::thread::spawn(move || play(&assignment, &dir, keep, lines))
+                    let cancel = cancel.clone();
+                    std::thread::spawn(move || play(&assignment, &dir, keep, lines, cancel))
                 };
                 running.insert(
                     task,
@@ -513,6 +538,7 @@ pub fn serve_with(
                         lines,
                         sent: 0,
                         dir,
+                        cancel,
                     },
                 );
             }
@@ -609,6 +635,7 @@ fn execute(
     dir: &Path,
     keep: bool,
     lines: Arc<Mutex<Vec<Line>>>,
+    cancel: Arc<AtomicBool>,
 ) -> JobResult {
     let say = |stream: Stream, text: String| {
         if let Ok(mut lines) = lines.lock() {
@@ -665,6 +692,7 @@ fn execute(
         keep,
         on_event,
         secrets: assignment.secrets.clone(),
+        cancel,
     };
     // The folder is removed by the agent, once the artifacts are sent.
     runix_executor::run_one(&assignment.job, &single)

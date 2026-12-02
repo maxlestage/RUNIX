@@ -73,8 +73,17 @@ fails over.
 runix pipeline submit --server http://127.0.0.1:7878 --wait
 runix pipeline submit ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --approve all
 runix pipeline replay 12 --server http://127.0.0.1:7878 --wait
+runix pipeline pause 12 --server http://127.0.0.1:7878
+runix pipeline resume 12 --server http://127.0.0.1:7878
+runix pipeline cancel 12 --server http://127.0.0.1:7878
+runix pipeline cancel 12 --job test --server http://127.0.0.1:7878
 runix tests --server http://127.0.0.1:7878 --branch main --platform macos
 ```
+
+A paused pipeline hands out none of its jobs until it is resumed (those running go on).
+A cancelled pipeline (or job) ends what had not ended as cancelled: a job that runs is
+stopped on its machine (its agent learns it within a second, and stops its commands),
+and what depends on a cancelled job does not run.
 
 `pipeline replay` runs a pipeline again at the same commit with the same plan and
 compares it with the original, job by job: the result, every artifact by its SHA-256,

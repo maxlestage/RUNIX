@@ -52,6 +52,8 @@ pub enum Status {
     WaitingApproval,
     /// Not run again: it passed in the run given, which this run retries.
     Reused(u32),
+    /// Stopped, or never started, because someone cancelled it: who, or why.
+    Cancelled(String),
 }
 
 impl Status {
@@ -95,6 +97,8 @@ pub enum Outcome {
     Failed,
     /// Stopped at a job that waits for an approval.
     Waiting,
+    /// Cancelled before its end.
+    Cancelled,
 }
 
 /// The report of a run.
@@ -257,6 +261,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         keep: options.keep,
         emit: emit.clone(),
         secrets: options.secrets.clone(),
+        // A local run is stopped with Ctrl-C, which stops its commands with it.
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
     loop {
@@ -476,6 +482,8 @@ pub fn outcome(jobs: &[JobResult]) -> Outcome {
         )
     }) {
         Outcome::Failed
+    } else if any(|s| matches!(s, Status::Cancelled(_))) {
+        Outcome::Cancelled
     } else if any(|s| *s == Status::WaitingApproval) {
         Outcome::Waiting
     } else if any(|s| *s == Status::Simulated) {
@@ -499,6 +507,8 @@ pub struct Single {
     pub on_event: Arc<dyn Fn(&Event) + Send + Sync>,
     /// The secrets the job asked for, given by the server.
     pub secrets: Vec<(String, runix_secrets::Value)>,
+    /// Set to stop the job: its command is stopped, and it ends cancelled.
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -512,6 +522,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         keep: single.keep,
         emit: single.on_event.clone(),
         secrets: single.secrets.clone(),
+        cancel: single.cancel.clone(),
     };
     let result = run_job(job, &context);
     (context.emit)(&Event::Finished(result.clone()));
@@ -527,6 +538,7 @@ struct RunContext {
     keep: bool,
     emit: Arc<dyn Fn(&Event) + Send + Sync>,
     secrets: Vec<(String, runix_secrets::Value)>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RunContext {
@@ -549,9 +561,15 @@ struct Output {
     masks: Vec<String>,
     /// The tests its reports gave, in its last attempt.
     tests: Mutex<Vec<runix_tests::TestCase>>,
+    /// Set when the job is cancelled.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Output {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn line(&self, stream: Stream, text: &str) {
         let masked = runix_secrets::mask(text, &self.masks);
         let text = masked.as_str();
@@ -576,6 +594,7 @@ enum Attempt {
     Passed(Vec<Artifact>),
     Failed { step: usize, code: Option<i32> },
     TimedOut { step: usize },
+    Cancelled { step: usize },
 }
 
 fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
@@ -592,6 +611,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 .map(|(_, v)| v)
                 .collect(),
             tests: Mutex::new(Vec::new()),
+            cancel: context.cancel.clone(),
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -665,6 +685,13 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             }
             Attempt::Failed { .. } => RetryReason::Failure,
             Attempt::TimedOut { .. } => RetryReason::Timeout,
+            // Never tried again.
+            Attempt::Cancelled { step } => {
+                break (
+                    Status::Cancelled(format!("cancelled during step {step}")),
+                    Vec::new(),
+                );
+            }
         };
         let retry = job
             .retry
@@ -674,7 +701,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             break match result {
                 Attempt::Failed { step, code } => (Status::Failed { step, code }, Vec::new()),
                 Attempt::TimedOut { step } => (Status::TimedOut { step }, Vec::new()),
-                Attempt::Passed(_) => unreachable!(),
+                Attempt::Passed(_) | Attempt::Cancelled { .. } => unreachable!(),
             };
         }
     };
@@ -837,7 +864,15 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     let mut result = None;
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
-        // After a failure, only the test reports are still read.
+        // After a failure, only the test reports are still read; once cancelled,
+        // nothing more.
+        if output.cancelled() {
+            if !matches!(result, Some(Attempt::Cancelled { .. })) {
+                output.line(Stream::Runix, "cancelled: no further step");
+                result = Some(Attempt::Cancelled { step });
+            }
+            continue;
+        }
         if result.is_some() && !matches!(action, Action::Tests { .. }) {
             continue;
         }
@@ -892,6 +927,11 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     process::End::TimedOut => {
                         output.line(Stream::Runix, "out of time: stopped");
                         result = Some(Attempt::TimedOut { step });
+                        continue;
+                    }
+                    process::End::Cancelled => {
+                        output.line(Stream::Runix, "cancelled: stopped");
+                        result = Some(Attempt::Cancelled { step });
                         continue;
                     }
                     process::End::Error(e) => {

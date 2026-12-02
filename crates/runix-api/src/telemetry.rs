@@ -69,6 +69,7 @@ fn result(state: &JobState) -> (&'static str, bool) {
             Status::Unavailable(_) => ("unavailable", true),
             Status::WaitingApproval => ("waiting_approval", false),
             Status::Reused(_) => ("reused", false),
+            Status::Cancelled(_) => ("cancelled", true),
         },
     }
 }
@@ -107,6 +108,7 @@ pub(crate) fn trace(pipeline: &Pipeline, now: SystemTime) -> Value {
         Some(Outcome::Failed) => "failed",
         Some(Outcome::Hybrid) => "hybrid",
         Some(Outcome::Waiting) => "waiting",
+        Some(Outcome::Cancelled) => "cancelled",
         None => "running",
     };
     let mut spans = vec![json!({

@@ -454,6 +454,9 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
                     Status::Reused(run) => {
                         format!("{} {} reused from #{run}", paint.ok("↺"), job.id)
                     }
+                    Status::Cancelled(why) => {
+                        format!("{} {} cancelled: {why}", paint.dim("⊗"), job.id)
+                    }
                 },
             };
             println!("{line}");
@@ -491,6 +494,7 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
                     "waiting for an approval",
                     ExitCode::from(3),
                 ),
+                Outcome::Cancelled => (paint.dim("⊗"), "cancelled", ExitCode::FAILURE),
             };
             println!("{mark} pipeline #{id} {word}");
             return code;
@@ -832,6 +836,59 @@ pub fn tests(
         });
     match report {
         Ok(report) => crate::print_tests(&report, paint),
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix pipeline cancel|pause|resume ID --server …`.
+pub fn control(
+    pipeline: u64,
+    action: &str,
+    job: Option<String>,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<protocol::PipelineView, String> {
+        let path = match &job {
+            None => format!("{}/{action}", protocol::pipeline(pipeline)),
+            Some(name) => {
+                let view: protocol::PipelineView =
+                    parse(calls.get(&protocol::pipeline(pipeline))?)?;
+                let index = view
+                    .jobs
+                    .iter()
+                    .position(|j| j.id == *name)
+                    .ok_or_else(|| format!("pipeline #{pipeline} has no job {name}"))?;
+                format!("{}/jobs/{index}/cancel", protocol::pipeline(pipeline))
+            }
+        };
+        parse(calls.post(&path, &serde_json::json!({}))?)
+    })();
+    match result {
+        Ok(view) => {
+            let word = match action {
+                "cancel" => "cancelled",
+                "pause" => "paused",
+                _ => "resumed",
+            };
+            match &job {
+                Some(name) => println!("{} pipeline #{pipeline}: {name} {word}", paint.ok("✓")),
+                None => println!("{} pipeline #{pipeline} {word}", paint.ok("✓")),
+            }
+            for j in &view.jobs {
+                if let JobState::Done(Status::Cancelled(why)) = &j.state {
+                    println!("  {} {} cancelled: {why}", paint.dim("⊗"), j.id);
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             ExitCode::FAILURE

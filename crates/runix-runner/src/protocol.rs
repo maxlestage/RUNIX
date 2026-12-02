@@ -151,6 +151,14 @@ pub struct Heartbeat {
     pub running: Vec<Task>,
 }
 
+/// The answer to a heartbeat.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beat {
+    /// Of the jobs it runs, those to stop: they were cancelled.
+    #[serde(default)]
+    pub cancel: Vec<Task>,
+}
+
 /// A job of a pipeline: the pipeline, and the index of the job in its plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Task {

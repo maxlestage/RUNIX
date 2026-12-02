@@ -134,6 +134,7 @@ fn state_name(state: &JobState) -> &'static str {
             Status::Unavailable(_) => "unavailable",
             Status::WaitingApproval => "waiting_approval",
             Status::Reused(_) => "reused",
+            Status::Cancelled(_) => "cancelled",
         },
     }
 }
@@ -218,6 +219,7 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
                 Some(Outcome::Failed) => "failed",
                 Some(Outcome::Hybrid) => "hybrid",
                 Some(Outcome::Waiting) => "waiting",
+                Some(Outcome::Cancelled) => "cancelled",
             };
             *outcomes.entry(outcome).or_default() += 1;
         }

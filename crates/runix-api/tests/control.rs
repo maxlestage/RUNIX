@@ -1,0 +1,290 @@
+//! Pipelines cancelled, paused and resumed, with a real agent: a cancelled job is
+//! really stopped on its machine.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use runix_executor::{Outcome, Status};
+use runix_runner::protocol::{self, JobState, PipelineView, Source, Submit, Submitted};
+
+const TOKEN: &str = "control-test-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-control-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+struct Lab {
+    server: String,
+    source: Source,
+    work: PathBuf,
+    stop: Arc<AtomicBool>,
+    agent: Option<std::thread::JoinHandle<Result<(), runix_runner::Error>>>,
+}
+
+impl Lab {
+    fn start(name: &str) -> Lab {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let config = runix_api::Config {
+            tokens: vec![TOKEN.to_owned()],
+            offline_after: Duration::from_secs(30),
+            webhook_secret: None,
+            data: temp(&format!("{name}-data")),
+            lab: false,
+            limits: runix_api::Limits::default(),
+            retention: runix_api::Retention::default(),
+            otlp: None,
+            policy: runix_api::Policy::default(),
+        };
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    axum::serve(listener, runix_api::router(config)).await
+                })
+        });
+        let repo = temp(&format!("{name}-repo"));
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        std::fs::write(repo.join("README.md"), "app\n").unwrap();
+        git(&["init", "--quiet"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "app"]);
+        Lab {
+            server,
+            source: Source {
+                repository: repo.display().to_string(),
+                revision: git(&["rev-parse", "HEAD"]),
+            },
+            work: temp(&format!("{name}-work")),
+            stop: Arc::new(AtomicBool::new(false)),
+            agent: None,
+        }
+    }
+
+    fn agent(&mut self) {
+        let config = runix_runner::Config {
+            server: self.server.clone(),
+            token: TOKEN.into(),
+            name: "machine-a".into(),
+            capacity: 1,
+            work: self.work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&self.work);
+        let stop = self.stop.clone();
+        self.agent = Some(std::thread::spawn(move || {
+            runix_runner::serve(&config, &profile, &stop, &|_| {})
+        }));
+    }
+
+    fn submit(&self, jobs: &str) -> u64 {
+        let mut r = http()
+            .post(format!("{}{}", self.server, protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!("jobs:\n{jobs}"),
+                source: self.source.clone(),
+                branch: None,
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap();
+        r.body_mut().read_json::<Submitted>().unwrap().pipeline
+    }
+
+    fn view(&self, id: u64) -> PipelineView {
+        http()
+            .get(format!("{}{}", self.server, protocol::pipeline(id)))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    }
+
+    fn post(&self, path: &str) -> (u16, String) {
+        let mut r = http()
+            .post(format!("{}{path}", self.server))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_empty()
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    }
+
+    fn wait(&self, what: &str, mut until: impl FnMut() -> bool) -> Duration {
+        let started = Instant::now();
+        while !until() {
+            assert!(started.elapsed() < Duration::from_secs(60), "never: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        started.elapsed()
+    }
+
+    fn log(&self, id: u64, job: usize) -> String {
+        http()
+            .get(format!(
+                "{}{}",
+                self.server,
+                protocol::log(protocol::Task { pipeline: id, job })
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(agent) = self.agent.take() {
+            let _ = agent.join();
+        }
+    }
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn a_cancelled_pipeline_stops_its_running_job_on_the_machine() {
+    let mut lab = Lab::start("cancel");
+    lab.agent();
+    let os = std::env::consts::OS;
+    let pidfile = temp("pid").join("pid");
+    let id = lab.submit(&format!(
+        "  build:\n    runner: {os}\n    steps:\n      - run: echo $$ > {} && sleep 30\n  test:\n    runner: {os}\n    depends_on: [build]\n    steps:\n      - run: echo never\n",
+        pidfile.display()
+    ));
+    lab.wait("the job runs", || {
+        lab.view(id).jobs[0].state == JobState::Running && pidfile.exists()
+    });
+    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+    assert!(alive(&pid));
+
+    let (code, body) = lab.post(&format!("{}/cancel", protocol::pipeline(id)));
+    assert_eq!(code, 200, "{body}");
+    let v: PipelineView = serde_json::from_str(&body).unwrap();
+    assert_eq!(v.outcome, Some(Outcome::Cancelled));
+    assert!(matches!(
+        &v.jobs[0].state,
+        JobState::Done(Status::Cancelled(_))
+    ));
+    assert!(matches!(
+        &v.jobs[1].state,
+        JobState::Done(Status::Cancelled(_))
+    ));
+    // The agent stops it, for real, within a few seconds.
+    let took = lab.wait("the process stopped", || !alive(&pid));
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    lab.wait("the agent reported it", || {
+        lab.log(id, 0).contains("the agent stopped it")
+    });
+    assert!(
+        lab.log(id, 0).contains("cancelled: stopped"),
+        "{}",
+        lab.log(id, 0)
+    );
+    // Still cancelled, and nothing more to cancel.
+    assert!(matches!(
+        &lab.view(id).jobs[0].state,
+        JobState::Done(Status::Cancelled(_))
+    ));
+    assert_eq!(
+        lab.post(&format!("{}/cancel", protocol::pipeline(id))).0,
+        409
+    );
+
+    // One job of a pipeline: what depends on it does not run, the rest does.
+    let id = lab.submit(&format!(
+        "  slow:\n    runner: {os}\n    steps:\n      - run: sleep 30\n  after:\n    runner: {os}\n    depends_on: [slow]\n    steps:\n      - run: echo never\n  other:\n    runner: {os}\n    depends_on: [slow]\n    if: branch == \"nope\"\n    steps:\n      - run: echo never\n"
+    ));
+    lab.wait("slow runs", || {
+        lab.view(id).jobs[0].state == JobState::Running
+    });
+    let (code, body) = lab.post(&format!("{}/jobs/0/cancel", protocol::pipeline(id)));
+    assert_eq!(code, 200, "{body}");
+    let v = lab.view(id);
+    assert!(matches!(
+        &v.jobs[0].state,
+        JobState::Done(Status::Cancelled(_))
+    ));
+    assert!(
+        matches!(&v.jobs[1].state, JobState::Done(Status::Skipped(_))),
+        "{v:?}"
+    );
+    assert_eq!(v.outcome, Some(Outcome::Cancelled));
+
+    // The machine is free again: the next pipeline runs.
+    let id = lab.submit(&format!(
+        "  quick:\n    runner: {os}\n    steps:\n      - run: echo done\n"
+    ));
+    lab.wait("the next pipeline passes", || {
+        lab.view(id).outcome == Some(Outcome::Passed)
+    });
+}
+
+#[test]
+fn a_paused_pipeline_hands_out_nothing_until_resumed() {
+    let mut lab = Lab::start("pause");
+    let os = std::env::consts::OS;
+    let id = lab.submit(&format!(
+        "  a:\n    runner: {os}\n    steps:\n      - run: echo a\n  b:\n    runner: {os}\n    depends_on: [a]\n    steps:\n      - run: echo b\n"
+    ));
+    let (code, body) = lab.post(&format!("{}/pause", protocol::pipeline(id)));
+    assert_eq!(code, 200, "{body}");
+    lab.agent();
+    std::thread::sleep(Duration::from_millis(1500));
+    let v = lab.view(id);
+    assert_eq!(v.jobs[0].state, JobState::Queued, "{v:?}");
+    assert_eq!(v.jobs[0].waiting.as_deref(), Some("the pipeline is paused"));
+    let (code, _) = lab.post(&format!("{}/resume", protocol::pipeline(id)));
+    assert_eq!(code, 200);
+    lab.wait("it passes once resumed", || {
+        lab.view(id).outcome == Some(Outcome::Passed)
+    });
+    // A done pipeline is not paused any more.
+    assert_eq!(
+        lab.post(&format!("{}/pause", protocol::pipeline(id))).0,
+        409
+    );
+    assert_eq!(
+        lab.post(&format!("{}/pause", protocol::pipeline(99))).0,
+        404
+    );
+}
