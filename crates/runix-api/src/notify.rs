@@ -15,6 +15,7 @@ use crate::{Inner, Server, view};
 fn events(
     public_url: Option<&str>,
     stuck_after: std::time::Duration,
+    slow_after: std::time::Duration,
     inner: &Inner,
 ) -> Vec<(String, Notification)> {
     let now = std::time::SystemTime::now();
@@ -63,6 +64,27 @@ fn events(
                         ),
                     ));
                 }
+            }
+        }
+        // A job that runs for longer than it should.
+        for (job, planned) in p.jobs.iter().zip(&p.plan.jobs) {
+            let running = job
+                .started
+                .filter(|_| job.state == JobState::Running)
+                .and_then(|s| now.duration_since(s).ok());
+            if let Some(running) = running.filter(|r| *r >= slow_after) {
+                out.push((
+                    format!("slow:{}:{}:{}", p.id, planned.id, job.attempts),
+                    base(
+                        "slow",
+                        format!("{} #{}: {} is slow", p.plan.name, p.id, planned.id),
+                        format!(
+                            "running for {} min on {}",
+                            running.as_secs() / 60,
+                            job.agent.as_deref().unwrap_or("an agent")
+                        ),
+                    ),
+                ));
             }
         }
         if !p.done {
@@ -156,8 +178,8 @@ fn events(
 }
 
 /// What was there already: not told.
-pub(crate) fn seed(inner: &Inner, stuck_after: std::time::Duration) -> HashSet<String> {
-    events(None, stuck_after, inner)
+pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> HashSet<String> {
+    events(None, settings.stuck_after, settings.slow_after, inner)
         .into_iter()
         .map(|(k, _)| k)
         .collect()
@@ -174,22 +196,136 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
     for (key, n) in events(
         server.config.forge.public_url.as_deref(),
         server.config.notify.stuck_after,
+        server.config.notify.slow_after,
         inner,
     ) {
         if told.insert(key) {
             server.notifier.send(&n);
         }
     }
+    drop(told);
+    digests(server, inner);
 }
 
-/// Looks for what is new on its own too: a job is stuck even when nobody asks.
-pub(crate) fn schedule(server: std::sync::Weak<Server>) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+/// When its pipeline ended: its last job.
+fn ended(p: &crate::Pipeline) -> Option<std::time::SystemTime> {
+    p.jobs.iter().filter_map(|j| j.ended).max()
+}
+
+/// The digest of every channel whose period is over: what happened since the last one.
+fn digests(server: &Server, inner: &Inner) {
+    let now = std::time::SystemTime::now();
+    let Ok(mut last) = server.digests.lock() else {
         return;
     };
+    for (index, channel) in server.notifier.channels().iter().enumerate() {
+        let Some(period) = server
+            .config
+            .notify
+            .digest_period
+            .filter(|_| channel.digest.is_some())
+            .or_else(|| channel.digest_every())
+        else {
+            continue;
+        };
+        let since = *last.entry(index).or_insert(now);
+        if now.duration_since(since).unwrap_or_default() < period {
+            continue;
+        }
+        last.insert(index, now);
+        let finished: Vec<&crate::Pipeline> = inner
+            .pipelines
+            .iter()
+            .filter(|p| p.done && ended(p).is_some_and(|e| e >= since && e < now))
+            .collect();
+        let count = |o: Outcome| {
+            finished
+                .iter()
+                .filter(|p| view(p).outcome == Some(o))
+                .count()
+        };
+        let (passed, failed, cancelled) = (
+            count(Outcome::Passed) + count(Outcome::Hybrid),
+            count(Outcome::Failed),
+            count(Outcome::Cancelled),
+        );
+        let mut text = format!(
+            "{} pipelines: {passed} passed, {failed} failed, {cancelled} cancelled",
+            finished.len()
+        );
+        let failures: Vec<String> = finished
+            .iter()
+            .filter(|p| view(p).outcome == Some(Outcome::Failed))
+            .take(10)
+            .map(|p| {
+                format!(
+                    "#{} {} ({})",
+                    p.id,
+                    p.plan.name,
+                    p.branch.as_deref().unwrap_or("no branch")
+                )
+            })
+            .collect();
+        if !failures.is_empty() {
+            text.push_str(&format!("\nfailed: {}", failures.join(", ")));
+        }
+        let since_secs = since
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let deployed: Vec<String> = inner
+            .deployments
+            .iter()
+            .filter(|d| d.finished_at.is_some_and(|f| f >= since_secs))
+            .map(|d| format!("{} to {}: {:?}", d.version, d.environment, d.state).to_lowercase())
+            .collect();
+        if !deployed.is_empty() {
+            text.push_str(&format!("\ndeployments: {}", deployed.join(", ")));
+        }
+        let waiting = inner
+            .pipelines
+            .iter()
+            .flat_map(|p| p.jobs.iter())
+            .filter(|j| j.state == JobState::Done(Status::WaitingApproval))
+            .count();
+        if waiting > 0 {
+            text.push_str(&format!("\nwaiting for an approval now: {waiting} jobs"));
+        }
+        let period_name = channel.digest.clone().unwrap_or_default();
+        server.notifier.send_to(
+            index,
+            &Notification {
+                event: "digest",
+                title: format!("RUNIX {period_name} digest"),
+                text,
+                link: server
+                    .config
+                    .forge
+                    .public_url
+                    .as_deref()
+                    .map(|u| format!("{}/", u.trim_end_matches('/'))),
+                pipeline: None,
+                branch: None,
+                environment: None,
+            },
+        );
+    }
+}
+
+/// Looks for what is new on its own too: a job is stuck, or slow, even when nobody asks
+/// anything. A thread of its own, so that it runs whatever runtime the server has.
+pub(crate) fn schedule(server: std::sync::Weak<Server>) {
     let Some(every) = server.upgrade().and_then(|s| {
         (!s.notifier.is_empty()).then(|| {
-            (s.config.notify.stuck_after / 4).clamp(
+            let shortest = [
+                Some(s.config.notify.stuck_after),
+                Some(s.config.notify.slow_after),
+                s.config.notify.digest_period,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(std::time::Duration::from_secs(120));
+            (shortest / 4).clamp(
                 std::time::Duration::from_millis(200),
                 std::time::Duration::from_secs(30),
             )
@@ -197,13 +333,13 @@ pub(crate) fn schedule(server: std::sync::Weak<Server>) {
     }) else {
         return;
     };
-    runtime.spawn(async move {
+    std::thread::spawn(move || {
         loop {
-            tokio::time::sleep(every).await;
+            std::thread::sleep(every);
             let Some(server) = server.upgrade() else {
                 break;
             };
-            let mut inner = server.inner.lock().await;
+            let mut inner = server.inner.blocking_lock();
             inner.explain();
             notify(&server, &inner);
         }

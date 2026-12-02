@@ -12,8 +12,10 @@ name = "runix"
 path = "src/main.rs"
 
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 clap = { version = "4", features = ["derive"] }
 runix-api = { path = "../runix-api" }
+runix-db = { path = "../runix-db" }
 runix-artifacts = { path = "../runix-artifacts" }
 runix-deploy = { path = "../runix-deploy" }
 runix-executor = { path = "../runix-executor" }

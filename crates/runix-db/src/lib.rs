@@ -604,6 +604,8 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
 
 /// A throwaway PostgreSQL in Docker, for tests and local trials: started on a free
 /// local port, removed when dropped.
+pub mod backup;
+
 pub mod scratch {
     use std::process::Command;
 

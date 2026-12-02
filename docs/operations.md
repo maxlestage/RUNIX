@@ -49,6 +49,22 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   updated: its result, each job with its tests and its coverage, the failed tests with
   their message, and what the scans found (credentials in the logs and the artifacts).
 
+## Backups
+
+```sh
+runix backup --database postgres://runix@db/runix --data /var/lib/runix --output /backups/runix-2026-12-02
+runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --input /backups/runix-2026-12-02
+```
+
+A backup is a folder: every table of the database, row by row in JSON, read as one
+snapshot (the server may keep running), with the migrations it had; and the files of
+the server, its artifacts and the keys of the secrets and of the releases (keep the
+backup as safe as they are). A restore goes into an empty database, brought to the
+schema of this version of RUNIX first (the backup of an older one restores into it, the
+tables added since stay empty), and into a folder without other keys; the sequences go
+on after the rows restored. Restored, the server carries on: the same pipelines, logs,
+artifacts, secrets, signed releases and audit trail.
+
 ## Agents
 
 ```sh
@@ -115,6 +131,7 @@ runix server --otlp-endpoint http://localhost:4318
 
 ```yaml
 stuck_after: 10m
+slow_after: 1h
 channels:
   - kind: slack
     url: https://hooks.slack.com/services/T000/B000/XXXX
@@ -136,20 +153,27 @@ channels:
     from: RUNIX <ci@example.org>
     to: [team@example.org]
     events: [failed, stuck]
+  - kind: slack
+    url: https://hooks.slack.com/services/T000/B000/YYYY
+    digest: weekly
   - kind: webhook
     url: https://example.org/runix-events
-    events: [failed, passed, cancelled, approval, deployment, security, stuck]
+    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow]
 ```
 
 Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job waits
 for one), `deployment` (a deployment succeeded or failed, rollbacks included),
 `security` (a credential found in a log or an artifact), `stuck` (a job no online
-machine can run, for `stuck_after`, 10 minutes by default: checked even when no agent
-asks anything); all but `passed` and `cancelled` when a channel does not say. Each kind
+machine can run, for `stuck_after`, 10 minutes by default), `slow` (a job that runs for
+`slow_after`, an hour by default), both checked even when nobody asks anything; all but
+`passed` and `cancelled` when a channel does not say. A channel with `digest: daily` (or
+`weekly`) gets instead, once a day or a week, a summary of the period: the pipelines
+that ended (passed, failed, cancelled, and which failed), the deployments, the jobs
+that wait for an approval. Each kind
 gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflows
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
-happened. Digests are not there yet.
+happened.
 
 ## Credentials in the logs and the artifacts
 

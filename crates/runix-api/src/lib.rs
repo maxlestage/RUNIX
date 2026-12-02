@@ -300,6 +300,8 @@ struct Server {
     notifier: runix_notifications::Notifier,
     /// The events already told.
     notified: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// When each digest channel last got its digest.
+    digests: std::sync::Mutex<std::collections::HashMap<usize, SystemTime>>,
 }
 
 type Shared = Arc<Server>;
@@ -312,6 +314,7 @@ pub fn router(config: Config) -> Router {
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
+        digests: Default::default(),
         config,
         inner: Mutex::new(Inner::default()),
         db: None,
@@ -426,7 +429,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         vault,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
-        notified: std::sync::Mutex::new(notify::seed(&inner, config.notify.stuck_after)),
+        notified: std::sync::Mutex::new(notify::seed(&inner, &config.notify)),
+        digests: Default::default(),
         config,
         inner: Mutex::new(inner),
         db: Some(db),
