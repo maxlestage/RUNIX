@@ -152,16 +152,25 @@ fn events(
             format!("deployment:{}", d.id),
             Notification {
                 event: "deployment",
-                title: format!(
-                    "{} {} to {}: {word}",
-                    if d.rolls_back.is_some() {
-                        "rollback of"
-                    } else {
-                        "deployment of"
-                    },
-                    d.version,
-                    d.environment
-                ),
+                title: match (d.kind, d.pull_request) {
+                    (runix_deploy::Kind::Preview, Some(n)) => {
+                        format!("preview of pull request #{n} on {}: {word}", d.environment)
+                    }
+                    (runix_deploy::Kind::Teardown, Some(n)) => format!(
+                        "teardown of the preview of pull request #{n} on {}: {word}",
+                        d.environment
+                    ),
+                    _ => format!(
+                        "{} {} to {}: {word}",
+                        if d.rolls_back.is_some() {
+                            "rollback of"
+                        } else {
+                            "deployment of"
+                        },
+                        d.version,
+                        d.environment
+                    ),
+                },
                 text: if why.is_empty() {
                     format!("from {}", d.from.as_deref().unwrap_or("nothing"))
                 } else {

@@ -548,10 +548,11 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
                 body,
                 "<li><span class=\"name\">#{} {}{} → {}</span> ",
                 d.id,
-                if d.kind == Kind::Rollback {
-                    "rollback "
-                } else {
-                    ""
+                match (d.kind, d.pull_request) {
+                    (Kind::Rollback, _) => "rollback ".to_owned(),
+                    (Kind::Preview, Some(n)) => format!("preview of #{n} "),
+                    (Kind::Teardown, Some(n)) => format!("teardown of #{n} "),
+                    _ => String::new(),
                 },
                 esc(d.from.as_deref().unwrap_or("nothing")),
                 esc(&d.version)

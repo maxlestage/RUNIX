@@ -17,6 +17,13 @@
 //!
 //! Every deployment stays in the journal of its environment: the version before and
 //! after, its pipeline, its result, and the rollbacks.
+//!
+//! An environment with `preview:` is a **template of preview environments**: each pull
+//! request whose pipeline passes gets its own, deployed at its head commit, with its
+//! own address (`{number}` in the URL is the number of the pull request); it is
+//! destroyed when the pull request is closed, or when it expires. Its commands get
+//! `RUNIX_WITH_VERSION` (the commit), `RUNIX_WITH_ENVIRONMENT` (`{name}-pr-{number}`),
+//! `RUNIX_WITH_PULL_REQUEST` and `RUNIX_WITH_URL`.
 
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +96,28 @@ pub struct Environment {
     /// The colour that serves now (`blue-green`).
     #[serde(default)]
     pub slot: Option<String>,
+    /// A template of preview environments, one per pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
+}
+
+/// How the preview environment of a pull request is made and destroyed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preview {
+    /// Its address: `{number}` is replaced by the number of the pull request.
+    pub url: String,
+    /// Destroys it (a shell command, run at the commit it was deployed from).
+    pub destroy: String,
+    /// It is destroyed by itself this many seconds after it was deployed.
+    #[serde(default)]
+    pub expires: Option<u64>,
+}
+
+impl Preview {
+    /// The address of the preview of a pull request.
+    pub fn url_for(&self, number: u64) -> String {
+        self.url.replace("{number}", &number.to_string())
+    }
 }
 
 /// A name an environment can have.
@@ -122,6 +151,20 @@ impl Environment {
         if !matches!(self.runner.as_str(), "linux" | "macos" | "windows") {
             out.push("runner: linux, macos or windows".into());
         }
+        if let Some(p) = &self.preview {
+            if !(p.url.starts_with("http://") || p.url.starts_with("https://")) {
+                out.push("preview: the URL starts with http:// or https://".into());
+            }
+            if p.destroy.trim().is_empty() {
+                out.push("preview: the command that destroys a preview is needed".into());
+            }
+            if p.expires == Some(0) {
+                out.push("preview: it expires after at least one second".into());
+            }
+            if self.instances != 1 {
+                out.push("preview: one instance per pull request".into());
+            }
+        }
         out
     }
 
@@ -152,6 +195,10 @@ pub enum Kind {
     Deploy,
     /// Back to the version before, by hand or after a failure.
     Rollback,
+    /// The preview environment of a pull request, deployed at its head commit.
+    Preview,
+    /// The preview environment of a pull request, destroyed.
+    Teardown,
 }
 
 /// A deployment, as the journal keeps it.
@@ -176,9 +223,39 @@ pub struct Deployment {
     pub created_at: u64,
     #[serde(default)]
     pub finished_at: Option<u64>,
-    /// Why it failed or was cancelled.
+    /// Why it failed or was cancelled; for a teardown, why it was asked.
     #[serde(default)]
     pub reason: Option<String>,
+    /// A preview: the pull request it is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<u64>,
+    /// A preview: its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// A preview: the repository its commit (the version) is fetched from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// A preview: where the comment of its pull request goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comments_url: Option<String>,
+}
+
+/// The preview environment of a pull request, as it is now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewView {
+    /// The environment it is made from.
+    pub environment: String,
+    pub pull_request: u64,
+    pub url: String,
+    /// The commit deployed, or being deployed.
+    pub commit: String,
+    /// Its latest deployment, or its teardown.
+    pub deployment: u64,
+    pub kind: Kind,
+    pub state: DeploymentState,
+    /// When it is destroyed by itself (seconds since 1970), once deployed.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 /// An environment with its journal, the latest deployment first.
@@ -323,6 +400,45 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
     out
 }
 
+/// The workflow that deploys (or, `teardown`, destroys) the preview of pull request
+/// `number` at `commit`: one job, its command, and the health check after a deploy.
+pub fn preview_workflow(env: &Environment, number: u64, commit: &str, teardown: bool) -> String {
+    let Some(preview) = &env.preview else {
+        return String::new();
+    };
+    let short: String = commit.chars().take(12).collect();
+    let name = format!(
+        "{} {}-pr-{number} at {short}",
+        if teardown { "destroy" } else { "preview" },
+        env.name
+    );
+    let url = preview.url_for(number);
+    let one = |command: &str| {
+        format!(
+            "        - run: {}\n          with: {{ version: {}, environment: {}, pull_request: '{number}', url: {} }}\n",
+            quote(command),
+            quote(commit),
+            quote(&format!("{}-pr-{number}", env.name)),
+            quote(&url)
+        )
+    };
+    let mut out = format!(
+        "pipeline:\n  name: {}\n  jobs:\n    {}:\n      runner: {}\n      steps:\n        - checkout\n",
+        quote(&name),
+        if teardown { "destroy" } else { "preview" },
+        env.runner
+    );
+    if teardown {
+        out.push_str(&one(&preview.destroy));
+    } else {
+        out.push_str(&one(&env.deploy));
+        if let Some(check) = &env.check {
+            out.push_str(&one(check));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,7 +459,46 @@ mod tests {
             auto_rollback: true,
             active: None,
             slot: None,
+            preview: None,
         }
+    }
+
+    #[test]
+    fn a_preview_is_one_job_with_its_address() {
+        let mut e = env(Strategy::Rolling);
+        e.name = "preview".into();
+        e.instances = 1;
+        e.preview = Some(Preview {
+            url: "https://pr-{number}.preview.example.org".into(),
+            destroy: "./down.sh".into(),
+            expires: Some(3600),
+        });
+        assert!(e.problems().is_empty(), "{:?}", e.problems());
+        let text = preview_workflow(&e, 42, "0123456789abcdef", false);
+        let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+        assert_eq!(wf.name, "preview preview-pr-42 at 0123456789ab");
+        let plan = runix_workflow::plan(&wf, &Default::default());
+        assert_eq!(plan.jobs.len(), 1);
+        // checkout, deploy, check.
+        assert_eq!(plan.jobs[0].actions.len(), 3);
+        let runix_workflow::Action::Run { command, with } = &plan.jobs[0].actions[1] else {
+            panic!()
+        };
+        assert_eq!(command, &e.deploy);
+        assert_eq!(with["url"], "https://pr-42.preview.example.org");
+        assert_eq!(with["environment"], "preview-pr-42");
+        assert_eq!(with["pull_request"], "42");
+        assert_eq!(with["version"], "0123456789abcdef");
+        let text = preview_workflow(&e, 42, "0123456789abcdef", true);
+        let plan =
+            runix_workflow::plan(&runix_workflow::parse(&text).unwrap(), &Default::default());
+        let runix_workflow::Action::Run { command, .. } = &plan.jobs[0].actions[1] else {
+            panic!()
+        };
+        assert_eq!(command, "./down.sh");
+        e.instances = 2;
+        e.preview.as_mut().unwrap().url = "pr.example.org".into();
+        assert_eq!(e.problems().len(), 2);
     }
 
     fn jobs(strategy: Strategy) -> Vec<(String, Vec<String>)> {

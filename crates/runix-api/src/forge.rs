@@ -197,7 +197,7 @@ pub(crate) fn comment(forge: &Forge, url: &str, pipeline: &str, body: String) {
 }
 
 /// What tells the comment of a pipeline from the others.
-fn marker(pipeline: &str) -> String {
+pub(crate) fn marker(pipeline: &str) -> String {
     format!("<!-- runix:{pipeline} -->")
 }
 

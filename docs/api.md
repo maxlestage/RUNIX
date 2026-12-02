@@ -50,9 +50,10 @@ everything but `/api/v1/nodes`.
 | `PUT` | `/api/v1/environments/{name}` | token | Create an environment, or change how it deploys |
 | `POST` | `/api/v1/environments/{name}/deploy` | token | Deploy a release there |
 | `POST` | `/api/v1/environments/{name}/{action}` | token | `lock`, `unlock` or `rollback` |
+| `GET` | `/api/v1/previews` | token | The preview environments of the pull requests: address, commit, state, when they expire |
 | `GET` | `/api/v1/deployments/{id}` | token | A deployment |
 | `POST` | `/api/v1/deployments/{id}/{action}` | token | `approve` or `cancel` a deployment that waits |
-| `POST` | `/api/v1/hooks/git` | webhook signature | A push or a pull request from the Git forge (HMAC-SHA256 with the webhook secret): starts the pipeline its trigger accepts; a fork's pull request never gets a secret |
+| `POST` | `/api/v1/hooks/git` | webhook signature | A push or a pull request from the Git forge (HMAC-SHA256 with the webhook secret): starts the pipeline its trigger accepts; a fork's pull request never gets a secret; a pull request closed has its previews destroyed |
 | `GET` | `/api/v1/lab/faults` | token | RUNIX LAB: the faults in force (only with `--lab`) |
 | `POST` | `/api/v1/lab/faults` | token | Inject a fault |
 | `DELETE` | `/api/v1/lab/faults` | token | Clear every fault |

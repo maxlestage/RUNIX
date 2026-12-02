@@ -1376,10 +1376,11 @@ fn deployment_line(d: &runix_deploy::Deployment, paint: &Paint) -> String {
     format!(
         "#{} {}{} {} → {} · {} · {state}{}",
         d.id,
-        if d.kind == runix_deploy::Kind::Rollback {
-            "rollback "
-        } else {
-            ""
+        match (d.kind, d.pull_request) {
+            (runix_deploy::Kind::Rollback, _) => "rollback ".to_owned(),
+            (runix_deploy::Kind::Preview, Some(n)) => format!("preview of #{n} "),
+            (runix_deploy::Kind::Teardown, Some(n)) => format!("teardown of #{n} "),
+            _ => String::new(),
         },
         d.environment,
         d.from.as_deref().unwrap_or("nothing"),
@@ -1468,6 +1469,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
     let (server, token) = match &command {
         C::Set { server, token, .. }
         | C::List { server, token }
+        | C::Previews { server, token }
         | C::Show { server, token, .. }
         | C::Lock { server, token, .. }
         | C::Unlock { server, token, .. }
@@ -1493,8 +1495,33 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             approval,
             published_only,
             auto_rollback,
+            preview,
             ..
         } => {
+            let crate::PreviewArgs {
+                preview_url,
+                preview_destroy,
+                preview_expires,
+            } = *preview;
+            let expires = match preview_expires
+                .as_deref()
+                .map(runix_workflow::units::parse_duration)
+                .transpose()
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("{} --preview-expires: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let preview =
+                preview_url
+                    .zip(preview_destroy)
+                    .map(|(url, destroy)| runix_deploy::Preview {
+                        url,
+                        destroy,
+                        expires,
+                    });
             let Some(strategy) = runix_deploy::Strategy::parse(&strategy) else {
                 eprintln!(
                     "{} strategy: rolling, blue-green, canary or recreate",
@@ -1517,6 +1544,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 auto_rollback,
                 active: None,
                 slot: None,
+                preview,
             };
             api.put(&protocol::environment(&name), &env).map(|_| {
                 println!(
@@ -1545,6 +1573,37 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                         } else {
                             String::new()
                         }
+                    );
+                }
+            }),
+        C::Previews { .. } => api
+            .get(protocol::PREVIEWS)
+            .and_then(parse::<Vec<runix_deploy::PreviewView>>)
+            .map(|list| {
+                if list.is_empty() {
+                    println!("no preview");
+                }
+                for p in list {
+                    use runix_deploy::DeploymentState as S;
+                    let state = match (p.kind, p.state) {
+                        (runix_deploy::Kind::Preview, S::Succeeded) => paint.ok("deployed"),
+                        (runix_deploy::Kind::Teardown, S::Running) => {
+                            paint.wrap("36", "being destroyed")
+                        }
+                        (runix_deploy::Kind::Teardown, _) => paint.err("not destroyed"),
+                        (_, S::Running) => paint.wrap("36", "deploying"),
+                        (_, S::WaitingApproval) => paint.wrap("33", "waiting for approval"),
+                        _ => paint.err("failed"),
+                    };
+                    let short: String = p.commit.chars().take(12).collect();
+                    println!(
+                        "#{} · {} · {} at {short} · {state}{}",
+                        p.pull_request,
+                        p.environment,
+                        p.url,
+                        p.expires_at
+                            .map(|at| paint.dim(&format!(" · expires {}", crate::within(at))))
+                            .unwrap_or_default()
                     );
                 }
             }),

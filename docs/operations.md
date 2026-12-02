@@ -48,6 +48,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   one comment on it when it ends, replaced (not repeated) when the pull request is
   updated: its result, each job with its tests and its coverage, the failed tests with
   their message, and what the scans found (credentials in the logs and the artifacts).
+- **Preview environments**: an environment set with `--preview-url` and
+  `--preview-destroy` (`runix env set`) deploys every pull request whose pipeline
+  passes to its own environment, at its head commit, and tells it its address in a
+  comment of its own; a pull request closed (merged or not) has its preview destroyed,
+  and so does one older than `--preview-expires`. A fork is never deployed. Destroying
+  is held back neither by an approval nor by a lock; deploying is.
 
 ## Diagnosis
 

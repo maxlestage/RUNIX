@@ -135,7 +135,20 @@ runix env cancel 4 --server http://127.0.0.1:7878
 runix env rollback production --server http://127.0.0.1:7878
 runix env lock production --server http://127.0.0.1:7878
 runix env unlock production --server http://127.0.0.1:7878
+runix env set preview --server http://127.0.0.1:7878 --deploy "./preview-up.sh" --check "./preview-check.sh" --preview-url "https://pr-{number}.preview.example.org" --preview-destroy "./preview-down.sh" --preview-expires 72h
+runix env previews --server http://127.0.0.1:7878
 ```
+
+An environment set with `--preview-url` and `--preview-destroy` makes previews: each
+pull request whose pipeline passes (the webhook of the forge, see `runix server
+--webhook-secret`) is deployed to its own environment, `preview-pr-{number}`, at its
+head commit, with its commands given `RUNIX_WITH_VERSION` (the commit),
+`RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_PULL_REQUEST` and `RUNIX_WITH_URL`. The pull
+request is told its address in a comment (with `--forge-token`), replaced as it goes;
+the preview is destroyed when the pull request is closed, merged or not, or once
+`--preview-expires` has passed since it was deployed. A pull request from a fork is
+never deployed. `runix env previews` lists the previews there are, their addresses and
+when they expire.
 
 A release is signed when it is published (Ed25519): the server signs its version,
 repository, commit, pipeline, date of publication and the checksum of every file.

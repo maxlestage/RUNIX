@@ -211,10 +211,11 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
         }
     };
 
-    // Closed: nothing to run.
+    // Closed: nothing to run, and no preview to destroy.
     let (code, answer) = pull_request(&server, "closed", 1, (&base, "acme/app", &inside), &base);
     assert_eq!(code, 200);
-    assert!(answer["ignored"].is_string(), "{answer}");
+    assert_eq!(answer["teardowns"], serde_json::json!([]), "{answer}");
+    assert!(answer["pipeline"].is_null(), "{answer}");
 
     // From the repository itself: its secret.
     let (code, answer) = pull_request(&server, "opened", 1, (&base, "acme/app", &inside), &base);
