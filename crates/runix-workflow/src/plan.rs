@@ -33,8 +33,14 @@ pub enum Action {
         command: String,
         with: IndexMap<String, String>,
     },
-    /// Files kept after the job, under a name.
-    Artifact { upload: String, name: String },
+    /// Files kept after the job, under a name; on a server, for `expire_in` seconds
+    /// (its retention otherwise).
+    Artifact {
+        upload: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expire_in: Option<u64>,
+    },
     /// A test report to read (JUnit XML): a file, or a folder of them.
     Tests { report: String },
 }
@@ -194,6 +200,11 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         Step::Artifact(a) => Action::Artifact {
             upload: fill(&a.artifact.upload, values),
             name: fill(&a.artifact.name, values),
+            expire_in: a
+                .artifact
+                .expire_in
+                .as_deref()
+                .and_then(|d| crate::units::parse_duration(d).ok()),
         },
         Step::Tests(t) => Action::Tests {
             report: fill(&t.tests, values),

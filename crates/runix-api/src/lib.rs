@@ -23,12 +23,14 @@ mod lab;
 mod observe;
 mod releases;
 mod replay;
+mod retention;
 mod secrets;
 mod tests;
 mod ui;
 
 pub use cluster::{Node, node};
 pub use guard::Limits;
+pub use retention::Retention;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,6 +69,8 @@ pub struct Config {
     pub lab: bool,
     /// How much one client address may ask.
     pub limits: Limits,
+    /// How long, and how much, the artifacts are kept.
+    pub retention: Retention,
 }
 
 struct Agent {
@@ -328,6 +332,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
 
 fn routes(server: Server) -> Router {
     let server = Arc::new(server);
+    retention::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::HEARTBEAT, post(heartbeat))
@@ -416,6 +421,7 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/health", get(observe::health))
         .route("/api/v1/alerts", get(observe::alerts))
         .route(protocol::AUDIT, get(guard::trail))
+        .route(protocol::COLLECT, post(retention::collect_now))
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
             guard::audit,
@@ -1161,7 +1167,17 @@ async fn finish(
             }
         };
         if status == Status::Passed {
-            let kept = artifacts::accept(&server, artifacts, &mut p.jobs[job].log);
+            let mut kept = artifacts::accept(&server, artifacts, &mut p.jobs[job].log);
+            let at = retention::now();
+            for artifact in &mut kept {
+                artifact.kept_at = Some(at);
+                artifact.expires_at = retention::expiry(
+                    &server.config.retention,
+                    &p.plan.jobs[job],
+                    &artifact.name,
+                    at,
+                );
+            }
             p.jobs[job].artifacts = kept;
         }
         // The tests of a job that really ran, failed or not.

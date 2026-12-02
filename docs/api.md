@@ -21,6 +21,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/finish` | agent | The result of a job, with its artifacts and tests; sent again with its attempt, it is received once |
 | `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
 | `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256 |
+| `POST` | `/api/v1/artifacts/collect` | token | Collect the artifacts now: what expired, the files deleted, the bytes freed |
 | `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs |
 | `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals |
 | `GET` | `/api/v1/pipelines` | token | The pipelines |

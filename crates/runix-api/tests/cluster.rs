@@ -36,6 +36,7 @@ fn node(
         data: data.to_owned(),
         lab: false,
         limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
     };
     let node = runix_api::Node {
         name: name.to_owned(),

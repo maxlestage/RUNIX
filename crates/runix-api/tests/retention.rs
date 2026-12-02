@@ -1,0 +1,333 @@
+//! Retention of the artifacts on a real server, with a real agent: what expires, what
+//! a release keeps, what the quota drops, and the files deleted.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use runix_executor::Status;
+use runix_runner::protocol::{
+    self, Collection, JobState, NewRelease, PipelineView, Source, Submit, Submitted,
+};
+
+const TOKEN: &str = "retention-test-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-retention-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Lab {
+    server: String,
+    data: PathBuf,
+    source: Source,
+    stop: Arc<AtomicBool>,
+    agent: Option<std::thread::JoinHandle<Result<(), runix_runner::Error>>>,
+}
+
+impl Lab {
+    fn start(name: &str, retention: runix_api::Retention) -> Lab {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let data = temp(&format!("{name}-data"));
+        let config = runix_api::Config {
+            tokens: vec![TOKEN.to_owned()],
+            offline_after: Duration::from_secs(30),
+            webhook_secret: None,
+            data: data.clone(),
+            lab: false,
+            limits: runix_api::Limits::default(),
+            retention,
+        };
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    axum::serve(listener, runix_api::router(config)).await
+                })
+        });
+        let repo = temp(&format!("{name}-repo"));
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        std::fs::write(repo.join("README.md"), "app\n").unwrap();
+        git(&["init", "--quiet"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "app"]);
+        let source = Source {
+            repository: repo.display().to_string(),
+            revision: git(&["rev-parse", "HEAD"]),
+        };
+        let work = temp(&format!("{name}-work"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let agent = {
+            let config = runix_runner::Config {
+                server: server.clone(),
+                token: TOKEN.into(),
+                name: "machine-a".into(),
+                capacity: 1,
+                work: work.clone(),
+                poll: Duration::from_millis(50),
+                keep: false,
+            };
+            let profile = runix_runner_agent::detect(&work);
+            let stop = stop.clone();
+            std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+        };
+        Lab {
+            server,
+            data,
+            source,
+            stop,
+            agent: Some(agent),
+        }
+    }
+
+    fn http() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into()
+    }
+
+    fn get(&self, path: &str) -> (u16, String) {
+        let mut r = Self::http()
+            .get(format!("{}{path}", self.server))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        let bytes = r.body_mut().read_to_vec().unwrap();
+        (
+            r.status().as_u16(),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn post<T: serde::Serialize>(&self, path: &str, body: &T) -> (u16, String) {
+        let mut r = Self::http()
+            .post(format!("{}{path}", self.server))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(body)
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    }
+
+    /// A pipeline run to its end.
+    fn run(&self, workflow: &str) -> PipelineView {
+        let (code, body) = self.post(
+            protocol::PIPELINES,
+            &Submit {
+                workflow: workflow.into(),
+                source: self.source.clone(),
+                branch: None,
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            },
+        );
+        assert_eq!(code, 200, "{body}");
+        let id = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+        let started = Instant::now();
+        loop {
+            let v: PipelineView =
+                serde_json::from_str(&self.get(&protocol::pipeline(id)).1).unwrap();
+            if v.outcome.is_some() {
+                let log = self
+                    .get(&protocol::log(protocol::Task {
+                        pipeline: id,
+                        job: 0,
+                    }))
+                    .1;
+                assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed), "{log}");
+                return v;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn collect(&self) -> Collection {
+        let (code, body) = self.post(protocol::COLLECT, &serde_json::json!({}));
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn download(&self, pipeline: u64, name: &str) -> u16 {
+        let task = protocol::Task { pipeline, job: 0 };
+        self.get(&protocol::artifact_file(task, name, "file")).0
+    }
+
+    fn blobs(&self) -> usize {
+        walk(&self.data.join("artifacts/blobs"))
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(agent) = self.agent.take() {
+            let _ = agent.join();
+        }
+    }
+}
+
+fn walk(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|e| {
+                if e.path().is_dir() {
+                    walk(&e.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+    })
+}
+
+/// A job with two artifacts of fresh content: `short` (the retention of the server)
+/// and `long` (a day).
+fn two_artifacts() -> String {
+    let os = std::env::consts::OS;
+    format!(
+        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p s l && head -c 48 /dev/urandom > s/file && head -c 48 /dev/urandom > l/file\n      - artifact: {{ upload: s, name: short }}\n      - artifact: {{ upload: l, name: long, expire_in: 1d }}\n"
+    )
+}
+
+/// The retention of the first test, long enough for a slow machine to run two
+/// pipelines before it.
+const KEEP: u64 = 8;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn artifacts_expire_but_a_release_keeps_its_own() {
+    let lab = Lab::start(
+        "expiry",
+        runix_api::Retention {
+            keep: Some(Duration::from_secs(KEEP)),
+            quota: None,
+            every: Duration::from_secs(3600),
+            grace: Duration::ZERO,
+        },
+    );
+    let first = lab.run(&two_artifacts());
+    let short = &first.jobs[0].artifacts[0];
+    let long = &first.jobs[0].artifacts[1];
+    let kept_at = short.kept_at.unwrap();
+    assert_eq!(short.expires_at, Some(kept_at + KEEP));
+    assert_eq!(long.expires_at, Some(long.kept_at.unwrap() + 86_400));
+    let second = lab.run(&two_artifacts());
+    let (code, body) = lab.post(
+        protocol::RELEASES,
+        &NewRelease {
+            version: "1.0.0".into(),
+            pipeline: second.id,
+            notes: None,
+            simulated: false,
+        },
+    );
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(lab.blobs(), 4);
+
+    // Nothing is due yet (unless this machine took the whole retention to get here).
+    if now() < kept_at + KEEP {
+        assert_eq!(lab.collect(), Collection::default());
+    }
+    let due = kept_at + KEEP + 1;
+    if let Some(wait) = due.checked_sub(now()) {
+        std::thread::sleep(Duration::from_secs(wait));
+    }
+    let done = lab.collect();
+    assert_eq!(done.expired, [format!("#{} build/short", first.id)]);
+    assert_eq!(done.deleted_files, 1);
+    assert_eq!(lab.blobs(), 3);
+    assert_eq!(lab.download(first.id, "short"), 404);
+    assert_eq!(lab.download(first.id, "long"), 200);
+    // The release keeps the artifacts of its pipeline, expired or not.
+    assert_eq!(lab.download(second.id, "short"), 200);
+    let v: PipelineView = serde_json::from_str(&lab.get(&protocol::pipeline(first.id)).1).unwrap();
+    assert_eq!(v.jobs[0].artifacts.len(), 1);
+    let log = lab
+        .get(&protocol::log(protocol::Task {
+            pipeline: first.id,
+            job: 0,
+        }))
+        .1;
+    assert!(
+        log.contains("artifact short expired: its files are deleted"),
+        "{log}"
+    );
+    // Once is enough.
+    assert_eq!(lab.collect(), Collection::default());
+}
+
+#[test]
+fn over_its_quota_the_store_drops_the_oldest_first() {
+    let lab = Lab::start(
+        "quota",
+        runix_api::Retention {
+            keep: None,
+            // Every artifact here is 48 bytes, on every system: room for three.
+            quota: Some(150),
+            every: Duration::from_secs(3600),
+            grace: Duration::ZERO,
+        },
+    );
+    let first = lab.run(&two_artifacts());
+    assert_eq!(first.jobs[0].artifacts[0].expires_at, None);
+    std::thread::sleep(Duration::from_millis(1100));
+    let second = lab.run(&two_artifacts());
+    let done = lab.collect();
+    assert_eq!(done.expired.len(), 1, "{done:?}");
+    assert!(
+        done.expired[0].starts_with(&format!("#{} build/", first.id)),
+        "{done:?}"
+    );
+    assert_eq!(done.deleted_files, 1);
+    assert_eq!(lab.blobs(), 3);
+    assert_eq!(lab.download(second.id, "short"), 200);
+    assert_eq!(lab.download(second.id, "long"), 200);
+}
+
+#[test]
+fn a_file_just_received_is_never_deleted() {
+    let lab = Lab::start("grace", runix_api::Retention::default());
+    // A file sent by an agent that has not reported its artifact yet.
+    let mut client = runix_runner::Client::new(&lab.server);
+    client
+        .register(&protocol::Register {
+            token: TOKEN.into(),
+            name: "uploader".into(),
+            capacity: 1,
+            profile: runix_runner_agent::detect(&temp("grace-probe")),
+        })
+        .unwrap();
+    let file = temp("grace-file").join("stray");
+    std::fs::write(&file, "on its way\n").unwrap();
+    let sha = runix_artifacts::sha256_of(&file).unwrap();
+    client.upload(&sha, &file).unwrap();
+    assert_eq!(lab.collect().deleted_files, 0);
+    assert_eq!(lab.blobs(), 1);
+}

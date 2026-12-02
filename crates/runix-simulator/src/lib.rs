@@ -290,7 +290,7 @@ pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line
             Action::Tests { report } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
             }
-            Action::Artifact { upload, name } => {
+            Action::Artifact { upload, name, .. } => {
                 say(format!(
                     "$ artifact upload {upload} as {name} (nothing kept: simulated)"
                 ));

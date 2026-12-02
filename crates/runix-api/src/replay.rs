@@ -227,6 +227,8 @@ mod tests {
                         size: 1,
                     })
                     .collect(),
+                kept_at: None,
+                expires_at: None,
             }],
             tools: tools
                 .iter()

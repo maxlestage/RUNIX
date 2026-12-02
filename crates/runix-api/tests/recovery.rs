@@ -31,6 +31,7 @@ fn config() -> runix_api::Config {
         data: temp("data"),
         lab: false,
         limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
     }
 }
 

@@ -27,6 +27,13 @@ pub struct StoredFile {
 pub struct StoredArtifact {
     pub name: String,
     pub files: Vec<StoredFile>,
+    /// When the server received it (seconds since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<u64>,
+    /// When it expires (seconds since 1970): its files are then deleted, unless a
+    /// release holds them. Never, when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 impl StoredArtifact {
@@ -173,15 +180,49 @@ impl Store {
         valid(sha256) && self.path(sha256).is_file()
     }
 
-    /// Of these SHA-256, the ones the store does not have.
+    /// Of these SHA-256, the ones the store does not have. The ones it has are marked
+    /// as just used: about to be referenced again, they are not collected.
     pub fn missing<'a>(&self, wanted: impl IntoIterator<Item = &'a String>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for sha in wanted {
-            if !self.has(sha) && !out.contains(sha) {
+            if self.has(sha) {
+                let _ = File::options()
+                    .append(true)
+                    .open(self.path(sha))
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            } else if !out.contains(sha) {
                 out.push(sha.clone());
             }
         }
         out
+    }
+
+    /// Every kept file: its SHA-256, its size, and when it was last received or used.
+    pub fn blobs(&self) -> io::Result<Vec<(String, u64, std::time::SystemTime)>> {
+        let mut out = Vec::new();
+        let root = self.root.join("blobs");
+        let Ok(prefixes) = fs::read_dir(&root) else {
+            return Ok(out);
+        };
+        for prefix in prefixes.flatten() {
+            for entry in fs::read_dir(prefix.path())?.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if valid(&name) {
+                    let meta = entry.metadata()?;
+                    out.push((name, meta.len(), meta.modified()?));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Deletes a kept file.
+    pub fn remove(&self, sha256: &str) -> io::Result<()> {
+        if !valid(sha256) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a SHA-256"));
+        }
+        fs::remove_file(self.path(sha256))
     }
 
     /// The size of a kept file.
