@@ -76,7 +76,10 @@ fn each_channel_gets_what_it_asked_for_in_its_format() {
             token: None,
             public_url: Some("https://ci.example.org".into()),
         },
-        notify: channels,
+        notify: runix_notifications::Settings {
+            channels,
+            ..runix_notifications::Settings::default()
+        },
     };
     let server = serve(runix_api::router(config));
     let repo = temp("repo");

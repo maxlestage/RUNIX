@@ -12,7 +12,12 @@ use runix_runner::protocol::JobState;
 use crate::{Inner, Server, view};
 
 /// The events of the state as it is, each with its key.
-fn events(public_url: Option<&str>, inner: &Inner) -> Vec<(String, Notification)> {
+fn events(
+    public_url: Option<&str>,
+    stuck_after: std::time::Duration,
+    inner: &Inner,
+) -> Vec<(String, Notification)> {
+    let now = std::time::SystemTime::now();
     let link = |path: String| public_url.map(|u| format!("{}{path}", u.trim_end_matches('/')));
     let mut out = Vec::new();
     for p in &inner.pipelines {
@@ -35,6 +40,29 @@ fn events(public_url: Option<&str>, inner: &Inner) -> Vec<(String, Notification)
                         format!("approve it with `runix pipeline submit --approve {}` or in the web interface", planned.id),
                     ),
                 ));
+            }
+        }
+        // A job no online machine can run (not one that waits for a busy one), for
+        // long enough.
+        if !p.done && !p.paused {
+            for (job, planned) in p.jobs.iter().zip(&p.plan.jobs) {
+                let Some(why) = job.waiting.as_deref() else {
+                    continue;
+                };
+                let long = job
+                    .queued
+                    .and_then(|q| now.duration_since(q).ok())
+                    .is_some_and(|waited| waited >= stuck_after);
+                if job.state == JobState::Queued && !why.contains("busy") && long {
+                    out.push((
+                        format!("stuck:{}:{}", p.id, planned.id),
+                        base(
+                            "stuck",
+                            format!("{} #{}: {} is stuck", p.plan.name, p.id, planned.id),
+                            format!("no online machine can run it: {why}"),
+                        ),
+                    ));
+                }
             }
         }
         if !p.done {
@@ -128,8 +156,11 @@ fn events(public_url: Option<&str>, inner: &Inner) -> Vec<(String, Notification)
 }
 
 /// What was there already: not told.
-pub(crate) fn seed(inner: &Inner) -> HashSet<String> {
-    events(None, inner).into_iter().map(|(k, _)| k).collect()
+pub(crate) fn seed(inner: &Inner, stuck_after: std::time::Duration) -> HashSet<String> {
+    events(None, stuck_after, inner)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// Tells what is new.
@@ -140,9 +171,41 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
     let Ok(mut told) = server.notified.lock() else {
         return;
     };
-    for (key, n) in events(server.config.forge.public_url.as_deref(), inner) {
+    for (key, n) in events(
+        server.config.forge.public_url.as_deref(),
+        server.config.notify.stuck_after,
+        inner,
+    ) {
         if told.insert(key) {
             server.notifier.send(&n);
         }
     }
+}
+
+/// Looks for what is new on its own too: a job is stuck even when nobody asks.
+pub(crate) fn schedule(server: std::sync::Weak<Server>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(every) = server.upgrade().and_then(|s| {
+        (!s.notifier.is_empty()).then(|| {
+            (s.config.notify.stuck_after / 4).clamp(
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(30),
+            )
+        })
+    }) else {
+        return;
+    };
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            let Some(server) = server.upgrade() else {
+                break;
+            };
+            let mut inner = server.inner.lock().await;
+            inner.explain();
+            notify(&server, &inner);
+        }
+    });
 }

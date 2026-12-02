@@ -9,6 +9,7 @@ repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
 globset = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "hostname", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 serde_json = "1"
