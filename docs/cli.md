@@ -31,12 +31,18 @@ runix agent status
 runix agent status --json
 runix sbom
 runix sbom --format spdx --output sbom.spdx.json
+runix vulns
+runix vulns --fail-on high --json
 ```
 
 `runix sbom` writes the software bill of materials of the project, from its lockfiles
 (`Cargo.lock`, `package-lock.json`): every third-party package, its exact version,
 package URL, checksum and dependencies, as CycloneDX 1.6 (by default) or SPDX 2.3, in
-JSON.
+JSON. `runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm and
+other advisories) about those packages: each known vulnerability once (under all its
+ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
+it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by
+default, or `high`, `medium`, `low`, `never`).
 
 `pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
 simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.
