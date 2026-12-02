@@ -4,6 +4,7 @@
 //!
 //! ```yaml
 //! stuck_after: 10m           # a job no online machine can run, for that long
+//! slow_after: 1h             # a job that runs for that long
 //! channels:
 //!   - kind: slack            # webhook, slack, discord, teams, matrix
 //!     url: https://hooks.slack.com/services/…
@@ -18,12 +19,16 @@
 //!     url: smtps://user:password@smtp.example.org   # or smtp://host:25
 //!     from: RUNIX <ci@example.org>
 //!     to: [team@example.org]
+//!   - kind: slack
+//!     url: https://hooks.slack.com/services/…
+//!     digest: daily          # or weekly: a summary instead of each event
 //! ```
 //!
 //! Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job
 //! waits for one), `deployment` (a deployment succeeded or failed), `security` (a
 //! credential found in a log or an artifact), `stuck` (a job no online machine can run,
-//! for `stuck_after`). Each channel gets them in its own format,
+//! for `stuck_after`), `slow` (a job that runs for `slow_after`). A channel with
+//! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets them in its own format,
 //! one after the other, in the order they happened.
 
 use std::sync::Mutex;
@@ -48,9 +53,16 @@ pub struct Notification {
 }
 
 /// The events a channel gets when it does not say.
-pub const DEFAULT_EVENTS: [&str; 5] = ["failed", "approval", "deployment", "security", "stuck"];
+pub const DEFAULT_EVENTS: [&str; 6] = [
+    "failed",
+    "approval",
+    "deployment",
+    "security",
+    "stuck",
+    "slow",
+];
 /// Every event there is.
-pub const EVENTS: [&str; 7] = [
+pub const EVENTS: [&str; 8] = [
     "failed",
     "passed",
     "cancelled",
@@ -58,6 +70,7 @@ pub const EVENTS: [&str; 7] = [
     "deployment",
     "security",
     "stuck",
+    "slow",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -98,6 +111,20 @@ pub struct Channel {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Vec<String>,
+    /// `daily` or `weekly`: a summary of the period, instead of each event.
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+impl Channel {
+    /// How often its digest goes, when it has one.
+    pub fn digest_every(&self) -> Option<Duration> {
+        match self.digest.as_deref() {
+            Some("daily") => Some(Duration::from_secs(86_400)),
+            Some("weekly") => Some(Duration::from_secs(7 * 86_400)),
+            _ => None,
+        }
+    }
 }
 
 /// What `--notify` gives a server.
@@ -106,6 +133,10 @@ pub struct Settings {
     pub channels: Vec<Channel>,
     /// After how long a job no online machine can run is `stuck`.
     pub stuck_after: Duration,
+    /// After how long a running job is `slow`.
+    pub slow_after: Duration,
+    /// The period of every digest, instead of a day or a week (for tests).
+    pub digest_period: Option<Duration>,
 }
 
 impl Default for Settings {
@@ -113,6 +144,8 @@ impl Default for Settings {
         Settings {
             channels: Vec::new(),
             stuck_after: Duration::from_secs(600),
+            slow_after: Duration::from_secs(3600),
+            digest_period: None,
         }
     }
 }
@@ -142,6 +175,8 @@ struct File {
     #[serde(default)]
     stuck_after: Option<String>,
     #[serde(default)]
+    slow_after: Option<String>,
+    #[serde(default)]
     channels: Vec<Channel>,
 }
 
@@ -156,6 +191,10 @@ pub fn settings(text: &str) -> Result<Settings, String> {
     let stuck_after = match &file.stuck_after {
         Some(text) => duration(text).map_err(|e| format!("stuck_after: {e}"))?,
         None => Settings::default().stuck_after,
+    };
+    let slow_after = match &file.slow_after {
+        Some(text) => duration(text).map_err(|e| format!("slow_after: {e}"))?,
+        None => Settings::default().slow_after,
     };
     for (n, c) in file.channels.iter().enumerate() {
         let at = format!("channel {}", n + 1);
@@ -188,10 +227,15 @@ pub fn settings(text: &str) -> Result<Settings, String> {
         if c.kind == Kind::Matrix && (c.room.is_none() || c.token.is_none()) {
             return Err(format!("{at}: matrix needs room and token"));
         }
+        if c.digest.is_some() && c.digest_every().is_none() {
+            return Err(format!("{at}: digest is daily or weekly"));
+        }
     }
     Ok(Settings {
         channels: file.channels,
         stuck_after,
+        slow_after,
+        digest_period: None,
     })
 }
 
@@ -236,6 +280,10 @@ fn send_email(channel: &Channel, n: &Notification) -> Result<(), String> {
 impl Channel {
     /// Whether this channel wants that notification.
     pub fn wants(&self, n: &Notification) -> bool {
+        // A digest channel gets its digests, and nothing else.
+        if self.digest.is_some() || n.event == "digest" {
+            return false;
+        }
         let events_ok = if self.events.is_empty() {
             DEFAULT_EVENTS.contains(&n.event)
         } else {
@@ -353,9 +401,24 @@ impl Notifier {
         self.channels.is_empty()
     }
 
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
     /// To every channel that wants it.
     pub fn send(&self, n: &Notification) {
         let wanted: Vec<&Channel> = self.channels.iter().filter(|c| c.wants(n)).collect();
+        self.enqueue(&wanted, n);
+    }
+
+    /// To one channel (a digest).
+    pub fn send_to(&self, index: usize, n: &Notification) {
+        if let Some(c) = self.channels.get(index) {
+            self.enqueue(&[c], n);
+        }
+    }
+
+    fn enqueue(&self, wanted: &[&Channel], n: &Notification) {
         if wanted.is_empty() {
             return;
         }
@@ -405,7 +468,7 @@ impl Notifier {
             tx
         });
         for c in wanted {
-            let _ = tx.send((c.clone(), n.clone()));
+            let _ = tx.send(((*c).clone(), n.clone()));
         }
     }
 }
@@ -453,6 +516,19 @@ mod tests {
             Duration::from_secs(600)
         );
         assert!(settings("stuck_after: soon\n").is_err());
+        let s = settings(
+            "slow_after: 30m\nchannels:\n  - kind: slack\n    url: https://x\n    digest: weekly\n",
+        )
+        .unwrap();
+        assert_eq!(s.slow_after, Duration::from_secs(1800));
+        assert_eq!(
+            s.channels[0].digest_every(),
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        assert!(
+            settings("channels:\n  - kind: slack\n    url: https://x\n    digest: hourly\n")
+                .is_err()
+        );
     }
 
     #[test]
@@ -485,6 +561,7 @@ mod tests {
             token: Some("t".into()),
             from: None,
             to: Vec::new(),
+            digest: None,
         };
         let (_, slack) = channel(Kind::Slack).request(&n, 1);
         assert_eq!(

@@ -115,6 +115,7 @@ runix server --otlp-endpoint http://localhost:4318
 
 ```yaml
 stuck_after: 10m
+slow_after: 1h
 channels:
   - kind: slack
     url: https://hooks.slack.com/services/T000/B000/XXXX
@@ -136,20 +137,27 @@ channels:
     from: RUNIX <ci@example.org>
     to: [team@example.org]
     events: [failed, stuck]
+  - kind: slack
+    url: https://hooks.slack.com/services/T000/B000/YYYY
+    digest: weekly
   - kind: webhook
     url: https://example.org/runix-events
-    events: [failed, passed, cancelled, approval, deployment, security, stuck]
+    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow]
 ```
 
 Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job waits
 for one), `deployment` (a deployment succeeded or failed, rollbacks included),
 `security` (a credential found in a log or an artifact), `stuck` (a job no online
-machine can run, for `stuck_after`, 10 minutes by default: checked even when no agent
-asks anything); all but `passed` and `cancelled` when a channel does not say. Each kind
+machine can run, for `stuck_after`, 10 minutes by default), `slow` (a job that runs for
+`slow_after`, an hour by default), both checked even when nobody asks anything; all but
+`passed` and `cancelled` when a channel does not say. A channel with `digest: daily` (or
+`weekly`) gets instead, once a day or a week, a summary of the period: the pipelines
+that ended (passed, failed, cancelled, and which failed), the deployments, the jobs
+that wait for an approval. Each kind
 gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflows
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
-happened. Digests are not there yet.
+happened.
 
 ## Credentials in the logs and the artifacts
 
