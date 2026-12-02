@@ -43,6 +43,7 @@ pub struct ServerOptions {
     pub require_sbom: bool,
     pub block_vulnerabilities: Option<String>,
     pub osv: String,
+    pub block_leaks: bool,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -63,6 +64,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         require_sbom,
         block_vulnerabilities,
         osv,
+        block_leaks,
     } = options;
     let block = match block_vulnerabilities.as_deref() {
         None => None,
@@ -81,6 +83,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         require_sbom,
         block_vulnerabilities: block,
         osv,
+        block_leaks,
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint

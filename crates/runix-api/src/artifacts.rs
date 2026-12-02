@@ -134,7 +134,48 @@ pub(crate) fn accept(
                 false
             }
         })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|mut artifact| {
+            artifact.leaks = leaks(server, &artifact);
+            if !artifact.leaks.is_empty() {
+                log.push(Line {
+                    stream: Stream::Runix,
+                    text: format!(
+                        "{} in artifact {}: {}",
+                        crate::LEAKED,
+                        artifact.name,
+                        artifact.leaks.join(", ")
+                    ),
+                });
+            }
+            artifact
+        })
         .collect()
+}
+
+/// The credentials of known services in the text files of an artifact (up to 5 MB each).
+fn leaks(server: &crate::Server, artifact: &StoredArtifact) -> Vec<String> {
+    let mut out = Vec::new();
+    for file in artifact.files.iter().filter(|f| f.size <= 5 << 20) {
+        let Ok(path) = server.store.checked(&file.sha256) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for leak in runix_security::leaks::in_text(&file.path, &text) {
+            out.push(format!(
+                "{}:{} {} {}",
+                leak.file, leak.line, leak.rule, leak.excerpt
+            ));
+        }
+    }
+    out
 }
 
 /// A file of an artifact of a job, checked, as a download.

@@ -525,6 +525,34 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
                 .map(move |(_, planned)| format!("#{} {}", p.id, planned.id))
         })
         .collect();
+    let in_artifacts: Vec<String> = inner
+        .pipelines
+        .iter()
+        .flat_map(|p| {
+            p.jobs.iter().flat_map(move |j| {
+                j.artifacts
+                    .iter()
+                    .filter(|a| !a.leaks.is_empty())
+                    .map(move |a| format!("#{} {}", p.id, a.name))
+            })
+        })
+        .collect();
+    if !in_artifacts.is_empty() {
+        alerts.push(Alert {
+            name: "secrets-in-artifacts".into(),
+            severity: "warning".into(),
+            summary: format!(
+                "{} artifacts hold a credential (to revoke): {}",
+                in_artifacts.len(),
+                in_artifacts
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+    }
     if !leaked.is_empty() {
         alerts.push(Alert {
             name: "secrets-in-logs".into(),

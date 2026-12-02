@@ -350,6 +350,10 @@ enum Command {
         /// The OSV API the vulnerabilities are checked against.
         #[arg(long, default_value = "https://api.osv.dev")]
         osv: String,
+        /// Policy: a release is not published when a credential of a known service was
+        /// found in its files.
+        #[arg(long)]
+        block_leaks: bool,
     },
 }
 
@@ -1701,6 +1705,7 @@ fn main() -> ExitCode {
             require_sbom,
             block_vulnerabilities,
             osv,
+            block_leaks,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1723,6 +1728,7 @@ fn main() -> ExitCode {
                 require_sbom,
                 block_vulnerabilities,
                 osv,
+                block_leaks,
             },
             &paint,
         ),

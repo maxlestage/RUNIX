@@ -90,6 +90,8 @@ pub struct Policy {
     pub block_vulnerabilities: Option<runix_security::vulns::Severity>,
     /// The OSV API.
     pub osv: String,
+    /// Nor with a credential of a known service in its files.
+    pub block_leaks: bool,
 }
 
 impl Default for Policy {
@@ -98,6 +100,7 @@ impl Default for Policy {
             require_sbom: false,
             block_vulnerabilities: None,
             osv: "https://api.osv.dev".into(),
+            block_leaks: false,
         }
     }
 }
