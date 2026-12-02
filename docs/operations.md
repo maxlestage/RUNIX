@@ -94,6 +94,13 @@ runix status --server http://127.0.0.1:7878
 runix server --otlp-endpoint http://localhost:4318
 ```
 
+## Credentials in the logs
+
+A line of a job's log that holds the credential of a known service (the rules of
+`runix leaks`) is kept with it replaced by `[redacted: RULE]`, followed by a line that
+says so; `GET /api/v1/alerts` raises `secrets-in-logs` with the jobs concerned: such a
+credential is to be revoked. (The secrets a job was given are masked anyway.)
+
 ## Release policies
 
 ```sh

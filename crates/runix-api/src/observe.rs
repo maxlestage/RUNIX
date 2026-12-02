@@ -508,6 +508,39 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
         .filter_map(|p| view(p).outcome)
         .take(20)
         .collect();
+    // Jobs whose log held a credential (redacted when it arrived).
+    let leaked: Vec<String> = inner
+        .pipelines
+        .iter()
+        .flat_map(|p| {
+            p.jobs
+                .iter()
+                .zip(&p.plan.jobs)
+                .filter(|(j, _)| {
+                    j.log.iter().any(|l| {
+                        l.stream == runix_executor::Stream::Runix
+                            && l.text.starts_with(crate::LEAKED)
+                    })
+                })
+                .map(move |(_, planned)| format!("#{} {}", p.id, planned.id))
+        })
+        .collect();
+    if !leaked.is_empty() {
+        alerts.push(Alert {
+            name: "secrets-in-logs".into(),
+            severity: "warning".into(),
+            summary: format!(
+                "{} jobs printed a credential (redacted, but to revoke): {}",
+                leaked.len(),
+                leaked
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+    }
     let failed = finished.iter().filter(|o| **o == Outcome::Failed).count();
     if finished.len() >= 4 && failed * 2 > finished.len() {
         alerts.push(Alert {
