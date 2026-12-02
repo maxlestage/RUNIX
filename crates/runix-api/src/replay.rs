@@ -14,7 +14,7 @@ use runix_runner::protocol::{Comparison, JobComparison, JobState, JobView, Submi
 
 use crate::{Job, Pipeline, Shared, refuse, settle, view};
 
-fn describe(status: &Status) -> String {
+pub(crate) fn describe(status: &Status) -> String {
     match status {
         Status::Passed => "passed".into(),
         Status::Failed { step, code } => match code {
@@ -164,6 +164,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         pull_request: original.pull_request,
         fork: original.fork,
         status_url: None,
+        comments_url: None,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();

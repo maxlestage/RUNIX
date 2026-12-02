@@ -44,6 +44,10 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   linked to the pipeline (`--public-url`); a pull request shows it. GitHub gives the
   address in its payloads; Gitea and Forgejo take the same request on their API. The
   statuses go out in the order they were made.
+- **Pull request comment**: with the same token, the pipeline of a pull request writes
+  one comment on it when it ends, replaced (not repeated) when the pull request is
+  updated: its result, each job with its tests, the failed tests with their message,
+  and what the scans found (credentials in the logs and the artifacts).
 
 ## Agents
 

@@ -237,6 +237,9 @@ struct PullRequest {
     number: u64,
     head: Side,
     base: Side,
+    /// GitHub: where its comments go.
+    #[serde(default)]
+    comments_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -296,6 +299,14 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
         isolated: fork && server.config.policy.isolate_forks,
         status_url: event.repository.as_ref().and_then(|r| {
             crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), &pr.head.sha)
+        }),
+        comments_url: pr.comments_url.clone().or_else(|| {
+            event
+                .repository
+                .as_ref()
+                .and_then(|r| r.url.as_deref())
+                .filter(|u| u.contains("/api/"))
+                .map(|u| format!("{}/issues/{}/comments", u.trim_end_matches('/'), pr.number))
         }),
     };
     let context = Context {

@@ -221,6 +221,8 @@ struct Pipeline {
     fork: bool,
     /// Where its status is reported, at the Git forge.
     status_url: Option<String>,
+    /// Where the comment of its pull request goes.
+    comments_url: Option<String>,
 }
 
 /// Where the code of a new pipeline comes from.
@@ -232,6 +234,8 @@ pub(crate) struct Origin {
     pub(crate) isolated: bool,
     /// Where its status is reported, at the Git forge.
     pub(crate) status_url: Option<String>,
+    /// Where the comment of its pull request goes.
+    pub(crate) comments_url: Option<String>,
 }
 
 impl Pipeline {
@@ -247,6 +251,7 @@ impl Pipeline {
             pull_request: self.pull_request,
             fork: self.fork,
             status_url: self.status_url.clone(),
+            comments_url: self.comments_url.clone(),
         }
     }
 }
@@ -395,6 +400,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             pull_request: stored.pipeline.pull_request,
             fork: stored.pipeline.fork,
             status_url: stored.pipeline.status_url,
+            comments_url: stored.pipeline.comments_url,
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
@@ -657,6 +663,14 @@ impl Server {
                     &self.config.forge,
                     url,
                     forge::status_of(&self.config.forge, pipeline),
+                );
+            }
+            if let Some(url) = &pipeline.comments_url {
+                forge::comment(
+                    &self.config.forge,
+                    url,
+                    &pipeline.plan.name,
+                    forge::comment_of(&self.config.forge, pipeline),
                 );
             }
             let Some(endpoint) = &self.config.otlp else {
@@ -1496,6 +1510,7 @@ impl Inner {
             pull_request: origin.pull_request,
             fork: origin.fork,
             status_url: origin.status_url.clone(),
+            comments_url: origin.comments_url.clone(),
         };
         // A fork's code runs only where it is isolated: in a container.
         if origin.isolated {
