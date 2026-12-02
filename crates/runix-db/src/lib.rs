@@ -39,6 +39,8 @@ pub struct PipelineRow {
     pub replay_of: Option<u64>,
     pub plan: Plan,
     pub approve: Vec<String>,
+    /// None of its jobs is handed out.
+    pub paused: bool,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -187,8 +189,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -198,6 +200,7 @@ impl Db {
         .bind(Json(&pipeline.approve))
         .bind(&pipeline.branch)
         .bind(pipeline.replay_of.map(int))
+        .bind(pipeline.paused)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -322,6 +325,16 @@ impl Db {
             })
         })
         .collect()
+    }
+
+    /// A pipeline paused, or resumed.
+    pub async fn set_paused(&self, pipeline: u64, paused: bool) -> Result<(), Error> {
+        sqlx::query("UPDATE pipelines SET paused = $2 WHERE id = $1")
+            .bind(int(pipeline))
+            .bind(paused)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// A node of the cluster is there, in this role.
@@ -463,7 +476,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -482,6 +495,7 @@ impl Db {
                 replay_of: row
                     .try_get::<Option<i64>, _>("replay_of")?
                     .and_then(|n| u64::try_from(n).ok()),
+                paused: row.try_get("paused")?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received

@@ -798,6 +798,35 @@ enum PipelineCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// Cancel a pipeline of a RUNIX server (or one of its jobs, with --job): what had
+    /// not ended ends cancelled, and the agents stop what they run of it.
+    Cancel {
+        pipeline: u64,
+        /// Only this job (its name, or its full id for a job of a matrix).
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Pause a pipeline of a RUNIX server: none of its jobs is handed out until it is
+    /// resumed (those running go on).
+    Pause {
+        pipeline: u64,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Resume a paused pipeline.
+    Resume {
+        pipeline: u64,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// The runs of the project, the latest first.
     List,
     /// Run again what did not pass in a run (the last one, by default), with the workflow
@@ -1254,6 +1283,7 @@ fn run_pipeline(
                     Status::Reused(run) => {
                         format!("{} {id} reused: it passed in run #{run}", paint.ok("↺"))
                     }
+                    Status::Cancelled(why) => format!("{} {id} cancelled: {why}", paint.dim("⊗")),
                 };
                 println!("{line}");
             }
@@ -1311,6 +1341,7 @@ fn run_pipeline(
             "waiting for an approval",
             ExitCode::from(3),
         ),
+        Outcome::Cancelled => (paint.dim("⊗"), "cancelled", ExitCode::FAILURE),
     };
     let mut summary = format!(
         "{mark} pipeline {word} · run #{} · {} passed",
@@ -1553,6 +1584,31 @@ fn main() -> ExitCode {
                     wait,
                 },
         } => remote::replay(pipeline, &server, token, wait, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Cancel {
+                    pipeline,
+                    job,
+                    server,
+                    token,
+                },
+        } => remote::control(pipeline, "cancel", job, &server, token, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Pause {
+                    pipeline,
+                    server,
+                    token,
+                },
+        } => remote::control(pipeline, "pause", None, &server, token, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Resume {
+                    pipeline,
+                    server,
+                    token,
+                },
+        } => remote::control(pipeline, "resume", None, &server, token, &paint),
         Command::Server {
             listen,
             offline_after,
@@ -2018,6 +2074,7 @@ fn list_runs(paint: &Paint) -> ExitCode {
             Outcome::Hybrid => (paint.wrap("35", "◐"), "hybrid"),
             Outcome::Failed => (paint.err("✗"), "failed"),
             Outcome::Waiting => (paint.wrap("33", "‖"), "waiting"),
+            Outcome::Cancelled => (paint.dim("⊗"), "cancelled"),
         };
         let count = |f: fn(&Status) -> bool| report.jobs.iter().filter(|j| f(&j.status)).count();
         let mut jobs = vec![format!("{} passed", count(|s| *s == Status::Passed))];

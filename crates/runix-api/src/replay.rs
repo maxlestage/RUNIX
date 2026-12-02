@@ -27,6 +27,7 @@ fn describe(status: &Status) -> String {
         Status::Unavailable(why) => format!("unavailable ({why})"),
         Status::WaitingApproval => "waiting for approval".into(),
         Status::Reused(run) => format!("reused from #{run}"),
+        Status::Cancelled(why) => format!("cancelled ({why})"),
     }
 }
 
@@ -159,6 +160,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         done: false,
         created: std::time::SystemTime::now(),
         traced: false,
+        paused: false,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();

@@ -85,6 +85,15 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
                 format!("pipeline #{} waits for an approval", pipeline.id),
             ));
         }
+        Some(Outcome::Cancelled) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "pipeline #{} was cancelled: no release from it",
+                    pipeline.id
+                ),
+            ));
+        }
         Some(Outcome::Hybrid) if !request.simulated => {
             return Err(refuse(
                 StatusCode::CONFLICT,

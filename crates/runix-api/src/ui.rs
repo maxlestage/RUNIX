@@ -248,6 +248,7 @@ fn state_badge(state: &JobState) -> (&'static str, &'static str) {
             Status::Unavailable(_) => ("warn", "unavailable"),
             Status::WaitingApproval => ("wait", "waiting for approval"),
             Status::Reused(_) => ("reuse", "reused"),
+            Status::Cancelled(_) => ("off", "cancelled"),
         },
     }
 }
@@ -259,6 +260,7 @@ fn outcome_badge(outcome: Option<Outcome>) -> (&'static str, &'static str) {
         Some(Outcome::Failed) => ("bad", "failed"),
         Some(Outcome::Hybrid) => ("sim", "hybrid"),
         Some(Outcome::Waiting) => ("wait", "waiting for approval"),
+        Some(Outcome::Cancelled) => ("off", "cancelled"),
     }
 }
 

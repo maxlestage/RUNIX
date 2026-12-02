@@ -13,6 +13,8 @@ pub enum End {
     /// Stopped by a signal.
     Killed,
     TimedOut,
+    /// Stopped because the job was cancelled.
+    Cancelled,
     /// It could not start.
     Error(String),
 }
@@ -113,6 +115,11 @@ pub fn run_command(mut cmd: Command, deadline: Option<Instant>, output: &Output)
                 stop(&mut child);
                 let _ = child.wait();
                 return End::TimedOut;
+            }
+            if output.cancelled() {
+                stop(&mut child);
+                let _ = child.wait();
+                return End::Cancelled;
             }
             std::thread::sleep(Duration::from_millis(20));
         }

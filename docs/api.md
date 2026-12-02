@@ -15,7 +15,7 @@ everything but `/api/v1/nodes`.
 | Method | Path | Who | What |
 |---|---|---|---|
 | `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run); it gets its id and secret |
-| `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs |
+| `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs; the answer names those of them cancelled, which it stops |
 | `POST` | `/api/v1/agents/jobs/next` | agent | The next job this machine can run, if any (204 otherwise) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/lines` | agent | Lines of a job's log; `?attempt=A&from=N` numbers them, and a batch sent again is kept once |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/finish` | agent | The result of a job, with its artifacts and tests; sent again with its attempt, it is received once |
@@ -28,6 +28,10 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/pipelines/{pipeline}` | token | A pipeline, its jobs and where each runs or why it waits |
 | `POST` | `/api/v1/pipelines/{pipeline}/replay` | token | Replay it at the same commit with the same plan |
 | `GET` | `/api/v1/pipelines/{pipeline}/compare` | token | A replay against its original, job by job |
+| `POST` | `/api/v1/pipelines/{pipeline}/cancel` | token | Cancel it: its jobs that had not ended end cancelled, the running ones are stopped by their agents |
+| `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/cancel` | token | Cancel one job; what depends on it does not run |
+| `POST` | `/api/v1/pipelines/{pipeline}/pause` | token | Pause it: none of its jobs is handed out |
+| `POST` | `/api/v1/pipelines/{pipeline}/resume` | token | Resume it |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/log` | token | The log of a job, as text |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | token | A file of an artifact, checked against its SHA-256 |
 | `GET` | `/api/v1/tests` | token | The tests of the pipelines: `?runs=N&branch=…&runner=…&platform=…` |

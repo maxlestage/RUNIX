@@ -222,7 +222,12 @@ fn draw(settings: &Settings, job: &str, attempt: u32) -> f64 {
 }
 
 /// Plays a job: every step logged as simulated, a failure where the settings say so.
-pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line>>) -> JobResult {
+pub fn play(
+    settings: &Settings,
+    assignment: &Assignment,
+    lines: &Mutex<Vec<Line>>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> JobResult {
     let started = Instant::now();
     let say = |text: String| {
         if let Ok(mut lines) = lines.lock() {
@@ -249,6 +254,18 @@ pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
         std::thread::sleep(settings.step);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            say(format!("cancelled: step {step} is not played"));
+            return JobResult {
+                id: job.id.clone(),
+                status: Status::Cancelled(format!("cancelled during step {step}")),
+                attempts: 1,
+                duration: started.elapsed(),
+                log: None,
+                artifacts: Vec::new(),
+                tests: Vec::new(),
+            };
+        }
         match action {
             Action::Builtin { name } => say(format!("$ {name}")),
             Action::Run { command, .. } => {
@@ -332,8 +349,12 @@ pub fn play(settings: &Settings, assignment: &Assignment, lines: &Mutex<Vec<Line
 /// The way a simulated agent plays the jobs, for [`runix_runner::serve_with`].
 pub fn player(settings: Settings) -> runix_runner::Play {
     Arc::new(
-        move |assignment: &Assignment, _dir: &Path, _keep: bool, lines: Arc<Mutex<Vec<Line>>>| {
-            play(&settings, assignment, &lines)
+        move |assignment: &Assignment,
+              _dir: &Path,
+              _keep: bool,
+              lines: Arc<Mutex<Vec<Line>>>,
+              cancel: Arc<std::sync::atomic::AtomicBool>| {
+            play(&settings, assignment, &lines, &cancel)
         },
     )
 }
@@ -418,7 +439,7 @@ mod tests {
             ..Settings::default()
         };
         let lines = Mutex::new(Vec::new());
-        let result = play(&settings, &assignment("ios"), &lines);
+        let result = play(&settings, &assignment("ios"), &lines, &Default::default());
         assert_eq!(result.status, Status::Simulated);
         let lines = lines.into_inner().unwrap();
         assert!(lines.iter().all(|l| l.text.starts_with(MARK)), "{lines:?}");
@@ -433,8 +454,18 @@ mod tests {
             seed: 42,
             ..Settings::default()
         };
-        let a = play(&settings, &assignment("ios"), &Mutex::new(Vec::new()));
-        let b = play(&settings, &assignment("ios"), &Mutex::new(Vec::new()));
+        let a = play(
+            &settings,
+            &assignment("ios"),
+            &Mutex::new(Vec::new()),
+            &Default::default(),
+        );
+        let b = play(
+            &settings,
+            &assignment("ios"),
+            &Mutex::new(Vec::new()),
+            &Default::default(),
+        );
         assert!(matches!(a.status, Status::Failed { code: Some(c), .. } if (1..=126).contains(&c)));
         assert_eq!(a.status, b.status);
         // With a rate of a half, some jobs fail and others do not.
@@ -448,6 +479,7 @@ mod tests {
                     &half,
                     &assignment(&format!("job{i}")),
                     &Mutex::new(Vec::new()),
+                    &Default::default(),
                 );
                 r.status == Status::Simulated
             })

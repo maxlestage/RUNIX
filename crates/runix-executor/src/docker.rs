@@ -116,7 +116,9 @@ impl Container {
             match process::run_command(pull, None, output) {
                 End::Exited(0) => {}
                 End::Exited(code) => return Err(format!("cannot pull {image} (exit code {code})")),
-                End::Killed | End::TimedOut => return Err(format!("cannot pull {image}")),
+                End::Killed | End::TimedOut | End::Cancelled => {
+                    return Err(format!("cannot pull {image}"));
+                }
                 End::Error(e) => return Err(format!("cannot pull {image}: {e}")),
             }
         }
