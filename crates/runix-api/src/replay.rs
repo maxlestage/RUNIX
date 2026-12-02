@@ -157,6 +157,8 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         replay_of: Some(id),
         stored: false,
         done: false,
+        created: std::time::SystemTime::now(),
+        traced: false,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();

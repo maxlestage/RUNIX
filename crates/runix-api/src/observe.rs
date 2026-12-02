@@ -81,6 +81,7 @@ pub(crate) struct Metrics {
     pub(crate) placements: u64,
     pub(crate) queue_wait: Histogram,
     pub(crate) uploads: BTreeMap<&'static str, u64>,
+    pub(crate) traces: BTreeMap<&'static str, u64>,
 }
 
 /// A label value, escaped as the format wants.
@@ -287,6 +288,15 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
                 out,
                 "runix_artifact_uploads_total{{result=\"{result}\"}} {n}"
             );
+        }
+        metric(
+            &mut out,
+            "runix_traces_total",
+            "counter",
+            "Traces of pipelines sent to the OpenTelemetry collector, by result.",
+        );
+        for (result, n) in &m.traces {
+            let _ = writeln!(out, "runix_traces_total{{result=\"{result}\"}} {n}");
         }
         metric(
             &mut out,

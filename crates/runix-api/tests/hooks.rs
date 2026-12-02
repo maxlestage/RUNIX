@@ -26,6 +26,7 @@ fn start(secret: Option<&str>) -> String {
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
+        otlp: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

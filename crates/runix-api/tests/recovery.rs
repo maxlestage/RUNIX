@@ -32,6 +32,7 @@ fn config() -> runix_api::Config {
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
+        otlp: None,
     }
 }
 
