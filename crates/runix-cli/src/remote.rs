@@ -39,6 +39,8 @@ pub struct ServerOptions {
     pub limits: runix_api::Limits,
     pub artifact_retention: String,
     pub artifact_quota: Option<String>,
+    pub audit_retention: String,
+    pub audit_addresses: String,
     pub otlp_endpoint: Option<String>,
     pub require_sbom: bool,
     pub block_vulnerabilities: Option<String>,
@@ -64,6 +66,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         limits,
         artifact_retention,
         artifact_quota,
+        audit_retention,
+        audit_addresses,
         otlp_endpoint,
         require_sbom,
         block_vulnerabilities,
@@ -144,9 +148,30 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let audit = if audit_retention == "never" {
+        None
+    } else {
+        match runix_workflow::units::parse_duration(&audit_retention) {
+            Ok(seconds) if seconds > 0 => Some(Duration::from_secs(seconds)),
+            Ok(_) => {
+                eprintln!("{} --audit-retention: no time at all", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("{} --audit-retention: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let Some(audit_addresses) = runix_api::Addresses::parse(&audit_addresses) else {
+        eprintln!("{} --audit-addresses: full, masked or none", paint.err("✗"));
+        return ExitCode::FAILURE;
+    };
     let retention = runix_api::Retention {
         keep,
         quota,
+        audit,
+        audit_addresses,
         ..runix_api::Retention::default()
     };
     let listen = listen.as_str();
@@ -961,19 +986,109 @@ pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
 }
 
 /// `runix audit --server …`: the last actions on a server.
-pub fn audit(
-    server: &str,
-    token: Option<String>,
-    limit: usize,
-    json: bool,
-    paint: &Paint,
-) -> ExitCode {
-    let Some(calls) = calls(server, token, paint) else {
+/// What `runix audit` asks for.
+pub struct AuditQuery {
+    pub server: String,
+    pub token: Option<String>,
+    pub limit: Option<usize>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub actor: Option<String>,
+    pub action: Option<String>,
+    pub format: String,
+}
+
+/// A moment, in seconds since 1970: `2026-12-01`, `2026-12-01T09:00:00Z`, or how long
+/// ago (`7d`, `12h`).
+pub(crate) fn moment(text: &str, now: u64) -> Result<u64, String> {
+    if let Ok(ago) = runix_workflow::units::parse_duration(text) {
+        return Ok(now.saturating_sub(ago));
+    }
+    let (date, time) = text.split_once('T').unwrap_or((text, "00:00:00Z"));
+    let number = |s: &str| {
+        s.parse::<i64>()
+            .map_err(|_| format!("`{text}` is not a moment"))
+    };
+    let parts: Vec<&str> = date.split('-').collect();
+    let [y, m, d] = parts.as_slice() else {
+        return Err(format!(
+            "`{text}`: a date (2026-12-01), a time (2026-12-01T09:00:00Z) or how long ago (7d)"
+        ));
+    };
+    let (y, m, d) = (number(y)?, number(m)?, number(d)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return Err(format!("`{text}` is not a date"));
+    }
+    let time = time
+        .strip_suffix('Z')
+        .ok_or_else(|| format!("`{text}`: a time in UTC ends with Z"))?;
+    let hms: Vec<&str> = time.split(':').collect();
+    let [h, mi, se] = hms.as_slice() else {
+        return Err(format!("`{text}`: hours, minutes and seconds"));
+    };
+    let (h, mi, se) = (number(h)?, number(mi)?, number(se)?);
+    // Days since 1970-01-01 from a civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + se)
+        .map_err(|_| format!("`{text}` is before 1970"))
+}
+
+/// `runix audit`.
+pub fn audit(query: AuditQuery, paint: &Paint) -> ExitCode {
+    let Some(calls) = calls(&query.server, query.token.clone(), paint) else {
         return ExitCode::FAILURE;
     };
-    let entries = calls
-        .get(&format!("{}?limit={limit}", protocol::AUDIT))
-        .and_then(parse::<Vec<protocol::AuditEntry>>);
+    if !matches!(query.format.as_str(), "text" | "json" | "jsonl" | "csv") {
+        eprintln!("{} --format: text, json, jsonl or csv", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let export = matches!(query.format.as_str(), "csv" | "jsonl");
+    let mut url = match (query.limit, export) {
+        (Some(n), _) => format!("{}?limit={n}", protocol::AUDIT),
+        (None, true) => format!("{}?format={}", protocol::AUDIT, query.format),
+        (None, false) => format!("{}?limit=50", protocol::AUDIT),
+    };
+    for (key, value) in [("since", &query.since), ("until", &query.until)] {
+        if let Some(text) = value {
+            match moment(text, now) {
+                Ok(at) => url.push_str(&format!("&{key}={at}")),
+                Err(e) => {
+                    eprintln!("{} --{key}: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    for (key, value) in [("actor", &query.actor), ("action", &query.action)] {
+        if let Some(v) = value {
+            url.push_str(&format!("&{key}={}", protocol::encode(v)));
+        }
+    }
+    if export {
+        if query.limit.is_some() {
+            url.push_str(&format!("&format={}", query.format));
+        }
+        return match calls.get(&url) {
+            Ok(body) => {
+                print!("{body}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let entries = calls.get(&url).and_then(parse::<Vec<protocol::AuditEntry>>);
     let entries = match entries {
         Ok(e) => e,
         Err(e) => {
@@ -981,12 +1096,12 @@ pub fn audit(
             return ExitCode::FAILURE;
         }
     };
-    if json {
+    if query.format == "json" {
         println!("{}", serde_json::to_string(&entries).unwrap_or_default());
         return ExitCode::SUCCESS;
     }
     if entries.is_empty() {
-        println!("{}", paint.dim("no action yet"));
+        println!("{}", paint.dim("no action"));
     }
     for e in &entries {
         let status = if e.status < 400 {
@@ -994,11 +1109,17 @@ pub fn audit(
         } else {
             paint.err(&e.status.to_string())
         };
+        let what = if e.action.is_empty() {
+            format!("{} {}", e.method, e.path)
+        } else {
+            match &e.object {
+                Some(o) => format!("{} {o}", e.action),
+                None => e.action.clone(),
+            }
+        };
         println!(
-            "{} {status} {} {} {}",
+            "{} {status} {what} {}",
             paint.dim(&utc(e.at)),
-            e.method,
-            e.path,
             paint.dim(&format!("· {} · {}", e.actor, e.ip))
         );
     }
@@ -1945,6 +2066,28 @@ pub fn lab_fault(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn moments_are_dates_times_or_how_long_ago() {
+        let now = 1_796_341_200; // 2026-12-03T23:40:00Z
+        assert_eq!(super::moment("2026-12-03T23:40:00Z", now), Ok(now));
+        assert_eq!(
+            super::moment("2026-12-03", now),
+            Ok(now - (23 * 3600 + 40 * 60))
+        );
+        assert_eq!(super::moment("1970-01-01", now), Ok(0));
+        assert_eq!(super::moment("2000-03-01", now), Ok(951_868_800));
+        assert_eq!(super::moment("7d", now), Ok(now - 7 * 86_400));
+        assert_eq!(super::moment("90m", now), Ok(now - 5_400));
+        for bad in [
+            "yesterday",
+            "2026-13-01",
+            "2026-12-03T23:40:00",
+            "1969-12-31",
+        ] {
+            assert!(super::moment(bad, now).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn utc_dates() {
         assert_eq!(super::utc(0), "1970-01-01 00:00:00Z");

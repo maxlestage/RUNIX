@@ -78,7 +78,7 @@ everything but `/api/v1/nodes`.
 | `DELETE` | `/api/v1/lab/faults` | token | Clear every fault |
 | `GET` | `/api/v1/health` | token | Every service checked: database, artifact store, secrets, agents (503 when one is down) |
 | `GET` | `/api/v1/alerts` | token | The built-in alerts in force |
-| `GET` | `/api/v1/audit` | token | The audit trail, the newest first: `?limit=N` |
+| `GET` | `/api/v1/audit` | token | The audit trail, the newest first: `?limit=N`, `since`, `until` (seconds since 1970), `actor`, `action`; `format=csv` or `jsonl`: an export, the oldest first |
 | `GET` | `/api/v1/whoami` | token | The name, role and permissions of the token |
 | `GET` | `/api/v1/tokens` | token | The named tokens: name, role, maker, creation, expiry, revocation (never their values) |
 | `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in }` (seconds); its value is in the answer, only there |

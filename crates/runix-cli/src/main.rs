@@ -224,7 +224,8 @@ enum Command {
         input: PathBuf,
     },
     /// The audit trail of a RUNIX server: every action (what changes something), who
-    /// did it (a fingerprint of the token, never the token), from where, and the answer.
+    /// did it (the name of the token, never the token), from where, what and on what,
+    /// and the answer; narrowed by time, actor and action, or exported.
     Audit {
         /// The server, e.g. http://127.0.0.1:7878.
         #[arg(long)]
@@ -232,10 +233,26 @@ enum Command {
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,
-        /// How many actions, the newest first.
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// As JSON.
+        /// How many actions, the newest: 50 by default, every one in an export.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// From this moment on: a date (2026-12-01), a time (2026-12-01T09:00:00Z), or
+        /// how long ago (7d, 12h).
+        #[arg(long)]
+        since: Option<String>,
+        /// Before this moment (the same forms).
+        #[arg(long)]
+        until: Option<String>,
+        /// Only this actor (`token:ci-bot`, `web:alice`, `webhook`…).
+        #[arg(long)]
+        actor: Option<String>,
+        /// Only this action (`token.revoke`, `secret.set`, `pipeline.create`…).
+        #[arg(long)]
+        action: Option<String>,
+        /// `text`, `json`, or an export, the oldest first: `csv` or `jsonl`.
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// As JSON (the same as `--format json`).
         #[arg(long)]
         json: bool,
     },
@@ -388,6 +405,14 @@ enum Command {
         /// The files of the releases are always kept.
         #[arg(long)]
         artifact_quota: Option<String>,
+        /// How long the actions of the audit trail are kept: 365d, 90d…, or `never`
+        /// (they are then kept forever).
+        #[arg(long, default_value = "never")]
+        audit_retention: String,
+        /// What the audit trail keeps of the address of each action: `full`, `masked`
+        /// (its network: /24, /48) or `none`.
+        #[arg(long, default_value = "full")]
+        audit_addresses: String,
         /// An OpenTelemetry collector the traces of the pipelines go to, over OTLP/HTTP
         /// (e.g. http://localhost:4318; or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, or
         /// OTEL_EXPORTER_OTLP_ENDPOINT).
@@ -1812,8 +1837,25 @@ fn main() -> ExitCode {
             server,
             token,
             limit,
+            since,
+            until,
+            actor,
+            action,
+            format,
             json,
-        } => remote::audit(&server, token, limit, json, &paint),
+        } => remote::audit(
+            remote::AuditQuery {
+                server,
+                token,
+                limit,
+                since,
+                until,
+                actor,
+                action,
+                format: if json { "json".into() } else { format },
+            },
+            &paint,
+        ),
         Command::Tests {
             runs,
             server: Some(server),
@@ -1872,6 +1914,8 @@ fn main() -> ExitCode {
             auth_failures,
             artifact_retention,
             artifact_quota,
+            audit_retention,
+            audit_addresses,
             otlp_endpoint,
             require_sbom,
             block_vulnerabilities,
@@ -1899,6 +1943,8 @@ fn main() -> ExitCode {
                 },
                 artifact_retention,
                 artifact_quota,
+                audit_retention,
+                audit_addresses,
                 otlp_endpoint,
                 require_sbom,
                 block_vulnerabilities,

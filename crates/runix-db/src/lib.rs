@@ -304,26 +304,44 @@ impl Db {
     /// An action, in the audit trail.
     pub async fn audit(&self, entry: &AuditEntry) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO audit (actor, ip, method, route, path, status) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO audit (at, actor, ip, method, route, path, status, action, object)
+             VALUES (to_timestamp($1), $2, $3, $4, $5, $6, $7, $8, $9)",
         )
+        .bind(entry.at as f64)
         .bind(&entry.actor)
         .bind(&entry.ip)
         .bind(&entry.method)
         .bind(&entry.route)
         .bind(&entry.path)
         .bind(i32::from(entry.status))
+        .bind(&entry.action)
+        .bind(&entry.object)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// The last `limit` actions of the audit trail, the newest first.
-    pub async fn audit_trail(&self, limit: usize) -> Result<Vec<AuditEntry>, Error> {
+    /// The last `limit` actions of the audit trail the filter keeps, the newest first.
+    pub async fn audit_trail(
+        &self,
+        limit: usize,
+        filter: &runix_runner::protocol::AuditFilter,
+    ) -> Result<Vec<AuditEntry>, Error> {
         sqlx::query(
-            "SELECT EXTRACT(EPOCH FROM at)::float8 AS at, actor, ip, method, route, path, status
-             FROM audit ORDER BY id DESC LIMIT $1",
+            "SELECT EXTRACT(EPOCH FROM at)::float8 AS at, actor, ip, method, route, path, status,
+                    action, object
+             FROM audit
+             WHERE ($2::float8 IS NULL OR at >= to_timestamp($2))
+               AND ($3::float8 IS NULL OR at < to_timestamp($3))
+               AND ($4::text IS NULL OR actor = $4)
+               AND ($5::text IS NULL OR action = $5)
+             ORDER BY id DESC LIMIT $1",
         )
         .bind(int(limit))
+        .bind(filter.since.map(|s| s as f64))
+        .bind(filter.until.map(|u| u as f64))
+        .bind(&filter.actor)
+        .bind(&filter.action)
         .fetch_all(&self.pool)
         .await?
         .into_iter()
@@ -336,9 +354,21 @@ impl Db {
                 route: row.try_get("route")?,
                 path: row.try_get("path")?,
                 status: u16::try_from(row.try_get::<i32, _>("status")?).unwrap_or(0),
+                action: row.try_get("action")?,
+                object: row.try_get("object")?,
             })
         })
         .collect()
+    }
+
+    /// Removes the actions of the audit trail older than `before` (seconds since 1970);
+    /// how many.
+    pub async fn expire_audit(&self, before: u64) -> Result<u64, Error> {
+        Ok(sqlx::query("DELETE FROM audit WHERE at < to_timestamp($1)")
+            .bind(before as f64)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
     }
 
     /// A pipeline paused, or resumed.

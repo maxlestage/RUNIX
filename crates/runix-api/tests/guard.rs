@@ -225,3 +225,108 @@ fn the_audit_trail_outlives_the_server() {
         ("DELETE", "/api/v1/secrets/OLD", status)
     );
 }
+
+#[test]
+fn the_audit_trail_says_what_on_what_is_narrowed_exported_and_expires() {
+    let mut config = config("detail", runix_api::Limits::default());
+    config.retention.audit_addresses = runix_api::Addresses::Masked;
+    config.retention.audit = Some(Duration::from_secs(2));
+    let server = start(move || runix_api::router(config));
+    let auth = format!("Bearer {TOKEN}");
+    let put = http()
+        .put(format!("{server}{}", protocol::secret("DEPLOY_KEY")))
+        .header("Authorization", &auth)
+        .send_json(SetSecret {
+            repository: "https://example.org/app.git".into(),
+            branches: Vec::new(),
+            value: runix_secrets::Value("s3cr3t-value".into()),
+        })
+        .unwrap();
+    assert!(put.status().is_success());
+    let token = http()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", &auth)
+        .send_json(serde_json::json!({ "name": "ci-bot", "role": "viewer" }))
+        .unwrap();
+    assert_eq!(token.status(), 201);
+
+    let entries = trail(&server);
+    let what: Vec<(&str, Option<&str>, &str)> = entries
+        .iter()
+        .map(|e| (e.action.as_str(), e.object.as_deref(), e.ip.as_str()))
+        .collect();
+    assert_eq!(
+        what,
+        [
+            ("token.create", None, "127.0.0.0/24"),
+            ("secret.set", Some("secret DEPLOY_KEY"), "127.0.0.0/24"),
+        ]
+    );
+
+    // Narrowed by action and by time.
+    let narrowed: Vec<AuditEntry> = get(
+        &server,
+        &format!("{}?action=secret.set", protocol::AUDIT),
+        TOKEN,
+    )
+    .body_mut()
+    .read_json()
+    .unwrap();
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(narrowed[0].route, "/api/v1/secrets/{name}");
+    let later: Vec<AuditEntry> = get(
+        &server,
+        &format!("{}?since={}", protocol::AUDIT, entries[0].at + 1),
+        TOKEN,
+    )
+    .body_mut()
+    .read_json()
+    .unwrap();
+    assert!(later.is_empty(), "{later:?}");
+
+    // Exported, the oldest first.
+    let mut csv = get(&server, &format!("{}?format=csv", protocol::AUDIT), TOKEN);
+    assert_eq!(csv.status(), 200);
+    assert_eq!(
+        csv.headers()["content-disposition"],
+        "attachment; filename=\"audit.csv\""
+    );
+    let csv = csv.body_mut().read_to_string().unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "at,actor,ip,method,route,path,status,action,object"
+    );
+    assert_eq!(lines.len(), 3, "{csv}");
+    assert!(lines[1].ends_with(",secret.set,secret DEPLOY_KEY"), "{csv}");
+    assert!(lines[2].contains(",token.create,"), "{csv}");
+    let jsonl = get(&server, &format!("{}?format=jsonl", protocol::AUDIT), TOKEN)
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    let parsed: Vec<AuditEntry> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(parsed.len(), 2, "{jsonl}");
+    assert_eq!(parsed[0].action, "secret.set");
+    assert_eq!(
+        get(&server, &format!("{}?format=xml", protocol::AUDIT), TOKEN).status(),
+        400
+    );
+    assert!(!csv.contains("s3cr3t") && !jsonl.contains("rnx_"));
+
+    // Kept two seconds: once they are past, the collection removes them.
+    std::thread::sleep(Duration::from_millis(3100));
+    let collected: protocol::Collection = http()
+        .post(format!("{server}{}", protocol::COLLECT))
+        .header("Authorization", &auth)
+        .send_empty()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(collected.audit_removed, 2, "{collected:?}");
+    let left = trail(&server);
+    assert!(left.iter().all(|e| e.action != "secret.set"), "{left:?}");
+}

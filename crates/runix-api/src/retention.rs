@@ -3,6 +3,10 @@
 //! files no artifact references any more are deleted. The files of a release are kept
 //! as long as the release. A file received or asked about in the last `grace` is never
 //! deleted: an agent may be about to report the artifact that holds it.
+//!
+//! The audit trail has a retention of its own: the actions older than it are removed
+//! at each collection; and what is kept of the address of each action (all of it, a
+//! network, or nothing) is set by the server.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Weak;
@@ -30,6 +34,10 @@ pub struct Retention {
     pub every: Duration,
     /// A file received or asked about this recently is never deleted.
     pub grace: Duration,
+    /// How long the actions of the audit trail are kept; forever when `None`.
+    pub audit: Option<Duration>,
+    /// What the audit trail keeps of the address of each action.
+    pub audit_addresses: crate::guard::Addresses,
 }
 
 impl Default for Retention {
@@ -39,6 +47,8 @@ impl Default for Retention {
             quota: None,
             every: Duration::from_secs(600),
             grace: Duration::from_secs(3600),
+            audit: None,
+            audit_addresses: crate::guard::Addresses::Full,
         }
     }
 }
@@ -195,6 +205,7 @@ pub(crate) async fn collect(server: &Server) -> Collection {
         expired: expired.into_iter().collect(),
         deleted_files,
         freed_bytes,
+        audit_removed: crate::guard::expire(server, retention.audit).await,
     }
 }
 

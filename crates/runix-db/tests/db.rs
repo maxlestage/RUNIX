@@ -328,3 +328,81 @@ async fn named_tokens_are_kept_by_their_hash_only() {
     other.name = "copy".into();
     assert!(db.save_token(&other, &hash).await.is_err());
 }
+
+#[tokio::test]
+async fn the_audit_trail_is_narrowed_and_expires() {
+    use runix_runner::protocol::{AuditEntry, AuditFilter};
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let entry = |at: u64, actor: &str, action: &str, object: Option<&str>| AuditEntry {
+        at,
+        actor: actor.into(),
+        ip: "203.0.113.0/24".into(),
+        method: "POST".into(),
+        route: "/api/v1/x".into(),
+        path: "/api/v1/x".into(),
+        status: 200,
+        action: action.into(),
+        object: object.map(str::to_owned),
+    };
+    let kept = [
+        entry(1_000, "token:ci-bot", "pipeline.create", Some("pipeline 1")),
+        entry(
+            2_000,
+            "token:auditor",
+            "secret.set",
+            Some("secret DEPLOY_KEY"),
+        ),
+        entry(3_000, "token:ci-bot", "pipeline.cancel", Some("pipeline 1")),
+        entry(4_000, "web:alice", "token.revoke", Some("token ci-bot")),
+    ];
+    for e in &kept {
+        db.audit(e).await.unwrap();
+    }
+    let all = db.audit_trail(10, &AuditFilter::default()).await.unwrap();
+    assert_eq!(
+        all.iter().map(|e| e.at).collect::<Vec<_>>(),
+        [4_000, 3_000, 2_000, 1_000]
+    );
+    assert_eq!(all[0], kept[3]);
+    let ci = AuditFilter {
+        actor: Some("token:ci-bot".into()),
+        ..AuditFilter::default()
+    };
+    assert_eq!(
+        db.audit_trail(10, &ci).await.unwrap(),
+        vec![kept[2].clone(), kept[0].clone()]
+    );
+    let window = AuditFilter {
+        since: Some(2_000),
+        until: Some(4_000),
+        ..AuditFilter::default()
+    };
+    let seen = db.audit_trail(10, &window).await.unwrap();
+    assert_eq!(
+        seen.iter().map(|e| e.at).collect::<Vec<_>>(),
+        [3_000, 2_000]
+    );
+    let action = AuditFilter {
+        action: Some("secret.set".into()),
+        ..AuditFilter::default()
+    };
+    assert_eq!(
+        db.audit_trail(10, &action).await.unwrap(),
+        vec![kept[1].clone()]
+    );
+    assert_eq!(
+        db.audit_trail(1, &AuditFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Older than 2500: two removed, two left.
+    assert_eq!(db.expire_audit(2_500).await.unwrap(), 2);
+    let left = db.audit_trail(10, &AuditFilter::default()).await.unwrap();
+    assert_eq!(
+        left.iter().map(|e| e.at).collect::<Vec<_>>(),
+        [4_000, 3_000]
+    );
+}
