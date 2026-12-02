@@ -156,6 +156,8 @@ struct Job {
     tools: Vec<protocol::Tool>,
     /// The tests of its reports.
     tests: Vec<runix_tests::TestCase>,
+    /// Its code coverage, from its reports.
+    coverage: Option<runix_tests::coverage::Coverage>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -190,6 +192,7 @@ impl Job {
             artifacts: self.artifacts.clone(),
             tools: self.tools.clone(),
             tests: self.tests.clone(),
+            coverage: self.coverage.clone(),
             received: self.received,
         }
     }
@@ -381,6 +384,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 artifacts: row.artifacts.clone(),
                 tools: row.tools.clone(),
                 tests: row.tests.clone(),
+                coverage: row.coverage.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 received: row.received,
                 queued: None,
@@ -1394,6 +1398,7 @@ async fn finish(
         // The tests of a job that really ran, failed or not.
         if !simulated {
             p.jobs[job].tests = result.tests;
+            p.jobs[job].coverage = result.coverage;
         }
         p.jobs[job].state = JobState::Done(status);
         settle(p);
@@ -1545,6 +1550,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 log: None,
                 artifacts: Vec::new(),
                 tests: Vec::new(),
+                coverage: None,
             }),
             _ => None,
         })
@@ -1567,6 +1573,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 artifacts: job.artifacts.clone(),
                 tools: job.tools.clone(),
                 tests: job.tests.clone(),
+                coverage: job.coverage.clone(),
             })
             .collect(),
         replay_of: p.replay_of,

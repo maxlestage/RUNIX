@@ -12,6 +12,8 @@
 //! - **slow** tests: the slowest of the last run;
 //! - **duration regressions**: a test much slower than it used to be.
 
+pub mod coverage;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 

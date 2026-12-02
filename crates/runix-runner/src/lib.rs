@@ -420,6 +420,7 @@ pub fn serve_with(
                     log: None,
                     artifacts: Vec::new(),
                     tests: Vec::new(),
+                    coverage: None,
                 });
                 say(&format!("{}: {:?}", result.id, result.status));
                 ended.push(Ended {
@@ -670,6 +671,7 @@ fn execute(
             log: None,
             artifacts: Vec::new(),
             tests: Vec::new(),
+            coverage: None,
         };
     }
     let on_event: Arc<dyn Fn(&Event) + Send + Sync> = {

@@ -259,6 +259,9 @@ pub struct JobView {
     /// The tests of its reports.
     #[serde(default)]
     pub tests: Vec<runix_tests::TestCase>,
+    /// Its code coverage, from its reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<runix_tests::coverage::Coverage>,
 }
 
 /// `GET` (a list of [`Release`]) or `POST` (a [`NewRelease`]): the releases.

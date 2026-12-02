@@ -62,6 +62,8 @@ pub struct JobRow {
     pub artifacts: Vec<StoredArtifact>,
     pub tools: Vec<Tool>,
     pub tests: Vec<runix_tests::TestCase>,
+    /// Its code coverage, from its reports.
+    pub coverage: Option<runix_tests::coverage::Coverage>,
     /// Lines of its log received from the agent of its current attempt (to take a batch
     /// sent again only once).
     pub received: u64,
@@ -516,7 +518,7 @@ impl Db {
                 comments_url: row.try_get("comments_url")?,
             };
             let jobs = sqlx::query(
-                "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received
+                "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage
                  FROM jobs WHERE pipeline = $1 ORDER BY index",
             )
             .bind(id)
@@ -540,6 +542,10 @@ impl Db {
                         artifacts: decode("artifacts", job.try_get("artifacts")?)?,
                         tools: decode("tools", job.try_get("tools")?)?,
                         tests: decode("tests", job.try_get("tests")?)?,
+                        coverage: job
+                            .try_get::<Option<serde_json::Value>, _>("coverage")?
+                            .map(|v| decode("coverage", v))
+                            .transpose()?,
                         received: u64::try_from(job.try_get::<i64, _>("received")?).unwrap_or(0),
                     },
                     Vec::new(),
@@ -572,11 +578,11 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     job: &JobRow,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = $4, agent_id = $5, agent_name = $6, attempts = $7, waiting = $8,
-           artifacts = $9, tools = $10, tests = $11, received = $12, updated_at = now()",
+           artifacts = $9, tools = $10, tests = $11, received = $12, coverage = $13, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(int32(index))
@@ -590,6 +596,7 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(Json(&job.tools))
     .bind(Json(&job.tests))
     .bind(int(job.received))
+    .bind(job.coverage.as_ref().map(Json))
     .execute(executor)
     .await?;
     Ok(())

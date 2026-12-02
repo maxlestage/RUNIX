@@ -43,6 +43,8 @@ pub enum Action {
     },
     /// A test report to read (JUnit XML): a file, or a folder of them.
     Tests { report: String },
+    /// A coverage report to read (LCOV or Cobertura XML).
+    Coverage { report: String },
 }
 
 /// What a cached job reads: globs of files of the project, all of them when empty.
@@ -209,6 +211,9 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         Step::Tests(t) => Action::Tests {
             report: fill(&t.tests, values),
         },
+        Step::Coverage(c) => Action::Coverage {
+            report: fill(&c.coverage, values),
+        },
         Step::Unknown(_) => return None,
     })
 }
@@ -265,6 +270,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
             fill(&a.artifact.name, values)
         ),
         Step::Tests(t) => format!("tests {}", fill(&t.tests, values)),
+        Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
         Step::Unknown(_) => String::new(),
     }
 }

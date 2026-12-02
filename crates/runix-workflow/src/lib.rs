@@ -185,6 +185,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.push(&a.artifact.name);
             }
             Step::Tests(t) => texts.push(&t.tests),
+            Step::Coverage(c) => texts.push(&c.coverage),
             Step::Unknown(_) => {}
         }
     }
@@ -299,6 +300,16 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     say(format!(
                         "step {n}: `tests` is a path inside the working directory, not `{}`",
                         t.tests
+                    ));
+                }
+                Step::Coverage(c)
+                    if c.coverage.trim().is_empty()
+                        || c.coverage.starts_with('/')
+                        || c.coverage.split('/').any(|p| p == "..") =>
+                {
+                    say(format!(
+                        "step {n}: `coverage` is a path inside the working directory, not `{}`",
+                        c.coverage
                     ));
                 }
                 Step::Unknown(keys) => {
