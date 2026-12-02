@@ -94,6 +94,20 @@ runix status --server http://127.0.0.1:7878
 runix server --otlp-endpoint http://localhost:4318
 ```
 
+## Release policies
+
+```sh
+runix server --require-sbom --block-vulnerabilities critical
+```
+
+A release finds its SBOM among the files of its pipeline's artifacts (the first JSON
+file that is a CycloneDX or SPDX document: `runix sbom` writes one), and its signature
+covers it. With `--require-sbom`, a release without one is not published. With
+`--block-vulnerabilities LEVEL` (`critical`, `high`, `medium`, `low`), its packages are
+checked against OSV when it is published, and a known vulnerability at or above that
+level stops it, named in the refusal; when OSV cannot be asked, nothing is published
+(`--osv` sets the API).
+
 ## Limits and audit
 
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by

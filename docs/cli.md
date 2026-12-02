@@ -60,6 +60,7 @@ runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-r
 runix status --server http://127.0.0.1:7878
 runix audit --server http://127.0.0.1:7878 --limit 20
 runix server --artifact-retention 7d --artifact-quota 50GB
+runix server --require-sbom --block-vulnerabilities critical
 runix artifacts collect --server http://127.0.0.1:7878
 ```
 

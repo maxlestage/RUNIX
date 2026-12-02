@@ -75,6 +75,30 @@ pub struct Config {
     /// An OpenTelemetry collector (`http://host:4318`) the traces of the pipelines go to,
     /// over OTLP/HTTP; none when absent.
     pub otlp: Option<String>,
+    /// What a release needs before it is published.
+    pub policy: Policy,
+}
+
+/// The security policies of the releases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// A release is published only with an SBOM among its files.
+    pub require_sbom: bool,
+    /// Nor with a known vulnerability at or above this level (checked against OSV,
+    /// from its SBOM, when it is published).
+    pub block_vulnerabilities: Option<runix_security::vulns::Severity>,
+    /// The OSV API.
+    pub osv: String,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy {
+            require_sbom: false,
+            block_vulnerabilities: None,
+            osv: "https://api.osv.dev".into(),
+        }
+    }
 }
 
 struct Agent {

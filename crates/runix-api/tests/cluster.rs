@@ -38,6 +38,7 @@ fn node(
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
         otlp: None,
+        policy: runix_api::Policy::default(),
     };
     let node = runix_api::Node {
         name: name.to_owned(),
