@@ -606,6 +606,37 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
 /// local port, removed when dropped.
 pub mod backup;
 
+/// The migrations this version of RUNIX knows, by version.
+pub fn known_migrations() -> Vec<i64> {
+    sqlx::migrate!("./migrations")
+        .iter()
+        .map(|m| m.version)
+        .collect()
+}
+
+/// What a database is, read without changing anything: its PostgreSQL version, and the
+/// migrations of RUNIX applied to it.
+pub async fn inspect(url: &str) -> Result<(String, Vec<i64>), Error> {
+    use sqlx::Connection;
+    let mut connection = sqlx::PgConnection::connect(url).await?;
+    let version: String = sqlx::query_scalar("SHOW server_version")
+        .fetch_one(&mut connection)
+        .await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = '_sqlx_migrations')",
+    )
+    .fetch_one(&mut connection)
+    .await?;
+    let applied = if exists {
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+            .fetch_all(&mut connection)
+            .await?
+    } else {
+        Vec::new()
+    };
+    Ok((version, applied))
+}
+
 pub mod scratch {
     use std::process::Command;
 
