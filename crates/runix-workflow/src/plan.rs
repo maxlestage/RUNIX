@@ -105,7 +105,27 @@ pub struct PlannedJob {
     /// The packages of the monorepo it is about.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// The containers started before its steps and removed after them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<PlannedService>,
 }
+
+/// A service of a job, as the executor starts it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlannedService {
+    /// Its name: the steps reach it through `RUNIX_SERVICE_{NAME}_HOST` and `_PORT`.
+    pub name: String,
+    pub image: String,
+    pub env: IndexMap<String, String>,
+    pub ports: Vec<u16>,
+    /// The command run in it until it succeeds.
+    pub ready: Option<String>,
+    /// How long it may take to be ready, in seconds.
+    pub timeout: u64,
+}
+
+/// How long a service may take to be ready, when its workflow does not say.
+pub const SERVICE_TIMEOUT: u64 = 60;
 
 /// The jobs of a pipeline, in stages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -329,6 +349,26 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 resources: job.resources.clone(),
                 secrets: job.secrets.clone(),
                 packages: job.packages.clone(),
+                services: job
+                    .services
+                    .iter()
+                    .map(|(name, service)| PlannedService {
+                        name: name.clone(),
+                        image: fill(&service.image, &values),
+                        env: service
+                            .env
+                            .iter()
+                            .map(|(k, v)| (k.clone(), fill(&v.to_string(), &values)))
+                            .collect(),
+                        ports: service.ports.clone(),
+                        ready: service.ready.as_ref().map(|r| fill(r, &values)),
+                        timeout: service
+                            .timeout
+                            .as_deref()
+                            .and_then(|t| crate::units::parse_duration(t).ok())
+                            .unwrap_or(SERVICE_TIMEOUT),
+                    })
+                    .collect(),
                 cache: match &job.cache {
                     Some(crate::model::Cache::On(true)) => Some(CacheRule { inputs: Vec::new() }),
                     Some(crate::model::Cache::Spec(spec)) => Some(CacheRule {

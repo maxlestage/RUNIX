@@ -20,6 +20,8 @@ pub struct Need {
     /// Runs in a container: the machine needs Docker (and the job runs Linux, whatever
     /// the machine runs).
     pub docker: bool,
+    /// Starts services (containers) next to its steps: the machine needs Docker.
+    pub services: bool,
 }
 
 impl Need {
@@ -29,6 +31,7 @@ impl Need {
             arch: job.arch.clone(),
             pool: job.pool.clone(),
             docker: job.container.is_some(),
+            services: !job.services.is_empty(),
         }
     }
 }
@@ -48,6 +51,9 @@ fn pool_requirement(pool: &str) -> &'static str {
 /// Whether `profile` can run a job that needs `need`, or why not.
 pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
     let m = &profile.machine;
+    if need.services && !profile.has("docker") {
+        return Err(format!("{}: no Docker to run its services", m.name));
+    }
     if need.docker {
         if !profile.has("docker") {
             return Err(format!("{}: no Docker to run the container", m.name));
@@ -209,6 +215,7 @@ mod tests {
             arch: arch.map(str::to_owned),
             pool: pool.map(str::to_owned),
             docker,
+            services: false,
         }
     }
 
@@ -278,6 +285,20 @@ mod tests {
             panic!();
         };
         assert!(reasons.contains(&"linux-01: offline".to_owned()));
+    }
+
+    #[test]
+    fn services_need_docker_on_any_system() {
+        let mut n = need(Some("macos"), None, None, false);
+        n.services = true;
+        assert_eq!(
+            fits(&n, &machine("mac-02", "macos", "x86_64", &[])),
+            Err("mac-02: no Docker to run its services".to_owned())
+        );
+        assert_eq!(
+            fits(&n, &machine("mac-03", "macos", "arm64", &["docker"])),
+            Ok(())
+        );
     }
 
     #[test]

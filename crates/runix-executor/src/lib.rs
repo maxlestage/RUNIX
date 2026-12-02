@@ -13,6 +13,7 @@
 mod checkout;
 pub mod docker;
 mod process;
+mod services;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -249,7 +250,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
     let docker = plan
         .jobs
         .iter()
-        .any(|j| j.container.is_some())
+        .any(|j| j.container.is_some() || !j.services.is_empty())
         .then(docker::available);
     let mut results: Vec<Option<JobResult>> = vec![None; plan.jobs.len()];
     // Jobs handed to a thread.
@@ -449,6 +450,12 @@ fn decide(
         if let Err(reason) = runix_scheduler::fits(&runix_scheduler::Need::of(job), machine) {
             return Some(Status::Unavailable(reason));
         }
+    } else if !job.services.is_empty()
+        && let Some(Err(e)) = docker
+    {
+        return Some(Status::Unavailable(format!(
+            "its services need Docker: {e}"
+        )));
     } else if job.container.is_some() {
         // A container runs Linux, on any machine that runs Docker.
         if let Some(Err(e)) = docker {
@@ -786,7 +793,7 @@ fn look_up(
     let inputs = runix_cache::inputs(&context.project, &files, &rule.inputs)?;
     // What the job does: its steps, its image, its matrix values.
     let signature = runix_cache::sha256(
-        serde_json::to_string(&(&job.actions, &job.container, &job.matrix))
+        serde_json::to_string(&(&job.actions, &job.container, &job.matrix, &job.services))
             .map_err(|e| e.to_string())?
             .as_bytes(),
     );
@@ -834,6 +841,34 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         };
     }
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
+    // Its services, ready, before its steps; removed when the attempt ends.
+    let running_services = if job.services.is_empty() {
+        None
+    } else {
+        let prefix = format!(
+            "runix-{}-{unique}-{}-{}-{attempt}",
+            std::process::id(),
+            context.run,
+            slug(&job.id)
+        );
+        match services::Services::start(
+            &job.services,
+            &prefix,
+            job.container.is_some(),
+            deadline,
+            output,
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                output.line(Stream::Runix, &e);
+                let _ = fs::remove_dir_all(&workdir);
+                return Attempt::Failed {
+                    step: 0,
+                    code: None,
+                };
+            }
+        }
+    };
     // A container of the image, when the job asks for one; removed when the attempt ends.
     let container = match &job.container {
         Some(image) => {
@@ -857,6 +892,16 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         }
         None => None,
     };
+    if let (Some(c), Some(s)) = (&container, &running_services)
+        && let Err(e) = s.connect(&c.name)
+    {
+        output.line(Stream::Runix, &e);
+        let _ = fs::remove_dir_all(&workdir);
+        return Attempt::Failed {
+            step: 0,
+            code: None,
+        };
+    }
     let workspace = if container.is_some() {
         docker::WORKSPACE.to_owned()
     } else {
@@ -869,6 +914,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
     ];
+    // Where its services are.
+    if let Some(s) = &running_services {
+        env.extend(s.env.iter().cloned());
+    }
     // The secrets it asked for, as environment variables.
     env.extend(context.secrets_of(job));
     for (axis, value) in &job.matrix {

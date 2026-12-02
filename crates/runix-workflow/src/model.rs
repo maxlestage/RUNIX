@@ -134,6 +134,30 @@ pub struct Job {
     /// touches one of them (or what they depend on). Every change touches it when empty.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// Containers started before its steps and removed after them (a database, a
+    /// queue…), by name.
+    #[serde(default)]
+    pub services: IndexMap<String, Service>,
+}
+
+/// `services: { db: { image: postgres:18, env: {…}, ports: [5432], ready: pg_isready } }`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    /// The image (OCI) it runs.
+    pub image: String,
+    /// Its environment variables.
+    #[serde(default)]
+    pub env: IndexMap<String, Scalar>,
+    /// The ports it listens on, reached by the steps.
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    /// A command run in it until it succeeds: the steps start once it is ready.
+    #[serde(default)]
+    pub ready: Option<String>,
+    /// How long it may take to be ready (`60s` when not given).
+    #[serde(default)]
+    pub timeout: Option<String>,
 }
 
 /// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job

@@ -32,7 +32,9 @@ use indexmap::IndexMap;
 pub use condition::Context;
 pub use model::RetryReason;
 pub use model::{Execution, Job, Step};
-pub use plan::{Action, CacheRule, Plan, PlannedJob, RetryPolicy, Skip, normalize_arch, plan};
+pub use plan::{
+    Action, CacheRule, Plan, PlannedJob, PlannedService, RetryPolicy, Skip, normalize_arch, plan,
+};
 pub use trigger::{GitEvent, starts};
 
 /// The workflow format this version of RUNIX reads.
@@ -165,6 +167,14 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     if let Some(container) = &job.container {
         texts.push(container.image());
     }
+    for service in job.services.values() {
+        texts.push(&service.image);
+        texts.extend(service.ready.as_deref());
+        texts.extend(service.env.values().filter_map(|v| match v {
+            model::Scalar::Text(t) => Some(t.as_str()),
+            _ => None,
+        }));
+    }
     if let Some(machine) = &job.machine {
         texts.push(machine.os.as_str());
         texts.extend(machine.pool.as_deref());
@@ -272,6 +282,52 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 say(format!(
                     "container: a container runs Linux, not {os} (a Mac job needs the Mac runner)"
                 ));
+            }
+        }
+        for (name, service) in &job.services {
+            let mut say = |m: String| say(format!("service `{name}`: {m}"));
+            if name.is_empty()
+                || name.len() > 32
+                || !name.starts_with(|c: char| c.is_ascii_lowercase())
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                say(
+                    "a name in lowercase letters, digits and `-`, from a letter (32 at most)"
+                        .into(),
+                );
+            }
+            let image = service.image.trim();
+            if image.is_empty() {
+                say("its image is needed".into());
+            } else if !image.contains("${{") && image.contains(char::is_whitespace) {
+                say(format!("`{image}` is not an image name"));
+            }
+            if service.ports.contains(&0) {
+                say("a port from 1 to 65535".into());
+            }
+            for key in service.env.keys() {
+                let mut chars = key.chars();
+                let ok = matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !ok {
+                    say(format!("env `{key}`: letters, digits and `_`"));
+                }
+            }
+            if service
+                .ready
+                .as_deref()
+                .is_some_and(|r| r.trim().is_empty())
+            {
+                say("ready: the command is empty".into());
+            }
+            if let Some(text) = &service.timeout {
+                match units::parse_duration(text) {
+                    Err(e) => say(format!("timeout: {e}")),
+                    Ok(0) => say(format!("timeout: `{text}` is no time at all")),
+                    Ok(_) => {}
+                }
             }
         }
         for (index, step) in job.steps.iter().enumerate() {
@@ -478,6 +534,83 @@ mod expiry {
             let text = ok.replace("1d12h", bad);
             let problems = crate::parse(&text).unwrap_err().problems().join("\n");
             assert!(problems.contains("expire_in"), "{bad}: {problems}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod services {
+    const OK: &str = r#"jobs:
+  test:
+    runner: linux
+    matrix: { pg: [17, 18] }
+    services:
+      db:
+        image: postgres:${{ matrix.pg }}-alpine
+        env: { POSTGRES_PASSWORD: secret, PGPORT: 5432, POSTGRES_DB: 'shop-${{ matrix.pg }}' }
+        ports: [5432]
+        ready: pg_isready -U postgres
+      cache:
+        image: redis:8-alpine
+        ports: [6379]
+        timeout: 2m
+    steps: [{ run: ./test.sh }]
+"#;
+
+    #[test]
+    fn services_are_planned_per_job_of_the_matrix() {
+        let plan = crate::plan(&crate::parse(OK).unwrap(), &Default::default());
+        assert_eq!(plan.jobs.len(), 2);
+        let services = &plan.jobs[1].services;
+        assert_eq!(services.len(), 2);
+        let db = &services[0];
+        assert_eq!(
+            (db.name.as_str(), db.image.as_str(), &db.ports[..]),
+            ("db", "postgres:18-alpine", &[5432][..])
+        );
+        assert_eq!(db.env["PGPORT"], "5432");
+        assert_eq!(db.env["POSTGRES_DB"], "shop-18");
+        assert_eq!(db.ready.as_deref(), Some("pg_isready -U postgres"));
+        assert_eq!(db.timeout, crate::plan::SERVICE_TIMEOUT);
+        assert_eq!(services[1].timeout, 120);
+        assert!(services[1].ready.is_none());
+    }
+
+    #[test]
+    fn a_wrong_service_is_said() {
+        for (from, to, said) in [
+            (
+                "      db:\n",
+                "      Db_1:\n",
+                "service `Db_1`: a name in lowercase",
+            ),
+            (
+                "image: redis:8-alpine",
+                "image: ' '",
+                "service `cache`: its image is needed",
+            ),
+            (
+                "image: redis:8-alpine",
+                "image: redis 8",
+                "`redis 8` is not an image name",
+            ),
+            ("ports: [6379]", "ports: [0]", "a port from 1 to 65535"),
+            ("POSTGRES_PASSWORD:", "'BAD-KEY':", "env `BAD-KEY`"),
+            ("timeout: 2m", "timeout: soon", "service `cache`: timeout"),
+            (
+                "ready: pg_isready -U postgres",
+                "ready: ' '",
+                "ready: the command is empty",
+            ),
+            ("ports: [6379]", "volumes: [/data]", "volumes"),
+        ] {
+            let text = OK.replace(from, to);
+            assert_ne!(text, OK, "{from}");
+            let problems = match crate::parse(&text) {
+                Ok(_) => String::new(),
+                Err(e) => e.problems().join("\n"),
+            };
+            assert!(problems.contains(said), "{to}: {problems}");
         }
     }
 }
