@@ -142,6 +142,24 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// The known vulnerabilities of the packages of the project (its lockfiles), from
+    /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
+    /// severity, its ids and the versions that fix it. Exit code 1 when one is at least
+    /// as serious as --fail-on: a step that blocks a release.
+    Vulns {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// critical, high, medium, low, or never.
+        #[arg(long, default_value = "critical")]
+        fail_on: String,
+        /// The OSV API (or RUNIX_OSV_URL).
+        #[arg(long)]
+        osv: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The audit trail of a RUNIX server: every action (what changes something), who
     /// did it (a fingerprint of the token, never the token), from where, and the answer.
     Audit {
@@ -859,6 +877,101 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
     Ok((workflow, source))
 }
 
+/// `runix vulns`.
+fn vulns(
+    project: &Path,
+    fail_on: &str,
+    osv: Option<String>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_security::vulns::Severity;
+    let threshold = match fail_on {
+        "never" => None,
+        other => match Severity::parse(other) {
+            Some(s) => Some(s),
+            None => {
+                eprintln!(
+                    "{} --fail-on: critical, high, medium, low or never",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let inventory = match runix_security::inventory(project) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let osv = osv
+        .or_else(|| std::env::var("RUNIX_OSV_URL").ok())
+        .unwrap_or_else(|| "https://api.osv.dev".into());
+    let findings = match runix_security::vulns::scan(&osv, &inventory.components) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let failing = threshold.is_some_and(|t| findings.iter().any(|f| f.severity >= t));
+    if json {
+        let list: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "package": f.purl,
+                    "ids": f.ids,
+                    "summary": f.summary,
+                    "severity": f.severity.name(),
+                    "score": f.score,
+                    "fixed": f.fixed,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+    } else {
+        for f in &findings {
+            let label = f.severity.name();
+            let mark = match f.severity {
+                Severity::Critical | Severity::High => paint.err(label),
+                Severity::Medium => paint.wrap("33", label),
+                _ => paint.dim(label),
+            };
+            println!(
+                "{mark} {} {} {}{}",
+                f.purl,
+                f.ids.join(" "),
+                f.summary,
+                if f.fixed.is_empty() {
+                    paint.dim(" · no fixed version")
+                } else {
+                    paint.dim(&format!(" · fixed in {}", f.fixed.join(", ")))
+                }
+            );
+        }
+        let mark = if failing {
+            paint.err("✗")
+        } else {
+            paint.ok("✓")
+        };
+        println!(
+            "{mark} {} vulnerabilit{} in {} packages ({})",
+            findings.len(),
+            if findings.len() == 1 { "y" } else { "ies" },
+            inventory.components.len(),
+            inventory.lockfiles.join(", ")
+        );
+    }
+    if failing {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// `runix sbom`.
 fn sbom(project: &Path, format: &str, output: Option<&Path>, paint: &Paint) -> ExitCode {
     let inventory = match runix_security::inventory(project) {
@@ -1398,6 +1511,12 @@ fn main() -> ExitCode {
             format,
             output,
         } => sbom(&project, &format, output.as_deref(), &paint),
+        Command::Vulns {
+            project,
+            fail_on,
+            osv,
+            json,
+        } => vulns(&project, &fail_on, osv, json, &paint),
         Command::Audit {
             server,
             token,

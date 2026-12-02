@@ -131,6 +131,24 @@ jobs:
           expire_in: 14d
 ```
 
+A pipeline that stops before the release when a dependency has a critical
+vulnerability:
+
+```yaml
+jobs:
+  vulnerabilities:
+    runner: linux
+    steps:
+      - checkout
+      - run: runix vulns --fail-on critical
+  release:
+    runner: linux
+    depends_on: [vulnerabilities]
+    steps:
+      - checkout
+      - run: ./release.sh
+```
+
 An SBOM of each build, kept with it:
 
 ```yaml

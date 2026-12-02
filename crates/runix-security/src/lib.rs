@@ -1,11 +1,14 @@
 //! The security engine of RUNIX. For now: the software bill of materials (SBOM) of a
 //! project, read from its lockfiles (`Cargo.lock`, `package-lock.json`): every
 //! third-party package, at its exact version, with its package URL, its checksum and
-//! what it depends on, written as CycloneDX 1.6 or SPDX 2.3, in JSON.
+//! what it depends on, written as CycloneDX 1.6 or SPDX 2.3, in JSON; and the known
+//! vulnerabilities of those packages, from OSV ([`vulns`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod vulns;
 
 use base64::Engine;
 use serde_json::{Value, json};
