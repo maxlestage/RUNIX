@@ -465,6 +465,30 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates a named token, by the SHA-256 of its value.
+    pub async fn save_token(&self, info: &runix_auth::TokenInfo, hash: &[u8]) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO tokens (name, hash, body) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET body = $3, updated_at = now()",
+        )
+        .bind(&info.name)
+        .bind(hash)
+        .bind(Json(info))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The named tokens and the SHA-256 of their values, by name.
+    pub async fn tokens(&self) -> Result<Vec<(runix_auth::TokenInfo, Vec<u8>)>, Error> {
+        let rows = sqlx::query("SELECT hash, body FROM tokens ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| Ok((decode("token", row.try_get("body")?)?, row.try_get("hash")?)))
+            .collect()
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(

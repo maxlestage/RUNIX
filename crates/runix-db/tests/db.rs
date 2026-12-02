@@ -298,3 +298,33 @@ async fn environments_and_the_journal_are_kept() {
     assert_eq!(db.environments().await.unwrap(), vec![env]);
     assert_eq!(db.deployments().await.unwrap(), vec![d]);
 }
+
+#[tokio::test]
+async fn named_tokens_are_kept_by_their_hash_only() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let mut info = runix_auth::TokenInfo {
+        name: "ci-bot".into(),
+        role: runix_auth::Role::Developer,
+        created_at: 100,
+        created_by: "server".into(),
+        expires_at: Some(200),
+        revoked_at: None,
+    };
+    let hash = [7u8; 32];
+    db.save_token(&info, &hash).await.unwrap();
+    assert_eq!(
+        db.tokens().await.unwrap(),
+        vec![(info.clone(), hash.to_vec())]
+    );
+    // Revoked: the same row, changed.
+    info.revoked_at = Some(150);
+    db.save_token(&info, &hash).await.unwrap();
+    let kept = db.tokens().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0.revoked_at, Some(150));
+    // Another name with the same hash is refused.
+    let mut other = info.clone();
+    other.name = "copy".into();
+    assert!(db.save_token(&other, &hash).await.is_err());
+}

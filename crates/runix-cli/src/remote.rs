@@ -1441,6 +1441,138 @@ impl Calls {
     }
 }
 
+impl Calls {
+    fn delete(&self, path: &str) -> Result<String, String> {
+        self.answer(
+            http()
+                .delete(format!("{}{path}", self.server))
+                .header("Authorization", &self.auth)
+                .call(),
+        )
+    }
+}
+
+/// `runix token …`.
+pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
+    use crate::TokenCommand as C;
+    let (server, token) = match &command {
+        C::Create { server, token, .. }
+        | C::List { server, token }
+        | C::Revoke { server, token, .. }
+        | C::Whoami { server, token } => (server.clone(), token.clone()),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let when = |at: u64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if at > now {
+            crate::within(at)
+        } else {
+            crate::ago(at)
+        }
+    };
+    let result = match command {
+        C::Create {
+            name,
+            role,
+            expires,
+            ..
+        } => {
+            let Some(role) = runix_auth::Role::parse(&role) else {
+                eprintln!(
+                    "{} --role: {}",
+                    paint.err("✗"),
+                    runix_auth::Role::ALL.map(|r| r.name()).join(", ")
+                );
+                return ExitCode::FAILURE;
+            };
+            let expires_in = match expires
+                .as_deref()
+                .map(runix_workflow::units::parse_duration)
+                .transpose()
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("{} --expires: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            api.post(
+                protocol::TOKENS,
+                &runix_auth::NewToken {
+                    name,
+                    role,
+                    expires_in,
+                },
+            )
+            .and_then(parse::<runix_auth::Created>)
+            .map(|c| {
+                eprintln!(
+                    "{} token {} · {}{} · shown this once, keep it now:",
+                    paint.ok("✓"),
+                    c.info.name,
+                    c.info.role,
+                    c.info
+                        .expires_at
+                        .map(|at| format!(" · expires {}", when(at)))
+                        .unwrap_or_default()
+                );
+                println!("{}", c.token);
+            })
+        }
+        C::List { .. } => api
+            .get(protocol::TOKENS)
+            .and_then(parse::<Vec<runix_auth::TokenInfo>>)
+            .map(|list| {
+                if list.is_empty() {
+                    println!("no named token");
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                for t in list {
+                    let state = match (t.revoked_at, t.expires_at) {
+                        (Some(at), _) => paint.err(&format!("revoked {}", when(at))),
+                        (None, Some(at)) if at <= now => {
+                            paint.err(&format!("expired {}", when(at)))
+                        }
+                        (None, Some(at)) => paint.ok(&format!("expires {}", when(at))),
+                        (None, None) => paint.ok("active"),
+                    };
+                    println!(
+                        "{} · {} · made by {} {} · {state}",
+                        t.name,
+                        t.role,
+                        t.created_by,
+                        crate::ago(t.created_at)
+                    );
+                }
+            }),
+        C::Revoke { name, .. } => api
+            .delete(&format!("{}/{name}", protocol::TOKENS))
+            .map(|_| println!("{} {name} revoked", paint.ok("✓"))),
+        C::Whoami { .. } => api
+            .get(protocol::WHOAMI)
+            .and_then(parse::<runix_auth::WhoAmI>)
+            .map(|w| {
+                println!(
+                    "{} · {} · may {}",
+                    w.name,
+                    w.role,
+                    w.permissions
+                        .iter()
+                        .map(|p| p.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }),
+    };
+    done(result, paint)
+}
+
 fn calls(server: &str, token: Option<String>, paint: &Paint) -> Option<Calls> {
     let token = self::token(token, paint)?;
     Some(Calls {

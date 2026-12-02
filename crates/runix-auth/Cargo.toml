@@ -1,0 +1,15 @@
+[package]
+name = "runix-auth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Who may do what on a RUNIX server: the roles (owner, admin, maintainer, developer, viewer, runner and security administrators), their permissions, and the named tokens that carry them."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

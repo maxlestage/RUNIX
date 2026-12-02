@@ -327,3 +327,56 @@ fn a_job_survives_its_server_stopping_and_coming_back() {
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 }
+
+#[test]
+fn named_tokens_outlive_their_server() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let server = format!("http://{address}");
+    let make = |name: &str| -> String {
+        let mut r = http()
+            .post(format!("{server}{}", protocol::TOKENS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(serde_json::json!({ "name": name, "role": "developer" }))
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+        r.body_mut().read_json::<serde_json::Value>().unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let kept = make("kept");
+    let revoked = make("revoked");
+    let r = http()
+        .delete(format!("{server}{}/revoked", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    first.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let (address, _second) = start_at(&address, Some(&postgres.url));
+    let server = format!("http://{address}");
+    let whoami = |token: &str| {
+        http()
+            .get(format!("{server}{}", protocol::WHOAMI))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+    };
+    let mut r = whoami(&kept);
+    assert_eq!(r.status().as_u16(), 200);
+    let me: serde_json::Value = r.body_mut().read_json().unwrap();
+    assert_eq!(
+        (&me["name"], &me["role"]),
+        (&serde_json::json!("kept"), &serde_json::json!("developer"))
+    );
+    assert_eq!(whoami(&revoked).status().as_u16(), 401);
+}

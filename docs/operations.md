@@ -219,6 +219,23 @@ level stops it, named in the refusal; when OSV cannot be asked, nothing is publi
 (`--osv` sets the API). With `--block-leaks`, a release whose files hold a credential
 is not published.
 
+## Roles and tokens
+
+The tokens given to `runix server` (`--token`, `RUNIX_TOKEN`) are owner tokens. For
+everyone and everything else, make a named token with the role it needs: `owner`,
+`admin`, `maintainer`, `developer`, `viewer`, `runner-admin` (registers agents) or
+`security-admin` (the audit trail and the secrets); see [the API](api.md) for what each
+may do. An owner makes tokens of any role, an admin of the roles below admin. A token is
+shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
+restart), and refused once revoked or expired; revoking it ends its web sessions.
+
+```sh
+runix token create ci-bot --role developer --expires 90d --server http://127.0.0.1:7878
+runix token create build-machines --role runner-admin --server http://127.0.0.1:7878
+runix token list --server http://127.0.0.1:7878
+runix token revoke ci-bot --server http://127.0.0.1:7878
+```
+
 ## Limits and audit
 
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by
@@ -226,8 +243,9 @@ is not published.
 - An address whose authentications fail 20 times in a minute (`--auth-failures`) gets
   429 until the minute ends.
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
-  jobs) is written to the audit trail: when, who (a fingerprint of the token, never the
-  token; `web`, `webhook` or `anonymous`), from which address, the route, the path and
+  jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
+  named token, a fingerprint for a token the server started with, never the token;
+  `web` or `web:NAME`, `webhook` or `anonymous`), from which address, the route, the path and
   the answer; in PostgreSQL when there is one.
 - Every answer says `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
   `Referrer-Policy: no-referrer`.

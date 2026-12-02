@@ -282,6 +282,12 @@ enum Command {
         #[command(subcommand)]
         command: ReleaseCommand,
     },
+    /// The named tokens of a server and their roles (owner, admin, maintainer,
+    /// developer, viewer, runner-admin, security-admin): made, listed, revoked.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
     /// The environments of a server (staging, production…): how a release is deployed
     /// there, and their journal.
     Env {
@@ -708,6 +714,48 @@ pub(crate) enum LabCommand {
         /// How long it lasts (30s, 5m); until cleared otherwise.
         #[arg(long)]
         duration: Option<String>,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TokenCommand {
+    /// Make a named token with a role; its value is printed this once.
+    Create {
+        /// Its name: lowercase letters, digits, `-`, `_` and `.`.
+        name: String,
+        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        #[arg(long)]
+        role: String,
+        /// It is refused after this long (90d, 12h…); never otherwise.
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long)]
+        server: String,
+        /// The token that makes it: an owner's or an admin's (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The named tokens, their roles, who made them, and whether they still work.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Revoke a named token: refused from now on, and its web sessions end.
+    Revoke {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The name, role and permissions of the token used.
+    Whoami {
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -1658,6 +1706,7 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Secret { command } => remote::secret(command, &paint),
+        Command::Token { command } => remote::tokens(command, &paint),
         Command::Lab {
             command:
                 LabCommand::Benchmark {
@@ -1987,7 +2036,7 @@ fn find_run(run: Option<u32>, paint: &Paint) -> Option<runix_executor::Report> {
 }
 
 /// `12s ago`, `5 min ago`, `3 h ago`, `2 d ago`.
-fn ago(started_at: u64) -> String {
+pub(crate) fn ago(started_at: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

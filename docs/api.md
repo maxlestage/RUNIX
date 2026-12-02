@@ -5,6 +5,25 @@ The server speaks JSON over HTTP. A person or a tool sends a token of the server
 secret the server gave it. The web interface signs in with the token and keeps a
 session in an `HttpOnly`, `SameSite=Strict` cookie.
 
+Each token has a role, and each route asks for a permission; a token whose role does
+not give it is refused (403, saying which permission is missing). The tokens the server
+starts with are owner tokens; the others are named tokens (`/api/v1/tokens`):
+
+- `owner`: everything; makes and revokes tokens of any role;
+- `admin`: everything; makes and revokes tokens of the roles below;
+- `maintainer`: `read`, `run`, `approve`, `deploy`, `release`;
+- `developer`: `read`, `run`;
+- `viewer`: `read`;
+- `runner-admin`: `read`, `runners` (registers agents);
+- `security-admin`: `read`, `audit`, `secrets`.
+
+Every `GET` needs `read` (the audit trail: `audit`; the tokens: `admin`); starting,
+replaying, cancelling, pausing and resuming pipelines need `run`; approving or cancelling
+a deployment, `approve`; environments and deployments, `deploy`; releases, `release`;
+setting and removing secrets, `secrets`; registering an agent, `runners`; anything else
+that changes something (the tokens, the faults of the lab, collecting artifacts),
+`admin`. The web interface is held to the role of the token it was signed in with.
+
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
 (see [operations](operations.md)). In a cluster, a node on standby answers 503 to
@@ -60,6 +79,10 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/health` | token | Every service checked: database, artifact store, secrets, agents (503 when one is down) |
 | `GET` | `/api/v1/alerts` | token | The built-in alerts in force |
 | `GET` | `/api/v1/audit` | token | The audit trail, the newest first: `?limit=N` |
+| `GET` | `/api/v1/whoami` | token | The name, role and permissions of the token |
+| `GET` | `/api/v1/tokens` | token | The named tokens: name, role, maker, creation, expiry, revocation (never their values) |
+| `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in }` (seconds); its value is in the answer, only there |
+| `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on, and its web sessions end |
 | `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node) |
 | `GET` | `/metrics` | token | The metrics, in the Prometheus text format |
 | `GET` | `/health` | none | `ok`, for a load balancer |

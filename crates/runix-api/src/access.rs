@@ -1,0 +1,321 @@
+//! Who may do what: every request made with a token (or from a session of the web
+//! interface) needs the permission its route asks for, and the role of the token must
+//! give it; otherwise it is refused (403), and the audit trail keeps the refusal.
+//!
+//! The tokens the server started with are owner tokens. Owners and admins make named
+//! tokens (`POST /api/v1/tokens`), each with a role and, if wanted, an expiry, list them
+//! and revoke them; the server keeps only their SHA-256.
+
+use axum::Json;
+use axum::extract::{MatchedPath, Path, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use runix_auth::{Created, Identity, NewToken, Permission, Role, TokenInfo, WhoAmI};
+use runix_runner::protocol;
+
+use crate::{Shared, refuse};
+
+/// A named token, as the server keeps it.
+pub(crate) struct Named {
+    pub(crate) info: TokenInfo,
+    pub(crate) hash: [u8; 32],
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The permission a route asks for; none for those that are not a person's (the agents
+/// about their jobs, the webhooks of the forge) or that anyone may reach.
+pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
+    use Permission::*;
+    // The agents about their jobs use the secret of their registration; registering
+    // (a token in the body) is checked where it is handled.
+    if route.starts_with("/api/v1/agents/") {
+        return None;
+    }
+    if matches!(
+        route,
+        "" | "/health" | "/login" | "/logout" | "/ui.css" | "/api/v1/hooks/git"
+    ) {
+        return None;
+    }
+    if method == Method::GET || method == Method::HEAD {
+        return Some(match route {
+            protocol::AUDIT => Audit,
+            protocol::TOKENS => Admin,
+            _ => Read,
+        });
+    }
+    Some(match route {
+        protocol::PIPELINES
+        | "/api/v1/pipelines/{pipeline}/replay"
+        | "/api/v1/pipelines/{pipeline}/cancel"
+        | "/api/v1/pipelines/{pipeline}/pause"
+        | "/api/v1/pipelines/{pipeline}/resume"
+        | "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel"
+        | "/pipelines/{pipeline}/replay" => Run,
+        "/api/v1/deployments/{id}/{action}" | "/deployments/{id}/{action}" => Approve,
+        "/api/v1/environments/{name}"
+        | "/api/v1/environments/{name}/deploy"
+        | "/api/v1/environments/{name}/{action}" => Deploy,
+        protocol::RELEASES
+        | "/api/v1/releases/{version}/publish"
+        | "/api/v1/releases/{version}/unpublish"
+        | "/releases/{version}/{action}" => Release,
+        "/api/v1/secrets/{name}" => Secrets,
+        // The tokens, the faults of the lab, the collection of artifacts, and whatever
+        // else changes something.
+        _ => Admin,
+    })
+}
+
+/// Every request: refused when its token (or its session) may not do what its route
+/// asks. A request without credentials goes on, to be refused where it is handled.
+pub(crate) async fn check(State(server): State<Shared>, request: Request, next: Next) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_default();
+    let Some(need) = required(request.method(), &route) else {
+        return next.run(request).await;
+    };
+    let who = match crate::bearer(request.headers()) {
+        Some(token) => server.identity(token),
+        None if !route.starts_with("/api/") && route != protocol::METRICS => {
+            crate::ui::session(&mut *server.inner.lock().await, request.headers())
+        }
+        None => None,
+    };
+    match who {
+        Some(who) if !who.role.can(need) => refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` ({}) may not {}: it needs the `{need}` permission",
+                who.name,
+                who.role,
+                describe(need)
+            ),
+        )
+        .into_response(),
+        _ => next.run(request).await,
+    }
+}
+
+fn describe(p: Permission) -> &'static str {
+    match p {
+        Permission::Read => "read this",
+        Permission::Run => "run or stop pipelines",
+        Permission::Approve => "approve",
+        Permission::Deploy => "deploy",
+        Permission::Release => "change releases",
+        Permission::Secrets => "change secrets",
+        Permission::Runners => "register agents",
+        Permission::Audit => "read the audit trail",
+        Permission::Admin => "do this",
+    }
+}
+
+/// The identity of the request, when its token is valid.
+fn caller(server: &Shared, headers: &HeaderMap) -> Result<Identity, crate::Refusal> {
+    crate::bearer(headers)
+        .and_then(|t| server.identity(t))
+        .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed"))
+}
+
+/// `GET /api/v1/whoami`: the name, role and permissions of the token.
+pub(crate) async fn whoami(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    match caller(&server, &headers) {
+        Ok(who) => Json(WhoAmI {
+            permissions: who.role.permissions().to_vec(),
+            name: who.name,
+            role: who.role,
+        })
+        .into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// `GET /api/v1/tokens`: the named tokens (never their values).
+pub(crate) async fn list(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = caller(&server, &headers) {
+        return r.into_response();
+    }
+    let list: Vec<TokenInfo> = server
+        .named
+        .read()
+        .map(|n| n.iter().map(|t| t.info.clone()).collect())
+        .unwrap_or_default();
+    Json(list).into_response()
+}
+
+/// `POST /api/v1/tokens`: a new named token; its value is in the answer, and only there.
+pub(crate) async fn create(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Json(new): Json<NewToken>,
+) -> Response {
+    let who = match caller(&server, &headers) {
+        Ok(w) => w,
+        Err(r) => return r.into_response(),
+    };
+    if !runix_auth::valid_name(&new.name) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "a token name is in lowercase letters, digits, `-`, `_` and `.` (64 at most), and not `server`",
+        )
+        .into_response();
+    }
+    if !who.role.may_grant(new.role) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` ({}) may not make a token of the role {}",
+                who.name, who.role, new.role
+            ),
+        )
+        .into_response();
+    }
+    if new.expires_in == Some(0) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "it expires after at least a second",
+        )
+        .into_response();
+    }
+    let token = match runix_auth::generate() {
+        Ok(t) => t,
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let at = now();
+    let info = TokenInfo {
+        name: new.name.clone(),
+        role: new.role,
+        created_at: at,
+        created_by: who.name,
+        expires_at: new.expires_in.map(|s| at.saturating_add(s)),
+        revoked_at: None,
+    };
+    let hash = crate::hash(&token);
+    {
+        let Ok(mut named) = server.named.write() else {
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the tokens are unreadable",
+            )
+            .into_response();
+        };
+        if named.iter().any(|t| t.info.name == new.name) {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!("there is a token named {} already", new.name),
+            )
+            .into_response();
+        }
+        named.push(Named {
+            info: info.clone(),
+            hash,
+        });
+    }
+    if let Some(db) = &server.db
+        && let Err(e) = db.save_token(&info, &hash).await
+    {
+        if let Ok(mut named) = server.named.write() {
+            named.retain(|t| t.info.name != info.name);
+        }
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    (StatusCode::CREATED, Json(Created { token, info })).into_response()
+}
+
+/// `DELETE /api/v1/tokens/{name}`: revoked, from now on; its sessions end.
+pub(crate) async fn revoke(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let who = match caller(&server, &headers) {
+        Ok(w) => w,
+        Err(r) => return r.into_response(),
+    };
+    let info = {
+        let Ok(mut named) = server.named.write() else {
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the tokens are unreadable",
+            )
+            .into_response();
+        };
+        let Some(token) = named.iter_mut().find(|t| t.info.name == name) else {
+            return refuse(StatusCode::NOT_FOUND, format!("no token named {name}")).into_response();
+        };
+        if !who.role.may_grant(token.info.role) {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the token `{}` ({}) may not revoke a token of the role {}",
+                    who.name, who.role, token.info.role
+                ),
+            )
+            .into_response();
+        }
+        if token.info.revoked_at.is_some() {
+            return refuse(StatusCode::CONFLICT, format!("{name} is revoked already"))
+                .into_response();
+        }
+        token.info.revoked_at = Some(now());
+        (token.info.clone(), token.hash)
+    };
+    crate::ui::end_sessions(&mut *server.inner.lock().await, &name);
+    if let Some(db) = &server.db
+        && let Err(e) = db.save_token(&info.0, &info.1).await
+    {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Json(info.0).into_response()
+}
+
+/// Whether `role` may register agents.
+pub(crate) fn may_register(role: Role) -> bool {
+    role.can(Permission::Runners)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_route_asks_for_what_it_does() {
+        use Permission::*;
+        let post = Method::POST;
+        assert_eq!(required(&Method::GET, protocol::PIPELINES), Some(Read));
+        assert_eq!(required(&post, protocol::PIPELINES), Some(Run));
+        assert_eq!(required(&Method::GET, protocol::AUDIT), Some(Audit));
+        assert_eq!(required(&Method::GET, protocol::TOKENS), Some(Admin));
+        assert_eq!(required(&post, protocol::TOKENS), Some(Admin));
+        assert_eq!(required(&post, "/deployments/{id}/{action}"), Some(Approve));
+        assert_eq!(
+            required(&Method::PUT, "/api/v1/environments/{name}"),
+            Some(Deploy)
+        );
+        assert_eq!(
+            required(&Method::DELETE, "/api/v1/secrets/{name}"),
+            Some(Secrets)
+        );
+        assert_eq!(
+            required(&post, "/releases/{version}/{action}"),
+            Some(Release)
+        );
+        assert_eq!(required(&post, protocol::FAULTS), Some(Admin));
+        assert_eq!(required(&post, protocol::HEARTBEAT), None);
+        assert_eq!(required(&post, protocol::REGISTER), None);
+        assert_eq!(required(&post, "/api/v1/hooks/git"), None);
+        assert_eq!(required(&post, "/login"), None);
+        // Something new that changes something: the most it can need.
+        assert_eq!(required(&post, "/api/v1/something/new"), Some(Admin));
+    }
+}

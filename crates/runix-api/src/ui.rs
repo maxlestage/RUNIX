@@ -25,6 +25,8 @@ const COOKIE: &str = "runix_session";
 pub(crate) struct Session {
     secret: [u8; 32],
     until: Instant,
+    /// The token it was opened with.
+    who: runix_auth::Identity,
 }
 
 const CSS: &str = r#":root{--bg:#06090b;--panel:#0e1418;--line:#1a252c;--fg:#e8f1f2;--muted:#93a4ae;--dim:#7a8c96;--green:#00ff9d;--teal:#19e3d2;--amber:#ffc24b;--red:#ff5468;--blue:#5aa9ff;--violet:#b48cff;--orange:#ff9d5c;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:dark}
@@ -147,12 +149,24 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
 
 /// Whether the request comes with a valid session.
 pub(crate) fn signed_in(inner: &mut Inner, headers: &HeaderMap) -> bool {
+    session(inner, headers).is_some()
+}
+
+/// Who the session of the request was opened by, if it is open.
+pub(crate) fn session(inner: &mut Inner, headers: &HeaderMap) -> Option<runix_auth::Identity> {
     let now = Instant::now();
     inner.sessions.retain(|s| s.until > now);
-    cookie(headers).is_some_and(|value| {
-        let given = hash(value);
-        inner.sessions.iter().any(|s| same(&s.secret, &given))
-    })
+    let given = hash(cookie(headers)?);
+    inner
+        .sessions
+        .iter()
+        .find(|s| same(&s.secret, &given))
+        .map(|s| s.who.clone())
+}
+
+/// The sessions opened with a token that was revoked end.
+pub(crate) fn end_sessions(inner: &mut Inner, name: &str) {
+    inner.sessions.retain(|s| s.who.name != name);
 }
 
 fn to_login() -> Response {
@@ -184,12 +198,12 @@ pub(crate) async fn login(
     headers: HeaderMap,
     Form(form): Form<Login>,
 ) -> Response {
-    if !server.token_ok(&form.token) {
+    let Some(who) = server.identity(&form.token) else {
         return login_page(
             StatusCode::UNAUTHORIZED,
             Some("This token is not valid here."),
         );
-    }
+    };
     let Ok(value) = secret() else {
         return login_page(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -199,6 +213,7 @@ pub(crate) async fn login(
     server.inner.lock().await.sessions.push(Session {
         secret: hash(&value),
         until: Instant::now() + SESSION,
+        who,
     });
     // Secure when the server is reached over HTTPS through a proxy.
     let secure = headers

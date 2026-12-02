@@ -14,6 +14,7 @@
 //! Every request is handled under one lock, database writes included: simple and safe
 //! for now; finer-grained state comes with the scale.
 
+mod access;
 mod artifacts;
 mod cluster;
 mod control;
@@ -304,6 +305,8 @@ struct Server {
     notified: std::sync::Mutex<std::collections::HashSet<String>>,
     /// When each digest channel last got its digest.
     digests: std::sync::Mutex<std::collections::HashMap<usize, SystemTime>>,
+    /// The named tokens (their SHA-256), with their roles.
+    named: std::sync::RwLock<Vec<access::Named>>,
 }
 
 type Shared = Arc<Server>;
@@ -322,6 +325,7 @@ pub fn router(config: Config) -> Router {
         db: None,
         metrics: Default::default(),
         guard: Default::default(),
+        named: Default::default(),
     })
 }
 
@@ -349,6 +353,12 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.releases = db.releases().await?;
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
+    let mut named = Vec::new();
+    for (info, stored) in db.tokens().await? {
+        if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
+            named.push(access::Named { info, hash });
+        }
+    }
     let vault = runix_secrets::Vault::open(&config.data.join("secrets.key"));
     for stored in db.pipelines().await? {
         let id = stored.pipeline.id;
@@ -438,6 +448,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         db: Some(db),
         metrics: Default::default(),
         guard: Default::default(),
+        named: std::sync::RwLock::new(named),
     }))
 }
 
@@ -542,6 +553,16 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/health", get(observe::health))
         .route("/api/v1/alerts", get(observe::alerts))
         .route(protocol::AUDIT, get(guard::trail))
+        .route(protocol::WHOAMI, get(access::whoami))
+        .route(protocol::TOKENS, get(access::list).post(access::create))
+        .route(
+            "/api/v1/tokens/{name}",
+            axum::routing::delete(access::revoke),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            access::check,
+        ))
         .route(protocol::COLLECT, post(retention::collect_now))
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
@@ -646,11 +667,38 @@ fn refuse(code: StatusCode, message: impl Into<String>) -> Refusal {
 
 impl Server {
     fn token_ok(&self, token: &str) -> bool {
+        self.identity(token).is_some()
+    }
+
+    /// Who a token is: an owner for the tokens the server started with, the name and
+    /// role of a named token that is neither revoked nor expired, or nobody.
+    fn identity(&self, token: &str) -> Option<runix_auth::Identity> {
         let given = hash(token);
-        self.config
+        if self
+            .config
             .tokens
             .iter()
             .any(|t| !t.is_empty() && same(&hash(t), &given))
+        {
+            return Some(runix_auth::Identity::server());
+        }
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let named = self.named.read().ok()?;
+        // Every token is compared, so the time taken says nothing of which matched.
+        let mut found = None;
+        for t in named.iter() {
+            if same(&t.hash, &given) {
+                found = Some(&t.info);
+            }
+        }
+        found
+            .filter(|info| info.active(now))
+            .map(|info| runix_auth::Identity {
+                name: info.name.clone(),
+                role: info.role,
+            })
     }
 
     /// A person or a tool with a token of the server.
@@ -1073,8 +1121,21 @@ fn secret() -> Result<String, Refusal> {
 }
 
 async fn register(State(server): State<Shared>, Json(request): Json<Register>) -> Response {
-    if !server.token_ok(&request.token) {
-        return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
+    match server.identity(&request.token) {
+        None => {
+            return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
+        }
+        Some(who) if !access::may_register(who.role) => {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the token `{}` ({}) may not register agents: it needs the `runners` permission",
+                    who.name, who.role
+                ),
+            )
+            .into_response();
+        }
+        Some(_) => {}
     }
     let secret = match secret() {
         Ok(s) => s,

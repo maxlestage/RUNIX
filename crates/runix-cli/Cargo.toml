@@ -12,6 +12,7 @@ name = "runix"
 path = "src/main.rs"
 
 [dependencies]
+runix-auth = { path = "../runix-auth" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 clap = { version = "4", features = ["derive"] }
 runix-api = { path = "../runix-api" }

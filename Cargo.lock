@@ -2088,6 +2088,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "runix-artifacts",
+ "runix-auth",
  "runix-db",
  "runix-deploy",
  "runix-executor",
@@ -2119,6 +2120,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "runix-auth"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "runix-cache"
 version = "0.1.0"
 dependencies = [
@@ -2135,6 +2145,7 @@ dependencies = [
  "clap",
  "runix-api",
  "runix-artifacts",
+ "runix-auth",
  "runix-db",
  "runix-deploy",
  "runix-executor",
@@ -2158,6 +2169,7 @@ dependencies = [
 name = "runix-db"
 version = "0.1.0"
 dependencies = [
+ "runix-auth",
  "runix-deploy",
  "runix-executor",
  "runix-runner",
