@@ -9,6 +9,11 @@
 //! pipeline; the agents then run it at that commit. A push that does not start it is
 //! answered with the reason. In a monorepo, a job with `packages:` only runs when the
 //! files of the push touch one of them, or what they depend on (when in doubt, it runs).
+//!
+//! For a pull request opened or updated, the pipeline runs at its head commit, from the
+//! repository it comes from, when `pull_request:` accepts its target branch. A pull
+//! request from a fork is code from outside: no secret is given to its jobs, and under
+//! `runix server --isolate-forks` they run only in a container.
 
 use std::path::Path;
 use std::process::Command;
@@ -24,7 +29,7 @@ use runix_workflow::{Context, GitEvent};
 use serde::Deserialize;
 use sha2::Sha256;
 
-use crate::{Shared, refuse};
+use crate::{Origin, Shared, refuse};
 
 /// Where a repository keeps its workflow.
 pub const WORKFLOW: &str = ".runix/pipeline.yml";
@@ -114,6 +119,7 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
     match event {
         "ping" => answer(StatusCode::OK, serde_json::json!({ "pong": true })),
         "push" => push(&server, &body).await,
+        "pull_request" => pull_request(&server, &body).await,
         other => answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
@@ -191,10 +197,128 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
         repository: push.repository.clone_url,
         revision: push.after,
     };
+    start(
+        server,
+        source,
+        push.reference,
+        event,
+        context,
+        changed,
+        Origin::default(),
+    )
+    .await
+}
+
+/// A pull request, as GitHub, Gitea and Forgejo send it.
+#[derive(Deserialize)]
+struct PullRequestEvent {
+    action: String,
+    pull_request: PullRequest,
+}
+
+#[derive(Deserialize)]
+struct PullRequest {
+    number: u64,
+    head: Side,
+    base: Side,
+}
+
+#[derive(Deserialize)]
+struct Side {
+    #[serde(rename = "ref")]
+    reference: String,
+    sha: String,
+    /// Absent when the fork it came from was deleted.
+    #[serde(default)]
+    repo: Option<SideRepository>,
+}
+
+#[derive(Deserialize)]
+struct SideRepository {
+    clone_url: String,
+    full_name: String,
+}
+
+/// A pull request opened or updated: its pipeline runs at its head commit, from the
+/// repository it comes from. From a fork, no secret is given to its jobs, and under
+/// `--isolate-forks` they run only in a container.
+async fn pull_request(server: &Shared, body: &[u8]) -> Response {
+    let event: PullRequestEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a pull request payload: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if !matches!(
+        event.action.as_str(),
+        "opened" | "reopened" | "synchronize" | "synchronized" | "ready_for_review"
+    ) {
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "ignored": format!("pull request {}", event.action) }),
+        );
+    }
+    let pr = event.pull_request;
+    let Some(head) = pr.head.repo else {
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
+        );
+    };
+    let fork = pr
+        .base
+        .repo
+        .as_ref()
+        .is_none_or(|base| base.full_name != head.full_name);
+    let origin = Origin {
+        pull_request: Some(pr.number),
+        fork,
+        isolated: fork && server.config.policy.isolate_forks,
+    };
+    let context = Context {
+        branch: Some(pr.head.reference.clone()),
+        tag: None,
+        event: Some("pull_request".into()),
+    };
+    let git_event = GitEvent::PullRequest {
+        target: pr.base.reference,
+        paths: Vec::new(),
+    };
+    let source = Source {
+        repository: head.clone_url,
+        revision: pr.head.sha,
+    };
+    start(
+        server,
+        source,
+        format!("refs/heads/{}", pr.head.reference),
+        git_event,
+        context,
+        None,
+        origin,
+    )
+    .await
+}
+
+/// Reads the workflow at the commit and, when its trigger accepts the event, creates
+/// the pipeline.
+async fn start(
+    server: &Shared,
+    source: Source,
+    reference: String,
+    event: GitEvent,
+    context: Context,
+    changed: Option<Vec<String>>,
+    origin: Origin,
+) -> Response {
     // Git runs outside the async runtime, and outside the lock of the state.
     let fetched = {
         let source = source.clone();
-        let reference = push.reference.clone();
+        let reference = reference.clone();
         tokio::task::spawn_blocking(move || workflow_at(&source, &reference)).await
     };
     let (text, graph) = match fetched {
@@ -233,11 +357,15 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
             &context,
             Vec::new(),
             Some((&graph, &affected)),
+            origin,
         )
         .await;
     answer(
         StatusCode::CREATED,
-        serde_json::json!({ "pipeline": id, "jobs": jobs, "affected": affected }),
+        serde_json::json!({
+            "pipeline": id, "jobs": jobs, "affected": affected,
+            "pull_request": origin.pull_request, "fork": origin.fork,
+        }),
     )
 }
 

@@ -84,6 +84,8 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         branch: Some("main".into()),
         replay_of: None,
         paused: false,
+        pull_request: None,
+        fork: false,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await

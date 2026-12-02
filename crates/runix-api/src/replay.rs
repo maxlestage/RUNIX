@@ -161,6 +161,8 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         created: std::time::SystemTime::now(),
         traced: false,
         paused: false,
+        pull_request: original.pull_request,
+        fork: original.fork,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();

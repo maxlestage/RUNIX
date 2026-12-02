@@ -51,9 +51,10 @@ pipeline:
 ```
 
 Triggers: `push` (branches, tags, paths), `pull_request` and `merge_request` (`true`
-or a filter), `tag`, `release`, `manual`, `webhook`, `cron`. A push received by the
-server's Git webhook (see [operations](operations.md)) starts the pipeline when its
-trigger accepts it.
+or a filter on the target branch), `tag`, `release`, `manual`, `webhook`, `cron`. A
+push or a pull request received by the server's Git webhook (see
+[operations](operations.md)) starts the pipeline when its trigger accepts it; a pull
+request from a fork never gets a secret.
 
 ## Jobs
 

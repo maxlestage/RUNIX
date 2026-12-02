@@ -613,6 +613,12 @@ pub struct PipelineView {
     /// The pipeline it replays.
     #[serde(default)]
     pub replay_of: Option<u64>,
+    /// The pull request it tests.
+    #[serde(default)]
+    pub pull_request: Option<u64>,
+    /// That pull request comes from a fork: no secret is given to its jobs.
+    #[serde(default)]
+    pub fork: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
