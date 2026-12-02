@@ -86,6 +86,8 @@ runix release publish 1.2.0 --server http://127.0.0.1:7878
 runix release unpublish 1.2.0 --server http://127.0.0.1:7878
 runix release list --server http://127.0.0.1:7878
 runix release show 1.2.0 --server http://127.0.0.1:7878
+runix release key --server http://127.0.0.1:7878
+runix release verify 1.2.0 --key runix-release.pub dist/app --server http://127.0.0.1:7878
 runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --strategy blue-green --switch "./switch.sh" --approval --published-only --auto-rollback
@@ -98,6 +100,12 @@ runix env rollback production --server http://127.0.0.1:7878
 runix env lock production --server http://127.0.0.1:7878
 runix env unlock production --server http://127.0.0.1:7878
 ```
+
+A release is signed when it is published (Ed25519): the server signs its version,
+repository, commit, pipeline, date of publication and the checksum of every file.
+`runix release key` prints the public key; keep it, and `runix release verify` checks
+a release against it, and that the files given are files of the release, byte for
+byte (exit code 1 otherwise).
 
 A deployment is a real pipeline at the commit of the release, cut by its strategy:
 `rolling`, `recreate`, `blue-green` or `canary`. The deploy and check commands get

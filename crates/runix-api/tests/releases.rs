@@ -238,6 +238,35 @@ fn a_release_carries_its_checksums_and_provenance_and_is_published_with_care() {
     let published: Release = serde_json::from_str(&body).unwrap();
     assert_eq!(published.state, ReleaseState::Published);
     assert!(published.published_at.is_some());
+    // Signed when published, with the key the server says; a draft is not.
+    assert_eq!(r.signature, None);
+    let key: protocol::SigningKeyView = http()
+        .get(format!("{server}{}", protocol::SIGNING_KEY))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(key.algorithm, "ed25519");
+    assert_eq!(
+        published.signed_by.as_deref(),
+        Some(key.public_key.as_str())
+    );
+    let signature = published.signature.clone().expect("signed");
+    runix_secrets::verify(&key.public_key, &published.statement(), &signature).unwrap();
+    assert!(
+        published
+            .statement()
+            .contains(&format!("{}  dist/app", file.sha256))
+    );
+    // Anything changed, and the signature no longer holds: a file, the commit.
+    let mut forged = published.clone();
+    forged.assets[0].sha256 = "0".repeat(64);
+    assert!(runix_secrets::verify(&key.public_key, &forged.statement(), &signature).is_err());
+    let mut forged = published.clone();
+    forged.provenance.commit = "0".repeat(40);
+    assert!(runix_secrets::verify(&key.public_key, &forged.statement(), &signature).is_err());
     assert_eq!(action(&server, "1.0.0", "unpublish").0, 200);
     assert_eq!(action(&server, "1.0.0", "unpublish").0, 409);
     assert_eq!(action(&server, "1.0.0", "publish").0, 200);

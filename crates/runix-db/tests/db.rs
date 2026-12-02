@@ -230,6 +230,8 @@ async fn releases_are_kept_and_updated() {
         },
         created_at: 10,
         published_at: None,
+        signature: None,
+        signed_by: None,
     };
     db.save_release(&release).await.unwrap();
     release.state = runix_runner::protocol::ReleaseState::Published;

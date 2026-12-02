@@ -388,6 +388,29 @@ pub(crate) enum ReleaseCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The public key the server signs its releases with (Ed25519): keep it, to check
+    /// the releases with it later.
+    Key {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Check a published release: its signature (with the key given, or else the one
+    /// the server says), and that the files given are files of the release, byte for
+    /// byte. Exit code 0 when everything checks, 1 otherwise.
+    Verify {
+        version: String,
+        /// The public key to check with: in hexadecimal, or a file that holds it.
+        #[arg(long)]
+        key: Option<String>,
+        /// Files to check against the checksums of the release.
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Simulates a release here: what it would be (provenance from Git, checksums of
     /// the files given), marked simulated; nothing is published.
     Simulate {

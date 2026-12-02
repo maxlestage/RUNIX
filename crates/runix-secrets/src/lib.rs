@@ -352,3 +352,88 @@ mod tests {
         assert_eq!(mask("nothing here", &[]), "nothing here");
     }
 }
+
+/// The key a server signs its releases with (Ed25519). Its seed is kept in a file of its
+/// own (created on the first start, readable by its owner only), or comes from
+/// `RUNIX_SIGNING_KEY`; the nodes of a cluster share it with their `--data` folder.
+pub struct SigningKey(ed25519_dalek::SigningKey);
+
+fn bytes_of<const N: usize>(text: &str) -> Result<[u8; N], String> {
+    let text = text.trim();
+    if text.len() != N * 2 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{N} bytes in hexadecimal are expected"));
+    }
+    let mut out = [0u8; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl SigningKey {
+    pub fn open(file: &Path) -> Result<SigningKey, String> {
+        let seed: [u8; 32] = match std::env::var("RUNIX_SIGNING_KEY") {
+            Ok(text) if !text.is_empty() => bytes_of(&text)?,
+            _ => match std::fs::read_to_string(file) {
+                Ok(text) => bytes_of(&text).map_err(|e| format!("{}: {e}", file.display()))?,
+                Err(_) => {
+                    let mut seed = [0u8; 32];
+                    getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
+                    if let Some(parent) = file.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    write_private(file, &hex(&seed))
+                        .map_err(|e| format!("{}: {e}", file.display()))?;
+                    seed
+                }
+            },
+        };
+        Ok(SigningKey(ed25519_dalek::SigningKey::from_bytes(&seed)))
+    }
+
+    /// The public key, in hexadecimal: what a signature is checked with.
+    pub fn public(&self) -> String {
+        hex(&self.0.verifying_key().to_bytes())
+    }
+
+    /// The signature of a text, in hexadecimal.
+    pub fn sign(&self, text: &str) -> String {
+        use ed25519_dalek::Signer;
+        hex(&self.0.sign(text.as_bytes()).to_bytes())
+    }
+}
+
+/// Checks the signature (hexadecimal) of a text with a public key (hexadecimal).
+pub fn verify(public: &str, text: &str, signature: &str) -> Result<(), String> {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes_of::<32>(public)?)
+        .map_err(|e| format!("not a public key: {e}"))?;
+    let signature = ed25519_dalek::Signature::from_bytes(&bytes_of::<64>(signature)?);
+    key.verify_strict(text.as_bytes(), &signature)
+        .map_err(|_| "the signature does not match: another key, or the text changed".to_owned())
+}
+
+#[cfg(test)]
+mod signing {
+    use super::*;
+
+    #[test]
+    fn a_signature_checks_only_with_its_key_and_its_text() {
+        let dir = std::env::temp_dir().join(format!("runix-signing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = SigningKey::open(&dir.join("signing.key")).unwrap();
+        // The same key when the file is read again.
+        let again = SigningKey::open(&dir.join("signing.key")).unwrap();
+        assert_eq!(key.public(), again.public());
+        let signature = key.sign("release 1.0.0");
+        assert_eq!(signature.len(), 128);
+        assert!(verify(&key.public(), "release 1.0.0", &signature).is_ok());
+        assert!(verify(&key.public(), "release 1.0.1", &signature).is_err());
+        let other = SigningKey::open(&dir.join("other.key")).unwrap();
+        assert!(verify(&other.public(), "release 1.0.0", &signature).is_err());
+        assert!(verify("zz", "release 1.0.0", &signature).is_err());
+    }
+}

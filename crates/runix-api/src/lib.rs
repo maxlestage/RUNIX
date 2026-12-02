@@ -217,6 +217,8 @@ struct Inner {
 struct Server {
     /// The key of the secrets, or why there is none.
     vault: Result<runix_secrets::Vault, String>,
+    /// The key the releases are signed with, or why there is none.
+    signing: Result<runix_secrets::SigningKey, String>,
     config: Config,
     inner: Mutex<Inner>,
     db: Option<Db>,
@@ -234,6 +236,7 @@ pub fn router(config: Config) -> Router {
     routes(Server {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
+        signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         config,
         inner: Mutex::new(Inner::default()),
         db: None,
@@ -340,6 +343,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     Ok(routes(Server {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
         vault,
+        signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         config,
         inner: Mutex::new(inner),
         db: Some(db),
@@ -402,6 +406,7 @@ fn routes(server: Server) -> Router {
             get(releases::list).post(releases::create),
         )
         .route("/api/v1/releases/{version}", get(releases::get))
+        .route(protocol::SIGNING_KEY, get(releases::signing_key))
         .route("/api/v1/releases/{version}/SHA256SUMS", get(releases::sums))
         .route(
             "/api/v1/releases/{version}/publish",

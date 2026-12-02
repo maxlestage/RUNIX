@@ -18,7 +18,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   server stops.
 - **Files** (`--data`): the artifacts, stored once by SHA-256 under `artifacts/`, and the
   key of the secrets, `secrets.key`, created on the first start. Keep it: without it,
-  the secrets cannot be decrypted.
+  the secrets cannot be decrypted. And the key the releases are signed with,
+  `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
+  makes new signatures, and the old releases then check only with the old public key.
 - **Retention of the artifacts**: an artifact expires after the `expire_in:` of its
   step, or `--artifact-retention` (30 days by default; `never` keeps them); with
   `--artifact-quota 50GB`, the oldest expire first beyond the quota. The artifacts of a

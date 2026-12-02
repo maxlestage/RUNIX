@@ -9,6 +9,7 @@ repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
 aes-gcm = "0.11"
+ed25519-dalek = "3"
 getrandom = "0.4"
 globset = "0.4"
 serde = { version = "1", features = ["derive"] }

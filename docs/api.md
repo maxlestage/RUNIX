@@ -38,6 +38,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/releases` | token | Make a release (a draft) from a pipeline that is done |
 | `GET` | `/api/v1/releases/{version}` | token | A release: notes, files, checksums, provenance |
 | `GET` | `/api/v1/releases/{version}/SHA256SUMS` | token | Its checksums, as `sha256sum` writes them |
+| `GET` | `/api/v1/signing-key` | token | The public key the releases are signed with (Ed25519, in hexadecimal) |
 | `POST` | `/api/v1/releases/{version}/publish` | token | Publish it |
 | `POST` | `/api/v1/releases/{version}/unpublish` | token | Unpublish it |
 | `GET` | `/api/v1/environments` | token | The environments and the version each runs |
