@@ -39,6 +39,7 @@ fn start(name: &str, isolate: bool) -> String {
             isolate_forks: isolate,
             ..runix_api::Policy::default()
         },
+        forge: runix_api::Forge::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

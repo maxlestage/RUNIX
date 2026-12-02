@@ -171,6 +171,7 @@ fn the_trace_of_a_pipeline_reaches_a_real_collector() {
         retention: runix_api::Retention::default(),
         otlp: Some(collector.endpoint.clone()),
         policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

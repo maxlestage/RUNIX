@@ -45,6 +45,8 @@ pub struct PipelineRow {
     pub pull_request: Option<u64>,
     /// That pull request comes from a fork.
     pub fork: bool,
+    /// Where its status is reported, at the Git forge.
+    pub status_url: Option<String>,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -193,8 +195,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -207,6 +209,7 @@ impl Db {
         .bind(pipeline.paused)
         .bind(pipeline.pull_request.map(int))
         .bind(pipeline.fork)
+        .bind(&pipeline.status_url)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -482,7 +485,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -506,6 +509,7 @@ impl Db {
                     .try_get::<Option<i64>, _>("pull_request")?
                     .and_then(|n| u64::try_from(n).ok()),
                 fork: row.try_get("fork")?,
+                status_url: row.try_get("status_url")?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received

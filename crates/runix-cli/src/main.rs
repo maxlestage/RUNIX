@@ -358,6 +358,14 @@ enum Command {
         /// (`container:`); the others are not run. (A fork is never given a secret.)
         #[arg(long)]
         isolate_forks: bool,
+        /// A token of the Git forge allowed to set commit statuses (better:
+        /// RUNIX_FORGE_TOKEN): the pipelines started by its webhooks report their state
+        /// on their commit, and on their pull request.
+        #[arg(long)]
+        forge_token: Option<String>,
+        /// The address of this server as people reach it, for the link of a status.
+        #[arg(long)]
+        public_url: Option<String>,
     },
 }
 
@@ -1711,6 +1719,8 @@ fn main() -> ExitCode {
             osv,
             block_leaks,
             isolate_forks,
+            forge_token,
+            public_url,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1735,6 +1745,8 @@ fn main() -> ExitCode {
                 osv,
                 block_leaks,
                 isolate_forks,
+                forge_token,
+                public_url,
             },
             &paint,
         ),

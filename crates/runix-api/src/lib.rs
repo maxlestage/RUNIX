@@ -18,6 +18,7 @@ mod artifacts;
 mod cluster;
 mod control;
 mod deploys;
+mod forge;
 mod guard;
 mod hooks;
 mod lab;
@@ -31,6 +32,7 @@ mod tests;
 mod ui;
 
 pub use cluster::{Node, node};
+pub use forge::Forge;
 pub use guard::Limits;
 pub use retention::Retention;
 
@@ -78,6 +80,8 @@ pub struct Config {
     pub otlp: Option<String>,
     /// What a release needs before it is published.
     pub policy: Policy,
+    /// The Git forge the statuses of the pipelines are reported to.
+    pub forge: Forge,
 }
 
 /// The security policies of the releases.
@@ -215,15 +219,19 @@ struct Pipeline {
     pull_request: Option<u64>,
     /// That pull request comes from a fork: no secret for its jobs.
     fork: bool,
+    /// Where its status is reported, at the Git forge.
+    status_url: Option<String>,
 }
 
 /// Where the code of a new pipeline comes from.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Origin {
     pub(crate) pull_request: Option<u64>,
     pub(crate) fork: bool,
     /// Its jobs run only in a container (a fork, under `--isolate-forks`).
     pub(crate) isolated: bool,
+    /// Where its status is reported, at the Git forge.
+    pub(crate) status_url: Option<String>,
 }
 
 impl Pipeline {
@@ -238,6 +246,7 @@ impl Pipeline {
             paused: self.paused,
             pull_request: self.pull_request,
             fork: self.fork,
+            status_url: self.status_url.clone(),
         }
     }
 }
@@ -385,6 +394,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             paused: stored.pipeline.paused,
             pull_request: stored.pipeline.pull_request,
             fork: stored.pipeline.fork,
+            status_url: stored.pipeline.status_url,
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
@@ -642,6 +652,13 @@ impl Server {
                 continue;
             }
             pipeline.traced = true;
+            if let Some(url) = &pipeline.status_url {
+                forge::send(
+                    &self.config.forge,
+                    url,
+                    forge::status_of(&self.config.forge, pipeline),
+                );
+            }
             let Some(endpoint) = &self.config.otlp else {
                 continue;
             };
@@ -1478,6 +1495,7 @@ impl Inner {
             paused: false,
             pull_request: origin.pull_request,
             fork: origin.fork,
+            status_url: origin.status_url.clone(),
         };
         // A fork's code runs only where it is isolated: in a container.
         if origin.isolated {

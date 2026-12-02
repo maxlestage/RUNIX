@@ -163,6 +163,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         paused: false,
         pull_request: original.pull_request,
         fork: original.fork,
+        status_url: None,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();

@@ -39,6 +39,7 @@ fn node(
         retention: runix_api::Retention::default(),
         otlp: None,
         policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
     };
     let node = runix_api::Node {
         name: name.to_owned(),
