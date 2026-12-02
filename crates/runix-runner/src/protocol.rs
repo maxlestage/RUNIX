@@ -330,9 +330,30 @@ pub struct Release {
     pub provenance: Provenance,
     pub created_at: u64,
     pub published_at: Option<u64>,
+    /// The Ed25519 signature of its [`Release::statement`] by the server, in
+    /// hexadecimal, made when it was published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// The public key that signature checks with, in hexadecimal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
 }
 
 impl Release {
+    /// What the server signs: the version, where it comes from, when it was published,
+    /// and the checksum of every file.
+    pub fn statement(&self) -> String {
+        format!(
+            "runix release\nversion {}\nrepository {}\ncommit {}\npipeline {}\npublished {}\n\n{}",
+            self.version,
+            self.provenance.repository,
+            self.provenance.commit,
+            self.provenance.pipeline,
+            self.published_at.unwrap_or(0),
+            self.sha256sums()
+        )
+    }
+
     /// The checksums of its assets, one line each, as `sha256sum` writes them.
     pub fn sha256sums(&self) -> String {
         self.assets
@@ -340,6 +361,17 @@ impl Release {
             .map(|a| format!("{}  {}/{}\n", a.sha256, a.artifact, a.path))
             .collect()
     }
+}
+
+/// `GET`: the public key the server signs its releases with ([`SigningKeyView`]).
+pub const SIGNING_KEY: &str = "/api/v1/signing-key";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningKeyView {
+    /// `ed25519`.
+    pub algorithm: String,
+    /// In hexadecimal.
+    pub public_key: String,
 }
 
 /// `GET`: the environments (a list of `runix_deploy::Environment`).

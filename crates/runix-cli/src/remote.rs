@@ -1049,7 +1049,11 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         | C::Publish { server, token, .. }
         | C::Unpublish { server, token, .. }
         | C::List { server, token }
-        | C::Show { server, token, .. } => (server.trim_end_matches('/').to_owned(), token.clone()),
+        | C::Show { server, token, .. }
+        | C::Key { server, token }
+        | C::Verify { server, token, .. } => {
+            (server.trim_end_matches('/').to_owned(), token.clone())
+        }
         C::Simulate { .. } => unreachable!(),
     };
     let Some(token) = self::token(token, paint) else {
@@ -1126,6 +1130,92 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 print_release(r, paint);
             }
         }),
+        C::Key { .. } => answer(
+            http()
+                .get(format!("{server}{}", protocol::SIGNING_KEY))
+                .header("Authorization", &auth)
+                .call(),
+        )
+        .and_then(|t| {
+            serde_json::from_str::<protocol::SigningKeyView>(&t).map_err(|e| e.to_string())
+        })
+        .map(|k| println!("{}", k.public_key)),
+        C::Verify {
+            version,
+            key,
+            files,
+            ..
+        } => (|| -> Result<(), String> {
+            let release: protocol::Release = answer(
+                http()
+                    .get(format!("{server}{}", protocol::release(&version)))
+                    .header("Authorization", &auth)
+                    .call(),
+            )
+            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))?;
+            let (Some(signature), Some(signed_by)) = (&release.signature, &release.signed_by)
+            else {
+                return Err(format!(
+                    "release {version} is not signed: it was never published"
+                ));
+            };
+            let key = match key {
+                Some(key) => {
+                    let text = std::fs::read_to_string(&key).unwrap_or(key);
+                    text.trim().to_lowercase()
+                }
+                None => {
+                    let view: protocol::SigningKeyView = answer(
+                        http()
+                            .get(format!("{server}{}", protocol::SIGNING_KEY))
+                            .header("Authorization", &auth)
+                            .call(),
+                    )
+                    .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))?;
+                    eprintln!(
+                        "{} the key comes from the server itself: pass --key with a key you trust",
+                        paint.wrap("33", "!")
+                    );
+                    view.public_key
+                }
+            };
+            if *signed_by != key {
+                return Err(format!(
+                    "release {version} is signed by another key ({}…)",
+                    &signed_by[..signed_by.len().min(16)]
+                ));
+            }
+            runix_secrets::verify(&key, &release.statement(), signature)
+                .map_err(|e| format!("release {version}: {e}"))?;
+            println!(
+                "{} release {version} signed by {}… · commit {} · pipeline #{}",
+                paint.ok("✓"),
+                &key[..16],
+                &release.provenance.commit[..release.provenance.commit.len().min(12)],
+                release.provenance.pipeline
+            );
+            for file in walk_files(&files) {
+                let sha = runix_artifacts::sha256_of(&file)
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+                match release.assets.iter().find(|a| a.sha256 == sha) {
+                    Some(asset) => println!(
+                        "{} {} is {}/{}",
+                        paint.ok("✓"),
+                        file.display(),
+                        asset.artifact,
+                        asset.path
+                    ),
+                    None => {
+                        return Err(format!(
+                            "{} is not a file of release {version} (sha256 {})",
+                            file.display(),
+                            &sha[..12]
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })(),
         C::Show { version, .. } => answer(
             http()
                 .get(format!("{server}{}", protocol::release(&version)))

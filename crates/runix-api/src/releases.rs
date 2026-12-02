@@ -173,6 +173,8 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
         provenance,
         created_at: now(),
         published_at: None,
+        signature: None,
+        signed_by: None,
     })
 }
 
@@ -277,8 +279,15 @@ pub(crate) async fn change(
         if release.state == ReleaseState::Published {
             return Ok(release.clone());
         }
+        // Signed, or not published.
+        let key = server
+            .signing
+            .as_ref()
+            .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("cannot sign: {e}")))?;
         release.state = ReleaseState::Published;
         release.published_at = Some(now());
+        release.signature = Some(key.sign(&release.statement()));
+        release.signed_by = Some(key.public());
     } else {
         if release.state != ReleaseState::Published {
             return Err(refuse(
@@ -295,6 +304,21 @@ pub(crate) async fn change(
             .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")))?;
     }
     Ok(changed)
+}
+
+/// `GET /api/v1/signing-key`.
+pub(crate) async fn signing_key(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    match &server.signing {
+        Ok(key) => Json(runix_runner::protocol::SigningKeyView {
+            algorithm: "ed25519".into(),
+            public_key: key.public(),
+        })
+        .into_response(),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, e.clone()).into_response(),
+    }
 }
 
 /// `POST /api/v1/releases/{version}/publish`.
