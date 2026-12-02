@@ -295,18 +295,51 @@ fn find_sbom(server: &crate::Server, release: &Release) -> Option<runix_runner::
 /// OSV cannot be asked, nothing is published).
 async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> {
     let policy = &server.config.policy;
-    if !policy.require_sbom && policy.block_vulnerabilities.is_none() {
+    if !policy.require_sbom && policy.block_vulnerabilities.is_none() && !policy.block_leaks {
         return Ok(());
     }
-    let (sbom, simulated, pipeline) = {
+    let (sbom, simulated, pipeline, leaked) = {
         let inner = server.inner.lock().await;
-        match inner.releases.iter().find(|r| r.version == version) {
-            Some(r) => (r.sbom.clone(), r.simulated, r.provenance.pipeline),
+        let Some(r) = inner.releases.iter().find(|r| r.version == version) else {
             // Refused afterwards, for what it is.
-            None => return Ok(()),
+            return Ok(());
+        };
+        // The credentials found in the artifacts whose files the release holds.
+        let mut leaked: Vec<String> = Vec::new();
+        if let Some(p) = inner
+            .pipelines
+            .iter()
+            .find(|p| p.id == r.provenance.pipeline)
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for asset in &r.assets {
+                if !seen.insert((asset.job, asset.artifact.clone())) {
+                    continue;
+                }
+                if let Some(a) = p
+                    .jobs
+                    .get(asset.job)
+                    .and_then(|j| j.artifacts.iter().find(|a| a.name == asset.artifact))
+                {
+                    leaked.extend(a.leaks.iter().map(|l| format!("{}/{l}", a.name)));
+                }
+            }
         }
+        (r.sbom.clone(), r.simulated, r.provenance.pipeline, leaked)
     };
     if simulated {
+        return Ok(());
+    }
+    if policy.block_leaks && !leaked.is_empty() {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "policy: release {version} holds credentials in its files: {}",
+                leaked.join(", ")
+            ),
+        ));
+    }
+    if !policy.require_sbom && policy.block_vulnerabilities.is_none() {
         return Ok(());
     }
     let Some(sbom) = sbom else {

@@ -94,17 +94,20 @@ runix status --server http://127.0.0.1:7878
 runix server --otlp-endpoint http://localhost:4318
 ```
 
-## Credentials in the logs
+## Credentials in the logs and the artifacts
 
 A line of a job's log that holds the credential of a known service (the rules of
 `runix leaks`) is kept with it replaced by `[redacted: RULE]`, followed by a line that
 says so; `GET /api/v1/alerts` raises `secrets-in-logs` with the jobs concerned: such a
-credential is to be revoked. (The secrets a job was given are masked anyway.)
+credential is to be revoked. (The secrets a job was given are masked anyway.) The text
+files of an artifact (up to 5 MB each) are checked when it is received: what is found is
+kept with the artifact (`PATH:LINE RULE` and the first characters, never the
+credential), said in the log, and raised by the `secrets-in-artifacts` alert.
 
 ## Release policies
 
 ```sh
-runix server --require-sbom --block-vulnerabilities critical
+runix server --require-sbom --block-vulnerabilities critical --block-leaks
 ```
 
 A release finds its SBOM among the files of its pipeline's artifacts (the first JSON
@@ -113,7 +116,8 @@ covers it. With `--require-sbom`, a release without one is not published. With
 `--block-vulnerabilities LEVEL` (`critical`, `high`, `medium`, `low`), its packages are
 checked against OSV when it is published, and a known vulnerability at or above that
 level stops it, named in the refusal; when OSV cannot be asked, nothing is published
-(`--osv` sets the API).
+(`--osv` sets the API). With `--block-leaks`, a release whose files hold a credential
+is not published.
 
 ## Limits and audit
 

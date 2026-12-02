@@ -34,6 +34,10 @@ pub struct StoredArtifact {
     /// release holds them. Never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Credentials of known services found in its files when it was received:
+    /// `PATH:LINE RULE EXCERPT`, never the credential itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaks: Vec<String>,
 }
 
 impl StoredArtifact {

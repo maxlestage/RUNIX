@@ -134,6 +134,7 @@ fn a_release_is_published_only_as_the_policies_say() {
             require_sbom: true,
             block_vulnerabilities: Some(runix_security::vulns::Severity::Critical),
             osv,
+            block_leaks: false,
         },
     };
     let server = serve(runix_api::router(config));

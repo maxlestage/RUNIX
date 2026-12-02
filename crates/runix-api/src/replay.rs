@@ -233,6 +233,7 @@ mod tests {
                     .collect(),
                 kept_at: None,
                 expires_at: None,
+                leaks: Vec::new(),
             }],
             tools: tools
                 .iter()
