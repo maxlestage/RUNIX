@@ -121,6 +121,13 @@ enum Command {
         #[command(subcommand)]
         command: SimulatorCommand,
     },
+    /// The artifacts of a RUNIX server: each one expires (its `expire_in:`, or the
+    /// retention of the server), the oldest go first beyond its quota, the files of the
+    /// releases are kept.
+    Artifacts {
+        #[command(subcommand)]
+        command: ArtifactsCommand,
+    },
     /// The audit trail of a RUNIX server: every action (what changes something), who
     /// did it (a fingerprint of the token, never the token), from where, and the answer.
     Audit {
@@ -272,6 +279,28 @@ enum Command {
         /// until the minute ends. 0: never.
         #[arg(long, default_value_t = 20)]
         auth_failures: u32,
+        /// How long the artifacts are kept when their step does not say (`expire_in:`):
+        /// 30d, 12h…, or `never`.
+        #[arg(long, default_value = "30d")]
+        artifact_retention: String,
+        /// The most the artifacts may take (e.g. 50GB): beyond, the oldest expire first.
+        /// The files of the releases are always kept.
+        #[arg(long)]
+        artifact_quota: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ArtifactsCommand {
+    /// Collect now (the server does every ten minutes): expire what is due, delete the
+    /// files nothing references any more.
+    Collect {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -1279,6 +1308,9 @@ fn main() -> ExitCode {
             token,
             json,
         } => remote::status(&server, token, json, &paint),
+        Command::Artifacts {
+            command: ArtifactsCommand::Collect { server, token },
+        } => remote::collect(&server, token, &paint),
         Command::Audit {
             server,
             token,
@@ -1316,6 +1348,8 @@ fn main() -> ExitCode {
             advertise,
             rate_limit,
             auth_failures,
+            artifact_retention,
+            artifact_quota,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1332,6 +1366,8 @@ fn main() -> ExitCode {
                     burst: rate_limit.saturating_mul(2),
                     auth_failures,
                 },
+                artifact_retention,
+                artifact_quota,
             },
             &paint,
         ),

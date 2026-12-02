@@ -19,6 +19,13 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
 - **Files** (`--data`): the artifacts, stored once by SHA-256 under `artifacts/`, and the
   key of the secrets, `secrets.key`, created on the first start. Keep it: without it,
   the secrets cannot be decrypted.
+- **Retention of the artifacts**: an artifact expires after the `expire_in:` of its
+  step, or `--artifact-retention` (30 days by default; `never` keeps them); with
+  `--artifact-quota 50GB`, the oldest expire first beyond the quota. The artifacts of a
+  release are kept as long as the release. Every ten minutes (or `runix artifacts
+  collect`), the server expires what is due, writes it in the log of the job, and
+  deletes the files no artifact references any more, except those received or asked
+  about in the last hour (an agent may be about to report them).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
 - **Git webhooks** (`--webhook-secret`, or `RUNIX_WEBHOOK_SECRET`): point the forge at

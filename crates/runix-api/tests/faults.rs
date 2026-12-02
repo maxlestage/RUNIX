@@ -33,6 +33,7 @@ fn start(lab: bool, offline_after: Duration) -> String {
         data: temp(if lab { "data-lab" } else { "data" }),
         lab,
         limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

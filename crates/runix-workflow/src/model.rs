@@ -270,6 +270,9 @@ pub struct ArtifactStep {
 pub struct Artifact {
     pub upload: String,
     pub name: String,
+    /// How long the server keeps it, e.g. `7d` (its retention otherwise).
+    #[serde(default)]
+    pub expire_in: Option<String>,
 }
 
 /// The resources a job is given, enforced by the runner.

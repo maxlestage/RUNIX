@@ -283,6 +283,14 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 Step::Run(run) if run.run.trim().is_empty() => {
                     say(format!("step {n}: `run` is empty"));
                 }
+                Step::Artifact(a) if a.artifact.expire_in.is_some() => {
+                    let text = a.artifact.expire_in.as_deref().unwrap_or_default();
+                    match units::parse_duration(text) {
+                        Err(e) => say(format!("step {n}: expire_in: {e}")),
+                        Ok(0) => say(format!("step {n}: expire_in: `{text}` is no time at all")),
+                        Ok(_) => {}
+                    }
+                }
                 Step::Tests(t)
                     if t.tests.trim().is_empty()
                         || t.tests.starts_with('/')
@@ -440,4 +448,25 @@ fn find_cycle(jobs: &IndexMap<String, Job>) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod expiry {
+    #[test]
+    fn expire_in_is_a_duration_checked_when_read() {
+        let ok = "jobs:\n  b:\n    runner: linux\n    steps:\n      - artifact: { upload: out, name: app, expire_in: 1d12h }\n";
+        let plan = crate::plan(&crate::parse(ok).unwrap(), &Default::default());
+        assert!(matches!(
+            plan.jobs[0].actions[0],
+            crate::Action::Artifact {
+                expire_in: Some(129_600),
+                ..
+            }
+        ));
+        for bad in ["soon", "0d"] {
+            let text = ok.replace("1d12h", bad);
+            let problems = crate::parse(&text).unwrap_err().problems().join("\n");
+            assert!(problems.contains("expire_in"), "{bad}: {problems}");
+        }
+    }
 }

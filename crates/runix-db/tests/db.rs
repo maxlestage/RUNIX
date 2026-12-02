@@ -135,6 +135,8 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
                 sha256: "ab".repeat(32),
                 size: 42,
             }],
+            kept_at: None,
+            expires_at: None,
         }],
         ..running
     };

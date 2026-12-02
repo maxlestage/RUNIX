@@ -360,6 +360,19 @@ pub fn deployment(id: u64) -> String {
 /// the faults of RUNIX LAB, on a server started with `--lab` only.
 pub const FAULTS: &str = "/api/v1/lab/faults";
 
+/// `POST`: collect the artifacts now: expire what is due, delete the files nothing
+/// references (a [`Collection`]).
+pub const COLLECT: &str = "/api/v1/artifacts/collect";
+
+/// What a collection of the artifacts did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collection {
+    /// The artifacts that expired: `#PIPELINE JOB/NAME`.
+    pub expired: Vec<String>,
+    pub deleted_files: usize,
+    pub freed_bytes: u64,
+}
+
 /// `GET ?limit=N`: the audit trail, the newest first.
 pub const AUDIT: &str = "/api/v1/audit";
 

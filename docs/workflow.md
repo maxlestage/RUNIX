@@ -69,7 +69,7 @@ trigger accepts it.
 | `steps` | What it does, in order (below) |
 | `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
-| `timeout` | A duration: `90s`, `30m`, `2h` |
+| `timeout` | A duration: `90s`, `30m`, `2h`, `1d` |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
@@ -112,7 +112,7 @@ pipeline:
 |---|---|
 | `checkout` | The built-in action: the source of the pipeline, at its commit |
 | `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code |
-| `artifact: { upload: PATH, name: NAME }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded |
+| `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server |
 | `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
 
 ```yaml
@@ -128,6 +128,7 @@ jobs:
       - artifact:
           upload: .build/release
           name: app
+          expire_in: 14d
 ```
 
 ## Machines that are not there

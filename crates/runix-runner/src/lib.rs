@@ -308,6 +308,8 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
         stored.push(StoredArtifact {
             name: artifact.name.clone(),
             files,
+            kept_at: None,
+            expires_at: None,
         });
     }
     let all: Vec<String> = paths.keys().cloned().collect();

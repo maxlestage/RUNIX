@@ -46,6 +46,8 @@ runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mi
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
 runix status --server http://127.0.0.1:7878
 runix audit --server http://127.0.0.1:7878 --limit 20
+runix server --artifact-retention 7d --artifact-quota 50GB
+runix artifacts collect --server http://127.0.0.1:7878
 ```
 
 See [operations](operations.md) for what the server keeps and how a cluster of nodes

@@ -765,13 +765,18 @@ fn look_up(
     Ok((decision, entry, key, signature, inputs))
 }
 
+/// Attempts started by this process: each one gets a folder (and a container) of its
+/// own, even when two agents of one process run jobs of the same name and number.
+static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt: u32) -> Attempt {
     // Only the tests of the last attempt are kept.
     if let Ok(mut tests) = output.tests.lock() {
         tests.clear();
     }
+    let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workdir = std::env::temp_dir().join(format!(
-        "runix-{}-run{}-{}-{attempt}",
+        "runix-{}-{unique}-run{}-{}-{attempt}",
         std::process::id(),
         context.run,
         slug(&job.id)
@@ -792,7 +797,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     let container = match &job.container {
         Some(image) => {
             let name = format!(
-                "runix-{}-{}-{}-{attempt}",
+                "runix-{}-{unique}-{}-{}-{attempt}",
                 std::process::id(),
                 context.run,
                 slug(&job.id)
@@ -948,7 +953,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     }
                 }
             }
-            Action::Artifact { upload, name } => {
+            Action::Artifact { upload, name, .. } => {
                 output.line(
                     Stream::Runix,
                     &format!("$ artifact upload {upload} as {name}"),

@@ -37,6 +37,8 @@ pub struct ServerOptions {
     pub node: Option<String>,
     pub advertise: Option<String>,
     pub limits: runix_api::Limits,
+    pub artifact_retention: String,
+    pub artifact_quota: Option<String>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -51,7 +53,40 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         node,
         advertise,
         limits,
+        artifact_retention,
+        artifact_quota,
     } = options;
+    let keep = if artifact_retention == "never" {
+        None
+    } else {
+        match runix_workflow::units::parse_duration(&artifact_retention) {
+            Ok(seconds) if seconds > 0 => Some(Duration::from_secs(seconds)),
+            Ok(_) => {
+                eprintln!("{} --artifact-retention: no time at all", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("{} --artifact-retention: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let quota = match artifact_quota
+        .as_deref()
+        .map(runix_workflow::units::parse_size)
+    {
+        None => None,
+        Some(Ok(bytes)) => Some(bytes),
+        Some(Err(e)) => {
+            eprintln!("{} --artifact-quota: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let retention = runix_api::Retention {
+        keep,
+        quota,
+        ..runix_api::Retention::default()
+    };
     let listen = listen.as_str();
     let webhook_secret = webhook_secret
         .or_else(|| std::env::var("RUNIX_WEBHOOK_SECRET").ok())
@@ -84,6 +119,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         data,
         lab,
         limits,
+        retention,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {
@@ -763,6 +799,37 @@ pub fn tests(
         });
     match report {
         Ok(report) => crate::print_tests(&report, paint),
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix artifacts collect --server …`.
+pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let done = calls
+        .post(protocol::COLLECT, &serde_json::json!({}))
+        .and_then(parse::<protocol::Collection>);
+    match done {
+        Ok(done) => {
+            for artifact in &done.expired {
+                println!("{} {artifact} expired", paint.dim("·"));
+            }
+            println!(
+                "{} {} artifact{} expired, {} file{} deleted ({} bytes freed)",
+                paint.ok("✓"),
+                done.expired.len(),
+                if done.expired.len() == 1 { "" } else { "s" },
+                done.deleted_files,
+                if done.deleted_files == 1 { "" } else { "s" },
+                done.freed_bytes
+            );
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             ExitCode::FAILURE

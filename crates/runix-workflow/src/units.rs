@@ -1,6 +1,6 @@
-//! Durations (`30m`, `1h30m`, `45s`) and sizes (`512MB`, `8GB`) of a workflow.
+//! Durations (`30m`, `1h30m`, `45s`, `30d`) and sizes (`512MB`, `8GB`) of a workflow.
 
-/// A duration in seconds: one or more numbers, each followed by `h`, `m` or `s`.
+/// A duration in seconds: one or more numbers, each followed by `d`, `h`, `m` or `s`.
 pub fn parse_duration(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let mut total: u64 = 0;
@@ -12,12 +12,13 @@ pub fn parse_duration(text: &str) -> Result<u64, String> {
             continue;
         }
         let unit = match c {
+            'd' => 86_400,
             'h' => 3600,
             'm' => 60,
             's' => 1,
             _ => {
                 return Err(format!(
-                    "`{text}` is not a duration: use h, m and s, e.g. 30m or 1h30m"
+                    "`{text}` is not a duration: use d, h, m and s, e.g. 30m, 1h30m or 30d"
                 ));
             }
         };
