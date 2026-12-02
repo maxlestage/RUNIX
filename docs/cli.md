@@ -33,6 +33,8 @@ runix sbom
 runix sbom --format spdx --output sbom.spdx.json
 runix vulns
 runix vulns --fail-on high --json
+runix leaks
+runix leaks --history --json
 ```
 
 `runix sbom` writes the software bill of materials of the project, from its lockfiles
@@ -42,7 +44,11 @@ JSON. `runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm an
 other advisories) about those packages: each known vulnerability once (under all its
 ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
 it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by
-default, or `high`, `medium`, `low`, `never`).
+default, or `high`, `medium`, `low`, `never`). `runix leaks` looks for credentials of
+known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
+private keys) in the files of the project, and with `--history` in every commit of
+every branch, with the commit that added each one; it never shows them whole, ignores a
+line marked `runix:allow`, and exits with 1 when it finds one.
 
 `pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
 simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.

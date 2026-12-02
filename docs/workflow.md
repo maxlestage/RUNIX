@@ -131,8 +131,8 @@ jobs:
           expire_in: 14d
 ```
 
-A pipeline that stops before the release when a dependency has a critical
-vulnerability:
+A pipeline that stops before the release when a credential leaked into the history, or
+a dependency has a critical vulnerability:
 
 ```yaml
 jobs:
@@ -140,7 +140,7 @@ jobs:
     runner: linux
     steps:
       - checkout
-      - run: runix vulns --fail-on critical
+      - run: runix leaks --history && runix vulns --fail-on critical
   release:
     runner: linux
     depends_on: [vulnerabilities]

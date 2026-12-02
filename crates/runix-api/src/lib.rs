@@ -1177,6 +1177,9 @@ enum Report {
     Again,
 }
 
+/// What a log says when a credential was found in it.
+pub(crate) const LEAKED: &str = "a secret leaked";
+
 /// The job is running on the agent that sent the request (at `attempt`, when given).
 fn running_on(
     inner: &mut Inner,
@@ -1237,13 +1240,20 @@ async fn lines(
             Some(from) => job.received.max(from + lines.len() as u64),
             None => job.received + lines.len() as u64,
         };
-        // A second guard, after the agent's: no secret value is ever kept in a log.
+        // A second guard, after the agent's: no secret value is ever kept in a log,
+        // nor a credential of a known service, which is said.
         let masks = job.masks.clone();
-        job.log
-            .extend(lines.into_iter().skip(skip).map(|line| Line {
-                text: runix_secrets::mask(&line.text, &masks),
-                ..line
-            }));
+        for line in lines.into_iter().skip(skip) {
+            let (text, hits) =
+                runix_security::leaks::redact(&runix_secrets::mask(&line.text, &masks));
+            job.log.push(Line { text, ..line });
+            for rule in hits {
+                job.log.push(Line {
+                    stream: Stream::Runix,
+                    text: format!("{LEAKED} ({rule}) in the line above: redacted"),
+                });
+            }
+        }
     }
     server.persist(&mut inner).await;
     StatusCode::NO_CONTENT.into_response()

@@ -160,6 +160,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Secrets that leaked: credentials of known services (AWS, GitHub, GitLab, Slack,
+    /// Stripe, npm, Google, private keys…) in the files of the project, and with
+    /// --history in every commit of its Git history. Never shown whole. A line is
+    /// ignored with `runix:allow` on it. Exit code 1 when one is found.
+    Leaks {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// Also every commit, on every branch.
+        #[arg(long)]
+        history: bool,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The audit trail of a RUNIX server: every action (what changes something), who
     /// did it (a fingerprint of the token, never the token), from where, and the answer.
     Audit {
@@ -917,6 +932,60 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
     Ok((workflow, source))
 }
 
+/// `runix leaks`.
+fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
+    let mut found = runix_security::leaks::in_tree(project);
+    if history {
+        match runix_security::leaks::in_history(project) {
+            Ok(more) => found.extend(more),
+            Err(e) => {
+                eprintln!("{} history: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if json {
+        let list: Vec<serde_json::Value> = found
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "rule": l.rule, "file": l.file, "line": l.line,
+                    "commit": l.commit, "excerpt": l.excerpt,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+    } else {
+        for l in &found {
+            let at = match &l.commit {
+                Some(c) => format!(" · commit {}", &c[..c.len().min(12)]),
+                None => String::new(),
+            };
+            println!(
+                "{} {}:{} {} {}{}",
+                paint.err("✗"),
+                l.file,
+                l.line,
+                l.rule,
+                paint.dim(&l.excerpt),
+                paint.dim(&at)
+            );
+        }
+        if found.is_empty() {
+            println!(
+                "{} no secret found{}",
+                paint.ok("✓"),
+                if history { ", history included" } else { "" }
+            );
+        }
+    }
+    if found.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 /// `runix vulns`.
 fn vulns(
     project: &Path,
@@ -1559,6 +1628,11 @@ fn main() -> ExitCode {
             osv,
             json,
         } => vulns(&project, &fail_on, osv, json, &paint),
+        Command::Leaks {
+            project,
+            history,
+            json,
+        } => leaks(&project, history, json, &paint),
         Command::Audit {
             server,
             token,

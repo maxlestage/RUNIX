@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod leaks;
 pub mod vulns;
 
 use base64::Engine;
