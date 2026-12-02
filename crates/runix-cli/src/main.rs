@@ -128,6 +128,20 @@ enum Command {
         #[command(subcommand)]
         command: ArtifactsCommand,
     },
+    /// The software bill of materials of the project, from its lockfiles (Cargo.lock,
+    /// package-lock.json): every third-party package, its exact version, package URL,
+    /// checksum and dependencies, as CycloneDX 1.6 or SPDX 2.3 (JSON).
+    Sbom {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// cyclonedx or spdx.
+        #[arg(long, default_value = "cyclonedx")]
+        format: String,
+        /// Where to write it (the standard output otherwise).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// The audit trail of a RUNIX server: every action (what changes something), who
     /// did it (a fingerprint of the token, never the token), from where, and the answer.
     Audit {
@@ -845,6 +859,46 @@ fn load_with_source(file: &Path, paint: &Paint) -> Result<(Workflow, String), Ex
     Ok((workflow, source))
 }
 
+/// `runix sbom`.
+fn sbom(project: &Path, format: &str, output: Option<&Path>, paint: &Paint) -> ExitCode {
+    let inventory = match runix_security::inventory(project) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let document = match format {
+        "cyclonedx" => runix_security::cyclonedx(&inventory),
+        "spdx" => runix_security::spdx(&inventory),
+        other => {
+            eprintln!(
+                "{} unknown format `{other}`: cyclonedx or spdx",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let text = serde_json::to_string_pretty(&document).unwrap_or_default() + "\n";
+    match output {
+        Some(path) => {
+            if let Err(e) = std::fs::write(path, &text) {
+                eprintln!("{} {}: {e}", paint.err("✗"), path.display());
+                return ExitCode::FAILURE;
+            }
+            eprintln!(
+                "{} {} packages from {} · {format} · {}",
+                paint.ok("✓"),
+                inventory.components.len(),
+                inventory.lockfiles.join(", "),
+                path.display()
+            );
+        }
+        None => print!("{text}"),
+    }
+    ExitCode::SUCCESS
+}
+
 fn init(force: bool, paint: &Paint) -> ExitCode {
     let path = Path::new(DEFAULT_FILE);
     if path.exists() && !force {
@@ -1339,6 +1393,11 @@ fn main() -> ExitCode {
         Command::Artifacts {
             command: ArtifactsCommand::Collect { server, token },
         } => remote::collect(&server, token, &paint),
+        Command::Sbom {
+            project,
+            format,
+            output,
+        } => sbom(&project, &format, output.as_deref(), &paint),
         Command::Audit {
             server,
             token,

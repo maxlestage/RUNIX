@@ -1,0 +1,532 @@
+//! The security engine of RUNIX. For now: the software bill of materials (SBOM) of a
+//! project, read from its lockfiles (`Cargo.lock`, `package-lock.json`): every
+//! third-party package, at its exact version, with its package URL, its checksum and
+//! what it depends on, written as CycloneDX 1.6 or SPDX 2.3, in JSON.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use serde_json::{Value, json};
+
+/// A package the project depends on.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Component {
+    /// `cargo` or `npm`.
+    pub ecosystem: &'static str,
+    pub name: String,
+    pub version: String,
+    /// Its package URL (`pkg:cargo/serde@1.0.0`), which also identifies it in the SBOM.
+    pub purl: String,
+    /// `(algorithm, hexadecimal)`: `SHA-256` for crates, `SHA-512` (or `SHA-1`) for npm.
+    pub hash: Option<(&'static str, String)>,
+    /// Where it was fetched from.
+    pub source: Option<String>,
+    /// The package URLs of what it depends on.
+    pub depends_on: Vec<String>,
+}
+
+/// What a project is made of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inventory {
+    /// The project itself: its name and version.
+    pub name: String,
+    pub version: String,
+    pub components: Vec<Component>,
+    /// The lockfiles read.
+    pub lockfiles: Vec<String>,
+}
+
+fn purl_cargo(name: &str, version: &str) -> String {
+    format!("pkg:cargo/{name}@{version}")
+}
+
+fn purl_npm(name: &str, version: &str) -> String {
+    // The `@` of a scope is encoded; the `/` between scope and name stays.
+    format!("pkg:npm/{}@{version}", name.replacen('@', "%40", 1))
+}
+
+/// A package of a `Cargo.lock`: name, version, source, checksum, dependencies.
+type Locked = (String, String, Option<String>, Option<String>, Vec<String>);
+
+/// The packages of a `Cargo.lock`: those with a source (the project's own crates have
+/// none) are third-party packages.
+pub fn cargo_lock(text: &str) -> Result<Vec<Component>, String> {
+    let lock: toml::Table = toml::from_str(text).map_err(|e| format!("Cargo.lock: {e}"))?;
+    let packages = lock
+        .get("package")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let entries: Vec<Locked> = packages
+        .iter()
+        .filter_map(|p| {
+            let p = p.as_table()?;
+            let text = |k: &str| p.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+            let deps = p
+                .get("dependencies")
+                .and_then(|d| d.as_array())
+                .map(|d| {
+                    d.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((
+                text("name")?,
+                text("version")?,
+                text("source"),
+                text("checksum"),
+                deps,
+            ))
+        })
+        .collect();
+    // A dependency is written `name`, or `name version` when several versions are locked.
+    let resolve = |dep: &str| -> Option<String> {
+        let mut words = dep.split_whitespace();
+        let name = words.next()?;
+        let version = words.next();
+        let found: Vec<_> = entries
+            .iter()
+            .filter(|(n, v, ..)| n == name && version.is_none_or(|x| x == v))
+            .collect();
+        (found.len() == 1).then(|| purl_cargo(&found[0].0, &found[0].1))
+    };
+    let mut out = Vec::new();
+    for (name, version, source, checksum, deps) in &entries {
+        let Some(source) = source else { continue };
+        out.push(Component {
+            ecosystem: "cargo",
+            purl: purl_cargo(name, version),
+            name: name.clone(),
+            version: version.clone(),
+            hash: checksum.clone().map(|c| ("SHA-256", c)),
+            source: Some(source.clone()),
+            depends_on: deps.iter().filter_map(|d| resolve(d)).collect(),
+        });
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The packages of an npm `package-lock.json` (lockfile version 2 or 3).
+pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
+    let lock: Value = serde_json::from_str(text).map_err(|e| format!("package-lock.json: {e}"))?;
+    let Some(packages) = lock["packages"].as_object() else {
+        return Err(
+            "package-lock.json: no `packages` (lockfile version 2 or later is read)".into(),
+        );
+    };
+    let name_of = |path: &str| -> Option<String> {
+        path.rsplit_once("node_modules/").map(|(_, n)| n.to_owned())
+    };
+    let versions: BTreeMap<String, String> = packages
+        .iter()
+        .filter_map(|(path, p)| Some((path.clone(), p["version"].as_str()?.to_owned())))
+        .collect();
+    // Node's resolution: the closest node_modules up the tree.
+    let resolve = |from: &str, dep: &str| -> Option<String> {
+        let mut base = from.to_owned();
+        loop {
+            let candidate = if base.is_empty() {
+                format!("node_modules/{dep}")
+            } else {
+                format!("{base}/node_modules/{dep}")
+            };
+            if let Some(v) = versions.get(&candidate) {
+                return Some(purl_npm(dep, v));
+            }
+            match base.rfind("/node_modules/") {
+                Some(i) => base.truncate(i),
+                None if !base.is_empty() => base.clear(),
+                None => return None,
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for (path, p) in packages {
+        // The project itself, and linked workspace packages, are not third-party.
+        if path.is_empty() || p["link"].as_bool() == Some(true) {
+            continue;
+        }
+        let (Some(name), Some(version)) = (name_of(path), p["version"].as_str()) else {
+            continue;
+        };
+        let hash = p["integrity"].as_str().and_then(|integrity| {
+            let (algorithm, digest) = integrity.split_whitespace().next()?.split_once('-')?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(digest)
+                .ok()?;
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            match algorithm {
+                "sha512" => Some(("SHA-512", hex)),
+                "sha384" => Some(("SHA-384", hex)),
+                "sha256" => Some(("SHA-256", hex)),
+                "sha1" => Some(("SHA-1", hex)),
+                _ => None,
+            }
+        });
+        let mut depends_on: Vec<String> =
+            ["dependencies", "optionalDependencies", "peerDependencies"]
+                .iter()
+                .filter_map(|k| p[*k].as_object())
+                .flat_map(|deps| deps.keys())
+                .filter_map(|dep| resolve(path, dep))
+                .collect();
+        depends_on.sort();
+        depends_on.dedup();
+        out.push(Component {
+            ecosystem: "npm",
+            purl: purl_npm(&name, version),
+            name,
+            version: version.to_owned(),
+            hash,
+            source: p["resolved"].as_str().map(str::to_owned),
+            depends_on,
+        });
+    }
+    out.sort();
+    out.dedup_by(|a, b| a.purl == b.purl);
+    Ok(out)
+}
+
+/// What the lockfiles at the root of a project say.
+pub fn inventory(project: &Path) -> Result<Inventory, String> {
+    let mut components = Vec::new();
+    let mut lockfiles = Vec::new();
+    let mut name = project
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "project".into());
+    let mut version = "0.0.0".to_owned();
+    if let Ok(text) = std::fs::read_to_string(project.join("Cargo.lock")) {
+        components.extend(cargo_lock(&text)?);
+        lockfiles.push("Cargo.lock".to_owned());
+        if let Ok(manifest) = std::fs::read_to_string(project.join("Cargo.toml"))
+            && let Ok(manifest) = toml::from_str::<toml::Table>(&manifest)
+            && let Some(package) = manifest.get("package").and_then(|p| p.as_table())
+        {
+            if let Some(n) = package.get("name").and_then(|v| v.as_str()) {
+                name = n.to_owned();
+            }
+            if let Some(v) = package.get("version").and_then(|v| v.as_str()) {
+                version = v.to_owned();
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(project.join("package-lock.json")) {
+        components.extend(npm_lock(&text)?);
+        lockfiles.push("package-lock.json".to_owned());
+    }
+    if lockfiles.is_empty() {
+        return Err(format!(
+            "{}: no lockfile (Cargo.lock, package-lock.json) to read",
+            project.display()
+        ));
+    }
+    components.sort();
+    Ok(Inventory {
+        name,
+        version,
+        components,
+        lockfiles,
+    })
+}
+
+/// Seconds since 1970 as an ISO 8601 date and time, in UTC.
+fn iso8601(at: u64) -> String {
+    let (days, secs) = (at / 86_400, at % 86_400);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A random UUID (version 4).
+fn uuid() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+const TOOL: &str = "runix";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The inventory as a CycloneDX 1.6 BOM, in JSON.
+pub fn cyclonedx(inventory: &Inventory) -> Value {
+    let root = format!("pkg:generic/{}@{}", inventory.name, inventory.version);
+    let components: Vec<Value> = inventory
+        .components
+        .iter()
+        .map(|c| {
+            let mut component = json!({
+                "type": "library",
+                "bom-ref": c.purl,
+                "name": c.name,
+                "version": c.version,
+                "purl": c.purl,
+            });
+            if let Some((alg, content)) = &c.hash {
+                component["hashes"] = json!([{ "alg": alg, "content": content }]);
+            }
+            if let Some(source) = &c.source
+                && source.starts_with("http")
+            {
+                component["externalReferences"] =
+                    json!([{ "type": "distribution", "url": source }]);
+            }
+            component
+        })
+        .collect();
+    let mut dependencies = vec![json!({
+        "ref": root,
+        "dependsOn": inventory.components.iter().map(|c| c.purl.clone()).collect::<Vec<_>>(),
+    })];
+    dependencies.extend(
+        inventory
+            .components
+            .iter()
+            .map(|c| json!({ "ref": c.purl, "dependsOn": c.depends_on })),
+    );
+    json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": format!("urn:uuid:{}", uuid()),
+        "version": 1,
+        "metadata": {
+            "timestamp": iso8601(now()),
+            "tools": { "components": [{ "type": "application", "name": TOOL, "version": VERSION }] },
+            "component": {
+                "type": "application",
+                "bom-ref": root,
+                "name": inventory.name,
+                "version": inventory.version,
+            },
+        },
+        "components": components,
+        "dependencies": dependencies,
+    })
+}
+
+/// An SPDX identifier made of what SPDX allows (letters, digits, `.` and `-`).
+fn spdx_id(n: usize, c: &Component) -> String {
+    let clean: String = format!("{}-{}", c.name, c.version)
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("SPDXRef-Package-{n}-{clean}")
+}
+
+/// The inventory as an SPDX 2.3 document, in JSON.
+pub fn spdx(inventory: &Inventory) -> Value {
+    let ids: BTreeMap<&str, String> = inventory
+        .components
+        .iter()
+        .enumerate()
+        .map(|(n, c)| (c.purl.as_str(), spdx_id(n + 1, c)))
+        .collect();
+    let mut packages = vec![json!({
+        "SPDXID": "SPDXRef-Package-0-root",
+        "name": inventory.name,
+        "versionInfo": inventory.version,
+        "downloadLocation": "NOASSERTION",
+        "filesAnalyzed": false,
+    })];
+    let mut relationships = vec![json!({
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-Package-0-root",
+    })];
+    for c in &inventory.components {
+        let mut package = json!({
+            "SPDXID": ids[c.purl.as_str()],
+            "name": c.name,
+            "versionInfo": c.version,
+            "downloadLocation": c.source.as_deref().filter(|s| s.starts_with("http")).unwrap_or("NOASSERTION"),
+            "filesAnalyzed": false,
+            "externalRefs": [{
+                "referenceCategory": "PACKAGE-MANAGER",
+                "referenceType": "purl",
+                "referenceLocator": c.purl,
+            }],
+        });
+        if let Some((alg, value)) = &c.hash {
+            package["checksums"] =
+                json!([{ "algorithm": alg.replace('-', ""), "checksumValue": value }]);
+        }
+        packages.push(package);
+        relationships.push(json!({
+            "spdxElementId": "SPDXRef-Package-0-root",
+            "relationshipType": "DEPENDS_ON",
+            "relatedSpdxElement": ids[c.purl.as_str()],
+        }));
+        for dep in &c.depends_on {
+            if let Some(id) = ids.get(dep.as_str()) {
+                relationships.push(json!({
+                    "spdxElementId": ids[c.purl.as_str()],
+                    "relationshipType": "DEPENDS_ON",
+                    "relatedSpdxElement": id,
+                }));
+            }
+        }
+    }
+    json!({
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": format!("{}-{}", inventory.name, inventory.version),
+        "documentNamespace": format!("https://runix.dev/spdx/{}-{}-{}", inventory.name, inventory.version, uuid()),
+        "creationInfo": {
+            "created": iso8601(now()),
+            "creators": [format!("Tool: {TOOL}-{VERSION}")],
+        },
+        "packages": packages,
+        "relationships": relationships,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARGO: &str = r#"
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["serde", "itoa 1.0.15"]
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+dependencies = ["itoa 1.0.15"]
+
+[[package]]
+name = "itoa"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c"
+
+[[package]]
+name = "itoa"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+
+    #[test]
+    fn a_cargo_lock() {
+        let c = cargo_lock(CARGO).unwrap();
+        let purls: Vec<&str> = c.iter().map(|c| c.purl.as_str()).collect();
+        assert_eq!(
+            purls,
+            [
+                "pkg:cargo/itoa@0.4.8",
+                "pkg:cargo/itoa@1.0.15",
+                "pkg:cargo/serde@1.0.228"
+            ]
+        );
+        let serde = &c[2];
+        assert_eq!(serde.depends_on, ["pkg:cargo/itoa@1.0.15"]);
+        assert_eq!(serde.hash.as_ref().unwrap().0, "SHA-256");
+        assert_eq!(c[0].hash, None);
+    }
+
+    #[test]
+    fn a_package_lock() {
+        let lock = r#"{
+          "name": "web", "version": "1.0.0", "lockfileVersion": 3,
+          "packages": {
+            "": { "name": "web", "version": "1.0.0", "dependencies": { "@types/node": "^22" } },
+            "node_modules/@types/node": {
+              "version": "22.10.0",
+              "resolved": "https://registry.npmjs.org/@types/node/-/node-22.10.0.tgz",
+              "integrity": "sha512-AAAA",
+              "dependencies": { "undici-types": "~6" }
+            },
+            "node_modules/undici-types": { "version": "6.20.0", "integrity": "sha1-qqqq" },
+            "node_modules/@types/node/node_modules/undici-types": { "version": "6.19.0" },
+            "packages/lib": { "version": "0.1.0" },
+            "node_modules/lib": { "resolved": "packages/lib", "link": true }
+          }
+        }"#;
+        let c = npm_lock(lock).unwrap();
+        let purls: Vec<&str> = c.iter().map(|c| c.purl.as_str()).collect();
+        assert_eq!(
+            purls,
+            [
+                "pkg:npm/%40types/node@22.10.0",
+                "pkg:npm/undici-types@6.19.0",
+                "pkg:npm/undici-types@6.20.0",
+            ]
+        );
+        // The closest copy, as Node resolves it.
+        assert_eq!(c[0].depends_on, ["pkg:npm/undici-types@6.19.0"]);
+        assert_eq!(c[0].hash, Some(("SHA-512", "000000".into())));
+        assert_eq!(c[2].hash, Some(("SHA-1", "aaaaaa".into())));
+    }
+
+    #[test]
+    fn dates_and_ids() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
+        let id = uuid();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+    }
+
+    #[test]
+    fn the_documents_name_every_component() {
+        let inventory = Inventory {
+            name: "app".into(),
+            version: "0.1.0".into(),
+            components: cargo_lock(CARGO).unwrap(),
+            lockfiles: vec!["Cargo.lock".into()],
+        };
+        let bom = cyclonedx(&inventory);
+        assert_eq!(bom["specVersion"], "1.6");
+        assert_eq!(bom["components"].as_array().unwrap().len(), 3);
+        assert_eq!(bom["dependencies"].as_array().unwrap().len(), 4);
+        let doc = spdx(&inventory);
+        assert_eq!(doc["packages"].as_array().unwrap().len(), 4);
+        // DESCRIBES, three DEPENDS_ON from the root, one from serde.
+        assert_eq!(doc["relationships"].as_array().unwrap().len(), 5);
+    }
+}
