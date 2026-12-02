@@ -2135,6 +2135,7 @@ dependencies = [
  "clap",
  "runix-api",
  "runix-artifacts",
+ "runix-db",
  "runix-deploy",
  "runix-executor",
  "runix-monorepo",
@@ -2149,6 +2150,7 @@ dependencies = [
  "runix-workflow",
  "serde",
  "serde_json",
+ "tokio",
  "ureq",
 ]
 

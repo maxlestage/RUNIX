@@ -49,6 +49,22 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   updated: its result, each job with its tests and its coverage, the failed tests with
   their message, and what the scans found (credentials in the logs and the artifacts).
 
+## Backups
+
+```sh
+runix backup --database postgres://runix@db/runix --data /var/lib/runix --output /backups/runix-2026-12-02
+runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --input /backups/runix-2026-12-02
+```
+
+A backup is a folder: every table of the database, row by row in JSON, read as one
+snapshot (the server may keep running), with the migrations it had; and the files of
+the server, its artifacts and the keys of the secrets and of the releases (keep the
+backup as safe as they are). A restore goes into an empty database, brought to the
+schema of this version of RUNIX first (the backup of an older one restores into it, the
+tables added since stay empty), and into a folder without other keys; the sequences go
+on after the rows restored. Restored, the server carries on: the same pipelines, logs,
+artifacts, secrets, signed releases and audit trail.
+
 ## Agents
 
 ```sh

@@ -29,6 +29,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod backup;
 mod bench;
 #[cfg(test)]
 mod docs;
@@ -174,6 +175,33 @@ enum Command {
         /// As JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Back up a RUNIX server: its database (every table, row by row) and its files
+    /// (the artifacts, the key of the secrets, the key of the releases), into a folder.
+    /// The server may keep running: the database is read as one snapshot.
+    Backup {
+        /// The database (postgres://…, or RUNIX_DATABASE_URL).
+        #[arg(long)]
+        database: Option<String>,
+        /// The folder of the server's files.
+        #[arg(long, default_value = "runix-data")]
+        data: PathBuf,
+        /// The folder of the backup (new, or empty).
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Restore a backup into a new server: an empty database (brought to the schema of
+    /// this version first) and a folder of files without other keys.
+    Restore {
+        /// The database (postgres://…, or RUNIX_DATABASE_URL), empty.
+        #[arg(long)]
+        database: Option<String>,
+        /// The folder of the server's files.
+        #[arg(long, default_value = "runix-data")]
+        data: PathBuf,
+        /// The folder of the backup.
+        #[arg(long)]
+        input: PathBuf,
     },
     /// The audit trail of a RUNIX server: every action (what changes something), who
     /// did it (a fingerprint of the token, never the token), from where, and the answer.
@@ -1653,6 +1681,16 @@ fn main() -> ExitCode {
             history,
             json,
         } => leaks(&project, history, json, &paint),
+        Command::Backup {
+            database,
+            data,
+            output,
+        } => backup::backup(database, &data, &output, &paint),
+        Command::Restore {
+            database,
+            data,
+            input,
+        } => backup::restore(database, &data, &input, &paint),
         Command::Audit {
             server,
             token,
