@@ -245,13 +245,26 @@ runix token revoke ci-bot --server http://127.0.0.1:7878
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
   jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
   named token, a fingerprint for a token the server started with, never the token;
-  `web` or `web:NAME`, `webhook` or `anonymous`), from which address, the route, the path and
-  the answer; in PostgreSQL when there is one.
+  `web` or `web:NAME`, `webhook` or `anonymous`), from which address, the route, the path,
+  what it was and on what (`secret.set` on `secret DEPLOY_KEY`, `token.revoke` on
+  `token ci-bot`, `pipeline.cancel` on `pipeline 12`…) and the answer; in PostgreSQL when
+  there is one.
+- The addresses are kept as they are (`--audit-addresses full`), by their network only
+  (`masked`: `203.0.113.0/24`, `2001:db8:1::/48`) or not at all (`none`).
+- The actions are kept forever, or as long as `--audit-retention` says (`365d`): older
+  ones are removed when the artifacts are collected (every 10 minutes), and the collection says
+  how many (`audit_removed`).
+- The trail is narrowed by time (`--since`, `--until`: a date, a UTC time or how long
+  ago), by actor and by action, and exported, the oldest first, as CSV or JSON Lines
+  (`GET /api/v1/audit?format=csv`); reading it needs the `audit` permission.
 - Every answer says `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
   `Referrer-Policy: no-referrer`.
 
 ```sh
+runix server --audit-retention 365d --audit-addresses masked
 runix audit --server http://127.0.0.1:7878 --limit 20
+runix audit --server http://127.0.0.1:7878 --since 7d --action token.revoke
+runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --until 2026-12-01 --format csv
 ```
 
 ## RUNIX LAB

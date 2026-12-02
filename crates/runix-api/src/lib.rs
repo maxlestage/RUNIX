@@ -35,7 +35,7 @@ mod ui;
 
 pub use cluster::{Node, node};
 pub use forge::Forge;
-pub use guard::Limits;
+pub use guard::{Addresses, Limits};
 pub use retention::Retention;
 
 use std::sync::Arc;

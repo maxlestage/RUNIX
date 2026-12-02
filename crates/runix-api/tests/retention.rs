@@ -234,6 +234,7 @@ fn artifacts_expire_but_a_release_keeps_its_own() {
             quota: None,
             every: Duration::from_secs(3600),
             grace: Duration::ZERO,
+            ..runix_api::Retention::default()
         },
     );
     let first = lab.run(&two_artifacts());
@@ -297,6 +298,7 @@ fn over_its_quota_the_store_drops_the_oldest_first() {
             quota: Some(150),
             every: Duration::from_secs(3600),
             grace: Duration::ZERO,
+            ..runix_api::Retention::default()
         },
     );
     let first = lab.run(&two_artifacts());

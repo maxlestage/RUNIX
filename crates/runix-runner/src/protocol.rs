@@ -435,9 +435,14 @@ pub struct Collection {
     pub expired: Vec<String>,
     pub deleted_files: usize,
     pub freed_bytes: u64,
+    /// The actions of the audit trail older than its retention, removed.
+    #[serde(default)]
+    pub audit_removed: u64,
 }
 
-/// `GET ?limit=N`: the audit trail, the newest first.
+/// `GET`: the audit trail, the newest first; `?limit=N&since=S&until=U&actor=A&action=X`
+/// (times in seconds since 1970) narrows it, and `&format=csv` or `jsonl` exports it,
+/// the oldest first.
 pub const AUDIT: &str = "/api/v1/audit";
 /// The named tokens: listed, made, revoked (`/{name}`).
 pub const TOKENS: &str = "/api/v1/tokens";
@@ -449,10 +454,12 @@ pub const WHOAMI: &str = "/api/v1/whoami";
 pub struct AuditEntry {
     /// When, in seconds since 1970.
     pub at: u64,
-    /// Who: `token:` and the start of the SHA-256 of the token (never the token), `web`
-    /// (a session of the web interface), `webhook`, or `anonymous`.
+    /// Who: `token:` and the name of a named token, or the start of the SHA-256 of a
+    /// token the server started with (never the token); `web` or `web:NAME` (a session
+    /// of the web interface), `webhook`, or `anonymous`.
     pub actor: String,
-    /// From where.
+    /// From where: the address, masked (`203.0.113.0/24`) or left out (`-`) as the
+    /// server is told.
     pub ip: String,
     pub method: String,
     /// The route, as declared (`/api/v1/secrets/{name}`).
@@ -461,6 +468,37 @@ pub struct AuditEntry {
     pub path: String,
     /// What the server answered.
     pub status: u16,
+    /// What it was: `pipeline.create`, `secret.set`, `token.revoke`…
+    #[serde(default)]
+    pub action: String,
+    /// On what: `pipeline 12`, `secret DEPLOY_KEY`, `token ci-bot`…
+    #[serde(default)]
+    pub object: Option<String>,
+}
+
+/// What narrows the audit trail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditFilter {
+    /// From this time on (seconds since 1970).
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// Before this time.
+    #[serde(default)]
+    pub until: Option<u64>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+impl AuditFilter {
+    /// Whether an entry is one it keeps.
+    pub fn keeps(&self, e: &AuditEntry) -> bool {
+        self.since.is_none_or(|s| e.at >= s)
+            && self.until.is_none_or(|u| e.at < u)
+            && self.actor.as_ref().is_none_or(|a| &e.actor == a)
+            && self.action.as_ref().is_none_or(|a| &e.action == a)
+    }
 }
 
 /// The nodes of a cluster on one database (any node answers).

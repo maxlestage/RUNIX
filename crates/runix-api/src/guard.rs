@@ -7,9 +7,11 @@
 //!   minute gets 429 for every request until the minute ends: tokens and agent secrets
 //!   cannot be guessed at speed.
 //! - Every request that changes something (POST, PUT, PATCH, DELETE), except the
-//!   traffic of the agents about their jobs, goes into the audit trail: when, who (a
-//!   fingerprint of the token, never the token), from where, what, and the answer. In
-//!   the database when there is one (it survives restarts and a change of leader).
+//!   traffic of the agents about their jobs, goes into the audit trail: when, who (the
+//!   name of the token, or a fingerprint, never the token), from where (as the server
+//!   is told to keep it), the action and its object, and the answer. In the database
+//!   when there is one (it survives restarts and a change of leader); searched by time,
+//!   actor and action, exported in CSV or JSON Lines, and expired after its retention.
 //! - Every answer says `nosniff`, no framing, no referrer.
 
 use std::collections::{HashMap, VecDeque};
@@ -55,6 +57,131 @@ impl Limits {
         burst: 0,
         auth_failures: 0,
     };
+}
+
+/// What the audit trail keeps of the address of an action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Addresses {
+    /// All of it.
+    #[default]
+    Full,
+    /// Its network only: `/24` for IPv4, `/48` for IPv6.
+    Masked,
+    /// Nothing: `-`.
+    None,
+}
+
+impl Addresses {
+    pub fn parse(text: &str) -> Option<Addresses> {
+        Some(match text {
+            "full" => Addresses::Full,
+            "masked" => Addresses::Masked,
+            "none" => Addresses::None,
+            _ => return None,
+        })
+    }
+
+    /// What is kept of `ip`.
+    pub fn keep(self, ip: &str) -> String {
+        match self {
+            Addresses::Full => ip.to_owned(),
+            Addresses::None => "-".to_owned(),
+            Addresses::Masked => match ip.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(v4)) => {
+                    let [a, b, c, _] = v4.octets();
+                    format!("{a}.{b}.{c}.0/24")
+                }
+                Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+                    Some(v4) => Addresses::Masked.keep(&v4.to_string()),
+                    None => {
+                        let s = v6.segments();
+                        let net = std::net::Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0);
+                        format!("{net}/48")
+                    }
+                },
+                Err(_) => ip.to_owned(),
+            },
+        }
+    }
+}
+
+/// What an action was, and on what, from its method, its route and its path.
+pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Option<String>) {
+    // The values of the parameters of the route, in order.
+    let values: Vec<&str> = route
+        .split('/')
+        .zip(path.split('/'))
+        .filter(|(r, _)| r.starts_with('{'))
+        .map(|(_, p)| p)
+        .collect();
+    let first = values.first().copied();
+    let last = path.rsplit('/').next().unwrap_or("");
+    let on = |kind: &str| first.map(|v| format!("{kind} {v}"));
+    let (action, object) = match (method.as_str(), route) {
+        ("POST", protocol::REGISTER) => ("agent.register".to_owned(), None),
+        ("POST", protocol::PIPELINES) => ("pipeline.create".to_owned(), None),
+        ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel") => (
+            "job.cancel".to_owned(),
+            values
+                .get(1)
+                .map(|j| format!("job {j} of pipeline {}", values[0])),
+        ),
+        ("POST", "/api/v1/pipelines/{pipeline}/replay" | "/pipelines/{pipeline}/replay")
+        | ("POST", "/api/v1/pipelines/{pipeline}/cancel")
+        | ("POST", "/api/v1/pipelines/{pipeline}/pause")
+        | ("POST", "/api/v1/pipelines/{pipeline}/resume") => {
+            (format!("pipeline.{last}"), on("pipeline"))
+        }
+        ("PUT", "/api/v1/environments/{name}") => ("environment.set".to_owned(), on("environment")),
+        ("POST", "/api/v1/environments/{name}/deploy") => {
+            ("deployment.create".to_owned(), on("environment"))
+        }
+        ("POST", "/api/v1/environments/{name}/{action}") => {
+            (format!("environment.{last}"), on("environment"))
+        }
+        ("POST", "/api/v1/deployments/{id}/{action}" | "/deployments/{id}/{action}") => {
+            (format!("deployment.{last}"), on("deployment"))
+        }
+        ("POST", protocol::RELEASES) => ("release.create".to_owned(), None),
+        (
+            "POST",
+            "/api/v1/releases/{version}/publish"
+            | "/api/v1/releases/{version}/unpublish"
+            | "/releases/{version}/{action}",
+        ) => (format!("release.{last}"), on("release")),
+        ("PUT", "/api/v1/secrets/{name}") => ("secret.set".to_owned(), on("secret")),
+        ("DELETE", "/api/v1/secrets/{name}") => ("secret.delete".to_owned(), on("secret")),
+        ("POST", protocol::TOKENS) => ("token.create".to_owned(), None),
+        ("DELETE", "/api/v1/tokens/{name}") => ("token.revoke".to_owned(), on("token")),
+        ("POST", protocol::FAULTS) => ("lab.fault.inject".to_owned(), None),
+        ("DELETE", protocol::FAULTS) => ("lab.fault.clear".to_owned(), None),
+        ("POST", protocol::COLLECT) => ("artifacts.collect".to_owned(), None),
+        ("POST", "/api/v1/hooks/git") => ("webhook.receive".to_owned(), None),
+        ("POST", "/login") => ("session.open".to_owned(), None),
+        ("POST", "/logout") => ("session.close".to_owned(), None),
+        (m, r) => (format!("{} {r}", m.to_lowercase()), None),
+    };
+    (action, object)
+}
+
+/// Removes the actions older than the retention of the audit trail; how many.
+pub(crate) async fn expire(server: &crate::Server, keep: Option<Duration>) -> u64 {
+    let Some(keep) = keep else { return 0 };
+    let before = SystemTime::now()
+        .checked_sub(keep)
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    match &server.db {
+        Some(db) => db.expire_audit(before).await.unwrap_or_else(|e| {
+            eprintln!("audit trail: not expired: {e}");
+            0
+        }),
+        None => server.guard.lock().map_or(0, |mut g| {
+            let was = g.trail.len();
+            g.trail.retain(|e| e.at >= before);
+            (was - g.trail.len()) as u64
+        }),
+    }
 }
 
 /// What an address did lately.
@@ -201,10 +328,15 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
     if agent_traffic(&route) {
         return next.run(request).await;
     }
-    let ip = address(&request);
+    let ip = server
+        .config
+        .retention
+        .audit_addresses
+        .keep(&address(&request));
     let path = request.uri().path().to_owned();
     let who = actor(&server, request.headers(), &route).await;
     let response = next.run(request).await;
+    let (action, object) = describe(&method, &route, &path);
     let entry = AuditEntry {
         at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -215,6 +347,8 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
         route,
         path,
         status: response.status().as_u16(),
+        action,
+        object,
     };
     match &server.db {
         Some(db) => {
@@ -236,26 +370,108 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
 
 #[derive(Deserialize)]
 pub(crate) struct Trail {
-    #[serde(default = "hundred")]
-    limit: usize,
+    /// How many: 100 by default, every one (up to a million) in an export.
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    until: Option<u64>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    /// `json` (the default), `jsonl` or `csv`.
+    #[serde(default)]
+    format: Option<String>,
 }
 
-fn hundred() -> usize {
-    100
+/// The most actions one export gives.
+const EXPORT: usize = 1_000_000;
+
+/// Seconds since 1970, as `2026-12-02T23:40:00Z`.
+pub(crate) fn iso8601(at: u64) -> String {
+    let (days, secs) = (at / 86_400, at % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
 }
 
-/// `GET /api/v1/audit?limit=N`.
+/// A field of CSV (RFC 4180): quoted when it must be; a formula is never started.
+fn csv_field(text: &str) -> String {
+    let text = if text.starts_with(['=', '+', '-', '@']) && text != "-" {
+        format!("'{text}")
+    } else {
+        text.to_owned()
+    };
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    }
+}
+
+/// The actions, the oldest first, as CSV with a header line.
+pub(crate) fn csv(entries: &[AuditEntry]) -> String {
+    let mut out = String::from("at,actor,ip,method,route,path,status,action,object\r\n");
+    for e in entries {
+        let fields = [
+            iso8601(e.at),
+            csv_field(&e.actor),
+            csv_field(&e.ip),
+            csv_field(&e.method),
+            csv_field(&e.route),
+            csv_field(&e.path),
+            e.status.to_string(),
+            csv_field(&e.action),
+            csv_field(e.object.as_deref().unwrap_or("")),
+        ];
+        out.push_str(&fields.join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// `GET /api/v1/audit`: the trail, the newest first, narrowed by time, actor and
+/// action; or exported (`format=csv` or `jsonl`), the oldest first.
 pub(crate) async fn trail(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Query(Trail { limit }): Query<Trail>,
+    Query(query): Query<Trail>,
 ) -> Response {
     if let Err(r) = server.user(&headers) {
         return r.into_response();
     }
-    let limit = limit.clamp(1, TRAIL);
-    let entries = match &server.db {
-        Some(db) => match db.audit_trail(limit).await {
+    let format = query.format.as_deref().unwrap_or("json");
+    if !matches!(format, "json" | "jsonl" | "csv") {
+        return crate::refuse(StatusCode::BAD_REQUEST, "format: json, jsonl or csv")
+            .into_response();
+    }
+    let filter = protocol::AuditFilter {
+        since: query.since,
+        until: query.until,
+        actor: query.actor,
+        action: query.action,
+    };
+    let limit = query
+        .limit
+        .unwrap_or(if format == "json" { 100 } else { EXPORT })
+        .clamp(1, EXPORT);
+    let mut entries: Vec<AuditEntry> = match &server.db {
+        Some(db) => match db.audit_trail(limit, &filter).await {
             Ok(e) => e,
             Err(e) => {
                 return crate::refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -265,8 +481,144 @@ pub(crate) async fn trail(
         None => server
             .guard
             .lock()
-            .map(|g| g.trail.iter().rev().take(limit).cloned().collect())
+            .map(|g| {
+                g.trail
+                    .iter()
+                    .rev()
+                    .filter(|e| filter.keeps(e))
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default(),
     };
-    Json(entries).into_response()
+    if format == "json" {
+        return Json(entries).into_response();
+    }
+    entries.reverse();
+    let (body, kind, name) = if format == "csv" {
+        (csv(&entries), "text/csv; charset=utf-8", "audit.csv")
+    } else {
+        let mut out = String::new();
+        for e in &entries {
+            out.push_str(&serde_json::to_string(e).unwrap_or_default());
+            out.push('\n');
+        }
+        (out, "application/jsonl", "audit.jsonl")
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind.to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_kept_as_told() {
+        assert_eq!(Addresses::Full.keep("203.0.113.7"), "203.0.113.7");
+        assert_eq!(Addresses::Masked.keep("203.0.113.7"), "203.0.113.0/24");
+        assert_eq!(
+            Addresses::Masked.keep("2001:db8:85a3:8d3:1319:8a2e:370:7348"),
+            "2001:db8:85a3::/48"
+        );
+        assert_eq!(
+            Addresses::Masked.keep("::ffff:198.51.100.9"),
+            "198.51.100.0/24"
+        );
+        assert_eq!(Addresses::Masked.keep("local"), "local");
+        assert_eq!(Addresses::None.keep("203.0.113.7"), "-");
+        assert_eq!(Addresses::parse("masked"), Some(Addresses::Masked));
+        assert_eq!(Addresses::parse("partial"), None);
+    }
+
+    #[test]
+    fn each_action_is_named_with_its_object() {
+        let d = |m: Method, route: &str, path: &str| describe(&m, route, path);
+        assert_eq!(
+            d(
+                Method::DELETE,
+                "/api/v1/tokens/{name}",
+                "/api/v1/tokens/ci-bot"
+            ),
+            ("token.revoke".into(), Some("token ci-bot".into()))
+        );
+        assert_eq!(
+            d(
+                Method::POST,
+                "/api/v1/pipelines/{pipeline}/pause",
+                "/api/v1/pipelines/12/pause"
+            ),
+            ("pipeline.pause".into(), Some("pipeline 12".into()))
+        );
+        assert_eq!(
+            d(
+                Method::POST,
+                "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel",
+                "/api/v1/pipelines/12/jobs/3/cancel"
+            ),
+            ("job.cancel".into(), Some("job 3 of pipeline 12".into()))
+        );
+        assert_eq!(
+            d(
+                Method::POST,
+                "/api/v1/environments/{name}/{action}",
+                "/api/v1/environments/prod/rollback"
+            ),
+            (
+                "environment.rollback".into(),
+                Some("environment prod".into())
+            )
+        );
+        assert_eq!(
+            d(
+                Method::POST,
+                "/releases/{version}/{action}",
+                "/releases/1.2.0/publish"
+            ),
+            ("release.publish".into(), Some("release 1.2.0".into()))
+        );
+        assert_eq!(
+            d(
+                Method::PUT,
+                "/api/v1/secrets/{name}",
+                "/api/v1/secrets/DEPLOY_KEY"
+            ),
+            ("secret.set".into(), Some("secret DEPLOY_KEY".into()))
+        );
+        assert_eq!(
+            d(Method::PATCH, "/api/v1/new", "/api/v1/new"),
+            ("patch /api/v1/new".into(), None)
+        );
+    }
+
+    #[test]
+    fn the_export_is_csv_a_spreadsheet_cannot_run() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(1_796_341_200), "2026-12-03T23:40:00Z");
+        let e = AuditEntry {
+            at: 86_400,
+            actor: "token:ci-bot".into(),
+            ip: "-".into(),
+            method: "POST".into(),
+            route: "/x".into(),
+            path: "/x?a=1,2".into(),
+            status: 403,
+            action: "=cmd()".into(),
+            object: Some("say \"hi\"".into()),
+        };
+        assert_eq!(
+            csv(&[e]),
+            "at,actor,ip,method,route,path,status,action,object\r\n1970-01-02T00:00:00Z,token:ci-bot,-,POST,/x,\"/x?a=1,2\",403,'=cmd(),\"say \"\"hi\"\"\"\r\n"
+        );
+    }
 }

@@ -67,11 +67,14 @@ runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mi
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
 runix status --server http://127.0.0.1:7878
 runix audit --server http://127.0.0.1:7878 --limit 20
+runix audit --server http://127.0.0.1:7878 --since 7d --actor token:ci-bot
+runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --format csv
 runix token create ci-bot --role developer --expires 90d --server http://127.0.0.1:7878
 runix token list --server http://127.0.0.1:7878
 runix token revoke ci-bot --server http://127.0.0.1:7878
 runix token whoami --server http://127.0.0.1:7878
 runix server --artifact-retention 7d --artifact-quota 50GB
+runix server --audit-retention 365d --audit-addresses masked
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --isolate-forks
 runix server --public-url https://ci.example.org
