@@ -354,6 +354,10 @@ enum Command {
         /// found in its files.
         #[arg(long)]
         block_leaks: bool,
+        /// Policy: the jobs of a pull request from a fork run only in a container
+        /// (`container:`); the others are not run. (A fork is never given a secret.)
+        #[arg(long)]
+        isolate_forks: bool,
     },
 }
 
@@ -1706,6 +1710,7 @@ fn main() -> ExitCode {
             block_vulnerabilities,
             osv,
             block_leaks,
+            isolate_forks,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1729,6 +1734,7 @@ fn main() -> ExitCode {
                 block_vulnerabilities,
                 osv,
                 block_leaks,
+                isolate_forks,
             },
             &paint,
         ),

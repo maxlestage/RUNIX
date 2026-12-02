@@ -41,6 +41,10 @@ pub struct PipelineRow {
     pub approve: Vec<String>,
     /// None of its jobs is handed out.
     pub paused: bool,
+    /// The pull request it tests.
+    pub pull_request: Option<u64>,
+    /// That pull request comes from a fork.
+    pub fork: bool,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -189,8 +193,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -201,6 +205,8 @@ impl Db {
         .bind(&pipeline.branch)
         .bind(pipeline.replay_of.map(int))
         .bind(pipeline.paused)
+        .bind(pipeline.pull_request.map(int))
+        .bind(pipeline.fork)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -476,7 +482,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -496,6 +502,10 @@ impl Db {
                     .try_get::<Option<i64>, _>("replay_of")?
                     .and_then(|n| u64::try_from(n).ok()),
                 paused: row.try_get("paused")?,
+                pull_request: row
+                    .try_get::<Option<i64>, _>("pull_request")?
+                    .and_then(|n| u64::try_from(n).ok()),
+                fork: row.try_get("fork")?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received

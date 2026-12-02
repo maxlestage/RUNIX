@@ -92,6 +92,8 @@ pub struct Policy {
     pub osv: String,
     /// Nor with a credential of a known service in its files.
     pub block_leaks: bool,
+    /// The jobs of a pull request from a fork run only in a container.
+    pub isolate_forks: bool,
 }
 
 impl Default for Policy {
@@ -101,6 +103,7 @@ impl Default for Policy {
             block_vulnerabilities: None,
             osv: "https://api.osv.dev".into(),
             block_leaks: false,
+            isolate_forks: false,
         }
     }
 }
@@ -208,6 +211,19 @@ struct Pipeline {
     traced: bool,
     /// None of its jobs is handed out until it is resumed.
     paused: bool,
+    /// The pull request it tests.
+    pull_request: Option<u64>,
+    /// That pull request comes from a fork: no secret for its jobs.
+    fork: bool,
+}
+
+/// Where the code of a new pipeline comes from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Origin {
+    pub(crate) pull_request: Option<u64>,
+    pub(crate) fork: bool,
+    /// Its jobs run only in a container (a fork, under `--isolate-forks`).
+    pub(crate) isolated: bool,
 }
 
 impl Pipeline {
@@ -220,6 +236,8 @@ impl Pipeline {
             plan: self.plan.clone(),
             approve: self.approve.clone(),
             paused: self.paused,
+            pull_request: self.pull_request,
+            fork: self.fork,
         }
     }
 }
@@ -365,6 +383,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
             paused: stored.pipeline.paused,
+            pull_request: stored.pipeline.pull_request,
+            fork: stored.pipeline.fork,
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
@@ -1111,13 +1131,24 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             };
             match placement {
                 Placement::On(0) => {
-                    let given = secrets::given(
-                        server.vault.as_ref(),
-                        &inner.secrets,
-                        &pipeline.source.repository,
-                        pipeline.branch.as_deref(),
-                        &planned.secrets,
-                    );
+                    // The code of a fork is never given a secret.
+                    let given = if pipeline.fork && !planned.secrets.is_empty() {
+                        Err(format!(
+                            "secrets ({}) are never given to a pull request from a fork",
+                            planned.secrets.join(", ")
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                    let given = given.and_then(|()| {
+                        secrets::given(
+                            server.vault.as_ref(),
+                            &inner.secrets,
+                            &pipeline.source.repository,
+                            pipeline.branch.as_deref(),
+                            &planned.secrets,
+                        )
+                    });
                     let given = match given {
                         Ok(given) => given,
                         Err(reason) => {
@@ -1382,7 +1413,7 @@ impl Server {
         context: &Context,
         approve: Vec<String>,
     ) -> (u64, usize) {
-        self.create_narrowed(workflow, source, context, approve, None)
+        self.create_narrowed(workflow, source, context, approve, None, Origin::default())
             .await
     }
 
@@ -1394,9 +1425,11 @@ impl Server {
         context: &Context,
         approve: Vec<String>,
         narrow: Option<(&runix_monorepo::Graph, &runix_monorepo::Affected)>,
+        origin: Origin,
     ) -> (u64, usize) {
         let mut inner = self.inner.lock().await;
-        let created = inner.add_pipeline_narrowed(workflow, source, context, approve, narrow);
+        let created =
+            inner.add_pipeline_narrowed(workflow, source, context, approve, narrow, origin);
         self.persist(&mut inner).await;
         created
     }
@@ -1412,7 +1445,7 @@ impl Inner {
         context: &Context,
         approve: Vec<String>,
     ) -> (u64, usize) {
-        self.add_pipeline_narrowed(workflow, source, context, approve, None)
+        self.add_pipeline_narrowed(workflow, source, context, approve, None, Origin::default())
     }
 
     fn add_pipeline_narrowed(
@@ -1422,6 +1455,7 @@ impl Inner {
         context: &Context,
         approve: Vec<String>,
         narrow: Option<(&runix_monorepo::Graph, &runix_monorepo::Affected)>,
+        origin: Origin,
     ) -> (u64, usize) {
         let mut plan = runix_workflow::plan(workflow, context);
         if let Some((graph, affected)) = narrow {
@@ -1442,7 +1476,19 @@ impl Inner {
             created: SystemTime::now(),
             traced: false,
             paused: false,
+            pull_request: origin.pull_request,
+            fork: origin.fork,
         };
+        // A fork's code runs only where it is isolated: in a container.
+        if origin.isolated {
+            for (job, planned) in pipeline.jobs.iter_mut().zip(&pipeline.plan.jobs) {
+                if planned.container.is_none() {
+                    job.state = JobState::Done(Status::Unavailable(
+                        "a pull request from a fork runs only in a container (`container:`), by the policy of this server".into(),
+                    ));
+                }
+            }
+        }
         settle(&mut pipeline);
         let count = pipeline.jobs.len();
         self.pipelines.push(pipeline);
@@ -1491,6 +1537,8 @@ fn view(p: &Pipeline) -> PipelineView {
             })
             .collect(),
         replay_of: p.replay_of,
+        pull_request: p.pull_request,
+        fork: p.fork,
     }
 }
 

@@ -32,7 +32,11 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
 - **Git webhooks** (`--webhook-secret`, or `RUNIX_WEBHOOK_SECRET`): point the forge at
   `/api/v1/hooks/git`; a push signed with that secret starts the pipeline of the
-  repository when its trigger accepts it.
+  repository when its trigger accepts it, and so does a pull request opened or updated
+  (`pull_request:`), at its head commit, from the repository it comes from. A pull
+  request from a fork is code from outside: no secret is ever given to its jobs (a job
+  that asks for one does not run), and with `--isolate-forks` its jobs run only in a
+  container (`container:`), the others not at all.
 
 ## Agents
 

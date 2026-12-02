@@ -52,7 +52,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/environments/{name}/{action}` | token | `lock`, `unlock` or `rollback` |
 | `GET` | `/api/v1/deployments/{id}` | token | A deployment |
 | `POST` | `/api/v1/deployments/{id}/{action}` | token | `approve` or `cancel` a deployment that waits |
-| `POST` | `/api/v1/hooks/git` | webhook signature | A push from the Git forge (HMAC-SHA256 with the webhook secret): starts the pipeline its trigger accepts |
+| `POST` | `/api/v1/hooks/git` | webhook signature | A push or a pull request from the Git forge (HMAC-SHA256 with the webhook secret): starts the pipeline its trigger accepts; a fork's pull request never gets a secret |
 | `GET` | `/api/v1/lab/faults` | token | RUNIX LAB: the faults in force (only with `--lab`) |
 | `POST` | `/api/v1/lab/faults` | token | Inject a fault |
 | `DELETE` | `/api/v1/lab/faults` | token | Clear every fault |
