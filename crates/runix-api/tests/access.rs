@@ -1,0 +1,339 @@
+//! Who may do what: named tokens with a role, made and revoked by owners and admins,
+//! refused (403) where their role does not reach, from the API and the web interface
+//! alike, and kept in the audit trail by name.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use runix_runner::protocol;
+use serde_json::{Value, json};
+
+const OWNER: &str = "access-owner-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-access-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn serve(app: axum::Router) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app).await
+            })
+    });
+    address
+}
+
+struct Api(String);
+
+impl Api {
+    fn http() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into()
+    }
+
+    fn answer(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
+        let mut r = r.unwrap();
+        (
+            r.status().as_u16(),
+            r.body_mut().read_to_string().unwrap_or_default(),
+        )
+    }
+
+    fn get(&self, token: &str, path: &str) -> (u16, String) {
+        Api::answer(
+            Api::http()
+                .get(format!("{}{path}", self.0))
+                .header("Authorization", format!("Bearer {token}"))
+                .call(),
+        )
+    }
+
+    fn send(&self, method: &str, token: &str, path: &str, body: &Value) -> (u16, String) {
+        let url = format!("{}{path}", self.0);
+        let auth = format!("Bearer {token}");
+        Api::answer(match method {
+            "POST" => Api::http()
+                .post(url)
+                .header("Authorization", auth)
+                .send_json(body),
+            "PUT" => Api::http()
+                .put(url)
+                .header("Authorization", auth)
+                .send_json(body),
+            _ => Api::http().delete(url).header("Authorization", auth).call(),
+        })
+    }
+
+    /// A named token of `role`, made with `by`.
+    fn token(&self, by: &str, name: &str, role: &str, expires_in: Option<u64>) -> String {
+        let (code, body) = self.send(
+            "POST",
+            by,
+            protocol::TOKENS,
+            &json!({ "name": name, "role": role, "expires_in": expires_in }),
+        );
+        assert_eq!(code, 201, "{name}: {body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["info"]["role"], role);
+        created["token"].as_str().unwrap().to_owned()
+    }
+
+    fn submit(&self, token: &str) -> (u16, String) {
+        self.send(
+            "POST",
+            token,
+            protocol::PIPELINES,
+            &json!({
+                "workflow": "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+                "source": { "repository": "https://git.example.org/app.git", "revision": "abc123" },
+            }),
+        )
+    }
+
+    /// A session of the web interface, opened with `token`: its cookie.
+    fn sign_in(&self, token: &str) -> String {
+        let r = Api::http()
+            .post(format!("{}/login", self.0))
+            .send_form([("token", token)])
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 303);
+        let cookie = r.headers()["set-cookie"].to_str().unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    }
+
+    fn web_post(&self, cookie: &str, path: &str) -> u16 {
+        Api::http()
+            .post(format!("{}{path}", self.0))
+            .header("Cookie", cookie)
+            .send_empty()
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+}
+
+#[test]
+fn each_role_does_what_it_may_and_no_more() {
+    let config = runix_api::Config {
+        tokens: vec![OWNER.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("data"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    let api = Api(serve(runix_api::router(config)));
+
+    let (code, me) = api.get(OWNER, protocol::WHOAMI);
+    assert_eq!(code, 200, "{me}");
+    let me: Value = serde_json::from_str(&me).unwrap();
+    assert_eq!(
+        (&me["name"], &me["role"]),
+        (&json!("server"), &json!("owner"))
+    );
+
+    let admin = api.token(OWNER, "ops", "admin", None);
+    let dev = api.token(OWNER, "ci-bot", "developer", None);
+    let viewer = api.token(OWNER, "dashboard", "viewer", None);
+    let security = api.token(&admin, "auditor", "security-admin", None);
+    let runners = api.token(&admin, "fleet", "runner-admin", None);
+    let maintainer = api.token(&admin, "release-manager", "maintainer", None);
+
+    // Read: everyone.
+    for token in [&admin, &dev, &viewer, &security, &runners, &maintainer] {
+        assert_eq!(api.get(token, protocol::PIPELINES).0, 200);
+    }
+    let (_, me) = api.get(&viewer, protocol::WHOAMI);
+    assert_eq!(
+        serde_json::from_str::<Value>(&me).unwrap(),
+        json!({ "name": "dashboard", "role": "viewer", "permissions": ["read"] })
+    );
+
+    // Run: developers and above, not a viewer.
+    let (code, body) = api.submit(&viewer);
+    assert_eq!(code, 403, "{body}");
+    assert_eq!(
+        body,
+        "the token `dashboard` (viewer) may not run or stop pipelines: it needs the `run` permission"
+    );
+    let (code, body) = api.submit(&dev);
+    assert_eq!(code, 200, "{body}");
+    let pipeline = serde_json::from_str::<Value>(&body).unwrap()["pipeline"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        api.send(
+            "POST",
+            &viewer,
+            &format!("/api/v1/pipelines/{pipeline}/cancel"),
+            &json!(null)
+        )
+        .0,
+        403
+    );
+
+    // Secrets: a security administrator, not a developer nor a maintainer.
+    let secret = json!({ "value": "s3cr3t", "repository": "https://git.example.org/app.git" });
+    for token in [&dev, &maintainer, &runners] {
+        assert_eq!(
+            api.send("PUT", token, "/api/v1/secrets/DEPLOY_KEY", &secret)
+                .0,
+            403
+        );
+    }
+    let (code, body) = api.send("PUT", &security, "/api/v1/secrets/DEPLOY_KEY", &secret);
+    assert!(code == 200 || code == 201, "{code} {body}");
+
+    // Deploy: a maintainer, not a developer.
+    let env = json!({ "name": "staging", "strategy": "rolling", "instances": 1, "deploy": "./deploy.sh", "runner": "linux" });
+    assert_eq!(
+        api.send("PUT", &dev, &protocol::environment("staging"), &env)
+            .0,
+        403
+    );
+    assert_eq!(
+        api.send("PUT", &maintainer, &protocol::environment("staging"), &env)
+            .0,
+        201
+    );
+
+    // The audit trail: a security administrator, not a maintainer.
+    assert_eq!(api.get(&maintainer, protocol::AUDIT).0, 403);
+    let (code, trail) = api.get(&security, protocol::AUDIT);
+    assert_eq!(code, 200, "{trail}");
+    let trail: Vec<Value> = serde_json::from_str(&trail).unwrap();
+    let seen = |actor: &str, route: &str, status: u64| {
+        trail
+            .iter()
+            .any(|e| e["actor"] == actor && e["route"] == route && e["status"] == status)
+    };
+    assert!(seen("token:ci-bot", protocol::PIPELINES, 200), "{trail:#?}");
+    assert!(
+        seen("token:dashboard", protocol::PIPELINES, 403),
+        "{trail:#?}"
+    );
+    assert!(
+        seen("token:auditor", "/api/v1/secrets/{name}", 201)
+            || seen("token:auditor", "/api/v1/secrets/{name}", 200),
+        "{trail:#?}"
+    );
+
+    // Agents: registered by a runner administrator, not by a viewer.
+    let register = |token: &str| {
+        let profile = runix_runner_agent::detect(&temp("agent"));
+        api.send(
+            "POST",
+            OWNER,
+            protocol::REGISTER,
+            &json!({ "token": token, "name": "machine-x", "capacity": 1, "profile": profile }),
+        )
+    };
+    let (code, body) = register(&viewer);
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("may not register agents"), "{body}");
+    assert_eq!(register(&runners).0, 200);
+
+    // Tokens: an admin makes the roles below its own, an owner any; others none.
+    for (by, role) in [
+        (&admin, "admin"),
+        (&admin, "owner"),
+        (&maintainer, "viewer"),
+    ] {
+        let (code, body) = api.send(
+            "POST",
+            by,
+            protocol::TOKENS,
+            &json!({ "name": format!("x-{role}"), "role": role }),
+        );
+        assert_eq!(code, 403, "{role}: {body}");
+    }
+    assert_eq!(api.get(&dev, protocol::TOKENS).0, 403);
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::TOKENS,
+        &json!({ "name": "ci-bot", "role": "viewer" }),
+    );
+    assert_eq!(code, 409, "{body}");
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::TOKENS,
+        &json!({ "name": "server", "role": "viewer" }),
+    );
+    assert_eq!(code, 400, "{body}");
+    let (_, list) = api.get(&admin, protocol::TOKENS);
+    assert!(!list.contains("rnx_"), "{list}");
+    let names: Vec<String> = serde_json::from_str::<Vec<Value>>(&list)
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "ops",
+            "ci-bot",
+            "dashboard",
+            "auditor",
+            "fleet",
+            "release-manager"
+        ]
+    );
+
+    // The web interface: a viewer may look, not replay; a developer may.
+    let viewing = api.sign_in(&viewer);
+    let replay = format!("/pipelines/{pipeline}/replay");
+    assert_eq!(api.web_post(&viewing, &replay), 403);
+    let developing = api.sign_in(&dev);
+    assert_eq!(api.web_post(&developing, &replay), 303);
+
+    // Revoked: refused at once, by the API and in its sessions.
+    assert_eq!(
+        api.send("DELETE", &admin, "/api/v1/tokens/ops", &json!(null))
+            .0,
+        403
+    );
+    let (code, body) = api.send("DELETE", &admin, "/api/v1/tokens/ci-bot", &json!(null));
+    assert_eq!(code, 200, "{body}");
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["revoked_at"].is_u64());
+    assert_eq!(api.get(&dev, protocol::PIPELINES).0, 401);
+    assert_eq!(api.submit(&dev).0, 401);
+    assert_eq!(api.web_post(&developing, &replay), 303);
+    let to = Api::http()
+        .post(format!("{}{replay}", api.0))
+        .header("Cookie", &developing)
+        .send_empty()
+        .unwrap();
+    assert_eq!(to.headers()["location"], "/login");
+    assert_eq!(
+        api.send("DELETE", &admin, "/api/v1/tokens/ci-bot", &json!(null))
+            .0,
+        409
+    );
+
+    // Expired: refused once its time is up.
+    let brief = api.token(&admin, "one-second", "viewer", Some(1));
+    assert_eq!(api.get(&brief, protocol::PIPELINES).0, 200);
+    std::thread::sleep(Duration::from_millis(2100));
+    assert_eq!(api.get(&brief, protocol::PIPELINES).0, 401);
+}

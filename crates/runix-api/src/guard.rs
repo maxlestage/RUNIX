@@ -155,18 +155,26 @@ pub(crate) async fn limit(State(server): State<Shared>, request: Request, next: 
 /// Who sent the request, without any secret.
 async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> String {
     if let Some(token) = crate::bearer(headers) {
-        if server.token_ok(token) {
-            let sha = crate::hash(token);
-            let hex: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
-            return format!("token:{hex}");
-        }
-        return "unknown credentials".into();
+        return match server.identity(token) {
+            // A token the server started with: told apart by the start of its SHA-256.
+            Some(who) if who.name == runix_auth::SERVER => {
+                let sha = crate::hash(token);
+                let hex: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
+                format!("token:{hex}")
+            }
+            Some(who) => format!("token:{}", who.name),
+            None => "unknown credentials".into(),
+        };
     }
     if route == "/api/v1/hooks/git" {
         return "webhook".into();
     }
-    if crate::ui::signed_in(&mut *server.inner.lock().await, headers) {
-        return "web".into();
+    if let Some(who) = crate::ui::session(&mut *server.inner.lock().await, headers) {
+        return if who.name == runix_auth::SERVER {
+            "web".into()
+        } else {
+            format!("web:{}", who.name)
+        };
     }
     "anonymous".into()
 }

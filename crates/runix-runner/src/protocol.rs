@@ -439,6 +439,10 @@ pub struct Collection {
 
 /// `GET ?limit=N`: the audit trail, the newest first.
 pub const AUDIT: &str = "/api/v1/audit";
+/// The named tokens: listed, made, revoked (`/{name}`).
+pub const TOKENS: &str = "/api/v1/tokens";
+/// Who a token is: its name, role and permissions.
+pub const WHOAMI: &str = "/api/v1/whoami";
 
 /// An action on the server, in the audit trail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
