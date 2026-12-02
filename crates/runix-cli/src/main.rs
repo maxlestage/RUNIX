@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod bench;
+#[cfg(test)]
+mod docs;
 mod remote;
 
 use clap::{Parser, Subcommand};
@@ -119,9 +121,6 @@ enum Command {
         #[command(subcommand)]
         command: SimulatorCommand,
     },
-    /// The tests of the last run that had test reports, and their memory across runs:
-    /// failed tests, the slowest, flaky tests (passed and failed on the same commit),
-    /// duration regressions.
     /// The audit trail of a RUNIX server: every action (what changes something), who
     /// did it (a fingerprint of the token, never the token), from where, and the answer.
     Audit {
@@ -152,6 +151,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The tests of the last run that had test reports, and their memory across runs:
+    /// failed tests, the slowest, flaky tests (passed and failed on the same commit),
+    /// duration regressions.
     Tests {
         /// How many runs to look back on.
         #[arg(long, default_value_t = 20)]
