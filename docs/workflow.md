@@ -74,6 +74,7 @@ request from a fork never gets a secret.
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
+| `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default); the machine needs Docker |
 
 ```yaml
 pipeline:
@@ -105,6 +106,44 @@ pipeline:
       steps:
         - checkout
         - run: ./publish.sh
+```
+
+### Services
+
+The services of a job start, on a network of their own, before its first step, and
+its steps start once each one is ready: its `ready` command succeeds in it or, without
+one, it runs and its ports accept connections. A service that stops or is not ready in
+time fails the job before its steps, with the last lines it wrote. Whatever the steps
+do, the services and their network are removed afterwards.
+
+The steps reach each one through `RUNIX_SERVICE_{NAME}_HOST`,
+`RUNIX_SERVICE_{NAME}_PORT` (its first port) and `RUNIX_SERVICE_{NAME}_PORT_{PORT}`: on
+the machine, a port published on `127.0.0.1`; in a container (`container:`), the job
+joins their network and reaches them by name, on their own ports. The values of `env`
+go to Docker through its environment, never on its command line, and are not written
+in the log.
+
+```yaml
+pipeline:
+  jobs:
+    integration:
+      runner: linux
+      container: postgres:18-alpine
+      services:
+        db:
+          image: postgres:18-alpine
+          env: { POSTGRES_PASSWORD: test, POSTGRES_DB: shop }
+          ports: [5432]
+          ready: pg_isready -U postgres -d shop -h 127.0.0.1
+        cache:
+          image: redis:8-alpine
+          ports: [6379]
+          ready: redis-cli ping
+          timeout: 2m
+      steps:
+        - checkout
+        - run: PGPASSWORD=test psql -h "$RUNIX_SERVICE_DB_HOST" -p "$RUNIX_SERVICE_DB_PORT" -U postgres -d shop -f schema.sql
+        - run: ./integration-tests.sh
 ```
 
 ## Steps

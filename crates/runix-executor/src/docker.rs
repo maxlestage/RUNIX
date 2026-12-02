@@ -21,14 +21,14 @@ pub const WORKSPACE: &str = "/workspace";
 /// The most processes a job may start, whatever its resources say.
 const PIDS_LIMIT: &str = "1024";
 
-fn docker() -> Command {
+pub(crate) fn docker() -> Command {
     let mut command = Command::new("docker");
     command.stdin(Stdio::null());
     command
 }
 
 /// The first line of what a failed command wrote.
-fn reason(output: &std::process::Output) -> String {
+pub(crate) fn reason(output: &std::process::Output) -> String {
     let text = String::from_utf8_lossy(&output.stderr);
     text.lines()
         .find(|l| !l.trim().is_empty())
@@ -90,9 +90,33 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
     (args, notes)
 }
 
+/// Pulls the image, unless it is here already.
+pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
+    let present = docker()
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !present {
+        output.line(Stream::Runix, &format!("$ docker pull {image}"));
+        let mut pull = docker();
+        pull.args(["pull", "--quiet", image]);
+        match process::run_command(pull, None, output) {
+            End::Exited(0) => {}
+            End::Exited(code) => return Err(format!("cannot pull {image} (exit code {code})")),
+            End::Killed | End::TimedOut | End::Cancelled => {
+                return Err(format!("cannot pull {image}"));
+            }
+            End::Error(e) => return Err(format!("cannot pull {image}: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// A running container, removed when dropped.
 pub(crate) struct Container {
-    name: String,
+    pub(crate) name: String,
 }
 
 impl Container {
@@ -103,25 +127,7 @@ impl Container {
         resources: Option<&Resources>,
         output: &Output,
     ) -> Result<Container, String> {
-        let present = docker()
-            .args(["image", "inspect", "--format", "{{.Id}}", image])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !present {
-            output.line(Stream::Runix, &format!("$ docker pull {image}"));
-            let mut pull = docker();
-            pull.args(["pull", "--quiet", image]);
-            match process::run_command(pull, None, output) {
-                End::Exited(0) => {}
-                End::Exited(code) => return Err(format!("cannot pull {image} (exit code {code})")),
-                End::Killed | End::TimedOut | End::Cancelled => {
-                    return Err(format!("cannot pull {image}"));
-                }
-                End::Error(e) => return Err(format!("cannot pull {image}: {e}")),
-            }
-        }
+        pull(image, output)?;
         let (args, notes) = limits(resources);
         for note in notes {
             output.line(Stream::Runix, &format!("note: {note}"));
