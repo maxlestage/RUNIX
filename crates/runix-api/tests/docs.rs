@@ -114,6 +114,7 @@ fn every_documented_route_is_served() {
         retention: runix_api::Retention::default(),
         otlp: None,
         policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

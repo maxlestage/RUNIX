@@ -45,6 +45,8 @@ pub struct ServerOptions {
     pub osv: String,
     pub block_leaks: bool,
     pub isolate_forks: bool,
+    pub forge_token: Option<String>,
+    pub public_url: Option<String>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -67,7 +69,15 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         osv,
         block_leaks,
         isolate_forks,
+        forge_token,
+        public_url,
     } = options;
+    let forge = runix_api::Forge {
+        token: forge_token
+            .or_else(|| std::env::var("RUNIX_FORGE_TOKEN").ok())
+            .filter(|t| !t.is_empty()),
+        public_url,
+    };
     let block = match block_vulnerabilities.as_deref() {
         None => None,
         Some(level) => match runix_security::vulns::Severity::parse(level) {
@@ -159,6 +169,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         retention,
         otlp,
         policy,
+        forge,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {

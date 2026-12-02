@@ -68,6 +68,7 @@ runix audit --server http://127.0.0.1:7878 --limit 20
 runix server --artifact-retention 7d --artifact-quota 50GB
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --isolate-forks
+runix server --public-url https://ci.example.org
 runix artifacts collect --server http://127.0.0.1:7878
 ```
 

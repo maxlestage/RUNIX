@@ -137,6 +137,7 @@ fn a_release_is_published_only_as_the_policies_say() {
             block_leaks: false,
             isolate_forks: false,
         },
+        forge: runix_api::Forge::default(),
     };
     let server = serve(runix_api::router(config));
 

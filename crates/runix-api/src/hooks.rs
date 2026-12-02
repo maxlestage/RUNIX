@@ -55,6 +55,12 @@ struct Push {
 #[derive(Deserialize)]
 struct Repository {
     clone_url: String,
+    /// GitHub: where the statuses of a commit go (`…/statuses/{sha}`).
+    #[serde(default)]
+    statuses_url: Option<String>,
+    /// The API address of the repository (Gitea, Forgejo: `…/api/v1/repos/…`).
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +199,14 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
             serde_json::json!({ "ignored": format!("unknown reference {}", push.reference) }),
         );
     };
+    let origin = Origin {
+        status_url: crate::forge::status_url(
+            push.repository.statuses_url.as_deref(),
+            push.repository.url.as_deref(),
+            &push.after,
+        ),
+        ..Origin::default()
+    };
     let source = Source {
         repository: push.repository.clone_url,
         revision: push.after,
@@ -204,7 +218,7 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
         event,
         context,
         changed,
-        Origin::default(),
+        origin,
     )
     .await
 }
@@ -214,6 +228,8 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
 struct PullRequestEvent {
     action: String,
     pull_request: PullRequest,
+    /// The repository it targets: where its statuses go.
+    repository: Option<Repository>,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +294,9 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
         pull_request: Some(pr.number),
         fork,
         isolated: fork && server.config.policy.isolate_forks,
+        status_url: event.repository.as_ref().and_then(|r| {
+            crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), &pr.head.sha)
+        }),
     };
     let context = Context {
         branch: Some(pr.head.reference.clone()),
@@ -357,9 +376,20 @@ async fn start(
             &context,
             Vec::new(),
             Some((&graph, &affected)),
-            origin,
+            origin.clone(),
         )
         .await;
+    // Pending, from now.
+    if let Some(url) = &origin.status_url {
+        let inner = server.inner.lock().await;
+        if let Some(p) = inner.pipelines.iter().find(|p| p.id == id) {
+            crate::forge::send(
+                &server.config.forge,
+                url,
+                crate::forge::status_of(&server.config.forge, p),
+            );
+        }
+    }
     answer(
         StatusCode::CREATED,
         serde_json::json!({

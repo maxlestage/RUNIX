@@ -37,6 +37,13 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   request from a fork is code from outside: no secret is ever given to its jobs (a job
   that asks for one does not run), and with `--isolate-forks` its jobs run only in a
   container (`container:`), the others not at all.
+- **Status checks**: with a token of the forge allowed to set commit statuses
+  (`RUNIX_FORGE_TOKEN`, or `--forge-token`), a pipeline started by a webhook reports
+  `pending` on its commit when it is created, then `success`, `failure` (naming the
+  jobs that failed) or `error` (cancelled) when it ends, in the context `runix/NAME`,
+  linked to the pipeline (`--public-url`); a pull request shows it. GitHub gives the
+  address in its payloads; Gitea and Forgejo take the same request on their API. The
+  statuses go out in the order they were made.
 
 ## Agents
 
