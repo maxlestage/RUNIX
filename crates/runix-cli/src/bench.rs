@@ -190,6 +190,7 @@ fn server(token: &str) -> String {
             limits: runix_api::Limits::NONE,
             retention: runix_api::Retention::default(),
             otlp: None,
+            policy: runix_api::Policy::default(),
         };
         let _ = runix_api::run("127.0.0.1:0", config, None, None, move |address| {
             let _ = tx.send(address);

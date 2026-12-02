@@ -533,3 +533,104 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(doc["relationships"].as_array().unwrap().len(), 5);
     }
 }
+
+/// The ecosystem of a package URL type.
+fn ecosystem(kind: &str) -> &'static str {
+    match kind {
+        "cargo" => "cargo",
+        "npm" => "npm",
+        "pypi" => "pypi",
+        "maven" => "maven",
+        "golang" => "golang",
+        "gem" => "gem",
+        "nuget" => "nuget",
+        "swift" => "swift",
+        _ => "generic",
+    }
+}
+
+/// A component from its package URL (`pkg:type/name@version`).
+fn from_purl(purl: &str) -> Option<Component> {
+    let rest = purl.strip_prefix("pkg:")?;
+    let rest = rest.split(['?', '#']).next()?;
+    let (kind, rest) = rest.split_once('/')?;
+    let (name, version) = rest.rsplit_once('@')?;
+    Some(Component {
+        ecosystem: ecosystem(kind),
+        name: name.replace("%40", "@"),
+        version: version.to_owned(),
+        purl: purl.to_owned(),
+        hash: None,
+        source: None,
+        depends_on: Vec::new(),
+    })
+}
+
+/// The packages an SBOM lists, and its format (`cyclonedx` or `spdx`); `None` when the
+/// text is neither a CycloneDX nor an SPDX document in JSON.
+pub fn read_sbom(text: &str) -> Option<(&'static str, Vec<Component>)> {
+    let document: Value = serde_json::from_str(text).ok()?;
+    let mut components: Vec<Component> = if document["bomFormat"] == "CycloneDX" {
+        document["components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| from_purl(c["purl"].as_str()?))
+            .collect()
+    } else if document["spdxVersion"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("SPDX-"))
+    {
+        document["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p["externalRefs"].as_array().cloned().unwrap_or_default())
+            .filter(|r| r["referenceType"] == "purl")
+            .filter_map(|r| from_purl(r["referenceLocator"].as_str()?))
+            .collect()
+    } else {
+        return None;
+    };
+    components.sort();
+    components.dedup_by(|a, b| a.purl == b.purl);
+    let format = if document["bomFormat"] == "CycloneDX" {
+        "cyclonedx"
+    } else {
+        "spdx"
+    };
+    Some((format, components))
+}
+
+#[cfg(test)]
+mod reading {
+    use super::*;
+
+    #[test]
+    fn an_sbom_written_is_read_back() {
+        let inventory = Inventory {
+            name: "app".into(),
+            version: "1.0.0".into(),
+            components: npm_lock(
+                r#"{"packages": {"": {}, "node_modules/@scope/a": {"version": "1.0.0"}, "node_modules/b": {"version": "2.0.0"}}}"#,
+            )
+            .unwrap(),
+            lockfiles: Vec::new(),
+        };
+        for (document, format) in [
+            (cyclonedx(&inventory), "cyclonedx"),
+            (spdx(&inventory), "spdx"),
+        ] {
+            let (read, components) = read_sbom(&document.to_string()).unwrap();
+            assert_eq!(read, format);
+            let names: Vec<(&str, &str)> = components
+                .iter()
+                .map(|c| (c.name.as_str(), c.version.as_str()))
+                .collect();
+            assert_eq!(names, [("@scope/a", "1.0.0"), ("b", "2.0.0")]);
+            assert_eq!(components[0].purl, "pkg:npm/%40scope/a@1.0.0");
+        }
+        assert!(read_sbom("{\"name\": \"not an sbom\"}").is_none());
+        assert!(read_sbom("not json").is_none());
+    }
+}

@@ -1,0 +1,321 @@
+//! The policies of the releases, with a real agent and a stand-in for OSV: no SBOM, no
+//! publication; a critical vulnerability, no publication; OSV out of reach, no
+//! publication; a clean SBOM, published and signed with it.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::Path;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use runix_runner::protocol::{self, NewRelease, PipelineView, Release, Source, Submit, Submitted};
+use serde_json::{Value, json};
+
+const TOKEN: &str = "policy-test-token-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-policy-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn serve(app: axum::Router) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app).await
+            })
+    });
+    address
+}
+
+/// OSV, as it answers: minimist 1.2.0 has a critical flaw; `osv-down` makes it fail.
+fn osv() -> String {
+    serve(
+        axum::Router::new()
+            .route(
+                "/v1/querybatch",
+                post(|Json(body): Json<Value>| async move {
+                    let purls: Vec<String> = body["queries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|q| q["package"]["purl"].as_str().unwrap().to_owned())
+                        .collect();
+                    if purls.iter().any(|p| p.contains("osv-down")) {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    let results: Vec<Value> = purls
+                        .iter()
+                        .map(|p| {
+                            if p == "pkg:npm/minimist@1.2.0" {
+                                json!({ "vulns": [{ "id": "GHSA-xvch-5gv4-984h" }] })
+                            } else {
+                                json!({})
+                            }
+                        })
+                        .collect();
+                    Ok(Json(json!({ "results": results })))
+                }),
+            )
+            .route(
+                "/v1/vulns/{id}",
+                get(|Path(id): Path<String>| async move {
+                    Json(json!({
+                        "id": id,
+                        "summary": "Prototype Pollution in minimist",
+                        "aliases": ["CVE-2021-44906"],
+                        "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }],
+                        "affected": [{
+                            "package": { "ecosystem": "npm", "name": "minimist", "purl": "pkg:npm/minimist" },
+                            "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "1.0.0" }, { "fixed": "1.2.6" }] }]
+                        }]
+                    }))
+                }),
+            ),
+    )
+}
+
+fn cyclonedx(purl: &str) -> String {
+    json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "components": [{ "type": "library", "name": "x", "version": "1", "purl": purl }]
+    })
+    .to_string()
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn call(method: &str, url: &str, body: Option<Value>) -> (u16, String) {
+    let auth = format!("Bearer {TOKEN}");
+    let mut r = match (method, body) {
+        ("GET", _) => http().get(url).header("Authorization", &auth).call(),
+        (_, Some(body)) => http()
+            .post(url)
+            .header("Authorization", &auth)
+            .send_json(body),
+        (_, None) => http().post(url).header("Authorization", &auth).send_empty(),
+    }
+    .unwrap();
+    (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+}
+
+#[test]
+fn a_release_is_published_only_as_the_policies_say() {
+    let osv = osv();
+    let data = temp("data");
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data,
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy {
+            require_sbom: true,
+            block_vulnerabilities: Some(runix_security::vulns::Severity::Critical),
+            osv,
+        },
+    };
+    let server = serve(runix_api::router(config));
+
+    // A repository with the SBOMs the jobs keep.
+    let repo = temp("repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(
+        repo.join("critical.cdx.json"),
+        cyclonedx("pkg:npm/minimist@1.2.0"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("down.cdx.json"),
+        cyclonedx("pkg:npm/osv-down@1.0.0"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("clean.spdx.json"),
+        json!({
+            "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT",
+            "packages": [{ "SPDXID": "SPDXRef-a", "name": "left-pad", "externalRefs": [{
+                "referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+                "referenceLocator": "pkg:npm/left-pad@1.3.0" }] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+
+    let work = temp("work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let os = std::env::consts::OS;
+    // A pipeline that keeps `file` (or nothing) as its artifacts, done.
+    let run = |file: Option<&str>| -> u64 {
+        let steps = match file {
+            Some(f) => format!(
+                "      - checkout\n      - run: mkdir -p dist sbom && echo app > dist/app && cp {f} sbom/\n      - artifact: {{ upload: dist, name: dist }}\n      - artifact: {{ upload: sbom, name: sbom }}\n"
+            ),
+            None => "      - run: mkdir -p dist && echo app > dist/app\n      - artifact: { upload: dist, name: dist }\n".to_owned(),
+        };
+        let (code, body) = call(
+            "POST",
+            &format!("{server}{}", protocol::PIPELINES),
+            Some(
+                serde_json::to_value(Submit {
+                    workflow: format!("jobs:\n  build:\n    runner: {os}\n    steps:\n{steps}"),
+                    source: source.clone(),
+                    branch: None,
+                    tag: None,
+                    event: None,
+                    approve: Vec::new(),
+                })
+                .unwrap(),
+            ),
+        );
+        assert_eq!(code, 200, "{body}");
+        let id = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+        let started = Instant::now();
+        loop {
+            let v: PipelineView = serde_json::from_str(
+                &call("GET", &format!("{server}{}", protocol::pipeline(id)), None).1,
+            )
+            .unwrap();
+            if v.outcome.is_some() {
+                return id;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let release = |version: &str, pipeline: u64| -> Release {
+        let (code, body) = call(
+            "POST",
+            &format!("{server}{}", protocol::RELEASES),
+            Some(
+                serde_json::to_value(NewRelease {
+                    version: version.into(),
+                    pipeline,
+                    notes: None,
+                    simulated: false,
+                })
+                .unwrap(),
+            ),
+        );
+        assert_eq!(code, 201, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let publish = |version: &str| {
+        call(
+            "POST",
+            &format!("{server}{}/publish", protocol::release(version)),
+            None,
+        )
+    };
+
+    // No SBOM: not published.
+    let r = release("1.0.0", run(None));
+    assert_eq!(r.sbom, None);
+    let (code, body) = publish("1.0.0");
+    assert_eq!(code, 409);
+    assert!(body.contains("needs an SBOM"), "{body}");
+
+    // A critical vulnerability in its SBOM: not published, and said.
+    let r = release("1.1.0", run(Some("critical.cdx.json")));
+    let sbom = r.sbom.clone().expect("the SBOM found among the artifacts");
+    assert_eq!(
+        (sbom.format.as_str(), sbom.file.as_str(), sbom.packages),
+        ("cyclonedx", "sbom/critical.cdx.json", 1)
+    );
+    let (code, body) = publish("1.1.0");
+    assert_eq!(code, 409);
+    assert!(
+        body.contains("critical GHSA-xvch-5gv4-984h (pkg:npm/minimist@1.2.0)"),
+        "{body}"
+    );
+
+    // OSV cannot be asked: nothing is published.
+    release("1.2.0", run(Some("down.cdx.json")));
+    let (code, body) = publish("1.2.0");
+    assert_eq!(code, 503);
+    assert!(body.contains("cannot be checked"), "{body}");
+
+    // A clean SBOM (SPDX): published, signed with it.
+    release("1.3.0", run(Some("clean.spdx.json")));
+    let (code, body) = publish("1.3.0");
+    assert_eq!(code, 200, "{body}");
+    let published: Release = serde_json::from_str(&body).unwrap();
+    let sbom = published.sbom.clone().unwrap();
+    assert_eq!((sbom.format.as_str(), sbom.packages), ("spdx", 1));
+    assert!(
+        published
+            .statement()
+            .contains(&format!("sbom spdx sbom/clean.spdx.json {}", sbom.sha256))
+    );
+    runix_secrets::verify(
+        published.signed_by.as_deref().unwrap(),
+        &published.statement(),
+        published.signature.as_deref().unwrap(),
+    )
+    .unwrap();
+    // Another SBOM file would not check against the signature.
+    let mut forged = published.clone();
+    forged.sbom.as_mut().unwrap().sha256 = "0".repeat(64);
+    assert!(
+        runix_secrets::verify(
+            published.signed_by.as_deref().unwrap(),
+            &forged.statement(),
+            published.signature.as_deref().unwrap()
+        )
+        .is_err()
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}

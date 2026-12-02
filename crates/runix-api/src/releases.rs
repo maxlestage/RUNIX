@@ -175,6 +175,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
         published_at: None,
         signature: None,
         signed_by: None,
+        sbom: None,
     })
 }
 
@@ -210,10 +211,11 @@ pub(crate) async fn create(
     let Some(pipeline) = inner.pipelines.iter().find(|p| p.id == request.pipeline) else {
         return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
     };
-    let release = match make(&request, pipeline) {
+    let mut release = match make(&request, pipeline) {
         Ok(r) => r,
         Err(refusal) => return refusal.into_response(),
     };
+    release.sbom = find_sbom(&server, &release);
     if let Some(db) = &server.db
         && let Err(e) = db.save_release(&release).await
     {
@@ -259,12 +261,111 @@ pub(crate) async fn sums(
     }
 }
 
+/// The SBOM among the files of a release: the first JSON file that is a CycloneDX or
+/// SPDX document.
+fn find_sbom(server: &crate::Server, release: &Release) -> Option<runix_runner::protocol::Sbom> {
+    release
+        .assets
+        .iter()
+        .filter(|a| a.path.ends_with(".json") && a.size <= 64 << 20)
+        .find_map(|a| {
+            let path = server.store.checked(&a.sha256).ok()?;
+            let text = std::fs::read_to_string(path).ok()?;
+            let (format, packages) = runix_security::read_sbom(&text)?;
+            Some(runix_runner::protocol::Sbom {
+                format: format.to_owned(),
+                file: format!("{}/{}", a.artifact, a.path),
+                sha256: a.sha256.clone(),
+                packages: packages.len(),
+            })
+        })
+}
+
+/// The policies of the server, before a release is published: an SBOM, and no known
+/// vulnerability at or above the level that blocks (checked against OSV now; when
+/// OSV cannot be asked, nothing is published).
+async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> {
+    let policy = &server.config.policy;
+    if !policy.require_sbom && policy.block_vulnerabilities.is_none() {
+        return Ok(());
+    }
+    let (sbom, simulated, pipeline) = {
+        let inner = server.inner.lock().await;
+        match inner.releases.iter().find(|r| r.version == version) {
+            Some(r) => (r.sbom.clone(), r.simulated, r.provenance.pipeline),
+            // Refused afterwards, for what it is.
+            None => return Ok(()),
+        }
+    };
+    if simulated {
+        return Ok(());
+    }
+    let Some(sbom) = sbom else {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "policy: a release needs an SBOM, and none of the artifacts of pipeline #{pipeline} is one (CycloneDX or SPDX, in JSON: `runix sbom`)"
+            ),
+        ));
+    };
+    let Some(level) = policy.block_vulnerabilities else {
+        return Ok(());
+    };
+    let packages = server
+        .store
+        .checked(&sbom.sha256)
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| runix_security::read_sbom(&t))
+        .map(|(_, c)| c)
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::CONFLICT,
+                format!("the SBOM {} cannot be read", sbom.file),
+            )
+        })?;
+    let osv = policy.osv.clone();
+    let findings = tokio::task::spawn_blocking(move || {
+        runix_security::vulns::scan(&osv, &packages)
+    })
+    .await
+    .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("policy: the vulnerabilities cannot be checked, so nothing is published ({e})"),
+        )
+    })?;
+    let blocking: Vec<String> = findings
+        .iter()
+        .filter(|f| f.severity >= level)
+        .map(|f| format!("{} {} ({})", f.severity.name(), f.ids[0], f.purl))
+        .collect();
+    if blocking.is_empty() {
+        Ok(())
+    } else {
+        Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "policy: release {version} has {} known vulnerabilit{} at or above {}: {}",
+                blocking.len(),
+                if blocking.len() == 1 { "y" } else { "ies" },
+                level.name(),
+                blocking.join(", ")
+            ),
+        ))
+    }
+}
+
 /// Publishes or unpublishes a release, for a person or a tool allowed to.
 pub(crate) async fn change(
     server: &crate::Server,
     version: &str,
     publish: bool,
 ) -> Result<Release, Refusal> {
+    if publish {
+        policies(server, version).await?;
+    }
     let mut inner = server.inner.lock().await;
     let Some(release) = inner.releases.iter_mut().find(|r| r.version == version) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such release"));

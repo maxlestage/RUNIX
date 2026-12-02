@@ -324,6 +324,17 @@ enum Command {
         /// OTEL_EXPORTER_OTLP_ENDPOINT).
         #[arg(long)]
         otlp_endpoint: Option<String>,
+        /// Policy: a release is published only with an SBOM (CycloneDX or SPDX, in JSON)
+        /// among the artifacts of its pipeline.
+        #[arg(long)]
+        require_sbom: bool,
+        /// Policy: a release is not published with a known vulnerability at or above this
+        /// level (critical, high, medium, low), checked against OSV from its SBOM.
+        #[arg(long)]
+        block_vulnerabilities: Option<String>,
+        /// The OSV API the vulnerabilities are checked against.
+        #[arg(long, default_value = "https://api.osv.dev")]
+        osv: String,
     },
 }
 
@@ -1557,6 +1568,9 @@ fn main() -> ExitCode {
             artifact_retention,
             artifact_quota,
             otlp_endpoint,
+            require_sbom,
+            block_vulnerabilities,
+            osv,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -1576,6 +1590,9 @@ fn main() -> ExitCode {
                 artifact_retention,
                 artifact_quota,
                 otlp_endpoint,
+                require_sbom,
+                block_vulnerabilities,
+                osv,
             },
             &paint,
         ),

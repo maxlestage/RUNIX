@@ -40,6 +40,9 @@ pub struct ServerOptions {
     pub artifact_retention: String,
     pub artifact_quota: Option<String>,
     pub otlp_endpoint: Option<String>,
+    pub require_sbom: bool,
+    pub block_vulnerabilities: Option<String>,
+    pub osv: String,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -57,7 +60,28 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         artifact_retention,
         artifact_quota,
         otlp_endpoint,
+        require_sbom,
+        block_vulnerabilities,
+        osv,
     } = options;
+    let block = match block_vulnerabilities.as_deref() {
+        None => None,
+        Some(level) => match runix_security::vulns::Severity::parse(level) {
+            Some(s) if s > runix_security::vulns::Severity::Unknown => Some(s),
+            _ => {
+                eprintln!(
+                    "{} --block-vulnerabilities: critical, high, medium or low",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let policy = runix_api::Policy {
+        require_sbom,
+        block_vulnerabilities: block,
+        osv,
+    };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint
         .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").ok())
@@ -128,6 +152,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         limits,
         retention,
         otlp,
+        policy,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {
@@ -1194,6 +1219,16 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 &release.provenance.commit[..release.provenance.commit.len().min(12)],
                 release.provenance.pipeline
             );
+            match &release.sbom {
+                Some(sbom) => println!(
+                    "{} SBOM {} ({}, {} packages), signed with it",
+                    paint.ok("✓"),
+                    sbom.file,
+                    sbom.format,
+                    sbom.packages
+                ),
+                None => println!("{} no SBOM", paint.dim("·")),
+            }
             for file in walk_files(&files) {
                 let sha = runix_artifacts::sha256_of(&file)
                     .map_err(|e| format!("{}: {e}", file.display()))?;

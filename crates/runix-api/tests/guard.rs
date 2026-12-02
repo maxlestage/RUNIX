@@ -20,6 +20,7 @@ fn config(name: &str, limits: runix_api::Limits) -> runix_api::Config {
         limits,
         retention: runix_api::Retention::default(),
         otlp: None,
+        policy: runix_api::Policy::default(),
     }
 }
 

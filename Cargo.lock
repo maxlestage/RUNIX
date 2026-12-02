@@ -2012,6 +2012,7 @@ dependencies = [
  "runix-runner-agent",
  "runix-scheduler",
  "runix-secrets",
+ "runix-security",
  "runix-simulator",
  "runix-tests",
  "runix-workflow",

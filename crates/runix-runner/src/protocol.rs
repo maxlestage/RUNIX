@@ -337,6 +337,21 @@ pub struct Release {
     /// The public key that signature checks with, in hexadecimal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_by: Option<String>,
+    /// Its software bill of materials: a file of its pipeline's artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbom: Option<Sbom>,
+}
+
+/// The SBOM of a release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sbom {
+    /// `cyclonedx` or `spdx`.
+    pub format: String,
+    /// `ARTIFACT/PATH`, among the files of the release.
+    pub file: String,
+    pub sha256: String,
+    /// The packages it lists.
+    pub packages: usize,
 }
 
 impl Release {
@@ -351,7 +366,11 @@ impl Release {
             self.provenance.pipeline,
             self.published_at.unwrap_or(0),
             self.sha256sums()
-        )
+        ) + &self
+            .sbom
+            .as_ref()
+            .map(|s| format!("\nsbom {} {} {}\n", s.format, s.file, s.sha256))
+            .unwrap_or_default()
     }
 
     /// The checksums of its assets, one line each, as `sha256sum` writes them.
