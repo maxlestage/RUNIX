@@ -83,8 +83,8 @@ pub struct Config {
     pub policy: Policy,
     /// The Git forge the statuses of the pipelines are reported to.
     pub forge: Forge,
-    /// Where the notifications go (`--notify`).
-    pub notify: Vec<runix_notifications::Channel>,
+    /// Where the notifications go, and when a job is stuck (`--notify`).
+    pub notify: runix_notifications::Settings,
 }
 
 /// The security policies of the releases.
@@ -310,7 +310,7 @@ pub fn router(config: Config) -> Router {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
-        notifier: runix_notifications::Notifier::new(config.notify.clone()),
+        notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
         config,
         inner: Mutex::new(Inner::default()),
@@ -425,8 +425,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
         vault,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
-        notifier: runix_notifications::Notifier::new(config.notify.clone()),
-        notified: std::sync::Mutex::new(notify::seed(&inner)),
+        notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
+        notified: std::sync::Mutex::new(notify::seed(&inner, config.notify.stuck_after)),
         config,
         inner: Mutex::new(inner),
         db: Some(db),
@@ -438,6 +438,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
 fn routes(server: Server) -> Router {
     let server = Arc::new(server);
     retention::schedule(Arc::downgrade(&server));
+    notify::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::HEARTBEAT, post(heartbeat))

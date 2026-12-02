@@ -40,7 +40,7 @@ fn start(name: &str, isolate: bool) -> String {
             ..runix_api::Policy::default()
         },
         forge: runix_api::Forge::default(),
-        notify: Vec::new(),
+        notify: runix_notifications::Settings::default(),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

@@ -3,6 +3,7 @@
 //! A server is given channels (`runix server --notify notify.yml`):
 //!
 //! ```yaml
+//! stuck_after: 10m           # a job no online machine can run, for that long
 //! channels:
 //!   - kind: slack            # webhook, slack, discord, teams, matrix
 //!     url: https://hooks.slack.com/services/…
@@ -13,11 +14,16 @@
 //!     url: https://matrix.example.org
 //!     room: "!abc:example.org"
 //!     token: "…"
+//!   - kind: email
+//!     url: smtps://user:password@smtp.example.org   # or smtp://host:25
+//!     from: RUNIX <ci@example.org>
+//!     to: [team@example.org]
 //! ```
 //!
 //! Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job
 //! waits for one), `deployment` (a deployment succeeded or failed), `security` (a
-//! credential found in a log or an artifact). Each channel gets them in its own format,
+//! credential found in a log or an artifact), `stuck` (a job no online machine can run,
+//! for `stuck_after`). Each channel gets them in its own format,
 //! one after the other, in the order they happened.
 
 use std::sync::Mutex;
@@ -42,15 +48,16 @@ pub struct Notification {
 }
 
 /// The events a channel gets when it does not say.
-pub const DEFAULT_EVENTS: [&str; 4] = ["failed", "approval", "deployment", "security"];
+pub const DEFAULT_EVENTS: [&str; 5] = ["failed", "approval", "deployment", "security", "stuck"];
 /// Every event there is.
-pub const EVENTS: [&str; 6] = [
+pub const EVENTS: [&str; 7] = [
     "failed",
     "passed",
     "cancelled",
     "approval",
     "deployment",
     "security",
+    "stuck",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -62,6 +69,8 @@ pub enum Kind {
     Discord,
     Teams,
     Matrix,
+    /// An email, over SMTP.
+    Email,
 }
 
 /// Where notifications go, and which.
@@ -84,21 +93,87 @@ pub struct Channel {
     pub room: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
+    /// Email: who it is from, and to whom.
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Vec<String>,
+}
+
+/// What `--notify` gives a server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub channels: Vec<Channel>,
+    /// After how long a job no online machine can run is `stuck`.
+    pub stuck_after: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            channels: Vec::new(),
+            stuck_after: Duration::from_secs(600),
+        }
+    }
+}
+
+/// `90s`, `10m`, `1h`: a duration.
+fn duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let (number, unit) = text.split_at(
+        text.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len()),
+    );
+    let n: u64 = number
+        .parse()
+        .map_err(|_| format!("`{text}` is not a duration: 90s, 10m, 1h"))?;
+    let seconds = match unit {
+        "s" | "" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => return Err(format!("`{text}` is not a duration: 90s, 10m, 1h")),
+    };
+    Ok(Duration::from_secs(seconds))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(default)]
+    stuck_after: Option<String>,
+    #[serde(default)]
     channels: Vec<Channel>,
 }
 
 /// The channels of a file, checked.
 pub fn parse(text: &str) -> Result<Vec<Channel>, String> {
+    settings(text).map(|s| s.channels)
+}
+
+/// The settings of a file, checked.
+pub fn settings(text: &str) -> Result<Settings, String> {
     let file: File = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+    let stuck_after = match &file.stuck_after {
+        Some(text) => duration(text).map_err(|e| format!("stuck_after: {e}"))?,
+        None => Settings::default().stuck_after,
+    };
     for (n, c) in file.channels.iter().enumerate() {
         let at = format!("channel {}", n + 1);
-        if !c.url.starts_with("http://") && !c.url.starts_with("https://") {
+        if c.kind == Kind::Email {
+            if !c.url.starts_with("smtp://") && !c.url.starts_with("smtps://") {
+                return Err(format!("{at}: an email url is smtp:// or smtps://"));
+            }
+            let from = c.from.as_deref().ok_or(format!("{at}: email needs from"))?;
+            from.parse::<lettre::message::Mailbox>()
+                .map_err(|e| format!("{at}: from `{from}`: {e}"))?;
+            if c.to.is_empty() {
+                return Err(format!("{at}: email needs to"));
+            }
+            for to in &c.to {
+                to.parse::<lettre::message::Mailbox>()
+                    .map_err(|e| format!("{at}: to `{to}`: {e}"))?;
+            }
+        } else if !c.url.starts_with("http://") && !c.url.starts_with("https://") {
             return Err(format!("{at}: url must be http:// or https://"));
         }
         if let Some(bad) = c.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
@@ -114,7 +189,48 @@ pub fn parse(text: &str) -> Result<Vec<Channel>, String> {
             return Err(format!("{at}: matrix needs room and token"));
         }
     }
-    Ok(file.channels)
+    Ok(Settings {
+        channels: file.channels,
+        stuck_after,
+    })
+}
+
+/// An email of a notification.
+fn email(channel: &Channel, n: &Notification) -> Result<lettre::Message, String> {
+    let mut builder = lettre::Message::builder()
+        .from(
+            channel
+                .from
+                .as_deref()
+                .unwrap_or_default()
+                .parse()
+                .map_err(|e| format!("from: {e}"))?,
+        )
+        .subject(format!("[RUNIX] {}", n.title));
+    for to in &channel.to {
+        builder = builder.to(to.parse().map_err(|e| format!("to: {e}"))?);
+    }
+    let mut body = format!("{}\n\n{}\n", n.title, n.text);
+    if let Some(link) = &n.link {
+        body.push_str(&format!("\n{link}\n"));
+    }
+    builder
+        .header(lettre::message::header::ContentType::TEXT_PLAIN)
+        .body(body)
+        .map_err(|e| e.to_string())
+}
+
+fn send_email(channel: &Channel, n: &Notification) -> Result<(), String> {
+    use lettre::Transport;
+    let message = email(channel, n)?;
+    let transport = lettre::SmtpTransport::from_url(&channel.url)
+        .map_err(|e| e.to_string())?
+        .timeout(Some(Duration::from_secs(15)))
+        .build();
+    transport
+        .send(&message)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 impl Channel {
@@ -196,6 +312,10 @@ impl Channel {
                     }),
                 )
             }
+            Kind::Email => (
+                self.url.clone(),
+                json!({ "subject": format!("[RUNIX] {}", n.title), "text": n.text, "link": n.link }),
+            ),
             Kind::Matrix => {
                 let room = self.room.clone().unwrap_or_default();
                 let mut text = format!("{}\n{}", n.title, n.text);
@@ -251,6 +371,12 @@ impl Notifier {
                     .build()
                     .into();
                 for (txn, (channel, n)) in rx.into_iter().enumerate() {
+                    if channel.kind == Kind::Email {
+                        if let Err(e) = send_email(&channel, &n) {
+                            eprintln!("notification by email not sent: {e}");
+                        }
+                        continue;
+                    }
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos() as u64)
@@ -314,6 +440,19 @@ mod tests {
         );
         assert!(parse("channels:\n  - kind: matrix\n    url: https://x\n").is_err());
         assert!(parse("channels:\n  - kind: pager\n    url: https://x\n").is_err());
+        // Email: an SMTP address, a sender and recipients that are addresses.
+        let mail = "channels:\n  - kind: email\n    url: smtp://localhost:25\n    from: RUNIX <ci@example.org>\n    to: [team@example.org]\n";
+        assert_eq!(parse(mail).unwrap()[0].kind, Kind::Email);
+        assert!(parse(&mail.replace("smtp://", "https://")).is_err());
+        assert!(parse(&mail.replace("team@example.org", "not an address")).is_err());
+        assert!(parse(&mail.replace("    to: [team@example.org]\n", "")).is_err());
+        let s = settings("stuck_after: 90s\nchannels: []\n").unwrap();
+        assert_eq!(s.stuck_after, Duration::from_secs(90));
+        assert_eq!(
+            settings("channels: []\n").unwrap().stuck_after,
+            Duration::from_secs(600)
+        );
+        assert!(settings("stuck_after: soon\n").is_err());
     }
 
     #[test]
@@ -344,6 +483,8 @@ mod tests {
             environments: Vec::new(),
             room: Some("!r:example.org".into()),
             token: Some("t".into()),
+            from: None,
+            to: Vec::new(),
         };
         let (_, slack) = channel(Kind::Slack).request(&n, 1);
         assert_eq!(

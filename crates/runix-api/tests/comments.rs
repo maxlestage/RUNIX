@@ -151,7 +151,7 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
             token: Some("forge-token-for-comments".into()),
             public_url: Some("https://ci.example.org".into()),
         },
-        notify: Vec::new(),
+        notify: runix_notifications::Settings::default(),
     };
     let server = serve(runix_api::router(config));
     let repo = temp("repo");

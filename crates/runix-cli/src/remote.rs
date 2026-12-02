@@ -75,12 +75,12 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         notify,
     } = options;
     let notify = match notify {
-        None => Vec::new(),
+        None => runix_notifications::Settings::default(),
         Some(path) => match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|t| runix_notifications::parse(&t))
+            .and_then(|t| runix_notifications::settings(&t))
         {
-            Ok(channels) => channels,
+            Ok(settings) => settings,
             Err(e) => {
                 eprintln!("{} {}: {e}", paint.err("✗"), path.display());
                 return ExitCode::FAILURE;

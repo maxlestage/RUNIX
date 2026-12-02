@@ -28,7 +28,7 @@ fn start(offline_after: Duration) -> String {
         otlp: None,
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
-        notify: Vec::new(),
+        notify: runix_notifications::Settings::default(),
     };
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -451,7 +451,7 @@ fn start_on(url: &str) -> String {
         otlp: None,
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
-        notify: Vec::new(),
+        notify: runix_notifications::Settings::default(),
     };
     let url = url.to_owned();
     let (ready, started) = std::sync::mpsc::channel();
