@@ -159,11 +159,17 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     std::fs::write(
         repo.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - run: test -f ok\n        - tests: report.xml\n"
+            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - run: test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n"
         ),
     )
     .unwrap();
     std::fs::write(repo.join("report.xml"), REPORT).unwrap();
+    // As cargo-llvm-cov writes it.
+    std::fs::write(
+        repo.join("lcov.info"),
+        "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,0\nLF:3\nLH:2\nend_of_record\nSF:src/main.rs\nDA:1,3\nDA:2,1\nend_of_record\n",
+    )
+    .unwrap();
     git(&repo, &["init", "--quiet", "--initial-branch=feature"]);
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "--quiet", "-m", "red"]);
@@ -213,7 +219,9 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "{body}"
     );
     assert!(
-        body.contains("| test | failed at step 2 (exit code 1) | 1 passed, 1 failed |"),
+        body.contains(
+            "| test | failed at step 2 (exit code 1) | 1 passed, 1 failed | 80.0 % (4/5 lines) |"
+        ),
         "{body}"
     );
     assert!(
@@ -231,7 +239,10 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     let second = pull_request(&server, &forge, &repo, "synchronize", &green);
     let body = wait_for(&format!("pipeline #{second}"));
     assert!(body.contains("· passed"), "{body}");
-    assert!(body.contains("| test | passed | 2 passed |"), "{body}");
+    assert!(
+        body.contains("| test | passed | 2 passed | 80.0 % (4/5 lines) |"),
+        "{body}"
+    );
     assert!(!body.contains("Failed tests"), "{body}");
     assert_eq!(comments.lock().unwrap().len(), 1);
     let v: PipelineView = ureq::get(format!("{server}{}", protocol::pipeline(second)))
@@ -242,6 +253,11 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         .read_json()
         .unwrap();
     assert_eq!(v.pull_request, Some(1));
+    let coverage = v.jobs[0].coverage.as_ref().expect("its coverage");
+    assert_eq!(
+        (coverage.covered, coverage.lines, coverage.files.len()),
+        (4, 5, 2)
+    );
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

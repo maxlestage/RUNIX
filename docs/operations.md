@@ -46,8 +46,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   statuses go out in the order they were made.
 - **Pull request comment**: with the same token, the pipeline of a pull request writes
   one comment on it when it ends, replaced (not repeated) when the pull request is
-  updated: its result, each job with its tests, the failed tests with their message,
-  and what the scans found (credentials in the logs and the artifacts).
+  updated: its result, each job with its tests and its coverage, the failed tests with
+  their message, and what the scans found (credentials in the logs and the artifacts).
 
 ## Agents
 

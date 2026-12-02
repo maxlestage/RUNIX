@@ -85,6 +85,9 @@ pub struct JobResult {
     /// The tests of its reports (`tests:` steps).
     #[serde(default)]
     pub tests: Vec<runix_tests::TestCase>,
+    /// The coverage of its reports (`coverage:` steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<runix_tests::coverage::Coverage>,
 }
 
 /// The result of the whole pipeline.
@@ -284,6 +287,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         log: None,
                         artifacts: Vec::new(),
                         tests: Vec::new(),
+                        coverage: None,
                     };
                     emit(&Event::Finished(result.clone()));
                     results[i] = Some(result);
@@ -332,6 +336,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 log: None,
                 artifacts: Vec::new(),
                 tests: Vec::new(),
+                coverage: None,
             })
         })
         .collect();
@@ -561,6 +566,8 @@ struct Output {
     masks: Vec<String>,
     /// The tests its reports gave, in its last attempt.
     tests: Mutex<Vec<runix_tests::TestCase>>,
+    /// The coverage its reports gave, in its last attempt.
+    coverage: Mutex<Option<runix_tests::coverage::Coverage>>,
     /// Set when the job is cancelled.
     cancel: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -611,6 +618,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 .map(|(_, v)| v)
                 .collect(),
             tests: Mutex::new(Vec::new()),
+            coverage: Mutex::new(None),
             cancel: context.cancel.clone(),
         },
         Err(e) => {
@@ -630,6 +638,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 log: None,
                 artifacts: vec![],
                 tests: Vec::new(),
+                coverage: None,
             };
         }
     };
@@ -651,6 +660,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                         log: Some(log_path),
                         artifacts,
                         tests: Vec::new(),
+                        coverage: None,
                     };
                 }
                 caching = Some((key, signature, inputs));
@@ -726,6 +736,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .lock()
             .map(|mut t| std::mem::take(&mut *t))
             .unwrap_or_default(),
+        coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
     }
 }
 
@@ -797,9 +808,12 @@ fn look_up(
 static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt: u32) -> Attempt {
-    // Only the tests of the last attempt are kept.
+    // Only the tests and the coverage of the last attempt are kept.
     if let Ok(mut tests) = output.tests.lock() {
         tests.clear();
+    }
+    if let Ok(mut coverage) = output.coverage.lock() {
+        *coverage = None;
     }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workdir = std::env::temp_dir().join(format!(
@@ -873,7 +887,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
             }
             continue;
         }
-        if result.is_some() && !matches!(action, Action::Tests { .. }) {
+        if result.is_some() && !matches!(action, Action::Tests { .. } | Action::Coverage { .. }) {
             continue;
         }
         match action {
@@ -987,6 +1001,51 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     }
                     Err(e) => {
                         output.line(Stream::Runix, &format!("tests: {e}"));
+                        if result.is_none() {
+                            result = Some(Attempt::Failed { step, code: None });
+                        }
+                    }
+                }
+            }
+            Action::Coverage { report } => {
+                output.line(Stream::Runix, &format!("$ coverage {report}"));
+                let read = safe_relative(report).and_then(|relative| {
+                    let path = match &container {
+                        Some(c) => {
+                            let target = workdir.join(".runix-reports").join(relative);
+                            if let Some(parent) = target.parent() {
+                                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            c.copy_out(report, &target)?;
+                            target
+                        }
+                        None => workdir.join(relative),
+                    };
+                    let text = fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    runix_tests::coverage::parse(&text)
+                });
+                match read {
+                    Ok(coverage) => {
+                        output.line(
+                            Stream::Runix,
+                            &format!(
+                                "coverage: {:.1} % ({} of {} lines, {} files)",
+                                coverage.percent(),
+                                coverage.covered,
+                                coverage.lines,
+                                coverage.files.len()
+                            ),
+                        );
+                        if let Ok(mut c) = output.coverage.lock() {
+                            match c.as_mut() {
+                                Some(c) => c.merge(coverage),
+                                None => *c = Some(coverage),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        output.line(Stream::Runix, &format!("coverage: {e}"));
                         if result.is_none() {
                             result = Some(Attempt::Failed { step, code: None });
                         }

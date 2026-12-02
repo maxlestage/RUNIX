@@ -115,6 +115,7 @@ pipeline:
 | `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server |
 | `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
+| `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 
 ```yaml
 jobs:
@@ -126,6 +127,8 @@ jobs:
         name: build
       - run: swift test --xunit-output tests.xml || true
       - tests: tests.xml
+      - run: cargo llvm-cov --lcov --output-path lcov.info
+      - coverage: lcov.info
       - artifact:
           upload: .build/release
           name: app

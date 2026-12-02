@@ -49,6 +49,7 @@ fn job(state: JobState) -> JobRow {
         artifacts: Vec::new(),
         tools: Vec::new(),
         tests: Vec::new(),
+        coverage: None,
         received: 0,
     }
 }
@@ -112,6 +113,11 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             duration: std::time::Duration::from_millis(420),
             message: Some("timeout".into()),
         }],
+        coverage: Some(runix_tests::coverage::Coverage {
+            covered: 3,
+            lines: 4,
+            files: vec![("src/lib.rs".into(), 3, 4)],
+        }),
         received: 2,
     };
     db.save_job(1, 0, "build", &running).await.unwrap();

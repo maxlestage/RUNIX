@@ -238,6 +238,9 @@ pub enum Step {
     /// `tests: target/nextest/ci/junit.xml`: a test report (JUnit XML), read even when
     /// a step before it failed.
     Tests(TestsStep),
+    /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
+    /// a step before it failed.
+    Coverage(CoverageStep),
     /// Anything else: reported by the validation, with its keys.
     Unknown(IndexMap<String, IgnoredAny>),
 }
@@ -250,6 +253,13 @@ pub struct RunStep {
     pub name: Option<String>,
     #[serde(default)]
     pub with: IndexMap<String, Scalar>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageStep {
+    /// A report file in the working directory.
+    pub coverage: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

@@ -264,6 +264,7 @@ pub fn play(
                 log: None,
                 artifacts: Vec::new(),
                 tests: Vec::new(),
+                coverage: None,
             };
         }
         match action {
@@ -299,10 +300,14 @@ pub fn play(
                                 log: None,
                                 artifacts: Vec::new(),
                                 tests: Vec::new(),
+                                coverage: None,
                             };
                         }
                     }
                 }
+            }
+            Action::Coverage { report } => {
+                say(format!("$ coverage {report} (simulated: no report read)"));
             }
             Action::Tests { report } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
@@ -328,6 +333,7 @@ pub fn play(
                 log: None,
                 artifacts: Vec::new(),
                 tests: Vec::new(),
+                coverage: None,
             };
         }
     }
@@ -343,6 +349,7 @@ pub fn play(
         log: None,
         artifacts: Vec::new(),
         tests: Vec::new(),
+        coverage: None,
     }
 }
 

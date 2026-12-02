@@ -144,6 +144,7 @@ fn passed() -> JobResult {
         log: None,
         artifacts: Vec::new(),
         tests: Vec::new(),
+        coverage: None,
     }
 }
 

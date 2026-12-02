@@ -269,7 +269,7 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
     let word = status.description.splitn(3, ' ').nth(2).unwrap_or("");
     let _ = write!(
         out,
-        "\n### RUNIX · `{}` · {title} · {word}\n\n| Job | Result | Tests |\n|---|---|---|\n",
+        "\n### RUNIX · `{}` · {title} · {word}\n\n| Job | Result | Tests | Coverage |\n|---|---|---|---|\n",
         pipeline.plan.name
     );
     let mut failed_tests = Vec::new();
@@ -291,9 +291,12 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
             }
             parts.join(", ")
         };
+        let coverage = job.coverage.as_ref().map_or("–".to_owned(), |c| {
+            format!("{:.1} % ({}/{} lines)", c.percent(), c.covered, c.lines)
+        });
         let _ = writeln!(
             out,
-            "| {} | {} | {tests} |",
+            "| {} | {} | {tests} | {coverage} |",
             planned.id,
             result.replace('|', "/")
         );

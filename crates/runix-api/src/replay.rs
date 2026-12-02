@@ -247,6 +247,7 @@ mod tests {
                 })
                 .collect(),
             tests: Vec::new(),
+            coverage: None,
         }
     }
 
