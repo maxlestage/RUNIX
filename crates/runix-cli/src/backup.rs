@@ -75,6 +75,10 @@ pub fn backup(database_url: Option<String>, data: &Path, output: &Path, paint: &
             &data.join("artifacts/blobs"),
             &output.join("data/artifacts/blobs"),
         )?;
+        let (crates, crate_bytes) =
+            copy_tree(&data.join("registry"), &output.join("data/registry"))?;
+        files += crates;
+        bytes += crate_bytes;
         for key in KEYS {
             let from = data.join(key);
             if from.exists() {

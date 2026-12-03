@@ -156,6 +156,15 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("POST", protocol::FAULTS) => ("lab.fault.inject".to_owned(), None),
         ("DELETE", protocol::FAULTS) => ("lab.fault.clear".to_owned(), None),
         ("POST", protocol::COLLECT) => ("artifacts.collect".to_owned(), None),
+        ("PUT", "/registry/cargo/api/v1/crates/new") => ("package.publish".to_owned(), None),
+        (
+            "DELETE" | "PUT",
+            "/registry/cargo/api/v1/crates/{name}/{version}/yank"
+            | "/registry/cargo/api/v1/crates/{name}/{version}/unyank",
+        ) => (
+            format!("package.{last}"),
+            values.get(1).map(|v| format!("crate {}@{v}", values[0])),
+        ),
         ("POST", "/api/v1/hooks/git") => ("webhook.receive".to_owned(), None),
         ("POST", "/login") => ("session.open".to_owned(), None),
         ("POST", "/logout") => ("session.close".to_owned(), None),

@@ -450,6 +450,33 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates a version of a crate of the registry.
+    pub async fn save_crate(
+        &self,
+        published: &runix_registry::cargo::Published,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO crates (name, version, body) VALUES ($1, $2, $3)
+             ON CONFLICT (name, version) DO UPDATE SET body = $3, updated_at = now()",
+        )
+        .bind(&published.entry.name)
+        .bind(&published.entry.vers)
+        .bind(Json(published))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every version of every crate of the registry, in the order they were published.
+    pub async fn crates(&self) -> Result<Vec<runix_registry::cargo::Published>, Error> {
+        let rows = sqlx::query("SELECT body FROM crates ORDER BY (body->>'seq')::bigint")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("crate", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
         sqlx::query(

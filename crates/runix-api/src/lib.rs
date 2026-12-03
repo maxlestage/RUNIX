@@ -25,6 +25,7 @@ mod hooks;
 mod lab;
 mod notify;
 mod observe;
+mod registry;
 mod releases;
 mod replay;
 mod retention;
@@ -284,6 +285,8 @@ struct Inner {
     preview_news: Vec<u64>,
     /// The faults of RUNIX LAB in force.
     faults: Vec<protocol::Fault>,
+    /// The versions of the crates of the Cargo registry, in the order they were published.
+    crates: Vec<runix_registry::cargo::Published>,
 }
 
 struct Server {
@@ -351,6 +354,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     }
     inner.secrets = db.secrets().await?;
     inner.releases = db.releases().await?;
+    inner.crates = db.crates().await?;
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     let mut named = Vec::new();
@@ -559,6 +563,27 @@ fn routes(server: Server) -> Router {
             "/api/v1/tokens/{name}",
             axum::routing::delete(access::revoke),
         )
+        .route("/registry/cargo/index/config.json", get(registry::config))
+        .route("/registry/cargo/index/{*path}", get(registry::index))
+        .route("/registry/cargo/api/v1/crates", get(registry::search))
+        .route(
+            "/registry/cargo/api/v1/crates/new",
+            axum::routing::put(registry::publish).layer(axum::extract::DefaultBodyLimit::max(
+                runix_registry::cargo::MAX_CRATE + 2 * 1024 * 1024,
+            )),
+        )
+        .route(
+            "/registry/cargo/api/v1/crates/{name}/{version}/download",
+            get(registry::download),
+        )
+        .route(
+            "/registry/cargo/api/v1/crates/{name}/{version}/yank",
+            axum::routing::delete(registry::yank),
+        )
+        .route(
+            "/registry/cargo/api/v1/crates/{name}/{version}/unyank",
+            axum::routing::put(registry::unyank),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
             access::check,
@@ -644,12 +669,15 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The token of a request: `Authorization: Bearer TOKEN`, or the token alone, as Cargo
+/// sends it to a registry.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+    let value = headers.get("authorization")?.to_str().ok()?;
+    match value.strip_prefix("Bearer ") {
+        Some(token) => Some(token),
+        None if !value.is_empty() && !value.contains(' ') => Some(value),
+        None => None,
+    }
 }
 
 /// A request refused, with its status and why.

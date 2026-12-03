@@ -22,7 +22,7 @@ replaying, cancelling, pausing and resuming pipelines need `run`; approving or c
 a deployment, `approve`; environments and deployments, `deploy`; releases, `release`;
 setting and removing secrets, `secrets`; registering an agent, `runners`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
-`admin`. The web interface is held to the role of the token it was signed in with.
+`admin`. Publishing, yanking and unyanking a crate need `release`. The web interface is held to the role of the token it was signed in with.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -85,6 +85,13 @@ everything but `/api/v1/nodes`.
 | `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on, and its web sessions end |
 | `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node) |
 | `GET` | `/metrics` | token | The metrics, in the Prometheus text format |
+| `GET` | `/registry/cargo/index/config.json` | token | The Cargo registry: where it downloads from and publishes to; `auth-required` |
+| `GET` | `/registry/cargo/index/{*path}` | token | The index file of a crate (`he/ll/hello-runix`): one line of JSON per version, the oldest first |
+| `PUT` | `/registry/cargo/api/v1/crates/new` | token | `cargo publish`: a new version, never one already published (409), checked against its `.crate` archive |
+| `GET` | `/registry/cargo/api/v1/crates` | token | `cargo search`: `?q=TEXT&per_page=N`, the newest version of each crate |
+| `GET` | `/registry/cargo/api/v1/crates/{name}/{version}/download` | token | The `.crate` file |
+| `DELETE` | `/registry/cargo/api/v1/crates/{name}/{version}/yank` | token | `cargo yank`: new projects no longer pick it |
+| `PUT` | `/registry/cargo/api/v1/crates/{name}/{version}/unyank` | token | `cargo yank --undo` |
 | `GET` | `/health` | none | `ok`, for a load balancer |
 | `GET` | `/` | web session | The web interface: the pipelines and the agents |
 | `GET` | `/ui.css` | none | Its style sheet |
