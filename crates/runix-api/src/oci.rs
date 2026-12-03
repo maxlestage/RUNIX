@@ -1,0 +1,647 @@
+//! The container registry of the server, under `/v2/`, as the OCI Distribution
+//! Specification defines it: `docker push` and `docker pull` (and any OCI client) talk to
+//! it. Blobs are uploaded in one piece or in chunks, checked against their digest, and
+//! kept once, named by it; manifests (images and indexes, Docker's and OCI's) are kept
+//! per repository with their tags.
+//!
+//! Every request needs a token: `docker login SERVER -u NAME -p TOKEN` (the user name is
+//! not looked at); pulling needs the `read` permission, pushing and deleting `release`.
+
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use http_body_util::BodyExt;
+use runix_registry::oci::{self, Route, Stored};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::Shared;
+
+const API_VERSION: (&str, &str) = ("docker-distribution-api-version", "registry/2.0");
+
+/// An error, as the OCI clients read it.
+pub(crate) fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let message: String = message.into();
+    (
+        status,
+        [("content-type", "application/json"), API_VERSION],
+        json!({ "errors": [{ "code": code, "message": message }] }).to_string(),
+    )
+        .into_response()
+}
+
+/// Asks for credentials: Docker then sends its login (`Basic`).
+fn unauthorized() -> Response {
+    let mut r = error(
+        StatusCode::UNAUTHORIZED,
+        "UNAUTHORIZED",
+        "a token of the server is needed: docker login with it as the password",
+    );
+    r.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Basic realm=\"RUNIX\""),
+    );
+    r
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn root(server: &Shared) -> PathBuf {
+    server.config.data.join("registry").join("oci")
+}
+
+fn blob_path(server: &Shared, digest: &str) -> PathBuf {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    root(server).join("blobs").join("sha256").join(hex)
+}
+
+fn upload_path(server: &Shared, id: &str) -> PathBuf {
+    root(server).join("uploads").join(id)
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct Params {
+    #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
+    mount: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    n: Option<usize>,
+    #[serde(default)]
+    last: Option<String>,
+}
+
+/// `/v2/`.
+pub(crate) async fn base(
+    State(server): State<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Query(params): Query<Params>,
+    body: Body,
+) -> Response {
+    handle(server, method, headers, String::new(), params, body).await
+}
+
+/// `/v2/{*rest}`.
+pub(crate) async fn any(
+    State(server): State<Shared>,
+    method: Method,
+    headers: HeaderMap,
+    Path(rest): Path<String>,
+    Query(params): Query<Params>,
+    body: Body,
+) -> Response {
+    handle(server, method, headers, rest, params, body).await
+}
+
+async fn handle(
+    server: Shared,
+    method: Method,
+    headers: HeaderMap,
+    rest: String,
+    params: Params,
+    body: Body,
+) -> Response {
+    let Some(who) = crate::bearer(&headers).and_then(|t| server.identity(&t)) else {
+        return unauthorized();
+    };
+    let Some(route) = oci::route(&rest) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "NAME_UNKNOWN",
+            format!("/v2/{rest} is not a path of the registry"),
+        );
+    };
+    let head = method == Method::HEAD;
+    match (method.as_str(), route) {
+        ("GET" | "HEAD", Route::Base) => {
+            ([("content-type", "application/json"), API_VERSION], "{}").into_response()
+        }
+        ("GET", Route::Catalog) => catalog(&server).await,
+        ("GET", Route::Tags(name)) => tags(&server, &name, &params).await,
+        ("GET" | "HEAD", Route::Manifest(name, reference)) => {
+            get_manifest(&server, &name, &reference, head).await
+        }
+        ("PUT", Route::Manifest(name, reference)) => {
+            put_manifest(&server, &who.name, &name, &reference, &headers, body).await
+        }
+        ("DELETE", Route::Manifest(name, reference)) => {
+            delete_manifest(&server, &name, &reference).await
+        }
+        ("GET" | "HEAD", Route::Blob(_, digest)) => get_blob(&server, &digest, head).await,
+        ("POST", Route::Uploads(name)) => start_upload(&server, &name, &params, body).await,
+        ("PATCH", Route::Upload(name, id)) => patch_upload(&server, &name, &id, body).await,
+        ("PUT", Route::Upload(name, id)) => {
+            finish_upload(&server, &name, &id, params.digest.as_deref(), body).await
+        }
+        ("GET", Route::Upload(name, id)) => upload_status(&server, &name, &id).await,
+        ("DELETE", Route::Upload(_, id)) => {
+            match tokio::fs::remove_file(upload_path(&server, &id)).await {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(_) => error(
+                    StatusCode::NOT_FOUND,
+                    "BLOB_UPLOAD_UNKNOWN",
+                    format!("no upload {id}"),
+                ),
+            }
+        }
+        (m, _) => error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "UNSUPPORTED",
+            format!("{m} is not done here: blobs are removed with the manifests that use them"),
+        ),
+    }
+}
+
+async fn catalog(server: &Shared) -> Response {
+    let inner = server.inner.lock().await;
+    let mut names: Vec<&str> = inner.images.iter().map(|i| i.repository.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    axum::Json(json!({ "repositories": names })).into_response()
+}
+
+async fn tags(server: &Shared, name: &str, params: &Params) -> Response {
+    let inner = server.inner.lock().await;
+    let images: Vec<&Stored> = inner
+        .images
+        .iter()
+        .filter(|i| i.repository == name)
+        .collect();
+    if images.is_empty() {
+        return error(
+            StatusCode::NOT_FOUND,
+            "NAME_UNKNOWN",
+            format!("no repository {name}"),
+        );
+    }
+    let mut tags: Vec<&str> = images
+        .iter()
+        .flat_map(|i| i.tags.iter().map(String::as_str))
+        .collect();
+    tags.sort_unstable();
+    if let Some(last) = &params.last {
+        tags.retain(|t| *t > last.as_str());
+    }
+    if let Some(n) = params.n {
+        tags.truncate(n);
+    }
+    axum::Json(json!({ "name": name, "tags": tags })).into_response()
+}
+
+fn digest_header(digest: &str) -> (&'static str, String) {
+    ("docker-content-digest", digest.to_owned())
+}
+
+async fn get_manifest(server: &Shared, name: &str, reference: &str, head: bool) -> Response {
+    let found = server
+        .inner
+        .lock()
+        .await
+        .images
+        .iter()
+        .find(|i| {
+            i.repository == name && (i.digest == reference || i.tags.iter().any(|t| t == reference))
+        })
+        .cloned();
+    let Some(image) = found else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "MANIFEST_UNKNOWN",
+            format!("no manifest {name}:{reference}"),
+        );
+    };
+    let bytes = match tokio::fs::read(blob_path(server, &image.digest)).await {
+        Ok(b) => b,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "UNKNOWN",
+                format!("the manifest {} is missing: {e}", image.digest),
+            );
+        }
+    };
+    let headers = [
+        (header::CONTENT_TYPE.as_str(), image.media_type.clone()),
+        (header::CONTENT_LENGTH.as_str(), bytes.len().to_string()),
+        digest_header(&image.digest),
+        (API_VERSION.0, API_VERSION.1.to_owned()),
+    ];
+    let mut response = if head {
+        Response::new(Body::empty())
+    } else {
+        Response::new(Body::from(bytes))
+    };
+    for (k, v) in headers {
+        if let (Ok(k), Ok(v)) = (
+            header::HeaderName::from_bytes(k.as_bytes()),
+            header::HeaderValue::from_str(&v),
+        ) {
+            response.headers_mut().insert(k, v);
+        }
+    }
+    response
+}
+
+/// Reads a manifest of at most [`oci::MAX_MANIFEST`] bytes.
+async fn read_limited(body: Body) -> Result<Vec<u8>, String> {
+    match http_body_util::Limited::new(body, oci::MAX_MANIFEST)
+        .collect()
+        .await
+    {
+        Ok(collected) => Ok(collected.to_bytes().to_vec()),
+        Err(e) => Err(format!(
+            "the manifest cannot be read ({} bytes at most): {e}",
+            oci::MAX_MANIFEST
+        )),
+    }
+}
+
+async fn put_manifest(
+    server: &Shared,
+    by: &str,
+    name: &str,
+    reference: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    let bytes = match read_limited(body).await {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::PAYLOAD_TOO_LARGE, "SIZE_INVALID", e),
+    };
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let manifest = match oci::manifest(&bytes, content_type) {
+        Ok(m) => m,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "MANIFEST_INVALID", e),
+    };
+    let digest = oci::digest(&bytes);
+    if oci::valid_digest(reference) && reference != digest {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "DIGEST_INVALID",
+            format!("the manifest is {digest}, not {reference}"),
+        );
+    }
+    for blob in &manifest.blobs {
+        if !blob_path(server, blob).exists() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "MANIFEST_BLOB_UNKNOWN",
+                format!("the manifest needs the blob {blob}, which was never pushed"),
+            );
+        }
+    }
+    let path = blob_path(server, &digest);
+    if !path.exists()
+        && let Err(e) = write_atomically(&path, &bytes).await
+    {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "UNKNOWN",
+            format!("the manifest cannot be kept: {e}"),
+        );
+    }
+    let tag = oci::valid_tag(reference).then(|| reference.to_owned());
+    let mut inner = server.inner.lock().await;
+    let mut changed = Vec::new();
+    if let Some(tag) = &tag {
+        for other in inner
+            .images
+            .iter_mut()
+            .filter(|i| i.repository == name && i.digest != digest)
+        {
+            if other.tags.contains(tag) {
+                other.tags.retain(|t| t != tag);
+                changed.push(other.clone());
+            }
+        }
+    }
+    let image = match inner
+        .images
+        .iter_mut()
+        .find(|i| i.repository == name && i.digest == digest)
+    {
+        Some(existing) => {
+            if let Some(tag) = &tag
+                && !existing.tags.contains(tag)
+            {
+                existing.tags.push(tag.clone());
+            }
+            existing.clone()
+        }
+        None => {
+            let image = Stored {
+                repository: name.to_owned(),
+                digest: digest.clone(),
+                media_type: manifest.media_type,
+                size: bytes.len() as u64,
+                tags: tag.into_iter().collect(),
+                by: by.to_owned(),
+                at: now(),
+            };
+            inner.images.push(image.clone());
+            image
+        }
+    };
+    changed.push(image);
+    if let Some(db) = &server.db {
+        for image in &changed {
+            if let Err(e) = db.save_image(image).await {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
+            }
+        }
+    }
+    drop(inner);
+    eprintln!("registry: {name}:{reference} pushed by {by} ({digest})");
+    (
+        StatusCode::CREATED,
+        [
+            (
+                header::LOCATION.as_str(),
+                format!("/v2/{name}/manifests/{digest}"),
+            ),
+            digest_header(&digest),
+            (API_VERSION.0, API_VERSION.1.to_owned()),
+        ],
+    )
+        .into_response()
+}
+
+async fn delete_manifest(server: &Shared, name: &str, reference: &str) -> Response {
+    let mut inner = server.inner.lock().await;
+    let Some(at) = inner.images.iter().position(|i| {
+        i.repository == name && (i.digest == reference || i.tags.iter().any(|t| t == reference))
+    }) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "MANIFEST_UNKNOWN",
+            format!("no manifest {name}:{reference}"),
+        );
+    };
+    let result = if oci::valid_digest(reference) {
+        let image = inner.images.remove(at);
+        match &server.db {
+            Some(db) => db.delete_image(&image.repository, &image.digest).await,
+            None => Ok(()),
+        }
+    } else {
+        // A tag: only the tag goes.
+        inner.images[at].tags.retain(|t| t != reference);
+        let image = inner.images[at].clone();
+        match &server.db {
+            Some(db) => db.save_image(&image).await,
+            None => Ok(()),
+        }
+    };
+    match result {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string()),
+    }
+}
+
+async fn get_blob(server: &Shared, digest: &str, head: bool) -> Response {
+    let path = blob_path(server, digest);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "BLOB_UNKNOWN",
+                format!("no blob {digest}"),
+            );
+        }
+    };
+    let size = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string()),
+    };
+    let body = if head {
+        Body::empty()
+    } else {
+        Body::from_stream(tokio_util::io::ReaderStream::new(file))
+    };
+    let mut response = Response::new(body);
+    let h = response.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(header::CONTENT_LENGTH, size.into());
+    if let Ok(v) = header::HeaderValue::from_str(digest) {
+        h.insert("docker-content-digest", v);
+    }
+    response
+}
+
+/// A new name for an upload: 32 hexadecimal digits.
+fn upload_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Appends a body to an upload; its size afterwards.
+async fn append(path: &std::path::Path, mut body: Body) -> Result<u64, String> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| format!("the upload was cut: {e}"))?;
+        if let Ok(data) = frame.into_data() {
+            file.write_all(&data).await.map_err(|e| e.to_string())?;
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    Ok(file.metadata().await.map_err(|e| e.to_string())?.len())
+}
+
+/// The digest of a file, read through.
+async fn digest_of(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buffer).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("sha256:{hex}"))
+}
+
+async fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let part = path.with_extension("part");
+    tokio::fs::write(&part, bytes).await?;
+    tokio::fs::rename(&part, path).await
+}
+
+fn range(size: u64) -> String {
+    format!("0-{}", size.saturating_sub(1))
+}
+
+fn uploading(name: &str, id: &str, size: u64) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        [
+            (
+                header::LOCATION.as_str(),
+                format!("/v2/{name}/blobs/uploads/{id}"),
+            ),
+            (header::RANGE.as_str(), range(size)),
+            ("docker-upload-uuid", id.to_owned()),
+            (header::CONTENT_LENGTH.as_str(), "0".to_owned()),
+            (API_VERSION.0, API_VERSION.1.to_owned()),
+        ],
+    )
+        .into_response()
+}
+
+fn blob_created(name: &str, digest: &str) -> Response {
+    (
+        StatusCode::CREATED,
+        [
+            (
+                header::LOCATION.as_str(),
+                format!("/v2/{name}/blobs/{digest}"),
+            ),
+            digest_header(digest),
+            (header::CONTENT_LENGTH.as_str(), "0".to_owned()),
+            (API_VERSION.0, API_VERSION.1.to_owned()),
+        ],
+    )
+        .into_response()
+}
+
+async fn start_upload(server: &Shared, name: &str, params: &Params, body: Body) -> Response {
+    // Mounted from another repository: the blob is kept once, so it is there already.
+    if let (Some(digest), Some(_)) = (&params.mount, &params.from)
+        && oci::valid_digest(digest)
+        && blob_path(server, digest).exists()
+    {
+        return blob_created(name, digest);
+    }
+    let id = match upload_id() {
+        Ok(id) => id,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e),
+    };
+    let path = upload_path(server, &id);
+    let created = async {
+        tokio::fs::create_dir_all(root(server).join("uploads")).await?;
+        tokio::fs::write(&path, b"").await
+    };
+    if let Err(e) = created.await {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
+    }
+    match &params.digest {
+        // In one piece: the blob is in this request.
+        Some(digest) => finish_upload(server, name, &id, Some(digest), body).await,
+        None => uploading(name, &id, 0),
+    }
+}
+
+async fn patch_upload(server: &Shared, name: &str, id: &str, body: Body) -> Response {
+    let path = upload_path(server, id);
+    if !path.exists() {
+        return error(
+            StatusCode::NOT_FOUND,
+            "BLOB_UPLOAD_UNKNOWN",
+            format!("no upload {id}"),
+        );
+    }
+    match append(&path, body).await {
+        Ok(size) => uploading(name, id, size),
+        Err(e) => error(StatusCode::BAD_REQUEST, "BLOB_UPLOAD_INVALID", e),
+    }
+}
+
+async fn upload_status(server: &Shared, name: &str, id: &str) -> Response {
+    match tokio::fs::metadata(upload_path(server, id)).await {
+        Ok(m) => {
+            let mut r = uploading(name, id, m.len());
+            *r.status_mut() = StatusCode::NO_CONTENT;
+            r
+        }
+        Err(_) => error(
+            StatusCode::NOT_FOUND,
+            "BLOB_UPLOAD_UNKNOWN",
+            format!("no upload {id}"),
+        ),
+    }
+}
+
+async fn finish_upload(
+    server: &Shared,
+    name: &str,
+    id: &str,
+    digest: Option<&str>,
+    body: Body,
+) -> Response {
+    let path = upload_path(server, id);
+    if !path.exists() {
+        return error(
+            StatusCode::NOT_FOUND,
+            "BLOB_UPLOAD_UNKNOWN",
+            format!("no upload {id}"),
+        );
+    }
+    let Some(digest) = digest.filter(|d| oci::valid_digest(d)) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "DIGEST_INVALID",
+            "the upload ends with ?digest=sha256:…",
+        );
+    };
+    if let Err(e) = append(&path, body).await {
+        let _ = tokio::fs::remove_file(&path).await;
+        return error(StatusCode::BAD_REQUEST, "BLOB_UPLOAD_INVALID", e);
+    }
+    let actual = match digest_of(&path).await {
+        Ok(d) => d,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e),
+    };
+    if actual != digest {
+        let _ = tokio::fs::remove_file(&path).await;
+        return error(
+            StatusCode::BAD_REQUEST,
+            "DIGEST_INVALID",
+            format!("the blob uploaded is {actual}, not {digest}"),
+        );
+    }
+    let target = blob_path(server, digest);
+    let kept = async {
+        if let Some(dir) = target.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        tokio::fs::rename(&path, &target).await
+    };
+    if let Err(e) = kept.await {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
+    }
+    blob_created(name, digest)
+}

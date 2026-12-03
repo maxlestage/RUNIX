@@ -70,7 +70,10 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         // Publishing a crate (or yanking one) is releasing it.
         "/registry/cargo/api/v1/crates/new"
         | "/registry/cargo/api/v1/crates/{name}/{version}/yank"
-        | "/registry/cargo/api/v1/crates/{name}/{version}/unyank" => Release,
+        | "/registry/cargo/api/v1/crates/{name}/{version}/unyank"
+        // Pushing an image (or deleting one).
+        | "/v2/"
+        | "/v2/{*rest}" => Release,
         // The tokens, the faults of the lab, the collection of artifacts, and whatever
         // else changes something.
         _ => Admin,
@@ -89,23 +92,29 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
         return next.run(request).await;
     };
     let who = match crate::bearer(request.headers()) {
-        Some(token) => server.identity(token),
+        Some(token) => server.identity(&token),
         None if !route.starts_with("/api/") && route != protocol::METRICS => {
             crate::ui::session(&mut *server.inner.lock().await, request.headers())
         }
         None => None,
     };
     match who {
-        Some(who) if !who.role.can(need) => refuse(
-            StatusCode::FORBIDDEN,
-            format!(
+        Some(who) if !who.role.can(need) => {
+            let why = format!(
                 "the token `{}` ({}) may not {}: it needs the `{need}` permission",
                 who.name,
                 who.role,
                 describe(need)
-            ),
-        )
-        .into_response(),
+            );
+            // Each registry answers as its clients read it.
+            if route.starts_with("/v2/") {
+                crate::oci::error(StatusCode::FORBIDDEN, "DENIED", why)
+            } else if route.starts_with("/registry/cargo/") {
+                crate::registry::error(StatusCode::FORBIDDEN, why)
+            } else {
+                refuse(StatusCode::FORBIDDEN, why).into_response()
+            }
+        }
         _ => next.run(request).await,
     }
 }
@@ -116,7 +125,7 @@ fn describe(p: Permission) -> &'static str {
         Permission::Run => "run or stop pipelines",
         Permission::Approve => "approve",
         Permission::Deploy => "deploy",
-        Permission::Release => "change releases",
+        Permission::Release => "change releases, crates or images",
         Permission::Secrets => "change secrets",
         Permission::Runners => "register agents",
         Permission::Audit => "read the audit trail",
@@ -127,7 +136,7 @@ fn describe(p: Permission) -> &'static str {
 /// The identity of the request, when its token is valid.
 fn caller(server: &Shared, headers: &HeaderMap) -> Result<Identity, crate::Refusal> {
     crate::bearer(headers)
-        .and_then(|t| server.identity(t))
+        .and_then(|t| server.identity(&t))
         .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed"))
 }
 
@@ -323,6 +332,8 @@ mod tests {
             required(&Method::GET, "/registry/cargo/index/{*path}"),
             Some(Read)
         );
+        assert_eq!(required(&Method::HEAD, "/v2/{*rest}"), Some(Read));
+        assert_eq!(required(&Method::PATCH, "/v2/{*rest}"), Some(Release));
         assert_eq!(required(&post, protocol::HEARTBEAT), None);
         assert_eq!(required(&post, protocol::REGISTER), None);
         assert_eq!(required(&post, "/api/v1/hooks/git"), None);

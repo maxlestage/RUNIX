@@ -19,14 +19,14 @@ use serde_json::json;
 use crate::Shared;
 
 /// An error, as Cargo shows it.
-fn error(status: StatusCode, detail: impl Into<String>) -> Response {
+pub(crate) fn error(status: StatusCode, detail: impl Into<String>) -> Response {
     let detail: String = detail.into();
     (status, Json(json!({ "errors": [{ "detail": detail }] }))).into_response()
 }
 
 /// Who asks, if the token is valid.
 fn who(server: &Shared, headers: &HeaderMap) -> Option<runix_auth::Identity> {
-    crate::bearer(headers).and_then(|t| server.identity(t))
+    crate::bearer(headers).and_then(|t| server.identity(&t))
 }
 
 /// The answer Cargo understands when nobody valid asks.

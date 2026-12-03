@@ -157,6 +157,11 @@ fn every_documented_route_is_served() {
                 .header("Authorization", &auth)
                 .content_type("application/json")
                 .send("{}"),
+            "PATCH" => http
+                .patch(&url)
+                .header("Authorization", &auth)
+                .content_type("application/json")
+                .send("{}"),
             other => panic!("{other}"),
         }
         .unwrap();

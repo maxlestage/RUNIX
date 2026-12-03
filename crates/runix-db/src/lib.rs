@@ -477,6 +477,42 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates a manifest of the container registry.
+    pub async fn save_image(&self, image: &runix_registry::oci::Stored) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO images (repository, digest, body) VALUES ($1, $2, $3)
+             ON CONFLICT (repository, digest) DO UPDATE SET body = $3, updated_at = now()",
+        )
+        .bind(&image.repository)
+        .bind(&image.digest)
+        .bind(Json(image))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a manifest of the container registry.
+    pub async fn delete_image(&self, repository: &str, digest: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM images WHERE repository = $1 AND digest = $2")
+            .bind(repository)
+            .bind(digest)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Every manifest of the container registry, the oldest first.
+    pub async fn images(&self) -> Result<Vec<runix_registry::oci::Stored>, Error> {
+        let rows = sqlx::query(
+            "SELECT body FROM images ORDER BY (body->>'at')::bigint, repository, digest",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| decode("image", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
         sqlx::query(
