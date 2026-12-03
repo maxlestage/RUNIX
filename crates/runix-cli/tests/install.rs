@@ -1,0 +1,300 @@
+//! `runix agent install` and `uninstall`, the binary: the service of the agent written as
+//! systemd (Linux) or launchd (macOS) reads it, its token in a file only its owner
+//! reads, and the command it starts, run as the service would run it, registering with
+//! a real `runix server`.
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "install-test-token-0123456789";
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-install-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Stopped when dropped.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `runix ARGS` with `home` as HOME: whether it passed, and what it said.
+fn runix(home: &Path, token: Option<&str>, args: &[&str]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+    command
+        .args(args)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("RUNIX_TOKEN")
+        .env("NO_COLOR", "1");
+    if let Some(t) = token {
+        command.env("RUNIX_TOKEN", t);
+    }
+    let out = command.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The words of a command line of systemd, each quoted.
+fn systemd_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => word.extend(chars.next()),
+                '"' => break,
+                '%' | '$' => {
+                    // %% and $$: one of each.
+                    chars.next();
+                    word.push(c);
+                }
+                c => word.push(c),
+            }
+        }
+        words.push(word);
+    }
+    words
+}
+
+/// The command and environment the installed service runs.
+fn service(home: &Path) -> (Vec<String>, Vec<(String, String)>) {
+    if cfg!(target_os = "macos") {
+        let plist = home.join("Library/LaunchAgents/org.runix.agent.plist");
+        assert_eq!(mode(&plist), 0o600);
+        let lint = Command::new("plutil")
+            .arg("-lint")
+            .arg(&plist)
+            .output()
+            .unwrap();
+        assert!(
+            lint.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lint.stdout)
+        );
+        let extract = |key: &str| -> serde_json::Value {
+            let out = Command::new("plutil")
+                .args(["-extract", key, "json", "-o", "-"])
+                .arg(&plist)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{key}");
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let args = extract("ProgramArguments")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_owned())
+            .collect();
+        let env = extract("EnvironmentVariables")
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+            .collect();
+        return (args, env);
+    }
+    let unit = home.join(".config/systemd/user/runix-agent.service");
+    let text = std::fs::read_to_string(&unit).unwrap();
+    assert!(!text.contains(TOKEN), "{text}");
+    // systemd reads it (as a unit of the system: there is no manager of the user here).
+    if let Ok(out) = Command::new("systemd-analyze")
+        .arg("verify")
+        .arg(&unit)
+        .output()
+    {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .unwrap();
+    let environment = text
+        .lines()
+        .find_map(|l| l.strip_prefix("EnvironmentFile="))
+        .unwrap();
+    assert_eq!(Path::new(environment), home.join(".config/runix/agent.env"));
+    assert_eq!(mode(Path::new(environment)), 0o600);
+    let env = std::fs::read_to_string(environment)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| {
+            let (k, v) = l.split_once('=').unwrap();
+            let v = v
+                .trim_matches('"')
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+            (k.to_owned(), v)
+        })
+        .collect();
+    (systemd_words(line), env)
+}
+
+#[test]
+fn an_installed_agent_registers_with_its_server() {
+    let dir = folder("server");
+    let home = folder("home");
+    let _server_guard;
+    let address = {
+        let mut server = Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(["server", "--listen", "127.0.0.1:0"])
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut first = String::new();
+        let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+        output.read_line(&mut first).unwrap();
+        // The server keeps writing: read on, elsewhere.
+        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+        _server_guard = server;
+        first
+            .split_whitespace()
+            .find(|w| w.starts_with("http://"))
+            .unwrap_or_else(|| panic!("{first}"))
+            .to_owned()
+    };
+
+    // Refused: no token, not a server.
+    let (ok, said) = runix(&home, None, &["agent", "install", "--server", &address]);
+    assert!(!ok && said.contains("RUNIX_TOKEN"), "{said}");
+    let (ok, said) = runix(&home, Some(TOKEN), &["agent", "install", "--server", "ci"]);
+    assert!(
+        !ok && said.contains("is not the address of a server"),
+        "{said}"
+    );
+
+    let work = home.join("work");
+    let (ok, said) = runix(
+        &home,
+        Some(TOKEN),
+        &[
+            "agent",
+            "install",
+            "--server",
+            &address,
+            "--name",
+            "service agent",
+            "--capacity",
+            "2",
+            "--work",
+            work.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{said}");
+    assert!(said.contains("the agent is installed"), "{said}");
+    assert!(said.contains("start it:"), "{said}");
+
+    // What the service runs, run as it would run it: no token but its own.
+    let (args, env) = service(&home);
+    assert_eq!(
+        args[1..],
+        [
+            "agent",
+            "run",
+            "--server",
+            &address,
+            "--capacity",
+            "2",
+            "--name",
+            "service agent",
+            "--work",
+            work.to_str().unwrap()
+        ]
+    );
+    assert!(
+        env.iter().any(|(k, v)| k == "RUNIX_TOKEN" && v == TOKEN),
+        "{env:?}"
+    );
+    assert!(env.iter().any(|(k, _)| k == "PATH"), "{env:?}");
+    let _agent = Child(
+        Command::new(&args[0])
+            .args(&args[1..])
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env("HOME", &home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let agents = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let listed: serde_json::Value = agents
+            .get(format!("{address}/api/v1/agents"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        let found = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["name"] == "service agent");
+        if let Some(agent) = found {
+            assert_eq!(agent["capacity"], 2, "{agent}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never registered: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Uninstalled: nothing left of it.
+    let (ok, said) = runix(&home, None, &["agent", "uninstall"]);
+    assert!(ok, "{said}");
+    let left: Vec<PathBuf> = [
+        home.join(".config/systemd/user/runix-agent.service"),
+        home.join(".config/runix/agent.env"),
+        home.join("Library/LaunchAgents/org.runix.agent.plist"),
+    ]
+    .into_iter()
+    .filter(|p| p.exists())
+    .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let (ok, said) = runix(&home, None, &["agent", "uninstall"]);
+    assert!(ok && said.contains("no agent is installed here"), "{said}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&dir);
+}
