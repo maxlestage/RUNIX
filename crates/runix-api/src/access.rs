@@ -73,6 +73,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/registry/cargo/api/v1/crates/{name}/{version}/unyank"
         // Publishing an npm package, changing its dist-tags.
         | "/registry/npm/{*rest}"
+        // Uploading a Python distribution.
+        | "/registry/pypi/legacy/"
         // Pushing an image (or deleting one).
         | "/v2/"
         | "/v2/{*rest}" => Release,
@@ -113,6 +115,8 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
                 crate::oci::error(StatusCode::FORBIDDEN, "DENIED", why)
             } else if route.starts_with("/registry/npm/") {
                 crate::npm::error(StatusCode::FORBIDDEN, why)
+            } else if route.starts_with("/registry/pypi/") {
+                crate::pypi::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/cargo/") {
                 crate::registry::error(StatusCode::FORBIDDEN, why)
             } else {

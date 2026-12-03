@@ -289,6 +289,28 @@ npm install @team/app
 npm dist-tag add @team/app@1.4.0 stable
 ```
 
+## Python package index
+
+The server is a Python package index, checked by the tests with the official clients:
+`twine upload` publishes, `pip install` installs (the simple repository API, PEP 503).
+The token is the password of HTTP Basic, with any user (`__token__`, as on PyPI).
+Uploading needs `release`. Wheels (`.whl`) and source distributions (`.tar.gz`) are
+taken, each refused unless its metadata (`METADATA` in a wheel, `PKG-INFO` in a source
+distribution) is the project and version it is uploaded as and its SHA-256 the one it
+came with; a file is never replaced (`twine upload --skip-existing` knows the answer).
+The files are kept in `DATA/registry/pypi` (and in the backups), what is known of them
+in PostgreSQL when there is one.
+
+```sh
+twine upload --repository-url https://ci.example.org/registry/pypi/legacy/ \
+  -u __token__ -p "$RUNIX_TOKEN" dist/*
+pip install --index-url "https://__token__:$RUNIX_TOKEN@ci.example.org/registry/pypi/simple/" app
+```
+
+In `pip.conf`, `index-url = https://__token__:TOKEN@ci.example.org/registry/pypi/simple/`;
+in `~/.pypirc`, a repository with that `repository` (`…/legacy/`), `username = __token__`
+and the token as `password`.
+
 ## Container registry
 
 The server is a container registry, as the OCI Distribution Specification defines one

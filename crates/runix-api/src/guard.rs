@@ -105,6 +105,11 @@ impl Addresses {
     }
 }
 
+/// What an action was on, as its handler tells the audit trail when only the body of the
+/// request says it.
+#[derive(Clone)]
+pub(crate) struct Object(pub(crate) String);
+
 /// What an action was, and on what, from its method, its route and its path.
 pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Option<String>) {
     // The values of the parameters of the route, in order.
@@ -165,6 +170,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             format!("package.{last}"),
             values.get(1).map(|v| format!("crate {}@{v}", values[0])),
         ),
+        ("POST", "/registry/pypi/legacy/") => ("package.publish".to_owned(), None),
         (m, "/registry/npm/{*rest}") => {
             use runix_registry::npm::Route;
             let rest = path.strip_prefix("/registry/npm/").unwrap_or("");
@@ -400,7 +406,11 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
     let path = request.uri().path().to_owned();
     let who = actor(&server, request.headers(), &route).await;
     let response = next.run(request).await;
-    let (action, object) = describe(&method, &route, &path);
+    let (action, mut object) = describe(&method, &route, &path);
+    // What the handler found out (in the body) of what was acted on.
+    if object.is_none() {
+        object = response.extensions().get::<Object>().map(|o| o.0.clone());
+    }
     let entry = AuditEntry {
         at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
