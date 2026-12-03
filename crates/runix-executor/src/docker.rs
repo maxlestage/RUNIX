@@ -215,7 +215,7 @@ impl Container {
 impl Drop for Container {
     fn drop(&mut self) {
         let _ = docker()
-            .args(["rm", "--force", &self.name])
+            .args(["rm", "--force", "--volumes", &self.name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();

@@ -130,7 +130,7 @@ impl Collector {
 impl Drop for Collector {
     fn drop(&mut self) {
         let _ = Command::new("docker")
-            .args(["rm", "--force", &self.container])
+            .args(["rm", "--force", "--volumes", &self.container])
             .output();
     }
 }

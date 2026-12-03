@@ -275,6 +275,8 @@ async fn environments_and_the_journal_are_kept() {
         active: Some("1.0.0".into()),
         slot: None,
         preview: None,
+        plugin: None,
+        inputs: Default::default(),
     };
     db.save_environment(&env).await.unwrap();
     let d = runix_deploy::Deployment {

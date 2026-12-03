@@ -2258,6 +2258,7 @@ dependencies = [
 name = "runix-deploy"
 version = "0.1.0"
 dependencies = [
+ "runix-plugin",
  "runix-workflow",
  "serde",
 ]

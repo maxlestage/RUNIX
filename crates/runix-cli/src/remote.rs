@@ -1788,6 +1788,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
         C::Set {
             name,
             deploy,
+            plugin,
+            inputs,
             check,
             strategy,
             instances,
@@ -1816,14 +1818,19 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let preview =
-                preview_url
-                    .zip(preview_destroy)
-                    .map(|(url, destroy)| runix_deploy::Preview {
-                        url,
-                        destroy,
-                        expires,
-                    });
+            let preview = preview_url.map(|url| runix_deploy::Preview {
+                url,
+                destroy: preview_destroy.unwrap_or_default(),
+                expires,
+            });
+            let mut given = std::collections::BTreeMap::new();
+            for input in &inputs {
+                let Some((key, value)) = input.split_once('=') else {
+                    eprintln!("{} --input {input}: KEY=VALUE", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                };
+                given.insert(key.trim().to_owned(), value.to_owned());
+            }
             let Some(strategy) = runix_deploy::Strategy::parse(&strategy) else {
                 eprintln!(
                     "{} strategy: rolling, blue-green, canary or recreate",
@@ -1835,7 +1842,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 name: name.clone(),
                 strategy,
                 instances,
-                deploy,
+                deploy: deploy.unwrap_or_default(),
                 check,
                 stop,
                 switch,
@@ -1847,6 +1854,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 active: None,
                 slot: None,
                 preview,
+                plugin,
+                inputs: given,
             };
             api.put(&protocol::environment(&name), &env).map(|_| {
                 println!(

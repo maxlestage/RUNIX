@@ -150,6 +150,7 @@ runix release verify 1.2.0 --key runix-release.pub dist/app --server http://127.
 runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --strategy blue-green --switch "./switch.sh" --approval --published-only --auto-rollback
+runix env set edge --server http://127.0.0.1:7878 --plugin deployer@1 --input region=eu-west --strategy blue-green --instances 2
 runix env list --server http://127.0.0.1:7878
 runix env show production --server http://127.0.0.1:7878
 runix deploy 1.2.0 --to staging --server http://127.0.0.1:7878 --wait
@@ -183,6 +184,14 @@ A deployment is a real pipeline at the commit of the release, cut by its strateg
 `rolling`, `recreate`, `blue-green` or `canary`. The deploy and check commands get
 `RUNIX_WITH_VERSION`, `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_INSTANCE` and, in
 blue/green, `RUNIX_WITH_SLOT`.
+
+With `--plugin` instead of the commands, a [plugin](workflow.md#plugins) (of the
+project, or of the machine that runs the deployment) does every step of the strategy:
+it is given the input `action` (`deploy`, `check` after each deploy, `stop` for
+`recreate`, `switch` for `blue-green`, `destroy` for a preview) and the values the
+commands get, as inputs: `version`, `environment`, `instance`, `slot`, and for a
+preview `pull_request` and `url`, with those of `--input KEY=VALUE`. It declares the
+inputs it is sent; it is refused beside a command.
 
 ## Generic packages
 

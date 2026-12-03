@@ -141,6 +141,27 @@ fn releases_go_to_environments_and_come_back_when_they_fail() {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
     std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    // A plugin of the project that deploys: it keeps what it is asked to do.
+    let deployer = repo.join(".runix/plugins/deployer");
+    std::fs::create_dir_all(&deployer).unwrap();
+    std::fs::write(
+        deployer.join("plugin.yml"),
+        "name: deployer\nversion: 1.0.0\nrun: sh \"$RUNIX_PLUGIN_DIR/deploy.sh\"\ninputs:\n  action: { required: true }\n  version: { required: true }\n  environment: { required: true }\n  instance: {}\n  slot: {}\n  region: { required: true }\n  dir: { required: true }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        deployer.join("deploy.sh"),
+        r#"d="$RUNIX_INPUT_DIR"
+echo "$RUNIX_INPUT_ACTION $RUNIX_INPUT_VERSION $RUNIX_INPUT_ENVIRONMENT $RUNIX_INPUT_INSTANCE $RUNIX_INPUT_SLOT $RUNIX_INPUT_REGION" >> "$d/plugin-log"
+case "$RUNIX_INPUT_ACTION" in
+  deploy) echo "$RUNIX_INPUT_VERSION" > "$d/plugin-$RUNIX_INPUT_SLOT" ;;
+  check) test "$(cat "$d/plugin-$RUNIX_INPUT_SLOT")" = "$RUNIX_INPUT_VERSION" ;;
+  switch) echo "$RUNIX_INPUT_SLOT" > "$d/plugin-live" ;;
+  *) exit 9 ;;
+esac
+"#,
+    )
+    .unwrap();
     git(&["init", "--quiet"]);
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "app"]);
@@ -226,6 +247,8 @@ fn releases_go_to_environments_and_come_back_when_they_fail() {
         active: None,
         slot: None,
         preview: None,
+        plugin: None,
+        inputs: Default::default(),
     };
     let (code, body) = api.put(&protocol::environment("production"), &production);
     assert_eq!(code, 201, "{body}");
@@ -375,6 +398,48 @@ fn releases_go_to_environments_and_come_back_when_they_fail() {
     assert_eq!(
         (read(&servers, "live"), read(&servers, "blue")),
         ("blue".into(), "1.1.0".into())
+    );
+
+    // Blue/green by a plugin of the project: it deploys, checks and switches.
+    let edge = Environment {
+        name: "edge".into(),
+        deploy: String::new(),
+        switch: None,
+        plugin: Some("deployer@1".into()),
+        inputs: [
+            ("region".to_owned(), "eu".to_owned()),
+            ("dir".to_owned(), servers.display().to_string()),
+        ]
+        .into(),
+        ..preview.clone()
+    };
+    // Not with a command beside it.
+    let mut both = edge.clone();
+    both.check = Some("true".into());
+    let (code, body) = api.put(&protocol::environment("edge"), &both);
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("no command for them"), "{body}");
+    assert_eq!(api.put(&protocol::environment("edge"), &edge).0, 201);
+    let first = api.deploy("edge", "1.0.0").1.unwrap().deployment.id;
+    let done = api.finished(first).deployment;
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    assert_eq!(done.slot.as_deref(), Some("green"));
+    let second = api.deploy("edge", "1.1.0").1.unwrap().deployment.id;
+    assert_eq!(
+        api.finished(second).deployment.state,
+        DeploymentState::Succeeded
+    );
+    assert_eq!(
+        (
+            read(&servers, "plugin-live"),
+            read(&servers, "plugin-green"),
+            read(&servers, "plugin-blue")
+        ),
+        ("blue".into(), "1.0.0".into(), "1.1.0".into())
+    );
+    assert_eq!(
+        read(&servers, "plugin-log"),
+        "deploy 1.0.0 edge 1 green eu\ncheck 1.0.0 edge 1 green eu\nswitch 1.0.0 edge  green eu\ndeploy 1.1.0 edge 1 blue eu\ncheck 1.1.0 edge 1 blue eu\nswitch 1.1.0 edge  blue eu"
     );
 
     stop.store(true, Ordering::Relaxed);
