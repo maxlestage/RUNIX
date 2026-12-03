@@ -2218,6 +2218,7 @@ dependencies = [
  "runix-executor",
  "runix-monorepo",
  "runix-notifications",
+ "runix-registry",
  "runix-runner",
  "runix-runner-agent",
  "runix-scheduler",

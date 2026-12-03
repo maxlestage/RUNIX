@@ -311,6 +311,24 @@ In `pip.conf`, `index-url = https://__token__:TOKEN@ci.example.org/registry/pypi
 in `~/.pypirc`, a repository with that `repository` (`…/legacy/`), `username = __token__`
 and the token as `password`.
 
+## Generic packages
+
+Any file, under a package and a version: binaries, archives, installers, reports. Put
+with `curl --upload-file` or `runix package push`, fetched with `curl -O` or `runix
+package pull` (which checks the SHA-256). The token as `Authorization: Bearer`, or as
+the password of HTTP Basic. Putting a file needs `release`; a file is never replaced
+(409) nor removed, its SHA-256 is computed as it arrives, checked against
+`X-Checksum-Sha256` when the client gives one, and sent back with every download. The
+files are kept in `DATA/registry/generic` (and in the backups), what is known of them
+in PostgreSQL when there is one.
+
+```sh
+curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" --upload-file dist/tool \
+  https://ci.example.org/registry/generic/tools/1.4.0/tool
+curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" -O \
+  https://ci.example.org/registry/generic/tools/1.4.0/tool
+```
+
 ## Container registry
 
 The server is a container registry, as the OCI Distribution Specification defines one

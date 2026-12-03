@@ -561,6 +561,35 @@ impl Db {
             .collect()
     }
 
+    /// Keeps a file of a generic package.
+    pub async fn save_generic_file(
+        &self,
+        file: &runix_registry::generic::Stored,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO generic_files (package, version, file, body) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&file.package)
+        .bind(&file.version)
+        .bind(&file.file)
+        .bind(Json(file))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every file of the generic packages, the oldest first.
+    pub async fn generic_files(&self) -> Result<Vec<runix_registry::generic::Stored>, Error> {
+        let rows = sqlx::query(
+            "SELECT body FROM generic_files ORDER BY (body->>'at')::bigint, package, version, file",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| decode("generic file", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
         sqlx::query(

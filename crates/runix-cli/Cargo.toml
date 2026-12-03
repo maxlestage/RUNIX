@@ -18,6 +18,7 @@ clap = { version = "4", features = ["derive"] }
 runix-api = { path = "../runix-api" }
 runix-db = { path = "../runix-db" }
 runix-artifacts = { path = "../runix-artifacts" }
+runix-registry = { path = "../runix-registry" }
 runix-deploy = { path = "../runix-deploy" }
 runix-executor = { path = "../runix-executor" }
 runix-monorepo = { path = "../runix-monorepo" }

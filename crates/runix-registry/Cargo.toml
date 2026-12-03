@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The package registries of RUNIX: a Cargo registry (sparse index, publish, download, yank, search), a container registry (OCI Distribution), an npm registry and a Python package index, each checked against its official clients."
+description = "The package registries of RUNIX: a Cargo registry (sparse index, publish, download, yank, search), a container registry (OCI Distribution), an npm registry, a Python package index, each checked against its official clients, and generic packages."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
