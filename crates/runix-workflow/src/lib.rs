@@ -33,7 +33,8 @@ pub use condition::Context;
 pub use model::{Execution, Job, Step};
 pub use model::{Priority, RetryReason};
 pub use plan::{
-    Action, CacheRule, Plan, PlannedJob, PlannedService, RetryPolicy, Skip, normalize_arch, plan,
+    Action, CacheRule, FEDERATED_WORKFLOW, Plan, PlannedJob, PlannedService, RetryPolicy, Skip,
+    normalize_arch, plan,
 };
 pub use trigger::{GitEvent, starts};
 
@@ -206,6 +207,12 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             }
             Step::Tests(t) => texts.push(&t.tests),
             Step::Coverage(c) => texts.push(&c.coverage),
+            Step::Federate(f) => {
+                texts.push(&f.federate.peer);
+                texts.extend(f.federate.workflow.as_deref());
+                texts.extend(f.federate.branch.as_deref());
+                texts.extend(f.federate.event.as_deref());
+            }
             Step::Plugin(p) => {
                 texts.push(&p.plugin);
                 texts.extend(p.with.values().filter_map(|v| match v {
@@ -391,10 +398,33 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         say(format!("step {n}: plugin: {e}"));
                     }
                 }
+                Step::Federate(f) => {
+                    let peer = &f.federate.peer;
+                    if !peer.contains("${{")
+                        && (peer.is_empty()
+                            || peer.len() > 64
+                            || !peer
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+                    {
+                        say(format!(
+                            "step {n}: federate: `{peer}` is not the name of a peer (lowercase letters, digits and `-`)"
+                        ));
+                    }
+                    if let Some(w) = &f.federate.workflow
+                        && (w.trim().is_empty()
+                            || w.starts_with('/')
+                            || w.split('/').any(|p| p == ".."))
+                    {
+                        say(format!(
+                            "step {n}: federate: the workflow is a file of the project, not `{w}`"
+                        ));
+                    }
+                }
                 Step::Unknown(keys) => {
                     let keys: Vec<String> = keys.keys().map(|k| format!("`{k}`")).collect();
                     say(format!(
-                        "step {n}: {} is not a step (use an action such as `checkout`, `run`, `artifact`, `tests` or `plugin`)",
+                        "step {n}: {} is not a step (use an action such as `checkout`, `run`, `artifact`, `tests`, `plugin` or `federate`)",
                         keys.join(", ")
                     ));
                 }

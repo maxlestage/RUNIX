@@ -51,6 +51,8 @@ pub struct ServerOptions {
     pub public_url: Option<String>,
     pub notify: Option<PathBuf>,
     pub assistant: Option<runix_api::Assistant>,
+    /// The file of the peers (`--peers`).
+    pub peers: Option<std::path::PathBuf>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -79,7 +81,15 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         public_url,
         notify,
         assistant,
+        peers,
     } = options;
+    let peers = match peers.as_deref().map(crate::read_peers).transpose() {
+        Ok(peers) => peers.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let notify = match notify {
         None => runix_notifications::Settings::default(),
         Some(path) => match std::fs::read_to_string(&path)
@@ -123,6 +133,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         block_leaks,
         isolate_forks,
         assistant,
+        peers,
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint

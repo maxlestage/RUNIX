@@ -2267,6 +2267,7 @@ dependencies = [
 name = "runix-executor"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "runix-cache",
  "runix-plugin",
  "runix-runner-agent",
@@ -2275,8 +2276,10 @@ dependencies = [
  "runix-tests",
  "runix-workflow",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha2",
+ "ureq",
 ]
 
 [[package]]

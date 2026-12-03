@@ -162,6 +162,7 @@ pipeline:
 | `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
+| `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes |
 
 ```yaml
 jobs:
@@ -257,6 +258,36 @@ input it does not declare or a required input not given fail the step before any
 runs. In a container (`container:`), only a plugin of the project is there. `runix
 plugin list` shows the plugins a job run here would find; `runix plugin check DIR`
 checks a manifest.
+
+### Federation
+
+A `federate` step runs a pipeline on another RUNIX, a *peer*: one of another team,
+another site, or with machines this one does not have. It submits a workflow file of
+the project (`.runix/pipeline.yml` unless it names another, checked out first) to the
+peer, for the same repository at the same commit, tells the jobs of that pipeline as
+they end, with the machine that ran each, and passes when it passes; when it fails, is
+cancelled or waits for an approval there, the step fails. When the job is cancelled or
+runs out of time, the pipeline of the peer is cancelled too.
+
+```yaml
+jobs:
+  hardware:
+    runner: linux
+    steps:
+      - checkout
+      - federate:
+          peer: lab-eu
+          workflow: ci/hardware.yml
+          branch: main
+          event: release
+```
+
+The peers are declared where the job comes from, not in the workflow:
+`runix server --peers peers.yml`, or `runix pipeline run --peers peers.yml` on this
+machine (see [operations](operations.md#federation)). Each has a token of the peer, whose
+role there decides what it may do, and the repositories whose jobs may use it; a job
+of another repository, or of a fork, is given no access, and the step fails. The token
+is masked in the log.
 
 ## Machines that are not there
 

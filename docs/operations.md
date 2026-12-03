@@ -307,6 +307,29 @@ as JSON on its standard input (the document of a webhook) and as `RUNIX_EVENT`,
 `RUNIX_ENVIRONMENT`, its inputs as `RUNIX_INPUT_*`; it has 30 seconds, and a plugin
 that fails (its last line of error is logged) stops no other channel.
 
+## Federation
+
+`runix server --peers peers.yml` declares the other RUNIX that the `federate` steps of
+its pipelines may run pipelines on (see [workflows](workflow.md#federation)):
+
+```yaml
+peers:
+  - name: lab-eu
+    url: https://ci-eu.example.org
+    token_env: RUNIX_PEER_LAB_EU_TOKEN
+    repositories: ["https://git.example.org/acme/*"]
+```
+
+Each peer has a name (lowercase letters, digits and `-`), its address, the variable its
+token is read from when the server starts (a token created on the peer, `runix token
+create`, whose role there is all it may do: `developer` to run pipelines) and the
+patterns of the repositories whose jobs may use it (`*` for any part). A server that
+lacks a token does not start. A job gets the address and the token of a peer only when
+one of its steps names it and its repository is one the peer is declared for, never for
+a fork; the token is masked in its log. `runix server install -- --peers
+/etc/runix/peers.yml` takes the path from `/`, and keeps the tokens of the peers with the
+other secrets of the service.
+
 ## The assistant (optional)
 
 RUNIX never needs a model to work. A server can be given one to explain why a job

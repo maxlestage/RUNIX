@@ -14,6 +14,9 @@ runix-scheduler = { path = "../runix-scheduler" }
 runix-secrets = { path = "../runix-secrets" }
 runix-tests = { path = "../runix-tests" }
 runix-workflow = { path = "../runix-workflow" }
+globset = "0.4"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde-saphyr = "2"
+ureq = { version = "3", features = ["json"] }
