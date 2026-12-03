@@ -1,6 +1,6 @@
 //! Status checks: the state of a pipeline started by a webhook, reported on its commit
 //! at the Git forge (GitHub, or Gitea and Forgejo, which take the same request; GitLab,
-//! through its API v4): pending when it is created, then success, failure or error when
+//! through its API v4; Bitbucket Cloud, through its API 2.0): pending when it is created, then success, failure or error when
 //! it ends, with a link to the pipeline. A pull (or merge) request shows it. Needs a
 //! token of the forge (`--forge-token`, or `RUNIX_FORGE_TOKEN`) allowed to set commit
 //! statuses.
@@ -38,6 +38,11 @@ pub(crate) fn status_url(
 /// The API v4 of GitLab (`…/api/v4/projects/ID/…`), which has its own words.
 fn gitlab(url: &str) -> bool {
     url.contains("/api/v4/projects/")
+}
+
+/// The API 2.0 of Bitbucket (`…/2.0/repositories/WORKSPACE/REPO/…`), and its words.
+fn bitbucket(url: &str) -> bool {
+    url.contains("/2.0/repositories/")
 }
 
 /// A status: its state, its description, and its context.
@@ -149,7 +154,21 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
             return;
         }
     };
-    let mut body = if gitlab(&url) {
+    let mut body = if bitbucket(&url) {
+        // Its key (40 characters at most) tells one pipeline's statuses from another's;
+        // it needs a link (`--public-url`).
+        serde_json::json!({
+            "state": match status.state {
+                "pending" => "INPROGRESS",
+                "success" => "SUCCESSFUL",
+                "failure" => "FAILED",
+                _ => "STOPPED",
+            },
+            "key": status.context.chars().take(40).collect::<String>(),
+            "name": status.context,
+            "description": status.description,
+        })
+    } else if gitlab(&url) {
         serde_json::json!({
             "state": match status.state {
                 "failure" => "failed",
@@ -167,7 +186,7 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
         })
     };
     if let Some(target) = status.target {
-        body["target_url"] = target.into();
+        body[if bitbucket(&url) { "url" } else { "target_url" }] = target.into();
     }
     match agent
         .post(&url)
@@ -237,22 +256,36 @@ fn deliver_comment(
         }
     };
     // The comment written before, if any: replaced, so a pull request keeps one.
+    // Bitbucket lists them in pages (`values`), their text as `content.raw`.
     let existing = answer(
         agent
-            .get(format!("{url}?per_page=100"))
+            .get(if bitbucket(url) {
+                format!("{url}?pagelen=100")
+            } else {
+                format!("{url}?per_page=100")
+            })
             .header("Authorization", &auth)
             .header("Accept", "application/vnd.github+json")
             .call(),
     )?;
-    let found = existing.as_array().into_iter().flatten().find_map(|c| {
+    let listed = existing
+        .as_array()
+        .or_else(|| existing["values"].as_array());
+    let found = listed.into_iter().flatten().find_map(|c| {
         c["body"]
             .as_str()
+            .or_else(|| c["content"]["raw"].as_str())
             .filter(|b| b.contains(marker))
             .and(c["id"].as_u64())
     });
-    let payload = serde_json::json!({ "body": body });
-    // GitLab: the notes of the merge request, one changed by its own address.
-    if gitlab(url) {
+    let payload = if bitbucket(url) {
+        serde_json::json!({ "content": { "raw": body } })
+    } else {
+        serde_json::json!({ "body": body })
+    };
+    // GitLab: the notes of the merge request, one changed by its own address; Bitbucket:
+    // the same, for the comments of the pull request.
+    if gitlab(url) || bitbucket(url) {
         return match found {
             Some(id) => answer(
                 agent

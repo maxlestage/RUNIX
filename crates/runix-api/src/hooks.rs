@@ -4,7 +4,9 @@
 //! which send the same `X-Hub-Signature-256` (HMAC-SHA256 of the body with the shared
 //! secret) and the same push payload. It takes those of GitLab too, which send the
 //! secret itself (`X-Gitlab-Token`) and their own payloads: pushes, tags and merge
-//! requests. A request without a valid signature, or token, is refused.
+//! requests; and those of Bitbucket Cloud, signed the same way (`X-Hub-Signature`),
+//! whose pushes say no files: what changed is then read with Git. A request without a
+//! valid signature, or token, is refused.
 //!
 //! For a push, the server reads `.runix/pipeline.yml` at the pushed commit, checks its
 //! `trigger:` (branches, tags, changed paths) and, when the push starts it, creates the
@@ -143,6 +145,28 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
             ),
         };
     }
+    if let Some(event) = headers.get("x-event-key") {
+        let signature = headers.get("x-hub-signature").and_then(|v| v.to_str().ok());
+        if !signed(secret, &body, signature) {
+            return refuse(StatusCode::UNAUTHORIZED, "invalid signature").into_response();
+        }
+        return match event.to_str().unwrap_or("") {
+            "diagnostics:ping" => answer(StatusCode::OK, serde_json::json!({ "pong": true })),
+            "repo:push" => bitbucket_push(&server, &body).await,
+            "pullrequest:created"
+            | "pullrequest:updated"
+            | "pullrequest:fulfilled"
+            | "pullrequest:rejected" => {
+                let closed = !event.as_bytes().ends_with(b"created")
+                    && !event.as_bytes().ends_with(b"updated");
+                bitbucket_pull_request(&server, &body, closed).await
+            }
+            other => answer(
+                StatusCode::OK,
+                serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
+            ),
+        };
+    }
     let signature = headers
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok());
@@ -177,6 +201,8 @@ struct Pushed {
     commits: Vec<Commit>,
     /// All its commits are in `commits` (GitLab sends the first 20).
     complete: bool,
+    /// Its commits say no files (Bitbucket): what changed is read with Git.
+    diff: bool,
     status_url: Option<String>,
 }
 
@@ -204,6 +230,7 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
             clone_url: push.repository.clone_url,
             commits: push.commits,
             complete: true,
+            diff: false,
             status_url,
         },
     )
@@ -239,7 +266,25 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
             }
         }
         let new_or_rewritten = push.rewritten || zeros(&push.before);
-        if !new_or_rewritten && push.complete && !push.commits.is_empty() {
+        if push.diff {
+            // Read with Git, from the commit before to the one after; unknown when that
+            // fails, or for a new or rewritten branch.
+            if !new_or_rewritten {
+                let (repository, before, after) = (
+                    push.clone_url.clone(),
+                    push.before.clone(),
+                    push.after.clone(),
+                );
+                if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || {
+                    changed_between(&repository, &before, &after)
+                })
+                .await
+                {
+                    paths = found;
+                    changed = Some(paths.clone());
+                }
+            }
+        } else if !new_or_rewritten && push.complete && !push.commits.is_empty() {
             changed = Some(paths.clone());
         }
         (
@@ -458,6 +503,223 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
     .await
 }
 
+/// A repository of Bitbucket, as its webhooks describe it.
+#[derive(Deserialize)]
+struct BitbucketRepository {
+    full_name: String,
+    links: BitbucketLinks,
+}
+
+#[derive(Deserialize)]
+struct BitbucketLinks {
+    html: BitbucketLink,
+    /// Its API address (`https://api.bitbucket.org/2.0/repositories/acme/app`).
+    #[serde(rename = "self")]
+    api: Option<BitbucketLink>,
+}
+
+#[derive(Deserialize)]
+struct BitbucketLink {
+    href: String,
+}
+
+impl BitbucketRepository {
+    /// What Git clones: the address of the repository.
+    fn clone_url(&self) -> String {
+        self.links.html.href.clone()
+    }
+
+    fn api(&self) -> Option<&str> {
+        self.links
+            .api
+            .as_ref()
+            .map(|l| l.href.trim_end_matches('/'))
+            .filter(|u| u.contains("/2.0/repositories/"))
+    }
+}
+
+#[derive(Deserialize)]
+struct BitbucketPushEvent {
+    push: BitbucketPush,
+    repository: BitbucketRepository,
+}
+
+#[derive(Deserialize)]
+struct BitbucketPush {
+    #[serde(default)]
+    changes: Vec<BitbucketChange>,
+}
+
+#[derive(Deserialize)]
+struct BitbucketChange {
+    /// Absent when the branch or tag was deleted.
+    new: Option<BitbucketReference>,
+    /// Absent when it was created.
+    old: Option<BitbucketReference>,
+    #[serde(default)]
+    forced: bool,
+}
+
+#[derive(Deserialize)]
+struct BitbucketReference {
+    #[serde(rename = "type")]
+    kind: String,
+    name: String,
+    target: BitbucketTarget,
+}
+
+#[derive(Deserialize)]
+struct BitbucketTarget {
+    hash: String,
+}
+
+/// A push, as Bitbucket tells it: one change per branch or tag, each started on its
+/// own; what changed is read with Git.
+async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
+    let event: BitbucketPushEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(StatusCode::BAD_REQUEST, format!("not a push payload: {e}"))
+                .into_response();
+        }
+    };
+    let mut answers = Vec::new();
+    let mut created = false;
+    for change in event.push.changes {
+        let pushed_one = match change.new {
+            None => Pushed {
+                reference: String::new(),
+                before: String::new(),
+                after: String::new(),
+                deleted: true,
+                rewritten: false,
+                clone_url: String::new(),
+                commits: Vec::new(),
+                complete: false,
+                diff: false,
+                status_url: None,
+            },
+            Some(new) => Pushed {
+                reference: match new.kind.as_str() {
+                    "tag" => format!("refs/tags/{}", new.name),
+                    _ => format!("refs/heads/{}", new.name),
+                },
+                before: change.old.map(|o| o.target.hash).unwrap_or_default(),
+                status_url: event
+                    .repository
+                    .api()
+                    .map(|api| format!("{api}/commit/{}/statuses/build", new.target.hash)),
+                after: new.target.hash,
+                deleted: false,
+                rewritten: change.forced,
+                clone_url: event.repository.clone_url(),
+                commits: Vec::new(),
+                complete: false,
+                diff: true,
+            },
+        };
+        let response = pushed(server, pushed_one).await;
+        created |= response.status() == StatusCode::CREATED;
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap_or_default();
+        answers.push(serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+    }
+    // One change (the usual push): its answer as it is.
+    if answers.len() == 1 {
+        let code = if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        return answer(code, answers.remove(0));
+    }
+    answer(
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        serde_json::json!({ "changes": answers }),
+    )
+}
+
+#[derive(Deserialize)]
+struct BitbucketPullRequestEvent {
+    pullrequest: BitbucketPullRequest,
+    /// The repository it targets: where its statuses and its comment go.
+    repository: BitbucketRepository,
+}
+
+#[derive(Deserialize)]
+struct BitbucketPullRequest {
+    id: u64,
+    source: BitbucketSide,
+    destination: BitbucketSide,
+}
+
+#[derive(Deserialize)]
+struct BitbucketSide {
+    branch: BitbucketBranch,
+    #[serde(default)]
+    commit: Option<BitbucketTarget>,
+    /// Absent when the fork it came from was deleted.
+    #[serde(default)]
+    repository: Option<BitbucketRepository>,
+}
+
+#[derive(Deserialize)]
+struct BitbucketBranch {
+    name: String,
+}
+
+/// A pull request, as Bitbucket tells it (its commit abbreviated): created or updated,
+/// its pipeline runs; merged (`fulfilled`) or declined (`rejected`), its previews go.
+async fn bitbucket_pull_request(server: &Shared, body: &[u8], closed: bool) -> Response {
+    let event: BitbucketPullRequestEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a pull request payload: {e}"),
+            )
+            .into_response();
+        }
+    };
+    let pr = event.pullrequest;
+    let (Some(head), Some(sha)) = (pr.source.repository, pr.source.commit) else {
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
+        );
+    };
+    let fork = pr
+        .destination
+        .repository
+        .as_ref()
+        .is_none_or(|base| base.full_name != head.full_name);
+    let api = event.repository.api();
+    proposed(
+        server,
+        Proposed {
+            action: if closed {
+                Proposal::Closed
+            } else {
+                Proposal::Changed
+            },
+            number: pr.id,
+            status_url: api.map(|api| format!("{api}/commit/{}/statuses/build", sha.hash)),
+            comments_url: api.map(|api| format!("{api}/pullrequests/{}/comments", pr.id)),
+            head_reference: pr.source.branch.name,
+            head_sha: sha.hash,
+            clone_url: head.clone_url(),
+            target: pr.destination.branch.name,
+            fork,
+        },
+    )
+    .await
+}
+
 /// A project of GitLab, as its webhooks describe it.
 #[derive(Deserialize)]
 struct GitLabProject {
@@ -520,6 +782,7 @@ async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
             clone_url: push.project.git_http_url,
             commits: push.commits,
             complete,
+            diff: false,
             status_url,
         },
     )
@@ -603,12 +866,12 @@ async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
 /// the pipeline.
 async fn start(
     server: &Shared,
-    source: Source,
+    mut source: Source,
     reference: String,
     event: GitEvent,
     context: Context,
     changed: Option<Vec<String>>,
-    origin: Origin,
+    mut origin: Origin,
 ) -> Response {
     // Git runs outside the async runtime, and outside the lock of the state.
     let fetched = {
@@ -616,7 +879,7 @@ async fn start(
         let reference = reference.clone();
         tokio::task::spawn_blocking(move || workflow_at(&source, &reference)).await
     };
-    let (text, graph) = match fetched {
+    let (text, graph, commit) = match fetched {
         Ok(Ok(found)) => found,
         Ok(Err(e)) => {
             return refuse(
@@ -629,6 +892,13 @@ async fn start(
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
         }
     };
+    // An abbreviated commit (Bitbucket's pull requests) becomes the whole one.
+    if commit != source.revision {
+        origin.status_url = origin
+            .status_url
+            .map(|u| u.replace(&format!("/{}/", source.revision), &format!("/{commit}/")));
+        source.revision = commit;
+    }
     let workflow = match runix_workflow::parse(&text) {
         Ok(w) => w,
         Err(e) => {
@@ -675,19 +945,48 @@ async fn start(
     )
 }
 
-/// The workflow file of the repository at the commit: fetched into a temporary
-/// repository, read, then removed.
-fn workflow_at(
-    source: &Source,
-    reference: &str,
-) -> Result<(String, Result<runix_monorepo::Graph, String>), String> {
+/// What a commit holds: its workflow, its packages, and its whole hash.
+type Found = (String, Result<runix_monorepo::Graph, String>, String);
+
+/// A temporary repository for `work`, removed after it.
+fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
     let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let dir = std::env::temp_dir().join(format!("runix-hook-{name}"));
-    let result = read_at(&dir, source, reference);
+    let result = work(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// The workflow file of the repository at the commit: fetched into a temporary
+/// repository, read, then removed.
+fn workflow_at(source: &Source, reference: &str) -> Result<Found, String> {
+    scratch(|dir| read_at(dir, source, reference))
+}
+
+fn hash(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The files that differ between two commits of a repository: both fetched alone,
+/// their trees compared.
+fn changed_between(repository: &str, before: &str, after: &str) -> Result<Vec<String>, String> {
+    if repository.starts_with('-') || !hash(before) || !hash(after) {
+        return Err("invalid repository or commits".into());
+    }
+    scratch(|dir| {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        run_git(dir, &["init", "--quiet"])?;
+        run_git(
+            dir,
+            &[
+                "fetch", "--quiet", "--depth", "1", "--", repository, before, after,
+            ],
+        )?;
+        let names = run_git(dir, &["diff", "--name-only", "--no-renames", before, after])?;
+        Ok(names.lines().map(str::to_owned).collect())
+    })
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -707,11 +1006,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn read_at(
-    dir: &Path,
-    source: &Source,
-    reference: &str,
-) -> Result<(String, Result<runix_monorepo::Graph, String>), String> {
+fn read_at(dir: &Path, source: &Source, reference: &str) -> Result<Found, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     run_git(dir, &["init", "--quiet"])?;
     let url = source.repository.as_str();
@@ -719,7 +1014,7 @@ fn read_at(
         return Err("invalid repository".into());
     }
     let commit = source.revision.as_str();
-    if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !hash(commit) {
         return Err("the commit is not a hash".into());
     }
     // By its hash; servers that only give named references get the reference, which
@@ -735,15 +1030,20 @@ fn read_at(
             &["fetch", "--quiet", "--depth", "1", "--", url, reference],
         )?;
         let head = run_git(dir, &["rev-parse", "FETCH_HEAD"])?;
-        if head.trim() != commit {
+        // An abbreviated hash (at least 7 digits) names the commit it starts.
+        if commit.len() < 7 || !head.trim().starts_with(commit) {
             return Err(format!("{reference} has moved on from {commit}"));
         }
     }
+    let commit = run_git(dir, &["rev-parse", "FETCH_HEAD"])?
+        .trim()
+        .to_owned();
+    let commit = commit.as_str();
     let workflow = run_git(dir, &["show", &format!("{commit}:{WORKFLOW}")])?;
     // The files of the commit, for the packages of the monorepo and their dependencies.
     let graph = run_git(dir, &["checkout", "--quiet", "--detach", commit])
         .and_then(|_| runix_monorepo::detect(dir));
-    Ok((workflow, graph))
+    Ok((workflow, graph, commit.to_owned()))
 }
 
 #[cfg(test)]

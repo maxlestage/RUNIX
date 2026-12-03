@@ -387,8 +387,8 @@ enum Command {
         /// is in memory only.
         #[arg(long)]
         database: Option<String>,
-        /// The secret shared with the Git forge that signs its webhooks, or that GitLab
-        /// sends as its secret token (better: RUNIX_WEBHOOK_SECRET). A push then starts
+        /// The secret shared with the Git forge that signs its webhooks (GitHub, Gitea,
+        /// Forgejo, Bitbucket), or that GitLab sends as its secret token (better: RUNIX_WEBHOOK_SECRET). A push then starts
         /// the pipeline of the repository: point the forge at /api/v1/hooks/git.
         #[arg(long)]
         webhook_secret: Option<String>,
