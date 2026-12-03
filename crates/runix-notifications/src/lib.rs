@@ -22,6 +22,9 @@
 //!   - kind: slack
 //!     url: https://hooks.slack.com/services/…
 //!     digest: daily          # or weekly: a summary instead of each event
+//!   - kind: plugin           # a plugin of the machine of the server
+//!     plugin: pager@1
+//!     with: { team: infra }
 //! ```
 //!
 //! Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job
@@ -30,6 +33,13 @@
 //! for `stuck_after`), `slow` (a job that runs for `slow_after`). A channel with
 //! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets them in its own format,
 //! one after the other, in the order they happened.
+//!
+//! A channel of kind `plugin` runs a plugin (see `runix-plugin`) of the machine of the
+//! server, found in the folders of `RUNIX_PLUGIN_PATH` when the server starts: its
+//! command gets the notification as JSON on its standard input (the document of a
+//! webhook) and as `RUNIX_EVENT`, `RUNIX_TITLE`, `RUNIX_TEXT`, `RUNIX_LINK`,
+//! `RUNIX_PIPELINE`, `RUNIX_BRANCH` and `RUNIX_ENVIRONMENT`, its inputs as
+//! `RUNIX_INPUT_*`, and has 30 seconds.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
@@ -84,6 +94,38 @@ pub enum Kind {
     Matrix,
     /// An email, over SMTP.
     Email,
+    /// A plugin of the machine of the server, run with the notification.
+    Plugin,
+}
+
+/// A value of an input of a plugin: text, a whole number or a boolean.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Input {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+impl std::fmt::Display for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Input::Bool(b) => write!(f, "{b}"),
+            Input::Int(n) => write!(f, "{n}"),
+            Input::Text(t) => f.write_str(t),
+        }
+    }
+}
+
+/// The plugin of a channel, found: what runs, where, with which inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// `pager 1.2.0`.
+    pub name: String,
+    pub dir: std::path::PathBuf,
+    pub run: String,
+    /// Its inputs, as `RUNIX_INPUT_*`.
+    pub env: Vec<(String, String)>,
 }
 
 /// Where notifications go, and which.
@@ -91,7 +133,8 @@ pub enum Kind {
 #[serde(deny_unknown_fields)]
 pub struct Channel {
     pub kind: Kind,
-    /// The webhook (or, for Matrix, the homeserver).
+    /// The webhook (or, for Matrix, the homeserver; for email, the SMTP server).
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub events: Vec<String>,
@@ -114,6 +157,15 @@ pub struct Channel {
     /// `daily` or `weekly`: a summary of the period, instead of each event.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Plugin: which, and the versions it takes (`pager`, `pager@1`).
+    #[serde(default)]
+    pub plugin: Option<String>,
+    /// Plugin: its inputs.
+    #[serde(default)]
+    pub with: indexmap::IndexMap<String, Input>,
+    /// Plugin: found by [`resolve`].
+    #[serde(skip)]
+    pub found: Option<Found>,
 }
 
 impl Channel {
@@ -212,8 +264,19 @@ pub fn settings(text: &str) -> Result<Settings, String> {
                 to.parse::<lettre::message::Mailbox>()
                     .map_err(|e| format!("{at}: to `{to}`: {e}"))?;
             }
+        } else if c.kind == Kind::Plugin {
+            let plugin = c
+                .plugin
+                .as_deref()
+                .ok_or(format!("{at}: a plugin channel needs plugin"))?;
+            runix_plugin::Reference::parse(plugin).map_err(|e| format!("{at}: plugin: {e}"))?;
         } else if !c.url.starts_with("http://") && !c.url.starts_with("https://") {
             return Err(format!("{at}: url must be http:// or https://"));
+        }
+        if c.kind != Kind::Plugin && (c.plugin.is_some() || !c.with.is_empty()) {
+            return Err(format!(
+                "{at}: plugin and with are for a channel of kind plugin"
+            ));
         }
         if let Some(bad) = c.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
             return Err(format!(
@@ -237,6 +300,129 @@ pub fn settings(text: &str) -> Result<Settings, String> {
         slow_after,
         digest_period: None,
     })
+}
+
+/// Finds the plugin of each plugin channel in these folders and checks its inputs.
+pub fn resolve(
+    settings: &mut Settings,
+    folders: &[(std::path::PathBuf, runix_plugin::Origin)],
+) -> Result<(), String> {
+    for (n, c) in settings.channels.iter_mut().enumerate() {
+        let Some(plugin) = c.plugin.as_deref().filter(|_| c.kind == Kind::Plugin) else {
+            continue;
+        };
+        let at = format!("channel {}", n + 1);
+        let reference =
+            runix_plugin::Reference::parse(plugin).map_err(|e| format!("{at}: plugin: {e}"))?;
+        let found = runix_plugin::find(&reference, folders).map_err(|e| format!("{at}: {e}"))?;
+        let with = c
+            .with
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect();
+        let env = runix_plugin::inputs(&found.manifest, &with).map_err(|e| format!("{at}: {e}"))?;
+        c.found = Some(Found {
+            name: format!("{} {}", found.manifest.name, found.manifest.version),
+            dir: found.dir,
+            run: found.manifest.run,
+            env,
+        });
+    }
+    Ok(())
+}
+
+/// The longest a plugin may take with a notification.
+pub const PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runs the plugin of a channel with a notification.
+pub fn run_plugin(channel: &Channel, n: &Notification) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let found = channel.found.as_ref().ok_or_else(|| {
+        format!(
+            "the plugin {} was not looked for",
+            channel.plugin.as_deref().unwrap_or_default()
+        )
+    })?;
+    let mut command = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &found.run]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", &found.run]);
+        c
+    };
+    let optional = |v: &Option<String>| v.clone().unwrap_or_default();
+    command
+        .current_dir(&found.dir)
+        .envs(found.env.iter().map(|(k, v)| (k, v)))
+        .env("RUNIX", "true")
+        .env("RUNIX_PLUGIN_DIR", &found.dir)
+        .env("RUNIX_EVENT", n.event)
+        .env("RUNIX_TITLE", &n.title)
+        .env("RUNIX_TEXT", &n.text)
+        .env("RUNIX_LINK", optional(&n.link))
+        .env("RUNIX_PIPELINE", optional(&n.pipeline))
+        .env("RUNIX_BRANCH", optional(&n.branch))
+        .env("RUNIX_ENVIRONMENT", optional(&n.environment))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{} cannot start: {e}", found.name))?;
+    let (_, body) = channel.request(n, 0);
+    if let Some(mut stdin) = child.stdin.take() {
+        // A plugin that does not read it is not a failure.
+        let _ = stdin.write_all(body.to_string().as_bytes());
+    }
+    let mut stderr = child.stderr.take();
+    let said = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_string(&mut text);
+        }
+        text
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < PLUGIN_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} did not end within {} s: stopped",
+                    found.name,
+                    PLUGIN_TIMEOUT.as_secs()
+                ));
+            }
+            Err(e) => return Err(format!("{}: {e}", found.name)),
+        }
+    };
+    let said = said.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        let last = said
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        Err(format!(
+            "{} failed ({status}){}",
+            found.name,
+            if last.is_empty() {
+                String::new()
+            } else {
+                format!(": {last}")
+            }
+        ))
+    }
 }
 
 /// An email of a notification.
@@ -314,7 +500,7 @@ impl Channel {
     pub fn request(&self, n: &Notification, txn: u64) -> (String, Value) {
         let link = n.link.clone().unwrap_or_default();
         match self.kind {
-            Kind::Webhook => (
+            Kind::Webhook | Kind::Plugin => (
                 self.url.clone(),
                 json!({
                     "event": n.event, "title": n.title, "text": n.text, "link": n.link,
@@ -440,6 +626,12 @@ impl Notifier {
                         }
                         continue;
                     }
+                    if channel.kind == Kind::Plugin {
+                        if let Err(e) = run_plugin(&channel, &n) {
+                            eprintln!("notification by plugin not sent: {e}");
+                        }
+                        continue;
+                    }
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos() as u64)
@@ -529,6 +721,49 @@ mod tests {
             settings("channels:\n  - kind: slack\n    url: https://x\n    digest: hourly\n")
                 .is_err()
         );
+        // A plugin: its name and versions, no url; `plugin` only on a channel of that kind.
+        let s = settings("channels:\n  - kind: plugin\n    plugin: pager@1\n    with: { team: infra, urgent: true, level: 2 }\n").unwrap();
+        assert_eq!(s.channels[0].kind, Kind::Plugin);
+        assert_eq!(s.channels[0].with["level"], Input::Int(2));
+        let e = settings("channels:\n  - kind: plugin\n").unwrap_err();
+        assert!(
+            e.contains("channel 1: a plugin channel needs plugin"),
+            "{e}"
+        );
+        let e = settings("channels:\n  - kind: plugin\n    plugin: Pager\n").unwrap_err();
+        assert!(
+            e.contains("channel 1: plugin: `Pager` is not a name"),
+            "{e}"
+        );
+        let e = settings("channels:\n  - kind: slack\n    url: https://x\n    plugin: pager\n")
+            .unwrap_err();
+        assert!(
+            e.contains("plugin and with are for a channel of kind plugin"),
+            "{e}"
+        );
+        assert!(settings("channels:\n  - kind: slack\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_that_fails_says_why() {
+        let dir = std::env::temp_dir().join(format!("runix-notify-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugin = dir.join("pager");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.yml"),
+            "name: pager\nversion: 1.0.0\nrun: read -r body; echo \"$body\" | grep -q '\"event\":\"failed\"' && echo \"no pager for $RUNIX_TITLE\" >&2; exit 4\n",
+        )
+        .unwrap();
+        let mut s = settings("channels:\n  - kind: plugin\n    plugin: pager\n").unwrap();
+        resolve(&mut s, &[(dir.clone(), runix_plugin::Origin::Machine)]).unwrap();
+        let e = run_plugin(&s.channels[0], &failed("main")).unwrap_err();
+        assert!(e.starts_with("pager 1.0.0 failed (exit status: 4)"), "{e}");
+        assert!(e.ends_with(": no pager for app #3 failed"), "{e}");
+        // One not looked for yet.
+        let unresolved = settings("channels:\n  - kind: plugin\n    plugin: pager\n").unwrap();
+        assert!(run_plugin(&unresolved.channels[0], &failed("main")).is_err());
     }
 
     #[test]
@@ -562,6 +797,9 @@ mod tests {
             from: None,
             to: Vec::new(),
             digest: None,
+            plugin: None,
+            with: Default::default(),
+            found: None,
         };
         let (_, slack) = channel(Kind::Slack).request(&n, 1);
         assert_eq!(
