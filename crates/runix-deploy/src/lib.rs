@@ -15,6 +15,12 @@
 //! The commands get `RUNIX_WITH_VERSION`, `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_INSTANCE`
 //! and, in blue/green, `RUNIX_WITH_SLOT` (`blue` or `green`).
 //!
+//! An environment can name a **plugin** instead of its commands (`plugin: deployer@1`,
+//! with inputs of its own): every step of the strategy is then that plugin, given the
+//! input `action` (`deploy`, `check`, `stop`, `switch`, `destroy`) and the values the
+//! commands get as inputs (`version`, `environment`, `instance`, `slot`,
+//! `pull_request`, `url`). It declares those it is sent.
+//!
 //! Every deployment stays in the journal of its environment: the version before and
 //! after, its pipeline, its result, and the rollbacks.
 //!
@@ -25,7 +31,20 @@
 //! `RUNIX_WITH_VERSION` (the commit), `RUNIX_WITH_ENVIRONMENT` (`{name}-pr-{number}`),
 //! `RUNIX_WITH_PULL_REQUEST` and `RUNIX_WITH_URL`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+/// The inputs a deployment gives a plugin itself.
+pub const PLUGIN_INPUTS: [&str; 7] = [
+    "action",
+    "version",
+    "environment",
+    "instance",
+    "slot",
+    "pull_request",
+    "url",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -64,7 +83,9 @@ pub struct Environment {
     pub strategy: Strategy,
     /// At least one.
     pub instances: u32,
-    /// Deploys one instance (a shell command, run at the commit of the release).
+    /// Deploys one instance (a shell command, run at the commit of the release); empty
+    /// when a plugin deploys.
+    #[serde(default)]
     pub deploy: String,
     /// Checks one instance after it is deployed: its health. A failure fails the
     /// deployment.
@@ -99,6 +120,13 @@ pub struct Environment {
     /// A template of preview environments, one per pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
+    /// The plugin that deploys, checks, stops, switches and destroys, instead of the
+    /// commands: `deployer`, `deployer@1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    /// The inputs of its own given to the plugin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
 }
 
 /// How the preview environment of a pull request is made and destroyed.
@@ -106,7 +134,9 @@ pub struct Environment {
 pub struct Preview {
     /// Its address: `{number}` is replaced by the number of the pull request.
     pub url: String,
-    /// Destroys it (a shell command, run at the commit it was deployed from).
+    /// Destroys it (a shell command, run at the commit it was deployed from); empty
+    /// when a plugin destroys.
+    #[serde(default)]
     pub destroy: String,
     /// It is destroyed by itself this many seconds after it was deployed.
     #[serde(default)]
@@ -139,14 +169,56 @@ impl Environment {
         if self.instances == 0 || self.instances > 100 {
             out.push("instances: from 1 to 100".into());
         }
-        if self.deploy.trim().is_empty() {
-            out.push("deploy: the command that deploys an instance is needed".into());
-        }
-        if self.strategy == Strategy::BlueGreen && self.switch.is_none() {
-            out.push("blue-green: the command that switches the traffic is needed".into());
-        }
-        if self.strategy == Strategy::Recreate && self.stop.is_none() {
-            out.push("recreate: the command that stops everything is needed".into());
+        match &self.plugin {
+            None => {
+                if self.deploy.trim().is_empty() {
+                    out.push("deploy: the command that deploys an instance is needed".into());
+                }
+                if self.strategy == Strategy::BlueGreen && self.switch.is_none() {
+                    out.push("blue-green: the command that switches the traffic is needed".into());
+                }
+                if self.strategy == Strategy::Recreate && self.stop.is_none() {
+                    out.push("recreate: the command that stops everything is needed".into());
+                }
+                if !self.inputs.is_empty() {
+                    out.push("inputs: they are given to a plugin, and there is none".into());
+                }
+            }
+            Some(plugin) => {
+                if let Err(e) = runix_plugin::Reference::parse(plugin) {
+                    out.push(format!("plugin: {e}"));
+                }
+                let destroy = self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| !p.destroy.trim().is_empty());
+                if !self.deploy.trim().is_empty()
+                    || self.check.is_some()
+                    || self.stop.is_some()
+                    || self.switch.is_some()
+                    || destroy
+                {
+                    out.push(
+                        "plugin: it deploys, checks, stops, switches and destroys: no command for them"
+                            .into(),
+                    );
+                }
+                for name in self.inputs.keys() {
+                    if PLUGIN_INPUTS.contains(&name.as_str()) {
+                        out.push(format!(
+                            "inputs: `{name}` is given by the deployment itself"
+                        ));
+                    } else if name.is_empty()
+                        || !name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        out.push(format!(
+                            "inputs: `{name}` is not a name of an input (letters, digits, `-` and `_`)"
+                        ));
+                    }
+                }
+            }
         }
         if !matches!(self.runner.as_str(), "linux" | "macos" | "windows") {
             out.push("runner: linux, macos or windows".into());
@@ -155,7 +227,7 @@ impl Environment {
             if !(p.url.starts_with("http://") || p.url.starts_with("https://")) {
                 out.push("preview: the URL starts with http:// or https://".into());
             }
-            if p.destroy.trim().is_empty() {
+            if p.destroy.trim().is_empty() && self.plugin.is_none() {
                 out.push("preview: the command that destroys a preview is needed".into());
             }
             if p.expires == Some(0) {
@@ -282,28 +354,49 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-fn step(
-    command: &str,
+/// The values of a step: version, environment, and the instance and the slot.
+fn values(
     version: &str,
     environment: &str,
     instance: Option<u32>,
     slot: Option<&str>,
-) -> String {
-    let mut with = format!(
-        "version: {}, environment: {}",
-        quote(version),
-        quote(environment)
-    );
+) -> Vec<(&'static str, String)> {
+    let mut values = vec![
+        ("version", version.to_owned()),
+        ("environment", environment.to_owned()),
+    ];
     if let Some(i) = instance {
-        with.push_str(&format!(", instance: '{i}'"));
+        values.push(("instance", i.to_string()));
     }
     if let Some(s) = slot {
-        with.push_str(&format!(", slot: {}", quote(s)));
+        values.push(("slot", s.to_owned()));
     }
-    format!(
-        "        - run: {}\n          with: {{ {with} }}\n",
-        quote(command)
-    )
+    values
+}
+
+/// A step of a deployment: its command, given the values as `RUNIX_WITH_*`; or, when
+/// the environment names a plugin, the plugin, given `action` and the values as inputs.
+fn step(env: &Environment, action: &str, command: &str, values: &[(&str, String)]) -> String {
+    let mut with: Vec<String> = values
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", quote(v)))
+        .collect();
+    match &env.plugin {
+        Some(plugin) => {
+            with.insert(0, format!("action: {action}"));
+            with.extend(env.inputs.iter().map(|(k, v)| format!("{k}: {}", quote(v))));
+            format!(
+                "        - plugin: {}\n          with: {{ {} }}\n",
+                quote(plugin),
+                with.join(", ")
+            )
+        }
+        None => format!(
+            "        - run: {}\n          with: {{ {} }}\n",
+            quote(command),
+            with.join(", ")
+        ),
+    }
 }
 
 /// The workflow of a deployment of `version` to `env`: its jobs follow the strategy.
@@ -329,9 +422,13 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
         }
     };
     let deploy_and_check = |i: u32, slot: Option<&str>| {
-        let mut steps = vec![step(&env.deploy, version, &env.name, Some(i), slot)];
-        if let Some(check) = &env.check {
-            steps.push(step(check, version, &env.name, Some(i), slot));
+        let values = values(version, &env.name, Some(i), slot);
+        let mut steps = vec![step(env, "deploy", &env.deploy, &values)];
+        // A plugin is always asked to check what it deployed.
+        if env.plugin.is_some() {
+            steps.push(step(env, "check", "", &values));
+        } else if let Some(check) = &env.check {
+            steps.push(step(env, "check", check, &values));
         }
         steps
     };
@@ -358,7 +455,12 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
                 &mut out,
                 "stop",
                 &[],
-                &[step(stop, version, &env.name, None, None)],
+                &[step(
+                    env,
+                    "stop",
+                    stop,
+                    &values(version, &env.name, None, None),
+                )],
             );
             for i in 1..=n {
                 job(
@@ -382,7 +484,12 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
                 &mut out,
                 "switch",
                 &all,
-                &[step(switch, version, &env.name, None, Some(slot))],
+                &[step(
+                    env,
+                    "switch",
+                    switch,
+                    &values(version, &env.name, None, Some(slot)),
+                )],
             );
         }
         Strategy::Canary => {
@@ -413,15 +520,13 @@ pub fn preview_workflow(env: &Environment, number: u64, commit: &str, teardown: 
         env.name
     );
     let url = preview.url_for(number);
-    let one = |command: &str| {
-        format!(
-            "        - run: {}\n          with: {{ version: {}, environment: {}, pull_request: '{number}', url: {} }}\n",
-            quote(command),
-            quote(commit),
-            quote(&format!("{}-pr-{number}", env.name)),
-            quote(&url)
-        )
-    };
+    let values = [
+        ("version", commit.to_owned()),
+        ("environment", format!("{}-pr-{number}", env.name)),
+        ("pull_request", number.to_string()),
+        ("url", url),
+    ];
+    let one = |action: &str, command: &str| step(env, action, command, &values);
     let mut out = format!(
         "pipeline:\n  name: {}\n  jobs:\n    {}:\n      runner: {}\n      steps:\n        - checkout\n",
         quote(&name),
@@ -429,11 +534,13 @@ pub fn preview_workflow(env: &Environment, number: u64, commit: &str, teardown: 
         env.runner
     );
     if teardown {
-        out.push_str(&one(&preview.destroy));
+        out.push_str(&one("destroy", &preview.destroy));
     } else {
-        out.push_str(&one(&env.deploy));
-        if let Some(check) = &env.check {
-            out.push_str(&one(check));
+        out.push_str(&one("deploy", &env.deploy));
+        if env.plugin.is_some() {
+            out.push_str(&one("check", ""));
+        } else if let Some(check) = &env.check {
+            out.push_str(&one("check", check));
         }
     }
     out
@@ -460,6 +567,8 @@ mod tests {
             active: None,
             slot: None,
             preview: None,
+            plugin: None,
+            inputs: BTreeMap::new(),
         }
     }
 
@@ -570,5 +679,162 @@ mod tests {
         e.name = "Prod!".into();
         e.instances = 0;
         assert_eq!(e.problems().len(), 3);
+    }
+
+    /// An environment deployed by a plugin.
+    fn by_plugin(strategy: Strategy) -> Environment {
+        let mut e = env(strategy);
+        e.deploy = String::new();
+        e.check = None;
+        e.stop = None;
+        e.switch = None;
+        e.plugin = Some("deployer@1".into());
+        e.inputs = [("region".to_owned(), "eu-west".to_owned())].into();
+        e
+    }
+
+    /// The inputs of a step, in order.
+    type Inputs = Vec<(String, String)>;
+
+    /// The plugin steps of each job: their inputs, as given.
+    fn plugin_steps(text: &str) -> Vec<(String, Vec<Inputs>)> {
+        let wf = runix_workflow::parse(text).unwrap();
+        let plan = runix_workflow::plan(&wf, &Default::default());
+        plan.jobs
+            .iter()
+            .map(|j| {
+                let steps = j
+                    .actions
+                    .iter()
+                    .filter_map(|a| match a {
+                        runix_workflow::Action::Plugin { plugin, with } => {
+                            assert_eq!(plugin, "deployer@1");
+                            Some(with.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (j.id.clone(), steps)
+            })
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_plugin_deploys_checks_stops_and_switches() {
+        let mut e = by_plugin(Strategy::BlueGreen);
+        e.instances = 1;
+        assert_eq!(e.problems(), Vec::<String>::new());
+        let steps = plugin_steps(&workflow(&e, "1.2.0", Kind::Deploy));
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].0, "green-1");
+        assert_eq!(
+            steps[0].1,
+            [
+                pairs(&[
+                    ("action", "deploy"),
+                    ("version", "1.2.0"),
+                    ("environment", "production"),
+                    ("instance", "1"),
+                    ("slot", "green"),
+                    ("region", "eu-west")
+                ]),
+                pairs(&[
+                    ("action", "check"),
+                    ("version", "1.2.0"),
+                    ("environment", "production"),
+                    ("instance", "1"),
+                    ("slot", "green"),
+                    ("region", "eu-west")
+                ]),
+            ]
+        );
+        assert_eq!(
+            steps[1],
+            (
+                "switch".to_owned(),
+                vec![pairs(&[
+                    ("action", "switch"),
+                    ("version", "1.2.0"),
+                    ("environment", "production"),
+                    ("slot", "green"),
+                    ("region", "eu-west")
+                ])]
+            )
+        );
+        let mut e = by_plugin(Strategy::Recreate);
+        e.instances = 1;
+        let steps = plugin_steps(&workflow(&e, "1.2.0", Kind::Deploy));
+        assert_eq!(steps[0].1[0][0], ("action".to_owned(), "stop".to_owned()));
+        assert_eq!(steps[1].1.len(), 2);
+
+        // A preview: deployed and checked, then destroyed, by the plugin.
+        let mut e = by_plugin(Strategy::Rolling);
+        e.instances = 1;
+        e.preview = Some(Preview {
+            url: "https://pr-{number}.example.org".into(),
+            destroy: String::new(),
+            expires: None,
+        });
+        assert_eq!(e.problems(), Vec::<String>::new());
+        let steps = plugin_steps(&preview_workflow(&e, 7, "abc", false));
+        assert_eq!(steps[0].1.len(), 2);
+        assert_eq!(
+            steps[0].1[0],
+            pairs(&[
+                ("action", "deploy"),
+                ("version", "abc"),
+                ("environment", "production-pr-7"),
+                ("pull_request", "7"),
+                ("url", "https://pr-7.example.org"),
+                ("region", "eu-west")
+            ])
+        );
+        let steps = plugin_steps(&preview_workflow(&e, 7, "abc", true));
+        assert_eq!(
+            steps[0].1[0][0],
+            ("action".to_owned(), "destroy".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_plugin_takes_the_place_of_the_commands() {
+        let mut e = by_plugin(Strategy::Rolling);
+        e.check = Some("./check.sh".into());
+        e.inputs.insert("version".into(), "2".into());
+        e.inputs.insert("a b".into(), "x".into());
+        let problems = e.problems();
+        assert!(
+            problems.contains(
+                &"plugin: it deploys, checks, stops, switches and destroys: no command for them"
+                    .to_owned()
+            ),
+            "{problems:?}"
+        );
+        assert!(
+            problems.contains(&"inputs: `version` is given by the deployment itself".to_owned()),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("inputs: `a b` is not a name")),
+            "{problems:?}"
+        );
+        let mut e = by_plugin(Strategy::Rolling);
+        e.plugin = Some("Deployer".into());
+        assert!(e.problems()[0].starts_with("plugin: `Deployer` is not a name of a plugin"));
+        // Inputs without a plugin.
+        let mut e = env(Strategy::Rolling);
+        e.inputs.insert("region".into(), "eu".into());
+        assert_eq!(
+            e.problems(),
+            ["inputs: they are given to a plugin, and there is none"]
+        );
     }
 }

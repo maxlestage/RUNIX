@@ -1247,7 +1247,7 @@ pub mod scratch {
     impl Drop for Postgres {
         fn drop(&mut self) {
             let _ = Command::new("docker")
-                .args(["rm", "--force", &self.container])
+                .args(["rm", "--force", "--volumes", &self.container])
                 .output();
         }
     }

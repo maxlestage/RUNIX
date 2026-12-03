@@ -114,9 +114,12 @@ fn the_image_runs_a_server_and_an_agent() {
         ],
     ]);
     for name in [&first, &second, &agent] {
-        cleanup
-            .0
-            .push(vec!["rm".into(), "--force".into(), name.clone()]);
+        cleanup.0.push(vec![
+            "rm".into(),
+            "--force".into(),
+            "--volumes".into(),
+            name.clone(),
+        ]);
     }
 
     // Built from this runix, alone in its context.
@@ -197,7 +200,7 @@ fn the_image_runs_a_server_and_an_agent() {
         );
         std::thread::sleep(Duration::from_millis(250));
     }
-    let _ = docker(&["rm", "--force", &agent]);
+    let _ = docker(&["rm", "--force", "--volumes", &agent]);
 
     // Started again on the same volume and database: the same keys, the same agents.
     let (ok, said) = docker(&["rm", "--force", &first]);

@@ -671,9 +671,10 @@ pub(crate) enum ReleaseCommand {
 pub(crate) struct PreviewArgs {
     /// Makes it a template of previews, one per pull request whose pipeline
     /// passes, at this address (`{number}` is the number of the pull request).
-    #[arg(long, requires = "preview_destroy")]
+    #[arg(long)]
     preview_url: Option<String>,
-    /// The command that destroys a preview (when its pull request is closed).
+    /// The command that destroys a preview (when its pull request is closed); with
+    /// --plugin, the plugin does.
     #[arg(long, requires = "preview_url")]
     preview_destroy: Option<String>,
     /// A preview is destroyed by itself this long after it is deployed (72h…).
@@ -681,6 +682,8 @@ pub(crate) struct PreviewArgs {
     preview_expires: Option<String>,
 }
 
+// Parsed once, then taken apart, as `Command`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum EnvCommand {
     /// Create an environment, or change how it deploys.
@@ -690,8 +693,16 @@ pub(crate) enum EnvCommand {
         server: String,
         /// The command that deploys one instance (it gets RUNIX_WITH_VERSION,
         /// RUNIX_WITH_INSTANCE, RUNIX_WITH_ENVIRONMENT, RUNIX_WITH_SLOT).
+        #[arg(long, required_unless_present = "plugin", conflicts_with = "plugin")]
+        deploy: Option<String>,
+        /// A plugin deploys, checks, stops, switches and destroys instead of commands
+        /// (`deployer`, `deployer@1`): it gets the input `action` and the values the
+        /// commands get, as inputs (version, environment, instance, slot…).
         #[arg(long)]
-        deploy: String,
+        plugin: Option<String>,
+        /// An input of its own for the plugin, KEY=VALUE (again for each).
+        #[arg(long = "input", value_name = "KEY=VALUE", requires = "plugin")]
+        inputs: Vec<String>,
         /// The health check of an instance, after it is deployed.
         #[arg(long)]
         check: Option<String>,

@@ -8,6 +8,7 @@ description = "The deployment engine of RUNIX: environments, strategies (rolling
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+runix-plugin = { path = "../runix-plugin" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
