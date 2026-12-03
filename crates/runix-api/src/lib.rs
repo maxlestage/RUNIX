@@ -25,6 +25,7 @@ mod generic;
 mod guard;
 mod hooks;
 mod lab;
+mod maven;
 mod notify;
 mod npm;
 mod observe;
@@ -303,6 +304,8 @@ struct Inner {
     pypi: Vec<runix_registry::pypi::Stored>,
     /// The files of the generic packages, the oldest first.
     generic: Vec<runix_registry::generic::Stored>,
+    /// The files of the Maven repository, by path.
+    maven: maven::Files,
 }
 
 struct Server {
@@ -375,6 +378,12 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.npm = db.npm_packages().await?;
     inner.pypi = db.pypi_files().await?;
     inner.generic = db.generic_files().await?;
+    inner.maven = db
+        .maven_files()
+        .await?
+        .into_iter()
+        .map(|f| (f.path.clone(), f))
+        .collect();
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     let mut named = Vec::new();
@@ -619,6 +628,14 @@ fn routes(server: Server) -> Router {
             get(deliverables::any)
                 .head(deliverables::any)
                 .put(deliverables::any)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/registry/maven/{*path}",
+            get(maven::any)
+                .head(maven::any)
+                .put(maven::any)
+                .delete(maven::any)
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/registry/generic/", get(generic::list))

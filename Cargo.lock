@@ -2304,9 +2304,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "md-5",
  "semver",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tar",
  "zip",

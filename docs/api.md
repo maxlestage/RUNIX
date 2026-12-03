@@ -23,7 +23,7 @@ a deployment, `approve`; environments and deployments, `deploy`; releases, `rele
 setting and removing secrets, `secrets`; registering an agent, `runners`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
-changing its dist-tags, uploading a Python distribution, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
+changing its dist-tags, uploading a Python distribution, deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -99,6 +99,9 @@ everything but `/api/v1/nodes`.
 | `GET` | `/registry/releases/` | token or web session | The published releases, the newest first: version, Git tag, repository, commit, signature, and each file (`name`, `sha256`, `size`, `url`, who attached it) |
 | `GET` | `/registry/releases/{version}/{*file}` | token or web session | A file of a release (`ARTIFACT/PATH`, `attached/FILE`) or its `SHA256SUMS`, with `X-Checksum-Sha256`; `latest` for the newest published; a draft by its version; an unpublished release never (404) |
 | `PUT` | `/registry/releases/{version}/{*file}` | token or web session | `FILE`: the body attached to the draft as `attached/FILE`, checked against `X-Checksum-Sha256` when given; listed in its checksums and signed with it; never on a published release (409), never replaced (409) |
+| `GET` | `/registry/maven/{*path}` | token (Basic, any user) | The Maven repository: a file (`GROUP/…/ARTIFACT/VERSION/FILE`), a `maven-metadata.xml`, or the checksum of either (`.md5`, `.sha1`, `.sha256`, `.sha512`), computed from the file |
+| `PUT` | `/registry/maven/{*path}` | token (Basic, any user) | `mvn deploy`: a file of an artifact (its name `ARTIFACT-VERSION…`; never replaced, 409, unless the same bytes), its checksum (checked against it, 400), or the metadata (replaced) |
+| `DELETE` | `/registry/maven/{*path}` | token (Basic, any user) | A file is never removed (403) |
 | `GET` | `/registry/generic/` | token | Every generic package: its versions, their files (`file`, `sha256`, `size`, `by`, `at`) |
 | `GET` | `/registry/generic/{*rest}` | token | `PACKAGE`: its versions and their files; `PACKAGE/VERSION/FILE`: the file, with `X-Checksum-Sha256` (`HEAD`: only its headers) |
 | `PUT` | `/registry/generic/{*rest}` | token | `PACKAGE/VERSION/FILE`: the body is the file (streamed, up to 1 GiB), checked against `X-Checksum-Sha256` when given; never replaced (409); 201 with what is kept of it |

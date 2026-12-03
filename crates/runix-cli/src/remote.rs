@@ -2096,12 +2096,25 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| format!("{}: not a file name", path.display()))?;
+            let url = format!("{base}/{package}/{version}/{name}");
+            // Asked first: a file already there is never sent again (the server refuses
+            // it before reading it, and the upload of a large one would be cut).
+            let there = transfers()
+                .head(&url)
+                .header("Authorization", &calls.auth)
+                .call()
+                .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+            if there.status() == 200 {
+                return Err(format!(
+                    "{package} {version} already has {name}: a file is never replaced"
+                ));
+            }
             let sha =
                 runix_artifacts::sha256_of(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let text = calls.answer(
                 transfers()
-                    .put(format!("{base}/{package}/{version}/{name}"))
+                    .put(&url)
                     .header("Authorization", &calls.auth)
                     .header("X-Checksum-Sha256", &sha)
                     .send(file),

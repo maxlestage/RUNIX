@@ -593,6 +593,29 @@ impl Db {
             .collect()
     }
 
+    /// Keeps a file of the Maven repository (its metadata replaced).
+    pub async fn save_maven_file(&self, file: &runix_registry::maven::Stored) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO maven_files (path, body) VALUES ($1, $2)
+             ON CONFLICT (path) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(&file.path)
+        .bind(Json(file))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every file of the Maven repository.
+    pub async fn maven_files(&self) -> Result<Vec<runix_registry::maven::Stored>, Error> {
+        let rows = sqlx::query("SELECT body FROM maven_files ORDER BY path")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("Maven file", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
         sqlx::query(

@@ -311,6 +311,41 @@ In `pip.conf`, `index-url = https://__token__:TOKEN@ci.example.org/registry/pypi
 in `~/.pypirc`, a repository with that `repository` (`…/legacy/`), `username = __token__`
 and the token as `password`.
 
+## Maven repository
+
+The server is a Maven repository, checked by the tests with the official `mvn` client:
+`mvn deploy` publishes, a project resolves its dependencies from it (version ranges
+included, through `maven-metadata.xml`). The token is the password of HTTP Basic, with
+any user. Deploying needs `release`. A file of an artifact is never replaced (the same
+bytes again are taken, as a deploy retried); its name must be the artifact and version
+of its folder; a checksum put is checked against its file, and every checksum (`.md5`,
+`.sha1`, `.sha256`, `.sha512`) is served from the file itself; the metadata is replaced
+at every deploy. The files are kept in `DATA/registry/maven` (and in the backups), what
+is known of them in PostgreSQL when there is one.
+
+In `settings.xml`:
+
+```xml
+<servers>
+  <server><id>runix</id><username>__token__</username><password>${env.RUNIX_TOKEN}</password></server>
+</servers>
+```
+
+In the `pom.xml` of a project, the repository to resolve from, and to deploy to:
+
+```xml
+<repositories>
+  <repository><id>runix</id><url>https://ci.example.org/registry/maven/</url></repository>
+</repositories>
+<distributionManagement>
+  <repository><id>runix</id><url>https://ci.example.org/registry/maven/</url></repository>
+</distributionManagement>
+```
+
+```sh
+mvn deploy
+```
+
 ## Releases and their deliverables
 
 Every published release is served at addresses that do not move:
