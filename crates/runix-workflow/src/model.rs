@@ -37,6 +37,9 @@ pub struct PipelineSection {
     pub trigger: Option<Trigger>,
     #[serde(default)]
     pub concurrency: Option<Concurrency>,
+    /// Its jobs are handed out before those of pipelines of a lower priority.
+    #[serde(default)]
+    pub priority: Option<Priority>,
     #[serde(default)]
     pub jobs: IndexMap<String, Job>,
 }
@@ -228,6 +231,30 @@ pub struct Machine {
     pub pool: Option<String>,
     #[serde(default)]
     pub architecture: Option<String>,
+}
+
+/// The priority of a pipeline: when machines are scarce, the jobs of a `high` pipeline
+/// are handed out first, those of a `low` one last; between pipelines of the same
+/// priority, the oldest first.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl fmt::Display for Priority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Priority::Low => "low",
+            Priority::Normal => "normal",
+            Priority::High => "high",
+        })
+    }
 }
 
 /// Whether a job really runs, or is simulated (on a machine that is not there, such

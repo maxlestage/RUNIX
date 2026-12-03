@@ -697,6 +697,9 @@ pub struct PipelineView {
     /// That pull request comes from a fork: no secret is given to its jobs.
     #[serde(default)]
     pub fork: bool,
+    /// Its jobs are handed out before those of pipelines of a lower priority.
+    #[serde(default)]
+    pub priority: runix_workflow::Priority,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

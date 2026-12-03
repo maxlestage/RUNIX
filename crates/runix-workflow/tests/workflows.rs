@@ -348,3 +348,29 @@ fn a_container_job_runs_linux_in_the_image_given() {
         "{found:?}"
     );
 }
+
+#[test]
+fn a_pipeline_has_a_priority_normal_by_default() {
+    use runix_workflow::Priority;
+    let high = "pipeline:\n  priority: high\n  jobs:\n    build:\n      runner: linux\n      steps:\n        - run: make\n";
+    let workflow = parse(high).unwrap();
+    assert_eq!(workflow.priority, Priority::High);
+    assert_eq!(
+        plan(&workflow, &Context::default()).priority,
+        Priority::High
+    );
+    assert_eq!(parse(PIPELINE).unwrap().priority, Priority::Normal);
+    let flat = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n";
+    assert_eq!(parse(flat).unwrap().priority, Priority::Normal);
+    assert!(Priority::High > Priority::Normal && Priority::Normal > Priority::Low);
+    // Only the three words.
+    let urgent = high.replace("high", "urgent");
+    let refused = problems(&urgent).join("\n");
+    assert!(refused.contains("urgent"), "{refused}");
+    // A plan written before priorities were read again: normal.
+    let mut old: serde_json::Value =
+        serde_json::to_value(plan(&workflow, &Context::default())).unwrap();
+    old.as_object_mut().unwrap().remove("priority");
+    let read: runix_workflow::Plan = serde_json::from_value(old).unwrap();
+    assert_eq!(read.priority, Priority::Normal);
+}
