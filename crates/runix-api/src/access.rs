@@ -75,6 +75,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/registry/npm/{*rest}"
         // Uploading a Python distribution, putting a file of a generic package.
         | "/registry/pypi/legacy/"
+        // Pushing a gem.
+        | "/registry/rubygems/api/v1/gems"
         | "/registry/generic/{*rest}"
         // Deploying to the Maven repository.
         | "/registry/maven/{*path}"
@@ -124,6 +126,8 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
                 crate::maven::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/generic/") {
                 crate::generic::error(StatusCode::FORBIDDEN, why)
+            } else if route.starts_with("/registry/rubygems/") {
+                crate::rubygems::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/pypi/") {
                 crate::pypi::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/cargo/") {

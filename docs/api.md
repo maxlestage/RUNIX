@@ -23,7 +23,7 @@ a deployment, `approve`; environments and deployments, `deploy`; releases, `rele
 setting and removing secrets, `secrets`; registering an agent, `runners`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
-changing its dist-tags, uploading a Python distribution, deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
+changing its dist-tags, uploading a Python distribution, pushing a gem, deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -110,6 +110,12 @@ everything but `/api/v1/nodes`.
 | `GET` | `/registry/pypi/simple/{project}/` | token (Basic, any user) | A link to each file of the project, with its SHA-256 and `data-requires-python`; a name not normalized is sent to its normalized page (301) |
 | `GET` | `/registry/pypi/files/{filename}` | token (Basic, any user) | A wheel or a source distribution |
 | `POST` | `/registry/pypi/legacy/` | token (Basic, any user) | `twine upload`: a wheel (`.whl`) or a source distribution (`.tar.gz`), checked against its metadata (`METADATA`, `PKG-INFO`) and its `sha256_digest`; a file is never replaced (400 `File already exists`) |
+| `GET` | `/registry/rubygems/names` | token (raw, or Basic with any user) | The RubyGems compact index: the name of every gem |
+| `GET` | `/registry/rubygems/versions` | token (raw, or Basic with any user) | Every gem, its versions and the MD5 of its `info` |
+| `GET` | `/registry/rubygems/info/{name}` | token (raw, or Basic with any user) | A line per version of the gem: its runtime dependencies, the SHA-256 of its file, the Ruby and RubyGems it needs |
+| `GET` | `/registry/rubygems/quick/Marshal.4.8/{file}` | token (raw, or Basic with any user) | `NAME-VERSION.gemspec.rz`: the specification of a version, marshalled and deflated, as `gem install` reads it |
+| `GET` | `/registry/rubygems/gems/{file}` | token (raw, or Basic with any user) | `NAME-VERSION.gem`, with `X-Checksum-Sha256` |
+| `POST` | `/registry/rubygems/api/v1/gems` | token (raw, as `gem push` sends its API key) | `gem push`: the body is the gem, read from its specification (`metadata.gz`); a version is never replaced (409) |
 | `GET` | `/v2/` | token | The container registry (OCI Distribution): 200 with a token; 401 with `WWW-Authenticate: Basic` without one, so that `docker login` sends it |
 | `GET` | `/v2/{*rest}` | token | `NAME/manifests/REFERENCE` (a tag or a digest; also `HEAD`), `NAME/blobs/DIGEST` (also `HEAD`), `NAME/tags/list` (`?n=&last=`), `_catalog`, `NAME/blobs/uploads/ID` (how much of an upload arrived) |
 | `POST` | `/v2/{*rest}` | token | `NAME/blobs/uploads/`: an upload starts (202 and where to send it); with `?digest=`, the whole blob in one request; with `?mount=&from=`, a blob kept already |

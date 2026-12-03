@@ -171,6 +171,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             values.get(1).map(|v| format!("crate {}@{v}", values[0])),
         ),
         ("POST", "/registry/pypi/legacy/") => ("package.publish".to_owned(), None),
+        ("POST", "/registry/rubygems/api/v1/gems") => ("package.publish".to_owned(), None),
         ("PUT", "/registry/maven/{*path}") => {
             let rest = path.strip_prefix("/registry/maven/").unwrap_or("");
             match runix_registry::maven::kind(rest) {

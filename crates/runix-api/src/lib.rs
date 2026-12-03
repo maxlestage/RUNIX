@@ -35,6 +35,7 @@ mod registry;
 mod releases;
 mod replay;
 mod retention;
+mod rubygems;
 mod secrets;
 mod telemetry;
 mod tests;
@@ -306,6 +307,8 @@ struct Inner {
     generic: Vec<runix_registry::generic::Stored>,
     /// The files of the Maven repository, by path.
     maven: maven::Files,
+    /// The gems of the RubyGems repository, the oldest first.
+    gems: Vec<runix_registry::rubygems::Stored>,
 }
 
 struct Server {
@@ -378,6 +381,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.npm = db.npm_packages().await?;
     inner.pypi = db.pypi_files().await?;
     inner.generic = db.generic_files().await?;
+    inner.gems = db.gems().await?;
     inner.maven = db
         .maven_files()
         .await?
@@ -646,6 +650,20 @@ fn routes(server: Server) -> Router {
                 .put(generic::any)
                 .delete(generic::any)
                 .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/registry/rubygems/names", get(rubygems::names))
+        .route("/registry/rubygems/versions", get(rubygems::versions))
+        .route("/registry/rubygems/info/{name}", get(rubygems::info))
+        .route(
+            "/registry/rubygems/quick/Marshal.4.8/{file}",
+            get(rubygems::quick),
+        )
+        .route("/registry/rubygems/gems/{file}", get(rubygems::download))
+        .route(
+            "/registry/rubygems/api/v1/gems",
+            axum::routing::post(rubygems::push).layer(axum::extract::DefaultBodyLimit::max(
+                runix_registry::rubygems::MAX_FILE as usize,
+            )),
         )
         .route("/registry/pypi/simple/", get(pypi::index))
         .route("/registry/pypi/simple/{project}/", get(pypi::project))

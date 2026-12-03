@@ -311,6 +311,25 @@ In `pip.conf`, `index-url = https://__token__:TOKEN@ci.example.org/registry/pypi
 in `~/.pypirc`, a repository with that `repository` (`…/legacy/`), `username = __token__`
 and the token as `password`.
 
+## RubyGems repository
+
+The server is a RubyGems repository, checked by the tests with the official clients:
+`gem push` publishes, `gem install` and Bundler install from it (the compact index,
+dependencies resolved from it). The token is the API key of `gem push`
+(`GEM_HOST_API_KEY`), and the password of the source's URL, with any user. Pushing needs
+`release`. A gem is read from its specification (`metadata.gz`): its name, version,
+platform and dependencies; a version is never replaced. The gems are kept in
+`DATA/registry/rubygems` (and in the backups), what is known of them in PostgreSQL when
+there is one.
+
+```sh
+GEM_HOST_API_KEY="$RUNIX_TOKEN" gem push --host https://ci.example.org/registry/rubygems app-1.0.0.gem
+gem install app --clear-sources --source "https://token:$RUNIX_TOKEN@ci.example.org/registry/rubygems/"
+```
+
+In a `Gemfile`, `source "https://ci.example.org/registry/rubygems/"`, with the token given
+to Bundler by host: `bundle config set --global ci.example.org token:TOKEN`.
+
 ## Maven repository
 
 The server is a Maven repository, checked by the tests with the official `mvn` client:
