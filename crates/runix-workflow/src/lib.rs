@@ -30,8 +30,8 @@ use std::fmt;
 use indexmap::IndexMap;
 
 pub use condition::Context;
-pub use model::RetryReason;
 pub use model::{Execution, Job, Step};
+pub use model::{Priority, RetryReason};
 pub use plan::{
     Action, CacheRule, Plan, PlannedJob, PlannedService, RetryPolicy, Skip, normalize_arch, plan,
 };
@@ -49,6 +49,8 @@ pub struct Workflow {
     pub name: String,
     pub trigger: Option<model::Trigger>,
     pub concurrency: Option<model::Concurrency>,
+    /// Its jobs before those of pipelines of a lower priority.
+    pub priority: model::Priority,
     pub jobs: IndexMap<String, Job>,
 }
 
@@ -100,7 +102,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
             }
         },
     };
-    let (name, trigger, concurrency, jobs) = match (document.pipeline, document.jobs) {
+    let (name, trigger, concurrency, priority, jobs) = match (document.pipeline, document.jobs) {
         (Some(_), Some(_)) => {
             return Err(Error::Invalid(vec![
                 "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
@@ -110,10 +112,17 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
             pipeline.name.or(document.name),
             pipeline.trigger,
             pipeline.concurrency,
+            pipeline.priority.unwrap_or_default(),
             pipeline.jobs,
         ),
-        (None, Some(jobs)) => (document.name, None, None, jobs),
-        (None, None) => (document.name, None, None, IndexMap::new()),
+        (None, Some(jobs)) => (document.name, None, None, Default::default(), jobs),
+        (None, None) => (
+            document.name,
+            None,
+            None,
+            Default::default(),
+            IndexMap::new(),
+        ),
     };
     let workflow = Workflow {
         version,
@@ -121,6 +130,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         name: name.unwrap_or_else(|| "main".to_owned()),
         trigger,
         concurrency,
+        priority,
         jobs,
     };
     check(&workflow, &mut problems);

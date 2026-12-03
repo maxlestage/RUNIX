@@ -1384,11 +1384,14 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         .collect();
     // A need already placed in this request is placed once, with the same times.
     let mut placed: Vec<(Need, Vec<Option<std::time::Duration>>, Placement)> = Vec::new();
-    for pipeline in &mut inner.pipelines {
-        // A pipeline whose every job is done, or paused, has nothing to hand out.
-        if pipeline.done || pipeline.paused {
-            continue;
-        }
+    // A pipeline whose every job is done, or paused, has nothing to hand out. The
+    // pipelines of a higher priority first; between equals, the oldest first.
+    let mut by_priority: Vec<usize> = (0..inner.pipelines.len())
+        .filter(|&p| !inner.pipelines[p].done && !inner.pipelines[p].paused)
+        .collect();
+    by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
+    for p in by_priority {
+        let pipeline = &mut inner.pipelines[p];
         for i in 0..pipeline.jobs.len() {
             if !ready(pipeline, i) {
                 continue;
@@ -1853,6 +1856,7 @@ fn view(p: &Pipeline) -> PipelineView {
     PipelineView {
         id: p.id,
         name: p.plan.name.clone(),
+        priority: p.plan.priority,
         source: p.source.clone(),
         outcome: done.map(|jobs| runix_executor::outcome(&jobs)),
         jobs: p

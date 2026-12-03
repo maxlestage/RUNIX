@@ -867,9 +867,15 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}</p><h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}</p><h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
-        esc(short(&v.source.revision))
+        esc(short(&v.source.revision)),
+        // Said only when it is not the usual one.
+        if v.priority == runix_workflow::Priority::Normal {
+            String::new()
+        } else {
+            format!(" · {} priority", v.priority)
+        }
     );
     for (index, job) in v.jobs.iter().enumerate() {
         let _ = write!(

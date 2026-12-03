@@ -131,6 +131,9 @@ pub const SERVICE_TIMEOUT: u64 = 60;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub name: String,
+    /// Its jobs before those of pipelines of a lower priority.
+    #[serde(default)]
+    pub priority: crate::model::Priority,
     pub jobs: Vec<PlannedJob>,
     /// Indexes of the jobs of each stage.
     pub stages: Vec<Vec<usize>>,
@@ -434,6 +437,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
     }
     Plan {
         name: workflow.name.clone(),
+        priority: workflow.priority,
         jobs,
         stages,
     }

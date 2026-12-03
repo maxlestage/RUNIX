@@ -201,3 +201,88 @@ fn a_job_goes_to_the_free_machine_where_it_passed_the_fastest() {
     assert!(log(&again, fifth).contains("placed on fast-box"));
     fast.finish(given.task, passed()).unwrap();
 }
+
+/// A server without a database, on a local port.
+fn start() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: std::env::temp_dir().join(format!("runix-priority-{}", std::process::id())),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, runix_api::router(config)).await
+        })
+    });
+    format!("http://{address}")
+}
+
+fn submit_workflow(server: &str, workflow: &str) -> u64 {
+    let mut response = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: workflow.to_owned(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "abc123".into(),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: Some("push".into()),
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response
+        .body_mut()
+        .read_json::<Submitted>()
+        .unwrap()
+        .pipeline
+}
+
+#[test]
+fn the_jobs_of_a_pipeline_of_higher_priority_are_handed_out_first() {
+    let server = start();
+    let of = |priority: &str| {
+        format!(
+            "pipeline:\n  name: {priority}\n  priority: {priority}\n  jobs:\n    build:\n      runner: linux\n      steps:\n        - run: make\n"
+        )
+    };
+    // Submitted from the lowest to the highest, before any machine is there.
+    let low = submit_workflow(&server, &of("low"));
+    let normal = submit_workflow(&server, WORKFLOW);
+    let high = submit_workflow(&server, &of("high"));
+    let other_low = submit_workflow(&server, &of("low"));
+    let (machine, _) = agent(&server, "only-box");
+    let mut order = Vec::new();
+    while let Some(given) = machine.next().unwrap() {
+        order.push(given.task.pipeline);
+        machine.finish(given.task, passed()).unwrap();
+    }
+    // The highest first; between equals, the oldest first.
+    assert_eq!(order, [high, normal, low, other_low]);
+    let mut response = http()
+        .get(format!("{server}{}", protocol::pipeline(high)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let view: protocol::PipelineView = response.body_mut().read_json().unwrap();
+    assert_eq!(view.priority, runix_workflow::Priority::High);
+}

@@ -24,7 +24,7 @@ jobs:
       - run: cargo test
 ```
 
-Or under `pipeline:`, with a name, triggers and a concurrency limit:
+Or under `pipeline:`, with a name, triggers, a concurrency limit and a priority:
 
 ```yaml
 version: 1
@@ -42,6 +42,7 @@ pipeline:
   concurrency:
     group: main
     limit: 1
+  priority: high
   jobs:
     build:
       runner: linux
@@ -55,6 +56,11 @@ or a filter on the target branch), `tag`, `release`, `manual`, `webhook`, `cron`
 push or a pull request received by the server's Git webhook (see
 [operations](operations.md)) starts the pipeline when its trigger accepts it; a pull
 request from a fork never gets a secret.
+
+`priority` is `high`, `normal` (when it is not written) or `low`. When the machines
+are scarce, the server hands out the jobs of `high` pipelines first and those of `low`
+ones last; between pipelines of the same priority, the oldest first. The page of the
+pipeline and `GET /api/v1/pipelines/{pipeline}` show it.
 
 ## Jobs
 

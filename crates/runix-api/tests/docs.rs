@@ -144,7 +144,7 @@ fn every_documented_route_is_served() {
             .join("/");
         let url = format!("http://{address}{concrete}");
         let auth = format!("Bearer {TOKEN}");
-        let mut response = match method.as_str() {
+        let call = || match method.as_str() {
             "GET" => http.get(&url).header("Authorization", &auth).call(),
             "DELETE" => http.delete(&url).header("Authorization", &auth).call(),
             "POST" => http
@@ -163,8 +163,15 @@ fn every_documented_route_is_served() {
                 .content_type("application/json")
                 .send("{}"),
             other => panic!("{other}"),
-        }
-        .unwrap();
+        };
+        // A connection kept from the request before may be closed by the server as it
+        // is reused: once more, on a new one.
+        let mut response = call()
+            .or_else(|first| {
+                eprintln!("{method} {path}: {first}, once more");
+                call()
+            })
+            .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
         let status = response.status().as_u16();
         let body = response.body_mut().read_to_string().unwrap_or_default();
         // No such route: 405 (another method), or 404 with nothing to say.
