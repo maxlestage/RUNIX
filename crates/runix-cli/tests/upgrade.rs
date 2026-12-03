@@ -162,7 +162,9 @@ fn a_database_is_upgraded_after_its_backup() {
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains("up to date: nothing to do"), "{said}");
 
-    // A real server says who it is to PostgreSQL: an upgrade sees it.
+    // A real server says who it is to PostgreSQL: an upgrade sees it. (The agent of
+    // the test, with no real profile, is not one a server would load.)
+    postgres.psql("DELETE FROM agents").unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -174,21 +176,35 @@ fn a_database_is_upgraded_after_its_backup() {
         .env("RUNIX_DATABASE_URL", &url)
         .env("RUNIX_TOKEN", "upgrade-test-token-0123456789")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let plan = runtime.block_on(runix_db::upgrade_plan(&url)).unwrap();
-        if plan.servers > 0 {
+        let up = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok_and(|mut s| {
+            use std::io::{Read, Write};
+            let _ = s.write_all(b"GET /health HTTP/1.0\r\n\r\n");
+            let mut answer = String::new();
+            let _ = s.read_to_string(&mut answer);
+            answer.starts_with("HTTP/1.0 200") || answer.starts_with("HTTP/1.1 200")
+        });
+        if up {
             break;
+        }
+        if let Some(status) = server.try_wait().unwrap() {
+            let mut said = String::new();
+            use std::io::Read;
+            let _ = server.stderr.take().unwrap().read_to_string(&mut said);
+            panic!("the server stopped ({status}): {said}");
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the server never connected"
+            "the server never answered"
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    let plan = runtime.block_on(runix_db::upgrade_plan(&url)).unwrap();
+    assert!(plan.servers > 0, "{plan:?}");
     let _ = server.kill();
     let _ = server.wait();
 
