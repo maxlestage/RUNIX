@@ -488,6 +488,11 @@ enum Command {
         /// variables it names.
         #[arg(long)]
         peers: Option<PathBuf>,
+        /// What opens the private repositories over HTTPS, by the start of their
+        /// address: a file of credentials, their tokens in the environment variables it
+        /// names. The server reads their workflows with them, their jobs clone with them.
+        #[arg(long)]
+        git_credentials: Option<PathBuf>,
     },
 }
 
@@ -1747,6 +1752,16 @@ fn seconds(duration: Duration) -> String {
 }
 
 /// The peers of a file (`--peers`), their tokens read from the environment.
+/// The credentials of a file (`--git-credentials`), their tokens read from the
+/// environment.
+pub(crate) fn read_git_credentials(
+    path: &Path,
+) -> Result<Vec<runix_runner::credentials::GitCredential>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    runix_runner::credentials::read(&text, |name| std::env::var(name).ok())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub(crate) fn read_peers(path: &Path) -> Result<Vec<runix_executor::federation::Peer>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     runix_executor::federation::peers(&text, |name| std::env::var(name).ok())
@@ -2353,6 +2368,7 @@ fn main() -> ExitCode {
             assistant_lines,
             assistant_full_logs,
             peers,
+            git_credentials,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -2394,6 +2410,7 @@ fn main() -> ExitCode {
                     }
                 }),
                 peers,
+                git_credentials,
             },
             &paint,
         ),
@@ -2960,22 +2977,32 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
                 Command::Server {
                     action: None,
                     peers,
+                    git_credentials,
                     ..
                 },
         }) => {
-            let Some(path) = peers else {
-                return Ok(Vec::new());
-            };
-            if path.is_relative() {
-                return Err(format!(
-                    "--peers {}: the service starts elsewhere, give the path from /",
-                    path.display()
-                ));
+            let mut names = Vec::new();
+            for (option, path) in [("--peers", peers), ("--git-credentials", git_credentials)] {
+                let Some(path) = path else {
+                    continue;
+                };
+                if path.is_relative() {
+                    return Err(format!(
+                        "{option} {}: the service starts elsewhere, give the path from /",
+                        path.display()
+                    ));
+                }
+                // Checked as the server will read it, tokens included.
+                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                if option == "--peers" {
+                    read_peers(&path)?;
+                    names.extend(runix_executor::federation::variables(&text)?);
+                } else {
+                    read_git_credentials(&path)?;
+                    names.extend(runix_runner::credentials::variables(&text)?);
+                }
             }
-            // Checked as the server will read it, tokens included.
-            read_peers(&path)?;
-            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            Ok(runix_executor::federation::variables(&text)?
+            Ok(names
                 .into_iter()
                 .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
                 .collect())

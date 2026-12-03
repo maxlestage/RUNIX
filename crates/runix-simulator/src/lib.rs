@@ -445,6 +445,7 @@ mod tests {
             attempt: 1,
             secrets: Vec::new(),
             peers: Vec::new(),
+            git: None,
         }
     }
 

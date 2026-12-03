@@ -29,6 +29,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, KeyInit, Mac};
+use runix_runner::credentials::GitCredential;
 use runix_runner::protocol::Source;
 use runix_workflow::{Context, GitEvent};
 use serde::Deserialize;
@@ -275,8 +276,9 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
                     push.before.clone(),
                     push.after.clone(),
                 );
+                let credential = credential_for(server, &repository);
                 if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || {
-                    changed_between(&repository, &before, &after)
+                    changed_between(&repository, &before, &after, credential.as_ref())
                 })
                 .await
                 {
@@ -877,7 +879,9 @@ async fn start(
     let fetched = {
         let source = source.clone();
         let reference = reference.clone();
-        tokio::task::spawn_blocking(move || workflow_at(&source, &reference)).await
+        let credential = credential_for(server, &source.repository);
+        tokio::task::spawn_blocking(move || workflow_at(&source, &reference, credential.as_ref()))
+            .await
     };
     let (text, graph, commit) = match fetched {
         Ok(Ok(found)) => found,
@@ -961,8 +965,17 @@ fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String
 
 /// The workflow file of the repository at the commit: fetched into a temporary
 /// repository, read, then removed.
-fn workflow_at(source: &Source, reference: &str) -> Result<Found, String> {
-    scratch(|dir| read_at(dir, source, reference))
+fn workflow_at(
+    source: &Source,
+    reference: &str,
+    credential: Option<&GitCredential>,
+) -> Result<Found, String> {
+    scratch(|dir| read_at(dir, source, reference, credential))
+}
+
+/// What opens a private repository, when the server was given it.
+fn credential_for(server: &Shared, repository: &str) -> Option<GitCredential> {
+    runix_runner::credentials::find(&server.config.policy.git_credentials, repository).cloned()
 }
 
 fn hash(text: &str) -> bool {
@@ -971,18 +984,24 @@ fn hash(text: &str) -> bool {
 
 /// The files that differ between two commits of a repository: both fetched alone,
 /// their trees compared.
-fn changed_between(repository: &str, before: &str, after: &str) -> Result<Vec<String>, String> {
+fn changed_between(
+    repository: &str,
+    before: &str,
+    after: &str,
+    credential: Option<&GitCredential>,
+) -> Result<Vec<String>, String> {
     if repository.starts_with('-') || !hash(before) || !hash(after) {
         return Err("invalid repository or commits".into());
     }
     scratch(|dir| {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         run_git(dir, &["init", "--quiet"])?;
-        run_git(
+        fetch(
             dir,
             &[
                 "fetch", "--quiet", "--depth", "1", "--", repository, before, after,
             ],
+            credential,
         )?;
         let names = run_git(dir, &["diff", "--name-only", "--no-renames", before, after])?;
         Ok(names.lines().map(str::to_owned).collect())
@@ -990,6 +1009,12 @@ fn changed_between(repository: &str, before: &str, after: &str) -> Result<Vec<St
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    fetch(dir, args, None)
+}
+
+/// Git, with the credential of a private repository in its environment (never on its
+/// command line).
+fn fetch(dir: &Path, args: &[&str], credential: Option<&GitCredential>) -> Result<String, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -997,6 +1022,11 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
         .args(["-c", "protocol.ext.allow=never"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(
+            credential
+                .map(GitCredential::environment)
+                .unwrap_or_default(),
+        )
         .output()
         .map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
@@ -1006,7 +1036,12 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn read_at(dir: &Path, source: &Source, reference: &str) -> Result<Found, String> {
+fn read_at(
+    dir: &Path,
+    source: &Source,
+    reference: &str,
+    credential: Option<&GitCredential>,
+) -> Result<Found, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     run_git(dir, &["init", "--quiet"])?;
     let url = source.repository.as_str();
@@ -1019,15 +1054,17 @@ fn read_at(dir: &Path, source: &Source, reference: &str) -> Result<Found, String
     }
     // By its hash; servers that only give named references get the reference, which
     // must then still be at that commit.
-    if run_git(
+    if fetch(
         dir,
         &["fetch", "--quiet", "--depth", "1", "--", url, commit],
+        credential,
     )
     .is_err()
     {
-        run_git(
+        fetch(
             dir,
             &["fetch", "--quiet", "--depth", "1", "--", url, reference],
+            credential,
         )?;
         let head = run_git(dir, &["rev-parse", "FETCH_HEAD"])?;
         // An abbreviated hash (at least 7 digits) names the commit it starts.

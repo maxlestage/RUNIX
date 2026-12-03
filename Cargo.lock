@@ -2338,6 +2338,7 @@ dependencies = [
 name = "runix-runner"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "runix-artifacts",
  "runix-cache",
  "runix-executor",
@@ -2346,6 +2347,7 @@ dependencies = [
  "runix-tests",
  "runix-workflow",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "ureq",
 ]

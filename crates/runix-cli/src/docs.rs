@@ -165,6 +165,14 @@ fn every_workflow_of_the_docs_is_valid() {
                 }
                 continue;
             }
+            // The credentials of `--git-credentials`, by their own parser too.
+            if block.starts_with("credentials:") {
+                if let Err(e) = runix_runner::credentials::read(&block, |_| Some("a-token".into()))
+                {
+                    panic!("docs/{page}:\n{block}\n{e}");
+                }
+                continue;
+            }
             // The peers of `--peers`, read by their own parser (every token is set).
             if block.starts_with("peers:") {
                 if let Err(e) =

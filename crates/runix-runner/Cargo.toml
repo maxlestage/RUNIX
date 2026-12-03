@@ -8,6 +8,7 @@ description = "The RUNIX runner: the protocol between a RUNIX server and the age
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+base64 = "0.23"
 runix-artifacts = { path = "../runix-artifacts" }
 runix-cache = { path = "../runix-cache" }
 runix-executor = { path = "../runix-executor" }
@@ -17,4 +18,5 @@ runix-tests = { path = "../runix-tests" }
 runix-workflow = { path = "../runix-workflow" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde-saphyr = "2"
 ureq = { version = "3", features = ["json"] }

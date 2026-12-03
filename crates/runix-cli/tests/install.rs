@@ -360,6 +360,15 @@ fn an_installed_server_serves() {
     let (ok, said) = runix(
         &home,
         Some(TOKEN),
+        &["server", "install", "--", "--git-credentials", "git.yml"],
+    );
+    assert!(
+        !ok && said.contains("--git-credentials git.yml: the service starts elsewhere"),
+        "{said}"
+    );
+    let (ok, said) = runix(
+        &home,
+        Some(TOKEN),
         &["server", "install", "--", "--peers", peers],
     );
     assert!(

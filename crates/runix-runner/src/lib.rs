@@ -6,6 +6,7 @@
 //! The server decides which machine gets a job, from the profile the agent detected:
 //! a job for a Mac is only ever handed to a Mac.
 
+pub mod credentials;
 pub mod protocol;
 
 use std::collections::HashMap;
@@ -657,7 +658,7 @@ fn execute(
     );
     if let Err(e) = std::fs::create_dir_all(&logs)
         .map_err(|e| e.to_string())
-        .and_then(|()| clone(&assignment.source, &source))
+        .and_then(|()| clone(&assignment.source, assignment.git.as_ref(), &source))
     {
         say(Stream::Runix, format!("cannot get the source: {e}"));
         return JobResult {
@@ -718,11 +719,19 @@ pub fn cache_dir(job_dir: &Path, repository: &str) -> PathBuf {
         .join(&runix_cache::sha256(repository.as_bytes())[..16])
 }
 
-/// `git clone` of the repository, then the revision checked out.
-fn clone(source: &protocol::Source, into: &Path) -> Result<(), String> {
+/// `git clone` of the repository, then the revision checked out; a private repository
+/// with the credential the server gave, which Git gets through its environment.
+fn clone(
+    source: &protocol::Source,
+    credential: Option<&credentials::GitCredential>,
+    into: &Path,
+) -> Result<(), String> {
     let git = |args: &[&str], cwd: Option<&Path>| -> Result<(), String> {
         let mut cmd = Command::new("git");
-        cmd.args(args);
+        cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(credential) = credential {
+            cmd.envs(credential.environment());
+        }
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
