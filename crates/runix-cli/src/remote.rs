@@ -50,6 +50,7 @@ pub struct ServerOptions {
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
     pub notify: Option<PathBuf>,
+    pub assistant: Option<runix_api::Assistant>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -77,6 +78,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         forge_token,
         public_url,
         notify,
+        assistant,
     } = options;
     let notify = match notify {
         None => runix_notifications::Settings::default(),
@@ -116,6 +118,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         osv,
         block_leaks,
         isolate_forks,
+        assistant,
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint
@@ -945,6 +948,48 @@ pub fn control(
                     println!("  {} {} cancelled: {why}", paint.dim("⊗"), j.id);
                 }
             }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix job explain PIPELINE JOB --server …`: why a job failed, from the assistant of
+/// the server.
+pub fn explain(
+    pipeline: u64,
+    job: &str,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<protocol::Explanation, String> {
+        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let index = view
+            .jobs
+            .iter()
+            .position(|j| j.id == job)
+            .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
+        parse(calls.post(
+            &format!("{}/jobs/{index}/explain", protocol::pipeline(pipeline)),
+            &serde_json::json!({}),
+        )?)
+    })();
+    match result {
+        Ok(answer) => {
+            println!(
+                "{} {job} of pipeline #{pipeline}, as {} explains it from {} lines of its log:\n",
+                paint.ok("✓"),
+                answer.model,
+                answer.lines
+            );
+            println!("{}", answer.explanation);
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -16,6 +16,7 @@
 
 mod access;
 mod artifacts;
+mod assistant;
 mod cluster;
 mod control;
 mod deliverables;
@@ -36,6 +37,7 @@ mod releases;
 mod replay;
 mod retention;
 mod rubygems;
+pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod telemetry;
 mod tests;
@@ -110,6 +112,9 @@ pub struct Policy {
     pub block_leaks: bool,
     /// The jobs of a pull request from a fork run only in a container.
     pub isolate_forks: bool,
+    /// The assistant that explains failed jobs, and what it may be sent: none, unless
+    /// the server is told.
+    pub assistant: Option<Assistant>,
 }
 
 impl Default for Policy {
@@ -120,6 +125,7 @@ impl Default for Policy {
             osv: "https://api.osv.dev".into(),
             block_leaks: false,
             isolate_forks: false,
+            assistant: None,
         }
     }
 }
@@ -551,6 +557,10 @@ fn routes(server: Server) -> Router {
         )
         .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
+        .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/explain",
+            post(assistant::explain),
+        )
         .route(protocol::BLOBS_MISSING, post(artifacts::missing))
         .route(
             "/api/v1/agents/blobs/{sha256}",

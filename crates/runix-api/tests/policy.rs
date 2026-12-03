@@ -136,6 +136,7 @@ fn a_release_is_published_only_as_the_policies_say() {
             osv,
             block_leaks: false,
             isolate_forks: false,
+            assistant: None,
         },
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
