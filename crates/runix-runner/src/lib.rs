@@ -687,6 +687,7 @@ fn execute(
             }
         })
     };
+    let cache = cache_dir(dir, &assignment.source.repository);
     let single = Single {
         run: u32::try_from(task.pipeline).unwrap_or(u32::MAX),
         pipeline: assignment.pipeline.clone(),
@@ -696,9 +697,20 @@ fn execute(
         on_event,
         secrets: assignment.secrets.clone(),
         cancel,
+        cache: Some(cache),
     };
-    // The folder is removed by the agent, once the artifacts are sent.
+    // The folder is removed by the agent, once the artifacts are sent; the cache stays.
     runix_executor::run_one(&assignment.job, &single)
+}
+
+/// Where the agent keeps the cache of a repository, from one job to the next: next to
+/// the folders of its jobs, one per repository.
+pub fn cache_dir(job_dir: &Path, repository: &str) -> PathBuf {
+    job_dir
+        .parent()
+        .unwrap_or(job_dir)
+        .join("cache")
+        .join(&runix_cache::sha256(repository.as_bytes())[..16])
 }
 
 /// `git clone` of the repository, then the revision checked out.

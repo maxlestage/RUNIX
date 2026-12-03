@@ -267,6 +267,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         secrets: options.secrets.clone(),
         // A local run is stopped with Ctrl-C, which stops its commands with it.
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cache: options.project.join(runix_cache::DIR),
     });
 
     loop {
@@ -521,6 +522,9 @@ pub struct Single {
     pub secrets: Vec<(String, runix_secrets::Value)>,
     /// Set to stop the job: its command is stopped, and it ends cancelled.
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Where the results of its cache are kept, when not in the project (an agent keeps
+    /// them from one clone to the next).
+    pub cache: Option<PathBuf>,
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -535,6 +539,10 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         emit: single.on_event.clone(),
         secrets: single.secrets.clone(),
         cancel: single.cancel.clone(),
+        cache: single
+            .cache
+            .clone()
+            .unwrap_or_else(|| single.project.join(runix_cache::DIR)),
     };
     let result = run_job(job, &context);
     (context.emit)(&Event::Finished(result.clone()));
@@ -551,6 +559,8 @@ struct RunContext {
     emit: Arc<dyn Fn(&Event) + Send + Sync>,
     secrets: Vec<(String, runix_secrets::Value)>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Where the results of the cache are kept.
+    cache: PathBuf,
 }
 
 impl RunContext {
@@ -726,7 +736,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         let mut entry =
             runix_cache::entry(&job.id, &signature, inputs, context.run, started.elapsed());
         entry.artifacts = serde_json::to_value(&status.1).unwrap_or_default();
-        match runix_cache::Cache::of(&context.project).store(&key, &entry) {
+        match runix_cache::Cache::in_dir(context.cache.clone()).store(&key, &entry) {
             Ok(()) => output.line(Stream::Runix, "cache: result recorded"),
             Err(e) => output.line(Stream::Runix, &format!("cache: not recorded: {e}")),
         }
@@ -797,7 +807,7 @@ fn look_up(
             .map_err(|e| e.to_string())?
             .as_bytes(),
     );
-    let cache = runix_cache::Cache::of(&context.project);
+    let cache = runix_cache::Cache::in_dir(context.cache.clone());
     let mut decision = cache.check(&key, &signature, &inputs);
     let entry = cache.get(&key);
     // A hit hands over the artifacts it kept: they must still be there.

@@ -476,3 +476,27 @@ async fn only_the_last_durations_of_a_job_on_a_machine_stay() {
     assert_eq!(on("test", "mac-mini"), [700]);
     assert_eq!(kept.len(), 7);
 }
+
+#[tokio::test]
+async fn the_machines_that_hold_a_cache_are_kept_until_it_expires() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let row = |machine: &str, kept_at| runix_db::CacheRow {
+        repository: "repo".into(),
+        pipeline: "ci".into(),
+        job: "build".into(),
+        machine: machine.into(),
+        kept_at,
+    };
+    db.save_cache(&row("mac-mini", 100)).await.unwrap();
+    db.save_cache(&row("linux-01", 50)).await.unwrap();
+    // Kept again: once, at its last time.
+    db.save_cache(&row("mac-mini", 200)).await.unwrap();
+    assert_eq!(
+        db.caches(0).await.unwrap(),
+        [row("linux-01", 50), row("mac-mini", 200)]
+    );
+    // Older than the cache keeps them: forgotten.
+    assert_eq!(db.caches(60).await.unwrap(), [row("mac-mini", 200)]);
+    assert_eq!(db.caches(0).await.unwrap(), [row("mac-mini", 200)]);
+}

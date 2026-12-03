@@ -152,12 +152,21 @@ runix agent run --server http://ci.example.org:7878 --capacity 2
 An agent detects what its machine is (system, architecture, CPUs, memory, disk, tools
 such as Git, Docker, Xcode, Swift, the simulators of a Mac) and sends it when it
 registers: the scheduler only gives it the jobs it can run, and says why a job waits.
-Between the compatible machines that have room, a job goes to the one where it passed
-the fastest: the server keeps the last 5 times of each job (repository, pipeline, job)
-on each machine, in the database, and takes their median. It never waits for that
-machine while it is busy; a job no machine has run yet goes to the least loaded one.
-The log of the job says it: `placed on mac-mini, where it passed in 42.0 s (the median
-of its last runs; timed on 2 machines)`. Each job gets a fresh clone of its source. While the
+Between the compatible machines that have room, a job with `cache` goes first to a
+machine that holds its cache: an agent keeps the cache of each repository from one job
+to the next (in `cache/` of its work folder, out of the fresh clone of each job), and
+the server remembers, for 30 days, which machine kept the result of a job; the result
+is reused there when the steps and the inputs did not change (`reused from #N`). A
+result that had artifacts is not reused by an agent, as they were in the clone. Then,
+a job goes to the machine where it passed the fastest: the server keeps the last 5
+times of each job (repository, pipeline, job) on each machine, in the database, and
+takes their median. It never waits for such a machine while it is busy; a job no
+machine has run yet goes to the least loaded one. The log of the job says why:
+`placed on mac-mini, which holds its cache: its result may be reused`, or `placed on
+mac-mini, where it passed in 42.0 s (the median of its last runs; timed on 2
+machines)`.
+
+Each job gets a fresh clone of its source. While the
 server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back.
 

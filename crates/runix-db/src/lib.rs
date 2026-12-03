@@ -88,6 +88,16 @@ pub struct DurationRow {
     pub millis: u64,
 }
 
+/// A machine holds the cache of a job, since `kept_at` (seconds since 1970).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheRow {
+    pub repository: String,
+    pub pipeline: String,
+    pub job: String,
+    pub machine: String,
+    pub kept_at: u64,
+}
+
 /// The runs of a job on a machine kept in the database (the scheduler reads as many).
 pub const DURATIONS_KEPT: i64 = 5;
 
@@ -671,6 +681,50 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// A machine keeps the cache of a job (again).
+    pub async fn save_cache(&self, row: &CacheRow) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO job_caches (repository, pipeline, job, machine, kept_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (repository, pipeline, job, machine) DO UPDATE SET kept_at = $5",
+        )
+        .bind(&row.repository)
+        .bind(&row.pipeline)
+        .bind(&row.job)
+        .bind(&row.machine)
+        .bind(i64::try_from(row.kept_at).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The machines that hold the cache of a job, kept since `since` (seconds since
+    /// 1970); the older ones are forgotten.
+    pub async fn caches(&self, since: u64) -> Result<Vec<CacheRow>, Error> {
+        let since = i64::try_from(since).unwrap_or(i64::MAX);
+        sqlx::query("DELETE FROM job_caches WHERE kept_at < $1")
+            .bind(since)
+            .execute(&self.pool)
+            .await?;
+        let rows = sqlx::query(
+            "SELECT repository, pipeline, job, machine, kept_at FROM job_caches
+             ORDER BY repository, pipeline, job, machine",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(CacheRow {
+                    repository: row.try_get("repository")?,
+                    pipeline: row.try_get("pipeline")?,
+                    job: row.try_get("job")?,
+                    machine: row.try_get("machine")?,
+                    kept_at: u64::try_from(row.try_get::<i64, _>("kept_at")?).unwrap_or(0),
+                })
+            })
+            .collect()
     }
 
     /// The durations kept, the oldest first.

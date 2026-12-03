@@ -3,20 +3,25 @@
 //! pool, Docker for a container), the least loaded of them. When no machine fits, the
 //! scheduler says why, machine by machine.
 //!
-//! It learns from the jobs that passed: between free machines, a job goes to the one
-//! where it passed the fastest (the median of its last runs there, [`History`]); a job
-//! no machine has run yet goes to the least loaded.
+//! It learns from the jobs that passed: between free machines, a job that keeps a cache
+//! goes first to a machine that holds it (its result may be reused there), then to the
+//! one where it passed the fastest (the median of its last runs there, [`History`]); a
+//! job no machine has run yet goes to the least loaded.
 //!
 //! Simulated jobs are not placed: no machine runs them.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use runix_runner_agent::Profile;
 use runix_workflow::PlannedJob;
 
 /// The runs of a job remembered per machine: its median is taken over these.
 pub const REMEMBERED: usize = 5;
+
+/// How long the cache of an agent keeps a result (that of `runix-cache`): a machine
+/// is no longer counted as holding it after that.
+pub const CACHE_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// A job, from one pipeline to the next: the repository, the pipeline, the job (its
 /// id, with the values of its matrix).
@@ -32,6 +37,28 @@ pub struct JobKey {
 #[derive(Clone, Debug, Default)]
 pub struct History {
     runs: HashMap<JobKey, HashMap<String, VecDeque<Duration>>>,
+    /// The machines that hold the cache of a job, and since when.
+    caches: HashMap<JobKey, HashMap<String, SystemTime>>,
+}
+
+/// What is known of a job on each machine, in the order of the slots: empty when
+/// nothing is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    /// It holds the cache of the job.
+    pub warm: Vec<bool>,
+    /// How long it took there (the median of its last runs).
+    pub took: Vec<Option<Duration>>,
+}
+
+impl Known {
+    pub fn warm(&self, slot: usize) -> bool {
+        self.warm.get(slot).copied().unwrap_or(false)
+    }
+
+    pub fn took(&self, slot: usize) -> Option<Duration> {
+        self.took.get(slot).copied().flatten()
+    }
 }
 
 impl History {
@@ -67,6 +94,36 @@ impl History {
     /// Whether any machine ran the job.
     pub fn knows(&self, key: &JobKey) -> bool {
         self.runs.get(key).is_some_and(|m| !m.is_empty())
+    }
+
+    /// The machine kept the result of the job in its cache, `at` that time.
+    pub fn record_cache(&mut self, key: JobKey, machine: &str, at: SystemTime) {
+        self.caches
+            .entry(key)
+            .or_default()
+            .insert(machine.to_owned(), at);
+    }
+
+    /// Whether the machine holds the cache of the job (kept less than [`CACHE_KEPT`]
+    /// ago).
+    pub fn holds_cache(&self, key: &JobKey, machine: &str) -> bool {
+        self.caches
+            .get(key)
+            .and_then(|m| m.get(machine))
+            .is_some_and(|at| at.elapsed().is_ok_and(|age| age < CACHE_KEPT))
+    }
+
+    /// What is known of the job on each of the machines, in their order.
+    pub fn known(&self, key: &JobKey, machines: &[&str]) -> Known {
+        let warm = if self.caches.contains_key(key) {
+            machines.iter().map(|m| self.holds_cache(key, m)).collect()
+        } else {
+            Vec::new()
+        };
+        Known {
+            warm,
+            took: self.of(key, machines),
+        }
     }
 
     /// How long the job takes on each of the machines (its median there), in their
@@ -201,14 +258,26 @@ pub enum Placement {
 
 /// Places a job: the least loaded compatible machine that is online and has room.
 pub fn place(need: &Need, slots: &[Slot]) -> Placement {
-    place_timed(need, slots, &[])
+    place_known(need, slots, &Known::default())
 }
 
-/// Places a job that ran before: `took` says how long it takes on each slot (the same
-/// order; `None` where it never passed). Among the compatible machines that have room,
-/// the one where it passed the fastest; machines it never ran on come after them, the
-/// least loaded first. With no time at all, [`place`].
+/// [`place_known`], with only the times it took.
 pub fn place_timed(need: &Need, slots: &[Slot], took: &[Option<Duration>]) -> Placement {
+    place_known(
+        need,
+        slots,
+        &Known {
+            warm: Vec::new(),
+            took: took.to_vec(),
+        },
+    )
+}
+
+/// Places a job that ran before, with what is known of it on each slot. Among the
+/// compatible machines that have room: those that hold its cache first; then the one
+/// where it passed the fastest, machines it never passed on after them; then the least
+/// loaded. With nothing known, [`place`].
+pub fn place_known(need: &Need, slots: &[Slot], known: &Known) -> Placement {
     let mut reasons = Vec::new();
     let mut compatible = Vec::new();
     for (i, slot) in slots.iter().enumerate() {
@@ -227,9 +296,9 @@ pub fn place_timed(need: &Need, slots: &[Slot], took: &[Option<Duration>]) -> Pl
         }
         return Placement::Nowhere(reasons);
     }
-    // The fastest it passed first; then the lowest load (running / capacity), then the
-    // first registered.
-    let time = |i: usize| took.get(i).copied().flatten();
+    // Its cache first; the fastest it passed next; then the lowest load (running /
+    // capacity), then the first registered.
+    let time = |i: usize| known.took(i);
     let free = compatible
         .iter()
         .copied()
@@ -242,7 +311,12 @@ pub fn place_timed(need: &Need, slots: &[Slot], took: &[Option<Duration>]) -> Pl
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             };
-            by_time.then(load(a).total_cmp(&load(b))).then(a.cmp(&b))
+            known
+                .warm(b)
+                .cmp(&known.warm(a))
+                .then(by_time)
+                .then(load(a).total_cmp(&load(b)))
+                .then(a.cmp(&b))
         });
     match free {
         Some(i) => Placement::On(i),
@@ -467,6 +541,56 @@ mod tests {
         // No time: the least loaded, as always.
         fleet[0].running = 1;
         assert_eq!(place_timed(&any_linux, &fleet, &[]), Placement::On(1));
+    }
+
+    #[test]
+    fn a_job_goes_first_where_its_cache_is() {
+        let mut fleet = fleet();
+        let any_linux = need(Some("linux"), None, None, false);
+        let secs = |s| Some(Duration::from_secs(s));
+        // Its cache on linux-02, though it passed faster on linux-01.
+        let known = Known {
+            warm: vec![false, true, false, false],
+            took: vec![secs(10), secs(60), None, None],
+        };
+        assert_eq!(place_known(&any_linux, &fleet, &known), Placement::On(1));
+        // Full: the fastest of the others.
+        fleet[1].running = 2;
+        assert_eq!(place_known(&any_linux, &fleet, &known), Placement::On(0));
+        // A cache on a machine that cannot run it changes nothing.
+        fleet[1].running = 0;
+        let elsewhere = Known {
+            warm: vec![false, false, true, false],
+            took: Vec::new(),
+        };
+        assert_eq!(
+            place_known(&any_linux, &fleet, &elsewhere),
+            Placement::On(0)
+        );
+    }
+
+    #[test]
+    fn a_cache_is_held_for_a_while() {
+        let mut history = History::default();
+        let build = key("build");
+        assert_eq!(history.known(&build, &["a", "b"]), Known::default());
+        let now = SystemTime::now();
+        history.record_cache(build.clone(), "a", now);
+        history.record_cache(
+            build.clone(),
+            "b",
+            now - CACHE_KEPT - Duration::from_secs(1),
+        );
+        assert!(history.holds_cache(&build, "a"));
+        assert!(!history.holds_cache(&build, "b"), "expired");
+        assert!(!history.holds_cache(&key("test"), "a"));
+        assert_eq!(
+            history.known(&build, &["b", "a", "c"]),
+            Known {
+                warm: vec![false, true, false],
+                took: Vec::new(),
+            }
+        );
     }
 
     #[test]

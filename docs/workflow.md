@@ -77,7 +77,7 @@ pipeline and `GET /api/v1/pipelines/{pipeline}` show it.
 | `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d` |
-| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged |
+| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
 | `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default); the machine needs Docker |

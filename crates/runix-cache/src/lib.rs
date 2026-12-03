@@ -186,6 +186,15 @@ impl Cache {
         }
     }
 
+    /// A cache kept in `dir` (an agent keeps one per repository, from one job to the
+    /// next, out of the fresh clone of each job): 30 days, 1000 entries.
+    pub fn in_dir(dir: PathBuf) -> Cache {
+        Cache {
+            dir,
+            ..Cache::of(Path::new(""))
+        }
+    }
+
     /// The key of a job on a system and an architecture.
     pub fn key(job: &str, os: &str, arch: &str) -> String {
         sha256(format!("{job}\n{os}\n{arch}").as_bytes())[..32].to_owned()

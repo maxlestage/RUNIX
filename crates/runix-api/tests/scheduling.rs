@@ -286,3 +286,46 @@ fn the_jobs_of_a_pipeline_of_higher_priority_are_handed_out_first() {
     let view: protocol::PipelineView = response.body_mut().read_json().unwrap();
     assert_eq!(view.priority, runix_workflow::Priority::High);
 }
+
+#[test]
+fn the_machine_that_holds_the_cache_of_a_job_is_remembered_after_a_restart() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let cached = "pipeline:\n  name: cached\n  jobs:\n    build:\n      runner: linux\n      cache: true\n      steps:\n        - run: make\n";
+    let server = start_on(&postgres.url);
+    let (warm, warm_secret) = agent(&server, "warm-box");
+    let (_, cold_secret) = agent(&server, "cold-box");
+    let first = submit_workflow(&server, cached);
+    let given = warm.next().unwrap().expect("the job");
+    assert_eq!(given.task.pipeline, first);
+    warm.finish(given.task, passed()).unwrap();
+
+    let again = start_on(&postgres.url);
+    let warm = Client::resume(&again, &warm_secret);
+    let cold = Client::resume(&again, &cold_secret);
+    let second = submit_workflow(&again, cached);
+    assert!(cold.next().unwrap().is_none(), "the cache was forgotten");
+    let given = warm.next().unwrap().expect("the job, where its cache is");
+    assert_eq!(given.task.pipeline, second);
+    assert!(log(&again, second).contains("placed on warm-box, which holds its cache"));
+    // Reused there: a result the server takes from a real agent.
+    let mut reused = passed();
+    reused.status = Status::Reused(u32::try_from(first).unwrap());
+    warm.finish(given.task, reused).unwrap();
+    let mut response = http()
+        .get(format!("{again}{}", protocol::pipeline(second)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let view: protocol::PipelineView = response.body_mut().read_json().unwrap();
+    assert_eq!(
+        view.jobs[0].state,
+        protocol::JobState::Done(Status::Reused(u32::try_from(first).unwrap()))
+    );
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed));
+}
