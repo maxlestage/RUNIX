@@ -88,6 +88,18 @@ pub struct DurationRow {
     pub millis: u64,
 }
 
+/// A result of a job that ran: passed, or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutcomeRow {
+    pub repository: String,
+    pub pipeline: String,
+    pub job: String,
+    pub passed: bool,
+}
+
+/// The results of a job kept in the database (the scheduler reads as many).
+pub const OUTCOMES_KEPT: i64 = 10;
+
 /// A machine holds the cache of a job, since `kept_at` (seconds since 1970).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheRow {
@@ -681,6 +693,54 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// A job ended: passed or not. Only its last [`OUTCOMES_KEPT`] results stay.
+    pub async fn save_outcome(&self, row: &OutcomeRow) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO job_outcomes (repository, pipeline, job, passed) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&row.repository)
+        .bind(&row.pipeline)
+        .bind(&row.job)
+        .bind(row.passed)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM job_outcomes
+             WHERE repository = $1 AND pipeline = $2 AND job = $3
+               AND id NOT IN (
+                 SELECT id FROM job_outcomes
+                 WHERE repository = $1 AND pipeline = $2 AND job = $3
+                 ORDER BY id DESC LIMIT $4)",
+        )
+        .bind(&row.repository)
+        .bind(&row.pipeline)
+        .bind(&row.job)
+        .bind(OUTCOMES_KEPT)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The results kept, the oldest first.
+    pub async fn outcomes(&self) -> Result<Vec<OutcomeRow>, Error> {
+        let rows =
+            sqlx::query("SELECT repository, pipeline, job, passed FROM job_outcomes ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(OutcomeRow {
+                    repository: row.try_get("repository")?,
+                    pipeline: row.try_get("pipeline")?,
+                    job: row.try_get("job")?,
+                    passed: row.try_get("passed")?,
+                })
+            })
+            .collect()
     }
 
     /// A machine keeps the cache of a job (again).

@@ -329,3 +329,81 @@ fn the_machine_that_holds_the_cache_of_a_job_is_remembered_after_a_restart() {
     );
     assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed));
 }
+
+const THREE: &str = "pipeline:\n  name: three\n  jobs:\n    lint:\n      runner: linux\n      steps:\n        - run: make lint\n    build:\n      runner: linux\n      steps:\n        - run: make\n    test:\n      runner: linux\n      steps:\n        - run: make test\n";
+
+fn failed(id: &str) -> runix_executor::JobResult {
+    let mut result = passed();
+    result.id = id.into();
+    result.status = Status::Failed {
+        step: 0,
+        code: Some(1),
+    };
+    result
+}
+
+/// The jobs of a pipeline in the order the machine gets them; `build` fails.
+fn hand_out(machine: &Client, pipeline: u64) -> Vec<String> {
+    let mut order = Vec::new();
+    while let Some(given) = machine.next().unwrap() {
+        assert_eq!(given.task.pipeline, pipeline);
+        let result = if given.job.id == "build" {
+            failed("build")
+        } else {
+            passed()
+        };
+        order.push(given.job.id.clone());
+        machine.finish(given.task, result).unwrap();
+    }
+    order
+}
+
+/// The ready jobs that failed the most are handed out first; nothing is skipped.
+fn predicts(server: &str, machine: &Client) {
+    let first = submit_workflow(server, THREE);
+    assert_eq!(hand_out(machine, first), ["lint", "build", "test"]);
+    let second = submit_workflow(server, THREE);
+    assert_eq!(hand_out(machine, second), ["build", "lint", "test"]);
+    let said = http()
+        .get(format!(
+            "{server}{}",
+            protocol::log(protocol::Task {
+                pipeline: second,
+                job: 1
+            })
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        said.contains("handed out first among the ready jobs: it failed 1 of its last 1 runs"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_jobs_that_failed_the_most_are_handed_out_first() {
+    let server = start();
+    let (machine, _) = agent(&server, "only-box");
+    predicts(&server, &machine);
+
+    // On PostgreSQL, the prediction survives a restart.
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let server = start_on(&postgres.url);
+    let (machine, secret) = agent(&server, "only-box");
+    let first = submit_workflow(&server, THREE);
+    assert_eq!(hand_out(&machine, first), ["lint", "build", "test"]);
+    let again = start_on(&postgres.url);
+    let machine = Client::resume(&again, &secret);
+    let second = submit_workflow(&again, THREE);
+    assert_eq!(hand_out(&machine, second), ["build", "lint", "test"]);
+}

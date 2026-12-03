@@ -166,6 +166,11 @@ machine has run yet goes to the least loaded one. The log of the job says why:
 mac-mini, where it passed in 42.0 s (the median of its last runs; timed on 2
 machines)`.
 
+Among the jobs of a pipeline that are ready, those that failed the most in their last
+10 runs on real machines are handed out first, so that a failure is known sooner; then
+the order of the plan. Nothing is skipped for it. The log says it: `handed out first
+among the ready jobs: it failed 2 of its last 5 runs`.
+
 Each job gets a fresh clone of its source. While the
 server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back.
