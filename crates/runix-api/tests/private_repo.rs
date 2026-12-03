@@ -1,0 +1,397 @@
+//! A private repository over HTTPS: the server reads its workflow, and the agent clones
+//! it, with the credential the server was given; a pull request from a fork gets none.
+//! The repository is served for real by `git http-backend` (Git's smart HTTP), behind
+//! a Basic authentication that refuses whoever does not give the token.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use hmac::{Hmac, KeyInit, Mac};
+use runix_runner::credentials::GitCredential;
+use runix_runner::protocol::{self, JobState, PipelineView};
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+const TOKEN: &str = "private-repo-test-token-0123456789";
+const HOOK: &str = "private-repo-webhook-secret";
+const GIT_TOKEN: &str = "git-token-of-the-private-repository";
+
+fn temp(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("runix-private-repo-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn serve(app: axum::Router) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, app).await
+            })
+    });
+    address
+}
+
+#[derive(Clone)]
+struct Forge {
+    root: PathBuf,
+    /// Requests refused for want of the token.
+    refused: Arc<AtomicUsize>,
+}
+
+/// Git's smart HTTP: each request handed to `git http-backend` (CGI), once the token
+/// is given as Git sends it (Basic, `ci:TOKEN`).
+async fn git_http(
+    State(forge): State<Forge>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("ci:{GIT_TOKEN}"))
+    );
+    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+        forge.refused.fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("WWW-Authenticate", "Basic realm=\"git\"")],
+            "",
+        )
+            .into_response();
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let (content_type, protocol, encoding) = (
+        header("content-type"),
+        header("git-protocol"),
+        header("content-encoding"),
+    );
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new("git")
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", &forge.root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", uri.path())
+            .env("QUERY_STRING", uri.query().unwrap_or(""))
+            .env("REQUEST_METHOD", method.as_str())
+            .env("CONTENT_TYPE", content_type)
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env("GIT_PROTOCOL", protocol)
+            .env("HTTP_CONTENT_ENCODING", encoding)
+            .env("REMOTE_USER", "ci")
+            .env("REMOTE_ADDR", "127.0.0.1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&body).unwrap();
+        child.wait_with_output().unwrap().stdout
+    })
+    .await
+    .unwrap();
+    // The CGI answer: its headers, a blank line, its body.
+    let split = output
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| output.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)))
+        .unwrap();
+    let head = String::from_utf8_lossy(&output[..split.0]).into_owned();
+    let mut response = Response::builder();
+    for line in head.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("status") {
+            let code: u16 = value.split(' ').next().unwrap().parse().unwrap();
+            response = response.status(code);
+        } else {
+            response = response.header(name, value);
+        }
+    }
+    response
+        .body(axum::body::Body::from(output[split.0 + split.1..].to_vec()))
+        .unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn signed(server: &str, event: &str, body: &Value) -> (u16, Value) {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(HOOK.as_bytes()).unwrap();
+    mac.update(&body);
+    let signature: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut r = agent
+        .post(format!("{server}/api/v1/hooks/git"))
+        .header("X-GitHub-Event", event)
+        .header("X-Hub-Signature-256", format!("sha256={signature}"))
+        .header("Content-Type", "application/json")
+        .send(&body[..])
+        .unwrap();
+    let status = r.status().as_u16();
+    let text = r.body_mut().read_to_string().unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+fn server(name: &str, credentials: Vec<GitCredential>) -> String {
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: Some(HOOK.into()),
+        data: temp(&format!("{name}-data")),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy {
+            git_credentials: credentials,
+            ..runix_api::Policy::default()
+        },
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    serve(runix_api::router(config))
+}
+
+/// The pipeline once it ended, and the log of its job.
+fn finished(server: &str, id: u64) -> (PipelineView, String) {
+    let started = Instant::now();
+    loop {
+        let view: PipelineView = ureq::get(format!("{server}{}", protocol::pipeline(id)))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        if view.outcome.is_some() {
+            let log = ureq::get(format!(
+                "{server}{}",
+                protocol::log(protocol::Task {
+                    pipeline: id,
+                    job: 0
+                })
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+            return (view, log);
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{view:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Every file under a folder that holds `needle`.
+fn holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(holding(&path, needle));
+        } else if std::fs::read(&path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_repository_is_read_and_cloned_with_its_credential() {
+    let os = std::env::consts::OS;
+    // The repository, and its bare copy that the forge serves.
+    let work_tree = temp("work-tree");
+    std::fs::create_dir_all(work_tree.join(".runix")).unwrap();
+    std::fs::write(
+        work_tree.join(".runix/pipeline.yml"),
+        format!(
+            "pipeline:\n  name: private\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - checkout\n        - run: cat secret-sauce.txt\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        work_tree.join("secret-sauce.txt"),
+        "only for those let in\n",
+    )
+    .unwrap();
+    git(&work_tree, &["init", "--quiet", "--initial-branch=main"]);
+    git(&work_tree, &["add", "."]);
+    git(&work_tree, &["commit", "--quiet", "-m", "private"]);
+    let sha = git(&work_tree, &["rev-parse", "HEAD"]);
+    let root = temp("forge");
+    git(
+        &root,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            work_tree.to_str().unwrap(),
+            "app.git",
+        ],
+    );
+    let forge = Forge {
+        root,
+        refused: Arc::default(),
+    };
+    let address = serve(
+        axum::Router::new()
+            .fallback(git_http)
+            .with_state(forge.clone()),
+    );
+    let repository = format!("{address}/app.git");
+
+    // Without the token, Git is refused.
+    let out = Command::new("git")
+        .args(["ls-remote", &repository])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(forge.refused.load(Ordering::Relaxed) > 0);
+
+    let credential = GitCredential {
+        url: format!("{address}/"),
+        username: "ci".into(),
+        token: GIT_TOKEN.into(),
+    };
+    // One that names another prefix: not used for this repository.
+    let elsewhere = GitCredential {
+        url: "https://git.example.org/".into(),
+        username: "ci".into(),
+        token: "a-token-of-another-forge".into(),
+    };
+    let home = server("home", vec![elsewhere.clone(), credential]);
+    let work = temp("agent");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: home.clone(),
+            token: TOKEN.into(),
+            name: "machine-a".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            // What the clone leaves on the machine is looked at below.
+            keep: true,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+
+    // A push: the server reads the workflow, the agent clones, both with the token.
+    let push = json!({
+        "ref": "refs/heads/main",
+        "before": "0".repeat(40),
+        "after": sha,
+        "created": true,
+        "repository": { "clone_url": repository, "full_name": "acme/app" },
+        "commits": [],
+    });
+    let (code, answer) = signed(&home, "push", &push);
+    assert_eq!(code, 201, "{answer}");
+    let (view, log) = finished(&home, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed), "{log}");
+    assert!(log.contains("  out | only for those let in"), "{log}");
+    // The token is nowhere: not in the log, nor in what the clone left on the machine.
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("ci:{GIT_TOKEN}"));
+    assert!(!log.contains(GIT_TOKEN) && !log.contains(&basic), "{log}");
+    assert_eq!(holding(&work, GIT_TOKEN.as_bytes()), Vec::<PathBuf>::new());
+    assert_eq!(holding(&work, basic.as_bytes()), Vec::<PathBuf>::new());
+
+    // A pull request from a fork: the server reads it, its job gets no credential.
+    let pull_request = json!({
+        "action": "opened",
+        "number": 4,
+        "pull_request": {
+            "number": 4,
+            "head": { "ref": "feature", "sha": sha, "repo": {
+                "clone_url": repository, "full_name": "someone/app" } },
+            "base": { "ref": "main", "sha": sha, "repo": {
+                "clone_url": repository, "full_name": "acme/app" } },
+        },
+        "repository": { "clone_url": repository, "full_name": "acme/app" },
+    });
+    let (code, answer) = signed(&home, "pull_request", &pull_request);
+    assert_eq!(
+        (code, answer["fork"].as_bool()),
+        (201, Some(true)),
+        "{answer}"
+    );
+    let (view, log) = finished(&home, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Failed), "{log}");
+    assert!(log.contains("cannot get the source"), "{log}");
+    assert_eq!(
+        view.jobs[0].state,
+        JobState::Done(runix_executor::Status::Failed {
+            step: 0,
+            code: None
+        })
+    );
+
+    // A server without the credential cannot read it.
+    let stranger = server("stranger", vec![elsewhere]);
+    let (code, answer) = signed(&stranger, "push", &push);
+    assert_eq!(code, 422, "{answer}");
+    assert!(
+        answer
+            .to_string()
+            .contains("cannot read .runix/pipeline.yml"),
+        "{answer}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}

@@ -53,6 +53,8 @@ pub struct ServerOptions {
     pub assistant: Option<runix_api::Assistant>,
     /// The file of the peers (`--peers`).
     pub peers: Option<std::path::PathBuf>,
+    /// The file of the credentials of the private repositories (`--git-credentials`).
+    pub git_credentials: Option<std::path::PathBuf>,
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -82,9 +84,21 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         notify,
         assistant,
         peers,
+        git_credentials,
     } = options;
     let peers = match peers.as_deref().map(crate::read_peers).transpose() {
         Ok(peers) => peers.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let git_credentials = match git_credentials
+        .as_deref()
+        .map(crate::read_git_credentials)
+        .transpose()
+    {
+        Ok(found) => found.unwrap_or_default(),
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
@@ -134,6 +148,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         isolate_forks,
         assistant,
         peers,
+        git_credentials,
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint

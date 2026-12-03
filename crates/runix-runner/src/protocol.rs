@@ -191,6 +191,9 @@ pub struct Assignment {
     /// The peers its `federate` steps may use: their addresses and tokens.
     #[serde(default)]
     pub peers: Vec<runix_executor::federation::PeerAccess>,
+    /// What opens its repository, when it is private: for its clone only.
+    #[serde(default)]
+    pub git: Option<crate::credentials::GitCredential>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

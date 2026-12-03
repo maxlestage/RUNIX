@@ -118,6 +118,9 @@ pub struct Policy {
     /// The other RUNIX the `federate` steps of the jobs may run pipelines on, and for
     /// which repositories (`--peers`).
     pub peers: Vec<runix_executor::federation::Peer>,
+    /// What opens the private repositories, by the prefix of their address
+    /// (`--git-credentials`): for the server, and the clones of their jobs.
+    pub git_credentials: Vec<runix_runner::credentials::GitCredential>,
 }
 
 impl Default for Policy {
@@ -130,6 +133,7 @@ impl Default for Policy {
             isolate_forks: false,
             assistant: None,
             peers: Vec::new(),
+            git_credentials: Vec::new(),
         }
     }
 }
@@ -1558,10 +1562,21 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                             planned,
                         )
                     };
+                    // What opens its repository, for its clone; never for a fork.
+                    let git = (!pipeline.fork)
+                        .then(|| {
+                            runix_runner::credentials::find(
+                                &server.config.policy.git_credentials,
+                                &pipeline.source.repository,
+                            )
+                        })
+                        .flatten()
+                        .cloned();
                     job.masks = given
                         .iter()
                         .map(|(_, v)| v.0.clone())
                         .chain(peers.iter().map(|p| p.token.clone()))
+                        .chain(git.iter().map(|g| g.token.clone()))
                         .collect();
                     job.tools = tools_of(&agent.profile);
                     agent.running.push(task);
@@ -1573,6 +1588,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         attempt: job.attempts,
                         secrets: given,
                         peers,
+                        git,
                     };
                     server.persist(inner).await;
                     return Json(assignment).into_response();

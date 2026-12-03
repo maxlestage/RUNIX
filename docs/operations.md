@@ -329,6 +329,29 @@ as JSON on its standard input (the document of a webhook) and as `RUNIX_EVENT`,
 `RUNIX_ENVIRONMENT`, its inputs as `RUNIX_INPUT_*`; it has 30 seconds, and a plugin
 that fails (its last line of error is logged) stops no other channel.
 
+## Private repositories
+
+`runix server --git-credentials git.yml` opens the private repositories over HTTPS:
+
+```yaml
+credentials:
+  - url: https://git.example.org/acme/
+    username: x-access-token
+    token_env: RUNIX_GIT_ACME_TOKEN
+```
+
+Each credential opens the repositories whose address starts with its `url` (the
+longest that matches), with a username and a token read from the variable it names
+when the server starts (it does not start without it): GitHub takes `x-access-token`
+and a token, GitLab `oauth2`, Bitbucket `x-token-auth`, Gitea and Forgejo the name of
+the user. The server reads the workflow of such a repository with it, and gives it to
+each job of its pipelines for its clone, never to a pull request from a fork. Git gets
+it as an HTTP header for that `url` only, through its environment: it is never on a
+command line, nor written in the clone, and it is masked in the logs. Repositories over
+SSH (`git@…`, `ssh://…`) are opened by the SSH keys of the server and of the agents, as
+Git always does. `runix server install -- --git-credentials /etc/runix/git.yml` takes
+the path from `/`, and keeps the tokens with the other secrets of the service.
+
 ## Federation
 
 `runix server --peers peers.yml` declares the other RUNIX that the `federate` steps of
