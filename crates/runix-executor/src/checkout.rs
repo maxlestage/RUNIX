@@ -1,7 +1,8 @@
 //! `checkout`: the files of the project, copied into the working directory of a job.
 //!
 //! In a Git repository, the files Git knows (tracked, or new and not ignored); anywhere
-//! else, every file but `.git`, `target` and `.runix`.
+//! else, every file but `.git`, `target` and `.runix`, except the plugins of the
+//! project (`.runix/plugins`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,7 +72,11 @@ fn is_run_output(project: &Path, path: &Path) -> bool {
 
 /// The files of the project that a job sees.
 pub fn files(project: &Path) -> Vec<PathBuf> {
-    git_files(project).unwrap_or_else(|| walk(project))
+    git_files(project).unwrap_or_else(|| {
+        let mut files = walk(project);
+        files.extend(walk(&project.join(runix_plugin::PROJECT_DIR)));
+        files
+    })
 }
 
 /// Copies the project into `workdir`; returns the number of files copied.

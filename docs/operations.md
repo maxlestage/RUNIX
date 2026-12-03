@@ -171,8 +171,10 @@ Among the jobs of a pipeline that are ready, those that failed the most in their
 the order of the plan. Nothing is skipped for it. The log says it: `handed out first
 among the ready jobs: it failed 2 of its last 5 runs`.
 
-Each job gets a fresh clone of its source. While the
-server does not answer, the agent keeps running its jobs and keeps their lines and
+Each job gets a fresh clone of its source, with the plugins of the project in it
+(`.runix/plugins`); the plugins of the machine are those of the folders of
+`RUNIX_PLUGIN_PATH` in the environment of the agent (see
+[workflows](workflow.md#plugins)). While the server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back.
 
 ```sh
@@ -187,7 +189,8 @@ system in `/etc/systemd/system`), on a Mac a LaunchAgent of launchd
 (`~/Library/LaunchAgents/org.runix.agent.plist`, its output in
 `~/Library/Logs/runix-agent.log`), in the session of the user, where Xcode and the
 simulators are. The service runs this `runix` with the options given, and the `PATH` of
-the shell it was installed from, so it finds the same tools. The token is never on its
+the shell it was installed from (and its `RUNIX_PLUGIN_PATH`), so it finds the same
+tools and plugins. The token is never on its
 command line: in `~/.config/runix/agent.env` (Linux) or in the property list (macOS),
 readable by its owner only. Without `--start`, it says how to start it (`systemctl
 --user enable --now runix-agent.service`, `launchctl bootstrap gui/UID …`); a user

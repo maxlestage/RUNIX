@@ -158,6 +158,13 @@ fn every_workflow_of_the_docs_is_valid() {
                 }
                 continue;
             }
+            // The manifest of a plugin, read by its own parser.
+            if block.starts_with("name:") {
+                if let Err(e) = runix_plugin::manifest(&block) {
+                    panic!("docs/{page}:\n{block}\n{e}");
+                }
+                continue;
+            }
             count += 1;
             if let Err(e) = runix_workflow::parse(&block) {
                 panic!("docs/{page}:\n{block}\n{}", e.problems().join("\n"));

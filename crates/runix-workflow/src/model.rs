@@ -292,6 +292,8 @@ pub enum Step {
     /// `coverage: lcov.info`: a coverage report (LCOV or Cobertura XML), read even when
     /// a step before it failed.
     Coverage(CoverageStep),
+    /// `plugin: greet@1.2`, with its inputs under `with:`.
+    Plugin(PluginStep),
     /// Anything else: reported by the validation, with its keys.
     Unknown(IndexMap<String, IgnoredAny>),
 }
@@ -302,6 +304,18 @@ pub struct RunStep {
     pub run: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub with: IndexMap<String, Scalar>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginStep {
+    /// The plugin, and the versions of it the step takes: `greet`, `greet@1.2`.
+    pub plugin: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Its inputs.
     #[serde(default)]
     pub with: IndexMap<String, Scalar>,
 }

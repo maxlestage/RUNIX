@@ -38,6 +38,7 @@ fn runix(home: &Path, token: Option<&str>, args: &[&str]) -> (bool, String) {
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("RUNIX_TOKEN")
+        .env("RUNIX_PLUGIN_PATH", home.join("plugins"))
         .env("NO_COLOR", "1");
     if let Some(t) = token {
         command.env("RUNIX_TOKEN", t);
@@ -244,6 +245,12 @@ fn an_installed_agent_registers_with_its_server() {
         "{env:?}"
     );
     assert!(env.iter().any(|(k, _)| k == "PATH"), "{env:?}");
+    // It finds the plugins of the machine this shell finds.
+    assert!(
+        env.iter()
+            .any(|(k, v)| k == "RUNIX_PLUGIN_PATH" && Path::new(v) == home.join("plugins")),
+        "{env:?}"
+    );
     let _agent = Child(
         Command::new(&args[0])
             .args(&args[1..])
