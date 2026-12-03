@@ -2307,6 +2307,7 @@ dependencies = [
  "md-5",
  "semver",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha1",
  "sha2",

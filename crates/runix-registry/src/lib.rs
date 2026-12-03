@@ -12,6 +12,8 @@
 //!   repository API (PEP 503) `pip install` reads, for wheels and source distributions.
 //! - A **Maven repository**, laid out as Maven reads and writes one, so `mvn deploy`
 //!   publishes to it and `mvn` resolves dependencies from it.
+//! - A **RubyGems repository**: `gem push` publishes to it, `gem install` reads its
+//!   compact index and installs from it.
 //! - **Generic packages**: any file under a package and a version, put and fetched with
 //!   plain HTTP.
 
@@ -21,3 +23,4 @@ pub mod maven;
 pub mod npm;
 pub mod oci;
 pub mod pypi;
+pub mod rubygems;

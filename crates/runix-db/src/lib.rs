@@ -594,6 +594,27 @@ impl Db {
     }
 
     /// Keeps a file of the Maven repository (its metadata replaced).
+    /// Keeps a pushed gem.
+    pub async fn save_gem(&self, gem: &runix_registry::rubygems::Stored) -> Result<(), Error> {
+        sqlx::query("INSERT INTO rubygems (file, name, body) VALUES ($1, $2, $3)")
+            .bind(gem.file_name())
+            .bind(&gem.name)
+            .bind(Json(gem))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The pushed gems, the oldest first.
+    pub async fn gems(&self) -> Result<Vec<runix_registry::rubygems::Stored>, Error> {
+        let rows = sqlx::query("SELECT body FROM rubygems ORDER BY (body->>'at')::bigint, file")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("gem", row.try_get("body")?))
+            .collect()
+    }
+
     pub async fn save_maven_file(&self, file: &runix_registry::maven::Stored) -> Result<(), Error> {
         sqlx::query(
             "INSERT INTO maven_files (path, body) VALUES ($1, $2)
