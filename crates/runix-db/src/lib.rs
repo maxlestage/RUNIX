@@ -9,7 +9,7 @@ use runix_runner::protocol::{AuditEntry, JobState, Line, Release, Source, Stored
 use runix_runner_agent::Profile;
 pub use runix_secrets::Sealed;
 use runix_workflow::Plan;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::types::Json;
 use sqlx::{Executor, Row};
 
@@ -147,12 +147,23 @@ fn decode<T: serde::de::DeserializeOwned>(
 impl Db {
     /// Connects, and brings the schema up to date.
     pub async fn connect(url: &str) -> Result<Db, Error> {
+        let options: PgConnectOptions = url.parse()?;
         let pool = PgPoolOptions::new()
             .max_connections(8)
             .acquire_timeout(std::time::Duration::from_secs(10))
-            .connect(url)
+            .connect_with(options.application_name(APPLICATION))
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Db { pool })
+    }
+
+    /// Connects, leaving the schema as it is (to back it up before an upgrade).
+    pub async fn connect_as_is(url: &str) -> Result<Db, Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(url)
+            .await?;
         Ok(Db { pool })
     }
 
@@ -848,6 +859,71 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
 /// local port, removed when dropped.
 pub mod backup;
 
+/// The name the connections of a RUNIX server give PostgreSQL: an upgrade sees them.
+pub const APPLICATION: &str = "runix-server";
+
+/// What upgrading a database to this version of RUNIX would do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upgrade {
+    /// The version of PostgreSQL.
+    pub postgres: String,
+    /// The migrations applied to it.
+    pub applied: Vec<i64>,
+    /// The migrations of this version not applied yet: version and description.
+    pub pending: Vec<(i64, String)>,
+    /// Migrations applied by a later version of RUNIX: this one cannot run on it.
+    pub unknown: Vec<i64>,
+    /// The connections of RUNIX servers to the database now.
+    pub servers: i64,
+}
+
+/// What upgrading the database at `url` would do, read without changing anything.
+pub async fn upgrade_plan(url: &str) -> Result<Upgrade, Error> {
+    use sqlx::Connection;
+    let (postgres, applied) = inspect(url).await?;
+    let migrator = sqlx::migrate!("./migrations");
+    let pending = migrator
+        .iter()
+        .filter(|m| !applied.contains(&m.version))
+        .map(|m| (m.version, m.description.to_string()))
+        .collect();
+    let unknown = applied
+        .iter()
+        .copied()
+        .filter(|v| !migrator.version_exists(*v))
+        .collect();
+    let mut connection = sqlx::PgConnection::connect(url).await?;
+    let servers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE application_name = $1 AND datname = current_database()",
+    )
+    .bind(APPLICATION)
+    .fetch_one(&mut connection)
+    .await?;
+    Ok(Upgrade {
+        postgres,
+        applied,
+        pending,
+        unknown,
+        servers,
+    })
+}
+
+/// Applies the migrations of this version to the database at `url`, up to `until` (all
+/// of them without it); those it applied.
+pub async fn upgrade(url: &str, until: Option<i64>) -> Result<Vec<i64>, Error> {
+    use sqlx::Connection;
+    let (_, before) = inspect(url).await?;
+    let migrator = sqlx::migrate!("./migrations");
+    let mut connection = sqlx::PgConnection::connect(url).await?;
+    match until {
+        Some(target) => migrator.run_to(target, &mut connection).await?,
+        None => migrator.run(&mut connection).await?,
+    }
+    let (_, after) = inspect(url).await?;
+    Ok(after.into_iter().filter(|v| !before.contains(v)).collect())
+}
+
 /// The migrations this version of RUNIX knows, by version.
 pub fn known_migrations() -> Vec<i64> {
     sqlx::migrate!("./migrations")
@@ -892,6 +968,39 @@ pub mod scratch {
     pub const IMAGE: &str = "postgres:18-alpine";
 
     impl Postgres {
+        /// Runs `sql` with `psql` in the container; what it printed (unaligned, tuples
+        /// only), or why not.
+        pub fn psql(&self, sql: &str) -> Result<String, String> {
+            let out = self
+                .psql_command(sql, "psql")
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            }
+        }
+
+        /// `psql` running `sql` in the container, connected as `application`.
+        pub fn psql_command(&self, sql: &str, application: &str) -> Command {
+            let mut command = Command::new("docker");
+            command.args([
+                "exec",
+                "--env",
+                &format!("PGAPPNAME={application}"),
+                &self.container,
+                "psql",
+                "--username=runix",
+                "--no-align",
+                "--tuples-only",
+                "--set=ON_ERROR_STOP=1",
+                "--command",
+                sql,
+            ]);
+            command
+        }
+
         /// `Err` with the reason when Docker is not there or the database does not start.
         pub fn start() -> Result<Postgres, String> {
             let out = Command::new("docker")
