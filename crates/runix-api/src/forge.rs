@@ -1,8 +1,9 @@
 //! Status checks: the state of a pipeline started by a webhook, reported on its commit
-//! at the Git forge (GitHub, or Gitea and Forgejo, which take the same request): pending
-//! when it is created, then success, failure or error when it ends, with a link to the
-//! pipeline. A pull request shows it. Needs a token of the forge (`--forge-token`, or
-//! `RUNIX_FORGE_TOKEN`) allowed to set commit statuses.
+//! at the Git forge (GitHub, or Gitea and Forgejo, which take the same request; GitLab,
+//! through its API v4): pending when it is created, then success, failure or error when
+//! it ends, with a link to the pipeline. A pull (or merge) request shows it. Needs a
+//! token of the forge (`--forge-token`, or `RUNIX_FORGE_TOKEN`) allowed to set commit
+//! statuses.
 
 use std::time::Duration;
 
@@ -32,6 +33,11 @@ pub(crate) fn status_url(
     api_url
         .filter(|u| u.contains("/api/"))
         .map(|u| format!("{}/statuses/{sha}", u.trim_end_matches('/')))
+}
+
+/// The API v4 of GitLab (`…/api/v4/projects/ID/…`), which has its own words.
+fn gitlab(url: &str) -> bool {
+    url.contains("/api/v4/projects/")
 }
 
 /// A status: its state, its description, and its context.
@@ -143,11 +149,23 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
             return;
         }
     };
-    let mut body = serde_json::json!({
-        "state": status.state,
-        "description": status.description,
-        "context": status.context,
-    });
+    let mut body = if gitlab(&url) {
+        serde_json::json!({
+            "state": match status.state {
+                "failure" => "failed",
+                "error" => "canceled",
+                other => other,
+            },
+            "description": status.description,
+            "name": status.context,
+        })
+    } else {
+        serde_json::json!({
+            "state": status.state,
+            "description": status.description,
+            "context": status.context,
+        })
+    };
     if let Some(target) = status.target {
         body["target_url"] = target.into();
     }
@@ -232,11 +250,29 @@ fn deliver_comment(
             .filter(|b| b.contains(marker))
             .and(c["id"].as_u64())
     });
+    let payload = serde_json::json!({ "body": body });
+    // GitLab: the notes of the merge request, one changed by its own address.
+    if gitlab(url) {
+        return match found {
+            Some(id) => answer(
+                agent
+                    .put(format!("{}/{id}", url.trim_end_matches('/')))
+                    .header("Authorization", &auth)
+                    .send_json(&payload),
+            ),
+            None => answer(
+                agent
+                    .post(url)
+                    .header("Authorization", &auth)
+                    .send_json(&payload),
+            ),
+        }
+        .map(|_| ());
+    }
     let edit = found.and_then(|id| {
         let (base, _) = url.trim_end_matches('/').rsplit_once("/issues/")?;
         Some(format!("{base}/issues/comments/{id}"))
     });
-    let payload = serde_json::json!({ "body": body });
     match edit {
         Some(edit) => answer(
             agent

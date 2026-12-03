@@ -2,7 +2,9 @@
 //!
 //! `POST /api/v1/hooks/git` takes the webhooks of GitHub, and of Gitea and Forgejo,
 //! which send the same `X-Hub-Signature-256` (HMAC-SHA256 of the body with the shared
-//! secret) and the same push payload. A request without a valid signature is refused.
+//! secret) and the same push payload. It takes those of GitLab too, which send the
+//! secret itself (`X-Gitlab-Token`) and their own payloads: pushes, tags and merge
+//! requests. A request without a valid signature, or token, is refused.
 //!
 //! For a push, the server reads `.runix/pipeline.yml` at the pushed commit, checks its
 //! `trigger:` (branches, tags, changed paths) and, when the push starts it, creates the
@@ -100,6 +102,21 @@ pub(crate) fn signed(secret: &str, body: &[u8], header: Option<&str>) -> bool {
     mac.verify_slice(&signature).is_ok()
 }
 
+/// The token GitLab sent is the secret: compared in constant time, through their MACs.
+pub(crate) fn same(secret: &str, token: Option<&str>) -> bool {
+    let Some(token) = token else {
+        return false;
+    };
+    let mac = |text: &str| {
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"runix-gitlab-token").expect("any key fits");
+        mac.update(text.as_bytes());
+        mac
+    };
+    mac(secret)
+        .verify_slice(&mac(token).finalize().into_bytes())
+        .is_ok()
+}
+
 fn answer(code: StatusCode, value: serde_json::Value) -> Response {
     (code, Json(value)).into_response()
 }
@@ -112,6 +129,20 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
         )
         .into_response();
     };
+    if let Some(event) = headers.get("x-gitlab-event") {
+        let token = headers.get("x-gitlab-token").and_then(|v| v.to_str().ok());
+        if !same(secret, token) {
+            return refuse(StatusCode::UNAUTHORIZED, "invalid token").into_response();
+        }
+        return match event.to_str().unwrap_or("") {
+            "Push Hook" | "Tag Push Hook" => gitlab_push(&server, &body).await,
+            "Merge Request Hook" => gitlab_merge_request(&server, &body).await,
+            other => answer(
+                StatusCode::OK,
+                serde_json::json!({ "ignored": format!("`{other}` events are not handled yet") }),
+            ),
+        };
+    }
     let signature = headers
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok());
@@ -134,6 +165,21 @@ pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: 
     }
 }
 
+/// A push, whichever forge told it.
+struct Pushed {
+    reference: String,
+    before: String,
+    after: String,
+    deleted: bool,
+    /// A new branch, or a forced push: what changed is not known.
+    rewritten: bool,
+    clone_url: String,
+    commits: Vec<Commit>,
+    /// All its commits are in `commits` (GitLab sends the first 20).
+    complete: bool,
+    status_url: Option<String>,
+}
+
 async fn push(server: &Shared, body: &[u8]) -> Response {
     let push: Push = match serde_json::from_slice(body) {
         Ok(p) => p,
@@ -142,6 +188,33 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
                 .into_response();
         }
     };
+    let status_url = crate::forge::status_url(
+        push.repository.statuses_url.as_deref(),
+        push.repository.url.as_deref(),
+        &push.after,
+    );
+    pushed(
+        server,
+        Pushed {
+            reference: push.reference,
+            before: push.before,
+            after: push.after,
+            deleted: push.deleted,
+            rewritten: push.created || push.forced,
+            clone_url: push.repository.clone_url,
+            commits: push.commits,
+            complete: true,
+            status_url,
+        },
+    )
+    .await
+}
+
+fn zeros(sha: &str) -> bool {
+    sha.is_empty() || sha.bytes().all(|b| b == b'0')
+}
+
+async fn pushed(server: &Shared, push: Pushed) -> Response {
     if push.deleted {
         return answer(
             StatusCode::OK,
@@ -165,11 +238,8 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
                 }
             }
         }
-        let new_or_rewritten = push.created
-            || push.forced
-            || push.before.is_empty()
-            || push.before.bytes().all(|b| b == b'0');
-        if !new_or_rewritten && !push.commits.is_empty() {
+        let new_or_rewritten = push.rewritten || zeros(&push.before);
+        if !new_or_rewritten && push.complete && !push.commits.is_empty() {
             changed = Some(paths.clone());
         }
         (
@@ -201,15 +271,11 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
         );
     };
     let origin = Origin {
-        status_url: crate::forge::status_url(
-            push.repository.statuses_url.as_deref(),
-            push.repository.url.as_deref(),
-            &push.after,
-        ),
+        status_url: push.status_url,
         ..Origin::default()
     };
     let source = Source {
-        repository: push.repository.clone_url,
+        repository: push.clone_url,
         revision: push.after,
     };
     start(
@@ -273,31 +339,13 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
             .into_response();
         }
     };
-    if event.action == "closed" {
-        let pr = event.pull_request;
-        let Some(head) = pr.head.repo else {
-            return answer(
-                StatusCode::OK,
-                serde_json::json!({ "ignored": "the repository of the pull request is gone" }),
-            );
-        };
-        let mut inner = server.inner.lock().await;
-        let teardowns = crate::deploys::close(&mut inner, pr.number, &head.clone_url);
-        server.persist(&mut inner).await;
-        return answer(
-            StatusCode::OK,
-            serde_json::json!({ "closed": pr.number, "teardowns": teardowns }),
-        );
-    }
-    if !matches!(
-        event.action.as_str(),
-        "opened" | "reopened" | "synchronize" | "synchronized" | "ready_for_review"
-    ) {
-        return answer(
-            StatusCode::OK,
-            serde_json::json!({ "ignored": format!("pull request {}", event.action) }),
-        );
-    }
+    let action = match event.action.as_str() {
+        "closed" => Proposal::Closed,
+        "opened" | "reopened" | "synchronize" | "synchronized" | "ready_for_review" => {
+            Proposal::Changed
+        }
+        other => Proposal::Ignored(format!("pull request {other}")),
+    };
     let pr = event.pull_request;
     let Some(head) = pr.head.repo else {
         return answer(
@@ -310,43 +358,243 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
         .repo
         .as_ref()
         .is_none_or(|base| base.full_name != head.full_name);
+    let status_url = event.repository.as_ref().and_then(|r| {
+        crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), &pr.head.sha)
+    });
+    let comments_url = pr.comments_url.clone().or_else(|| {
+        event
+            .repository
+            .as_ref()
+            .and_then(|r| r.url.as_deref())
+            .filter(|u| u.contains("/api/"))
+            .map(|u| format!("{}/issues/{}/comments", u.trim_end_matches('/'), pr.number))
+    });
+    proposed(
+        server,
+        Proposed {
+            action,
+            number: pr.number,
+            head_reference: pr.head.reference,
+            head_sha: pr.head.sha,
+            clone_url: head.clone_url,
+            target: pr.base.reference,
+            fork,
+            status_url,
+            comments_url,
+        },
+    )
+    .await
+}
+
+/// What happened to a pull (or merge) request.
+enum Proposal {
+    /// Opened, reopened, or new commits: its pipeline runs.
+    Changed,
+    /// Closed, merged or not: its preview environments go.
+    Closed,
+    Ignored(String),
+}
+
+/// A pull request, or a merge request, whichever forge told it.
+struct Proposed {
+    action: Proposal,
+    number: u64,
+    head_reference: String,
+    head_sha: String,
+    /// The repository it comes from.
+    clone_url: String,
+    /// The branch it targets.
+    target: String,
+    fork: bool,
+    status_url: Option<String>,
+    comments_url: Option<String>,
+}
+
+async fn proposed(server: &Shared, pr: Proposed) -> Response {
+    match pr.action {
+        Proposal::Ignored(why) => {
+            return answer(StatusCode::OK, serde_json::json!({ "ignored": why }));
+        }
+        Proposal::Closed => {
+            let mut inner = server.inner.lock().await;
+            let teardowns = crate::deploys::close(&mut inner, pr.number, &pr.clone_url);
+            server.persist(&mut inner).await;
+            return answer(
+                StatusCode::OK,
+                serde_json::json!({ "closed": pr.number, "teardowns": teardowns }),
+            );
+        }
+        Proposal::Changed => {}
+    }
     let origin = Origin {
         pull_request: Some(pr.number),
-        fork,
-        isolated: fork && server.config.policy.isolate_forks,
-        status_url: event.repository.as_ref().and_then(|r| {
-            crate::forge::status_url(r.statuses_url.as_deref(), r.url.as_deref(), &pr.head.sha)
-        }),
-        comments_url: pr.comments_url.clone().or_else(|| {
-            event
-                .repository
-                .as_ref()
-                .and_then(|r| r.url.as_deref())
-                .filter(|u| u.contains("/api/"))
-                .map(|u| format!("{}/issues/{}/comments", u.trim_end_matches('/'), pr.number))
-        }),
+        fork: pr.fork,
+        isolated: pr.fork && server.config.policy.isolate_forks,
+        status_url: pr.status_url,
+        comments_url: pr.comments_url,
     };
     let context = Context {
-        branch: Some(pr.head.reference.clone()),
+        branch: Some(pr.head_reference.clone()),
         tag: None,
         event: Some("pull_request".into()),
     };
     let git_event = GitEvent::PullRequest {
-        target: pr.base.reference,
+        target: pr.target,
         paths: Vec::new(),
     };
     let source = Source {
-        repository: head.clone_url,
-        revision: pr.head.sha,
+        repository: pr.clone_url,
+        revision: pr.head_sha,
     };
     start(
         server,
         source,
-        format!("refs/heads/{}", pr.head.reference),
+        format!("refs/heads/{}", pr.head_reference),
         git_event,
         context,
         None,
         origin,
+    )
+    .await
+}
+
+/// A project of GitLab, as its webhooks describe it.
+#[derive(Deserialize)]
+struct GitLabProject {
+    id: u64,
+    git_http_url: String,
+    web_url: String,
+    path_with_namespace: String,
+}
+
+impl GitLabProject {
+    /// The API of the project (`https://gitlab.example.org/api/v4/projects/42`): the
+    /// address of the instance is its web address without the path of the project.
+    fn api(&self) -> Option<String> {
+        let base = self
+            .web_url
+            .trim_end_matches('/')
+            .strip_suffix(&self.path_with_namespace)?
+            .trim_end_matches('/');
+        Some(format!("{base}/api/v4/projects/{}", self.id))
+    }
+}
+
+#[derive(Deserialize)]
+struct GitLabPush {
+    #[serde(rename = "ref")]
+    reference: String,
+    #[serde(default)]
+    before: String,
+    after: String,
+    project: GitLabProject,
+    #[serde(default)]
+    commits: Vec<Commit>,
+    #[serde(default)]
+    total_commits_count: usize,
+}
+
+/// A push or a tag, as GitLab tells it: a deleted branch or tag comes with a commit
+/// of zeros; it says up to 20 of its commits.
+async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
+    let push: GitLabPush = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => {
+            return refuse(StatusCode::BAD_REQUEST, format!("not a push payload: {e}"))
+                .into_response();
+        }
+    };
+    let status_url = push
+        .project
+        .api()
+        .map(|api| format!("{api}/statuses/{}", push.after));
+    let complete = push.commits.len() >= push.total_commits_count;
+    pushed(
+        server,
+        Pushed {
+            deleted: zeros(&push.after),
+            rewritten: false,
+            reference: push.reference,
+            before: push.before,
+            after: push.after,
+            clone_url: push.project.git_http_url,
+            commits: push.commits,
+            complete,
+            status_url,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct GitLabMergeRequestEvent {
+    /// The project it targets: where its statuses and its comment go.
+    project: GitLabProject,
+    object_attributes: GitLabMergeRequest,
+}
+
+#[derive(Deserialize)]
+struct GitLabMergeRequest {
+    iid: u64,
+    source_branch: String,
+    target_branch: String,
+    source_project_id: u64,
+    target_project_id: u64,
+    #[serde(default)]
+    action: Option<String>,
+    /// Present when an update brought new commits.
+    #[serde(default)]
+    oldrev: Option<String>,
+    last_commit: GitLabCommit,
+    source: GitLabSource,
+}
+
+#[derive(Deserialize)]
+struct GitLabCommit {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct GitLabSource {
+    git_http_url: String,
+}
+
+/// A merge request, as GitLab tells it: opened, reopened, or updated with new commits,
+/// its pipeline runs; closed or merged, its previews go; anything else is ignored.
+async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
+    let event: GitLabMergeRequestEvent = match serde_json::from_slice(body) {
+        Ok(e) => e,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("not a merge request payload: {e}"),
+            )
+            .into_response();
+        }
+    };
+    let mr = event.object_attributes;
+    let action = match mr.action.as_deref().unwrap_or("") {
+        "open" | "reopen" => Proposal::Changed,
+        "update" if mr.oldrev.is_some() => Proposal::Changed,
+        "close" | "merge" => Proposal::Closed,
+        other => Proposal::Ignored(format!("merge request {other}")),
+    };
+    let api = event.project.api();
+    proposed(
+        server,
+        Proposed {
+            action,
+            number: mr.iid,
+            status_url: api
+                .as_ref()
+                .map(|api| format!("{api}/statuses/{}", mr.last_commit.id)),
+            comments_url: api.map(|api| format!("{api}/merge_requests/{}/notes", mr.iid)),
+            head_reference: mr.source_branch,
+            head_sha: mr.last_commit.id,
+            clone_url: mr.source.git_http_url,
+            target: mr.target_branch,
+            fork: mr.source_project_id != mr.target_project_id,
+        },
     )
     .await
 }
@@ -524,5 +772,37 @@ mod tests {
         assert!(!signed(secret, body, Some(&good)));
         assert!(!signed(secret, body, None));
         assert!(!signed(secret, body, Some("sha256=zz")));
+    }
+
+    #[test]
+    fn the_token_of_gitlab_is_the_secret() {
+        assert!(same("a-shared-secret", Some("a-shared-secret")));
+        assert!(!same("a-shared-secret", Some("a-shared-secreT")));
+        assert!(!same("a-shared-secret", Some("")));
+        assert!(!same("a-shared-secret", None));
+    }
+
+    #[test]
+    fn the_api_of_a_project_of_gitlab() {
+        let project = |web_url: &str| GitLabProject {
+            id: 42,
+            git_http_url: String::new(),
+            web_url: web_url.into(),
+            path_with_namespace: "acme/tools/app".into(),
+        };
+        assert_eq!(
+            project("https://gitlab.example.org/acme/tools/app")
+                .api()
+                .as_deref(),
+            Some("https://gitlab.example.org/api/v4/projects/42")
+        );
+        // Under a path of its own.
+        assert_eq!(
+            project("https://example.org/gitlab/acme/tools/app/")
+                .api()
+                .as_deref(),
+            Some("https://example.org/gitlab/api/v4/projects/42")
+        );
+        assert_eq!(project("https://example.org/other").api(), None);
     }
 }
