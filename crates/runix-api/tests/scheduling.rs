@@ -1,0 +1,203 @@
+//! The adaptive scheduler, on a real server and PostgreSQL: a job goes to the free
+//! machine where it passed the fastest, to another when that one is busy, and the
+//! server remembers the times when it starts again. Skipped where Docker is not here.
+
+use std::time::Duration;
+
+use runix_executor::Status;
+use runix_runner::Client;
+use runix_runner::protocol::{self, Register, Source, Submit, Submitted};
+use runix_runner_agent::{Capability, Machine, Profile};
+
+const TOKEN: &str = "test-scheduling-token";
+
+fn start_on(url: &str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: std::env::temp_dir().join(format!("runix-scheduling-{}", std::process::id())),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    let url = url.to_owned();
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let db = runix_db::Db::connect(&url).await.unwrap();
+            let app = runix_api::open(config, db).await.unwrap();
+            ready.send(()).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await
+        })
+    });
+    started.recv_timeout(Duration::from_secs(60)).unwrap();
+    format!("http://{address}")
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+const WORKFLOW: &str = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n";
+
+fn submit(server: &str) -> u64 {
+    let mut response = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: WORKFLOW.to_owned(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "abc123".into(),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: Some("push".into()),
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response
+        .body_mut()
+        .read_json::<Submitted>()
+        .unwrap()
+        .pipeline
+}
+
+fn log(server: &str, pipeline: u64) -> String {
+    http()
+        .get(format!(
+            "{server}{}",
+            protocol::log(protocol::Task { pipeline, job: 0 })
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap()
+}
+
+fn profile(name: &str) -> Profile {
+    Profile {
+        machine: Machine {
+            name: name.into(),
+            platform: "linux".into(),
+            execution: "real".into(),
+            architecture: "x86_64".into(),
+            os_version: String::new(),
+            cpus: 4,
+            memory: 8 << 30,
+            disk_free: 50 << 30,
+        },
+        capabilities: vec![Capability {
+            name: "git".into(),
+            available: true,
+            detail: "test".into(),
+        }],
+        simulators: Vec::new(),
+        pools: runix_runner_agent::pools("linux", |n| n == "git"),
+    }
+}
+
+/// Registered with one job at a time; its secret, to come back after a restart.
+fn agent(server: &str, name: &str) -> (Client, String) {
+    let mut client = Client::new(server);
+    let registered = client
+        .register(&Register {
+            token: TOKEN.into(),
+            name: name.into(),
+            capacity: 1,
+            profile: profile(name),
+        })
+        .unwrap();
+    (client, registered.secret)
+}
+
+fn passed() -> runix_executor::JobResult {
+    runix_executor::JobResult {
+        id: "build".into(),
+        status: Status::Passed,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+    }
+}
+
+#[test]
+fn a_job_goes_to_the_free_machine_where_it_passed_the_fastest() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let server = start_on(&postgres.url);
+    let (slow, slow_secret) = agent(&server, "slow-box");
+    let (fast, fast_secret) = agent(&server, "fast-box");
+
+    // Never run: the machine that asks first has it; the other, the next one.
+    let first = submit(&server);
+    let on_slow = slow.next().unwrap().expect("a job for the first machine");
+    assert_eq!(on_slow.task.pipeline, first);
+    let second = submit(&server);
+    assert!(slow.next().unwrap().is_none(), "one job at a time");
+    let on_fast = fast.next().unwrap().expect("a job for the other machine");
+    assert_eq!(on_fast.task.pipeline, second);
+    std::thread::sleep(Duration::from_millis(50));
+    fast.finish(on_fast.task, passed()).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    slow.finish(on_slow.task, passed()).unwrap();
+    assert!(!log(&server, first).contains("placed on"));
+
+    // Timed on both: it waits for the fast machine, though the slow one asks first.
+    let third = submit(&server);
+    assert!(slow.next().unwrap().is_none(), "the slow machine got it");
+    let given = fast.next().unwrap().expect("the job, on the fast machine");
+    assert_eq!(given.task.pipeline, third);
+    let said = log(&server, third);
+    assert!(
+        said.contains("placed on fast-box, where it passed in")
+            && said.contains("timed on 2 machines"),
+        "{said}"
+    );
+
+    // The fast machine busy: the slow one has the next, rather than a wait.
+    let fourth = submit(&server);
+    let given_slow = slow.next().unwrap().expect("the job, on the free machine");
+    assert_eq!(given_slow.task.pipeline, fourth);
+    assert!(log(&server, fourth).contains("placed on slow-box, where it passed in"));
+    fast.finish(given.task, passed()).unwrap();
+    slow.finish(given_slow.task, passed()).unwrap();
+
+    // Another server process on the same database remembers the times.
+    let again = start_on(&postgres.url);
+    let slow = Client::resume(&again, &slow_secret);
+    let fast = Client::resume(&again, &fast_secret);
+    let fifth = submit(&again);
+    assert!(slow.next().unwrap().is_none(), "the times were forgotten");
+    let given = fast.next().unwrap().expect("the job, on the fast machine");
+    assert_eq!(given.task.pipeline, fifth);
+    assert!(log(&again, fifth).contains("placed on fast-box"));
+    fast.finish(given.task, passed()).unwrap();
+}

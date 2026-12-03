@@ -441,3 +441,38 @@ async fn the_crates_of_the_registry_are_kept_in_order_and_yanked_in_place() {
     let kept = db.crates().await.unwrap();
     assert_eq!(kept, vec![first, published("0.9.0", 2)]);
 }
+
+#[tokio::test]
+async fn only_the_last_durations_of_a_job_on_a_machine_stay() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let run = |job: &str, machine: &str, millis| runix_db::DurationRow {
+        repository: "repo".into(),
+        pipeline: "ci".into(),
+        job: job.into(),
+        machine: machine.into(),
+        millis,
+    };
+    for millis in 1..=8 {
+        db.save_duration(&run("build", "mac-mini", millis * 1000))
+            .await
+            .unwrap();
+    }
+    db.save_duration(&run("build", "linux-01", 500))
+        .await
+        .unwrap();
+    db.save_duration(&run("test", "mac-mini", 700))
+        .await
+        .unwrap();
+    let kept = db.durations().await.unwrap();
+    let on = |job: &str, machine: &str| -> Vec<u64> {
+        kept.iter()
+            .filter(|r| r.job == job && r.machine == machine)
+            .map(|r| r.millis)
+            .collect()
+    };
+    assert_eq!(on("build", "mac-mini"), [4000, 5000, 6000, 7000, 8000]);
+    assert_eq!(on("build", "linux-01"), [500]);
+    assert_eq!(on("test", "mac-mini"), [700]);
+    assert_eq!(kept.len(), 7);
+}

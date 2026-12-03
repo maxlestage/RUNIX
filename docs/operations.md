@@ -151,8 +151,13 @@ runix agent run --server http://ci.example.org:7878 --capacity 2
 
 An agent detects what its machine is (system, architecture, CPUs, memory, disk, tools
 such as Git, Docker, Xcode, Swift, the simulators of a Mac) and sends it when it
-registers: the scheduler only gives it the jobs it can run, the least loaded machine
-first, and says why a job waits. Each job gets a fresh clone of its source. While the
+registers: the scheduler only gives it the jobs it can run, and says why a job waits.
+Between the compatible machines that have room, a job goes to the one where it passed
+the fastest: the server keeps the last 5 times of each job (repository, pipeline, job)
+on each machine, in the database, and takes their median. It never waits for that
+machine while it is busy; a job no machine has run yet goes to the least loaded one.
+The log of the job says it: `placed on mac-mini, where it passed in 42.0 s (the median
+of its last runs; timed on 2 machines)`. Each job gets a fresh clone of its source. While the
 server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back.
 
