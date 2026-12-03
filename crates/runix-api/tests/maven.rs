@@ -229,10 +229,14 @@ fn mvn_deploys_and_resolves_with_the_repository() {
         let (ok, said) = owner.run(&library(&root, version), &["deploy", &deploy]);
         assert!(ok, "{said}");
     }
-    // A release is never deployed again; never by a viewer.
-    std::thread::sleep(Duration::from_secs(2));
-    let (ok, said) = owner.run(&library(&root, "1.0.0"), &["clean", "deploy", &deploy]);
-    assert!(!ok);
+    // A release is never deployed again with other bytes (here, another greeting);
+    // never by a viewer.
+    let changed = library(&root, "1.0.0");
+    let source = changed.join("src/main/java/org/runix/test/Hello.java");
+    let text = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, text.replace("hello from", "hello again from")).unwrap();
+    let (ok, said) = owner.run(&changed, &["clean", "deploy", &deploy]);
+    assert!(!ok, "{said}");
     assert!(said.contains("409"), "{said}");
     let (ok, said) = reader.run(&library(&root, "1.2.0"), &["deploy", &deploy]);
     assert!(!ok);
