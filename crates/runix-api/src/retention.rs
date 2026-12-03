@@ -92,6 +92,7 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             .flat_map(|r| {
                 r.assets
                     .iter()
+                    .filter(|a| a.attached.is_none())
                     .map(|a| (r.provenance.pipeline, a.job, a.artifact.clone()))
             })
             .collect();

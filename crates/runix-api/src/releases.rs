@@ -117,6 +117,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
                     path: file.path.clone(),
                     sha256: file.sha256.clone(),
                     size: file.size,
+                    attached: None,
                 });
             }
         }
@@ -125,6 +126,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
         repository: pipeline.source.repository.clone(),
         commit: pipeline.source.revision.clone(),
         branch: pipeline.branch.clone(),
+        tag: pipeline.tag.clone(),
         pipeline: pipeline.id,
         pipeline_name: pipeline.plan.name.clone(),
         outcome: v.outcome.unwrap_or(Outcome::Failed),

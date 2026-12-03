@@ -311,6 +311,26 @@ In `pip.conf`, `index-url = https://__token__:TOKEN@ci.example.org/registry/pypi
 in `~/.pypirc`, a repository with that `repository` (`…/legacy/`), `username = __token__`
 and the token as `password`.
 
+## Releases and their deliverables
+
+Every published release is served at addresses that do not move:
+`/registry/releases/VERSION/ARTIFACT/PATH` for the files of its pipeline's artifacts,
+`/registry/releases/VERSION/attached/FILE` for those attached to its draft, and
+`SHA256SUMS` beside them; `latest` instead of a version is the newest published. A
+release made from a pipeline of a Git tag (a tag pushed, through the webhook) carries the
+tag, and it is signed with it. Files are attached to a draft only (`release`
+permission), never replaced; a published release never changes, an unpublished one is
+no longer served. The files are kept with the artifacts, as long as their release.
+
+```sh
+curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" --upload-file NOTES.pdf \
+  https://ci.example.org/registry/releases/2.0.0/NOTES.pdf
+curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" -O \
+  https://ci.example.org/registry/releases/latest/dist/app
+curl --fail -H "Authorization: Bearer $RUNIX_TOKEN" -O \
+  https://ci.example.org/registry/releases/latest/SHA256SUMS
+```
+
 ## Generic packages
 
 Any file, under a package and a version: binaries, archives, installers, reports. Put

@@ -296,7 +296,8 @@ pub enum ReleaseState {
     Unpublished,
 }
 
-/// A file of a release: from an artifact of a job of its pipeline.
+/// A file of a release: from an artifact of a job of its pipeline, or attached to its
+/// draft (then under [`ATTACHED`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asset {
     pub job: usize,
@@ -305,6 +306,27 @@ pub struct Asset {
     pub path: String,
     pub sha256: String,
     pub size: u64,
+    /// Attached to the draft, not made by a job: by whom, when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<Attached>,
+}
+
+/// Where the files attached to a release are: `attached/FILE`.
+pub const ATTACHED: &str = "attached";
+
+/// Who attached a file to a release, and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attached {
+    pub by: String,
+    /// Seconds since 1970.
+    pub at: u64,
+}
+
+impl Asset {
+    /// Its name among the files of its release: `ARTIFACT/PATH`.
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.artifact, self.path)
+    }
 }
 
 /// Where a job of a release comes from.
@@ -324,6 +346,9 @@ pub struct Provenance {
     pub repository: String,
     pub commit: String,
     pub branch: Option<String>,
+    /// The Git tag its pipeline ran for, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     pub pipeline: u64,
     pub pipeline_name: String,
     pub outcome: Outcome,
@@ -370,10 +395,16 @@ impl Release {
     /// and the checksum of every file.
     pub fn statement(&self) -> String {
         format!(
-            "runix release\nversion {}\nrepository {}\ncommit {}\npipeline {}\npublished {}\n\n{}",
+            "runix release\nversion {}\nrepository {}\ncommit {}\n{}pipeline {}\npublished {}\n\n{}",
             self.version,
             self.provenance.repository,
             self.provenance.commit,
+            // Only when there is one: what was signed without a tag still checks.
+            self.provenance
+                .tag
+                .as_ref()
+                .map(|t| format!("tag {t}\n"))
+                .unwrap_or_default(),
             self.provenance.pipeline,
             self.published_at.unwrap_or(0),
             self.sha256sums()
@@ -388,7 +419,7 @@ impl Release {
     pub fn sha256sums(&self) -> String {
         self.assets
             .iter()
-            .map(|a| format!("{}  {}/{}\n", a.sha256, a.artifact, a.path))
+            .map(|a| format!("{}  {}\n", a.sha256, a.name()))
             .collect()
     }
 }

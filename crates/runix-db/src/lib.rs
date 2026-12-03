@@ -35,6 +35,8 @@ pub struct PipelineRow {
     pub source: Source,
     /// The branch it runs for, if any.
     pub branch: Option<String>,
+    /// The Git tag it runs for, if any.
+    pub tag: Option<String>,
     /// The pipeline it replays.
     pub replay_of: Option<u64>,
     pub plan: Plan,
@@ -199,8 +201,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -215,6 +217,7 @@ impl Db {
         .bind(pipeline.fork)
         .bind(&pipeline.status_url)
         .bind(&pipeline.comments_url)
+        .bind(&pipeline.tag)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -684,7 +687,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -700,6 +703,7 @@ impl Db {
                 plan: decode("plan", row.try_get("plan")?)?,
                 approve: decode("approve", row.try_get("approve")?)?,
                 branch: row.try_get("branch")?,
+                tag: row.try_get("tag")?,
                 replay_of: row
                     .try_get::<Option<i64>, _>("replay_of")?
                     .and_then(|n| u64::try_from(n).ok()),
