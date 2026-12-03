@@ -692,3 +692,55 @@ fn plugins_of_the_project_and_of_the_machine_run_here_and_on_an_agent() {
         "done from hello\n"
     );
 }
+
+#[test]
+fn a_server_looks_for_the_plugins_of_its_notifications_when_it_starts() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let dir = folder("notify-plugins");
+    let machine = folder("notify-plugins-machine");
+    std::fs::write(
+        dir.join("notify.yml"),
+        "channels:\n  - kind: plugin\n    plugin: pager@1\n    with: { team: infra }\n",
+    )
+    .unwrap();
+    let server = |plugins: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args([
+                "server",
+                "--listen",
+                "127.0.0.1:0",
+                "--notify",
+                "notify.yml",
+            ])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "cli-test-token-notify-0123456789")
+            .env("RUNIX_PLUGIN_PATH", plugins)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // Not on this machine: the server does not start.
+    let out = server(&machine).wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("notify.yml: channel 1: no plugin `pager`"),
+        "{}",
+        text(&out.stderr)
+    );
+    // With it, it starts.
+    plugin(
+        &machine.join("pager"),
+        "name: pager\nversion: 1.0.0\nrun: sh \"$RUNIX_PLUGIN_DIR/main.sh\"\ninputs:\n  team:\n    required: true\n",
+        "cat > /dev/null\n",
+    );
+    let mut started = Child(server(&machine));
+    let mut first = String::new();
+    std::io::BufReader::new(started.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert!(first.contains("http://127.0.0.1:"), "{first}");
+}

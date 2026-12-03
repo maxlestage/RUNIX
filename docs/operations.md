@@ -277,6 +277,11 @@ channels:
   - kind: webhook
     url: https://example.org/runix-events
     events: [failed, passed, cancelled, approval, deployment, security, stuck, slow]
+  - kind: plugin
+    plugin: pager@1
+    events: [failed, stuck]
+    with:
+      team: infra
 ```
 
 Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job waits
@@ -292,6 +297,15 @@ gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflo
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
 happened.
+
+A channel of kind `plugin` sends them where RUNIX has no channel of its own: it runs a
+[plugin](workflow.md#plugins) of the machine of the server, found in the folders of
+`RUNIX_PLUGIN_PATH` when the server starts (it does not start without it, nor with an
+input the plugin does not take). Its command runs in its folder with the notification
+as JSON on its standard input (the document of a webhook) and as `RUNIX_EVENT`,
+`RUNIX_TITLE`, `RUNIX_TEXT`, `RUNIX_LINK`, `RUNIX_PIPELINE`, `RUNIX_BRANCH` and
+`RUNIX_ENVIRONMENT`, its inputs as `RUNIX_INPUT_*`; it has 30 seconds, and a plugin
+that fails (its last line of error is logged) stops no other channel.
 
 ## The assistant (optional)
 

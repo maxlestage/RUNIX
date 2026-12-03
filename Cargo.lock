@@ -2159,6 +2159,7 @@ dependencies = [
  "runix-executor",
  "runix-monorepo",
  "runix-notifications",
+ "runix-plugin",
  "runix-registry",
  "runix-runner",
  "runix-runner-agent",
@@ -2293,7 +2294,9 @@ name = "runix-notifications"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "indexmap",
  "lettre",
+ "runix-plugin",
  "serde",
  "serde-saphyr",
  "serde_json",

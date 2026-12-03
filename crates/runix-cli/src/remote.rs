@@ -85,7 +85,11 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         Some(path) => match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| runix_notifications::settings(&t))
-        {
+            .and_then(|mut settings| {
+                // Its plugins, on this machine.
+                runix_notifications::resolve(&mut settings, &runix_plugin::folders(None))
+                    .map(|()| settings)
+            }) {
             Ok(settings) => settings,
             Err(e) => {
                 eprintln!("{} {}: {e}", paint.err("✗"), path.display());
