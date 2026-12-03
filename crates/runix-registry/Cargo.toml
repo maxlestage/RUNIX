@@ -1,0 +1,16 @@
+[package]
+name = "runix-registry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The package registries of RUNIX: a Cargo registry (sparse index, publish, download, yank, search), checked against the official client."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+flate2 = "1.1"
+semver = "1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = "0.4"

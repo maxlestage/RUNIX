@@ -67,6 +67,10 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/api/v1/releases/{version}/unpublish"
         | "/releases/{version}/{action}" => Release,
         "/api/v1/secrets/{name}" => Secrets,
+        // Publishing a crate (or yanking one) is releasing it.
+        "/registry/cargo/api/v1/crates/new"
+        | "/registry/cargo/api/v1/crates/{name}/{version}/yank"
+        | "/registry/cargo/api/v1/crates/{name}/{version}/unyank" => Release,
         // The tokens, the faults of the lab, the collection of artifacts, and whatever
         // else changes something.
         _ => Admin,
@@ -311,6 +315,14 @@ mod tests {
             Some(Release)
         );
         assert_eq!(required(&post, protocol::FAULTS), Some(Admin));
+        assert_eq!(
+            required(&Method::PUT, "/registry/cargo/api/v1/crates/new"),
+            Some(Release)
+        );
+        assert_eq!(
+            required(&Method::GET, "/registry/cargo/index/{*path}"),
+            Some(Read)
+        );
         assert_eq!(required(&post, protocol::HEARTBEAT), None);
         assert_eq!(required(&post, protocol::REGISTER), None);
         assert_eq!(required(&post, "/api/v1/hooks/git"), None);

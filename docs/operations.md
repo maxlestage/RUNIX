@@ -77,7 +77,7 @@ runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --i
 
 A backup is a folder: every table of the database, row by row in JSON, read as one
 snapshot (the server may keep running), with the migrations it had; and the files of
-the server, its artifacts and the keys of the secrets and of the releases (keep the
+the server, its artifacts, the crates of its registry and the keys of the secrets and of the releases (keep the
 backup as safe as they are). A restore goes into an empty database, brought to the
 schema of this version of RUNIX first (the backup of an older one restores into it, the
 tables added since stay empty), and into a folder without other keys; the sequences go
@@ -235,6 +235,35 @@ runix token create build-machines --role runner-admin --server http://127.0.0.1:
 runix token list --server http://127.0.0.1:7878
 runix token revoke ci-bot --server http://127.0.0.1:7878
 ```
+
+## Cargo registry
+
+The server is a Cargo registry, as Cargo's documentation specifies one (the sparse
+index, publishing, downloading, yanking, searching), checked by the tests with the
+official `cargo` client. Every request needs a token, which Cargo sends; publishing and
+yanking need the `release` permission. A version is never replaced nor deleted, only
+yanked; the `.crate` files are kept in `DATA/registry/cargo` (and in the backups), their
+index in PostgreSQL when there is one.
+
+In `.cargo/config.toml` (of a project, or of the user):
+
+```toml
+[registries.runix]
+index = "sparse+https://ci.example.org/registry/cargo/index/"
+credential-provider = "cargo:token"
+```
+
+The token goes in `CARGO_REGISTRIES_RUNIX_TOKEN` (or `cargo login --registry runix`),
+then:
+
+```sh
+cargo publish --registry runix
+cargo yank --registry runix hello-runix@0.1.1
+cargo search --registry runix hello
+```
+
+A project depends on a crate of the registry with
+`hello-runix = { version = "0.1", registry = "runix" }`.
 
 ## Limits and audit
 

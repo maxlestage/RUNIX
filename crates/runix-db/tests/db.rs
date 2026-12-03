@@ -406,3 +406,36 @@ async fn the_audit_trail_is_narrowed_and_expires() {
         [4_000, 3_000]
     );
 }
+
+#[tokio::test]
+async fn the_crates_of_the_registry_are_kept_in_order_and_yanked_in_place() {
+    use runix_registry::cargo::{IndexEntry, Published};
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let published = |vers: &str, seq: u64| Published {
+        entry: IndexEntry {
+            name: "hello-runix".into(),
+            vers: vers.into(),
+            deps: Vec::new(),
+            cksum: "0".repeat(64),
+            features: Default::default(),
+            features2: None,
+            yanked: false,
+            links: None,
+            rust_version: None,
+            v: 1,
+        },
+        description: Some("Says hello".into()),
+        by: "ci-bot".into(),
+        at: 100 + seq,
+        seq,
+    };
+    // Published 0.10.0 before 0.9.0: the order is that of publication.
+    let mut first = published("0.10.0", 1);
+    db.save_crate(&first).await.unwrap();
+    db.save_crate(&published("0.9.0", 2)).await.unwrap();
+    first.entry.yanked = true;
+    db.save_crate(&first).await.unwrap();
+    let kept = db.crates().await.unwrap();
+    assert_eq!(kept, vec![first, published("0.9.0", 2)]);
+}
