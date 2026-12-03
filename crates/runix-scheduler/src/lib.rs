@@ -8,6 +8,10 @@
 //! one where it passed the fastest (the median of its last runs there, [`History`]); a
 //! job no machine has run yet goes to the least loaded.
 //!
+//! It predicts, too: among the jobs ready to run, those that failed the most in their
+//! last runs are handed out first, so that a failure is known sooner. Nothing is
+//! skipped for it: a job that did not run never counts as passed.
+//!
 //! Simulated jobs are not placed: no machine runs them.
 
 use std::collections::{HashMap, VecDeque};
@@ -18,6 +22,9 @@ use runix_workflow::PlannedJob;
 
 /// The runs of a job remembered per machine: its median is taken over these.
 pub const REMEMBERED: usize = 5;
+
+/// The last results of a job remembered, for its prediction.
+pub const OUTCOMES: usize = 10;
 
 /// How long the cache of an agent keeps a result (that of `runix-cache`): a machine
 /// is no longer counted as holding it after that.
@@ -39,6 +46,22 @@ pub struct History {
     runs: HashMap<JobKey, HashMap<String, VecDeque<Duration>>>,
     /// The machines that hold the cache of a job, and since when.
     caches: HashMap<JobKey, HashMap<String, SystemTime>>,
+    /// Its last results, on any machine: passed or not.
+    outcomes: HashMap<JobKey, VecDeque<bool>>,
+}
+
+/// How a job did in its last runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub failed: usize,
+    pub runs: usize,
+}
+
+impl Record {
+    /// How likely it is to fail, from 0 to 1000 (failed / runs).
+    pub fn risk(self) -> usize {
+        (self.failed * 1000).checked_div(self.runs).unwrap_or(0)
+    }
 }
 
 /// What is known of a job on each machine, in the order of the slots: empty when
@@ -94,6 +117,36 @@ impl History {
     /// Whether any machine ran the job.
     pub fn knows(&self, key: &JobKey) -> bool {
         self.runs.get(key).is_some_and(|m| !m.is_empty())
+    }
+
+    /// The job ended on a machine that ran it: passed, or not (failed, out of time).
+    pub fn record_outcome(&mut self, key: JobKey, passed: bool) {
+        let outcomes = self.outcomes.entry(key).or_default();
+        outcomes.push_back(passed);
+        while outcomes.len() > OUTCOMES {
+            outcomes.pop_front();
+        }
+    }
+
+    /// How the job did in its last runs, if it ran.
+    pub fn record_of(&self, key: &JobKey) -> Option<Record> {
+        let outcomes = self.outcomes.get(key).filter(|o| !o.is_empty())?;
+        Some(Record {
+            failed: outcomes.iter().filter(|passed| !**passed).count(),
+            runs: outcomes.len(),
+        })
+    }
+
+    /// The order in which ready jobs are handed out: the most likely to fail first,
+    /// then in the order given. `jobs` are indexes, with their keys.
+    pub fn predicted_order(&self, jobs: &[(usize, &JobKey)]) -> Vec<usize> {
+        let mut order: Vec<(usize, usize)> = jobs
+            .iter()
+            .map(|(i, key)| (*i, self.record_of(key).map_or(0, Record::risk)))
+            .collect();
+        // Stable: equals keep their order.
+        order.sort_by_key(|&(_, risk)| std::cmp::Reverse(risk));
+        order.into_iter().map(|(i, _)| i).collect()
     }
 
     /// The machine kept the result of the job in its cache, `at` that time.
@@ -590,6 +643,50 @@ mod tests {
                 warm: vec![false, true, false],
                 took: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn the_jobs_that_fail_the_most_are_handed_out_first() {
+        let mut history = History::default();
+        let (lint, build, test) = (key("lint"), key("build"), key("test"));
+        assert_eq!(history.record_of(&build), None);
+        // Nothing known: the order of the plan.
+        assert_eq!(
+            history.predicted_order(&[(0, &lint), (1, &build), (2, &test)]),
+            [0, 1, 2]
+        );
+        for passed in [true, false, true, false] {
+            history.record_outcome(build.clone(), passed);
+        }
+        history.record_outcome(test.clone(), false);
+        for _ in 0..3 {
+            history.record_outcome(test.clone(), true);
+        }
+        history.record_outcome(lint.clone(), true);
+        assert_eq!(
+            history.record_of(&build),
+            Some(Record { failed: 2, runs: 4 })
+        );
+        assert_eq!(history.record_of(&test).map(Record::risk), Some(250));
+        assert_eq!(
+            history.predicted_order(&[(0, &lint), (1, &build), (2, &test)]),
+            [1, 2, 0]
+        );
+        // Only the last runs count: a job fixed since is not ahead any more.
+        for _ in 0..OUTCOMES {
+            history.record_outcome(build.clone(), true);
+        }
+        assert_eq!(
+            history.record_of(&build),
+            Some(Record {
+                failed: 0,
+                runs: OUTCOMES
+            })
+        );
+        assert_eq!(
+            history.predicted_order(&[(0, &lint), (1, &build), (2, &test)]),
+            [2, 0, 1]
         );
     }
 

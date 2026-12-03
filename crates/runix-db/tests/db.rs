@@ -500,3 +500,28 @@ async fn the_machines_that_hold_a_cache_are_kept_until_it_expires() {
     assert_eq!(db.caches(60).await.unwrap(), [row("mac-mini", 200)]);
     assert_eq!(db.caches(0).await.unwrap(), [row("mac-mini", 200)]);
 }
+
+#[tokio::test]
+async fn only_the_last_results_of_a_job_stay() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let row = |job: &str, passed| runix_db::OutcomeRow {
+        repository: "repo".into(),
+        pipeline: "ci".into(),
+        job: job.into(),
+        passed,
+    };
+    for i in 0..12 {
+        db.save_outcome(&row("build", i % 3 != 0)).await.unwrap();
+    }
+    db.save_outcome(&row("lint", false)).await.unwrap();
+    let kept = db.outcomes().await.unwrap();
+    let build: Vec<bool> = kept
+        .iter()
+        .filter(|r| r.job == "build")
+        .map(|r| r.passed)
+        .collect();
+    // The last ten of 0..12: from 2 on.
+    assert_eq!(build, (2..12).map(|i| i % 3 != 0).collect::<Vec<_>>());
+    assert_eq!(kept.last(), Some(&row("lint", false)));
+}

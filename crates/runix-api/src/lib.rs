@@ -395,6 +395,16 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             std::time::Duration::from_millis(run.millis),
         );
     }
+    for row in db.outcomes().await? {
+        inner.history.record_outcome(
+            runix_scheduler::JobKey {
+                repository: row.repository,
+                pipeline: row.pipeline,
+                job: row.job,
+            },
+            row.passed,
+        );
+    }
     let kept_since = SystemTime::now()
         .checked_sub(runix_scheduler::CACHE_KEPT)
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -1407,7 +1417,14 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
     by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
     for p in by_priority {
         let pipeline = &mut inner.pipelines[p];
-        for i in 0..pipeline.jobs.len() {
+        // Its ready jobs, those that failed the most in their last runs first.
+        let keys: Vec<(usize, runix_scheduler::JobKey)> = (0..pipeline.jobs.len())
+            .filter(|&i| ready(pipeline, i))
+            .map(|i| (i, job_key(pipeline, i)))
+            .collect();
+        let candidates: Vec<(usize, &runix_scheduler::JobKey)> =
+            keys.iter().map(|(i, k)| (*i, k)).collect();
+        for i in inner.history.predicted_order(&candidates) {
             if !ready(pipeline, i) {
                 continue;
             }
@@ -1480,6 +1497,21 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         }
                     }
                     job.waiting = None;
+                    // Handed out early for its failures: said in its log.
+                    if let Some(record) = keys
+                        .iter()
+                        .find(|(j, _)| *j == i)
+                        .and_then(|(_, key)| inner.history.record_of(key))
+                        && record.failed > 0
+                    {
+                        job.log.push(Line {
+                            stream: Stream::Runix,
+                            text: format!(
+                                "handed out first among the ready jobs: it failed {} of its last {} runs",
+                                record.failed, record.runs
+                            ),
+                        });
+                    }
                     // Placed by its cache, or by what it took before: said in its log.
                     let timed = known.took.iter().flatten().count();
                     let why = match (known.warm(0), known.took(0)) {
@@ -1705,12 +1737,32 @@ async fn finish(
         let took = (status == Status::Passed)
             .then(|| p.jobs[job].started?.elapsed().ok())
             .flatten();
+        // A job that ran on a real machine, passed or not: what predicts the next.
+        let outcome = (!simulated).then_some(&status).and_then(|s| match s {
+            Status::Passed => Some(true),
+            Status::Failed { .. } | Status::TimedOut { .. } => Some(false),
+            _ => None,
+        });
         // A job that keeps a cache, passed or reused: the agent holds its result.
         let cached = p.plan.jobs[job].cache.is_some()
             && matches!(status, Status::Passed | Status::Reused(_));
         p.jobs[job].state = JobState::Done(status);
         let key = job_key(p, job);
         settle(p);
+        if let Some(passed) = outcome {
+            inner.history.record_outcome(key.clone(), passed);
+            if let Some(db) = &server.db {
+                let row = runix_db::OutcomeRow {
+                    repository: key.repository.clone(),
+                    pipeline: key.pipeline.clone(),
+                    job: key.job.clone(),
+                    passed,
+                };
+                if let Err(e) = db.save_outcome(&row).await {
+                    eprintln!("database: the result of a job is not kept: {e}");
+                }
+            }
+        }
         if cached {
             let machine = inner.agents[me].name.clone();
             let now = SystemTime::now();
