@@ -1,7 +1,8 @@
-//! `runix agent install` and `uninstall`, the binary: the service of the agent written as
-//! systemd (Linux) or launchd (macOS) reads it, its token in a file only its owner
-//! reads, and the command it starts, run as the service would run it, registering with
-//! a real `runix server`.
+//! `runix agent install`, `runix server install` and their `uninstall`, the binary: the
+//! service written as systemd (Linux) or launchd (macOS) reads it, its secrets in a file
+//! only its owner reads, and the command it starts, run as the service would run it: an
+//! agent registering with a real `runix server`, a server answering, on PostgreSQL when
+//! Docker is here.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -79,10 +80,10 @@ fn systemd_words(line: &str) -> Vec<String> {
     words
 }
 
-/// The command and environment the installed service runs.
-fn service(home: &Path) -> (Vec<String>, Vec<(String, String)>) {
+/// The command and environment the installed service `word` (agent, server) runs.
+fn service(home: &Path, word: &str) -> (Vec<String>, Vec<(String, String)>) {
     if cfg!(target_os = "macos") {
-        let plist = home.join("Library/LaunchAgents/org.runix.agent.plist");
+        let plist = home.join(format!("Library/LaunchAgents/org.runix.{word}.plist"));
         assert_eq!(mode(&plist), 0o600);
         let lint = Command::new("plutil")
             .arg("-lint")
@@ -117,7 +118,7 @@ fn service(home: &Path) -> (Vec<String>, Vec<(String, String)>) {
             .collect();
         return (args, env);
     }
-    let unit = home.join(".config/systemd/user/runix-agent.service");
+    let unit = home.join(format!(".config/systemd/user/runix-{word}.service"));
     let text = std::fs::read_to_string(&unit).unwrap();
     assert!(!text.contains(TOKEN), "{text}");
     // systemd reads it (as a unit of the system: there is no manager of the user here).
@@ -140,7 +141,10 @@ fn service(home: &Path) -> (Vec<String>, Vec<(String, String)>) {
         .lines()
         .find_map(|l| l.strip_prefix("EnvironmentFile="))
         .unwrap();
-    assert_eq!(Path::new(environment), home.join(".config/runix/agent.env"));
+    assert_eq!(
+        Path::new(environment),
+        home.join(format!(".config/runix/{word}.env"))
+    );
     assert_eq!(mode(Path::new(environment)), 0o600);
     let env = std::fs::read_to_string(environment)
         .unwrap()
@@ -219,7 +223,7 @@ fn an_installed_agent_registers_with_its_server() {
     assert!(said.contains("start it:"), "{said}");
 
     // What the service runs, run as it would run it: no token but its own.
-    let (args, env) = service(&home);
+    let (args, env) = service(&home, "agent");
     assert_eq!(
         args[1..],
         [
@@ -297,4 +301,156 @@ fn an_installed_agent_registers_with_its_server() {
     assert!(ok && said.contains("no agent is installed here"), "{said}");
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_installed_server_serves() {
+    let home = folder("server-home");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen = format!("127.0.0.1:{port}");
+    let postgres = runix_db::scratch::Postgres::start().ok();
+
+    // Refused: a secret on the command line, what is not an option of the server.
+    for (args, why) in [
+        (
+            &["--", "--database", "postgres://x"][..],
+            "set RUNIX_DATABASE_URL instead",
+        ),
+        (&["--", "--token=abc"][..], "set RUNIX_TOKEN instead"),
+        (&["--", "--data", "/tmp"][..], "give it before --"),
+        (
+            &["--", "--no-such-option"][..],
+            "not options of `runix server`",
+        ),
+    ] {
+        let (ok, said) = runix(
+            &home,
+            Some(TOKEN),
+            &[&["server", "install"][..], args].concat(),
+        );
+        assert!(!ok && said.contains(why), "{args:?}: {said}");
+    }
+    let (ok, said) = runix(&home, None, &["server", "install"]);
+    assert!(!ok && said.contains("RUNIX_TOKEN"), "{said}");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+    command
+        .args([
+            "server",
+            "install",
+            "--listen",
+            &listen,
+            "--",
+            "--artifact-retention",
+            "7d",
+        ])
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("RUNIX_TOKEN", TOKEN)
+        .env("NO_COLOR", "1");
+    match &postgres {
+        Some(db) => command.env("RUNIX_DATABASE_URL", &db.url),
+        None => command.env_remove("RUNIX_DATABASE_URL"),
+    };
+    let out = command.output().unwrap();
+    let said =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("the server is installed"), "{said}");
+
+    let (args, env) = service(&home, "server");
+    let data = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/RUNIX")
+    } else {
+        home.join(".local/share/runix")
+    };
+    assert_eq!(
+        args[1..],
+        [
+            "server",
+            "--listen",
+            &listen,
+            "--data",
+            data.to_str().unwrap(),
+            "--artifact-retention",
+            "7d"
+        ]
+    );
+    assert!(data.is_dir());
+    assert_eq!(mode(&data), 0o700);
+    assert!(
+        env.iter().any(|(k, v)| k == "RUNIX_TOKEN" && v == TOKEN),
+        "{env:?}"
+    );
+    if let Some(db) = &postgres {
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "RUNIX_DATABASE_URL" && *v == db.url),
+            "{env:?}"
+        );
+    }
+    let _server = Child(
+        Command::new(&args[0])
+            .args(&args[1..])
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env("HOME", &home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let http = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let answer = http
+            .get(format!("http://{listen}/api/v1/agents"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call();
+        if let Ok(r) = answer
+            && r.status() == 200
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the server never answered");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // On its database: a server of RUNIX is connected to it.
+    if let Some(db) = &postgres {
+        let plan = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(runix_db::upgrade_plan(&db.url))
+            .unwrap();
+        assert!(plan.servers > 0, "{plan:?}");
+        assert!(plan.pending.is_empty(), "{plan:?}");
+    }
+
+    let (ok, said) = runix(&home, None, &["server", "uninstall"]);
+    assert!(
+        ok && said.contains("its folder and its database are kept"),
+        "{said}"
+    );
+    assert!(
+        !home
+            .join(".config/systemd/user/runix-server.service")
+            .exists()
+    );
+    assert!(!home.join(".config/runix/server.env").exists());
+    assert!(
+        !home
+            .join("Library/LaunchAgents/org.runix.server.plist")
+            .exists()
+    );
+    assert!(data.is_dir());
+    let _ = std::fs::remove_dir_all(&home);
 }

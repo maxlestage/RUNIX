@@ -1,21 +1,43 @@
-//! `runix agent install` and `runix agent uninstall`: the agent as a service of the
-//! machine, started with it and started again when it stops. On Linux, a unit of
-//! systemd (of the user, or of the system with `--system`); on a Mac, a LaunchAgent of
-//! launchd, in the session of the user, where Xcode and the simulators are.
+//! `runix agent install`, `runix server install` and their `uninstall`: the agent, or
+//! the server, as a service of the machine, started with it and started again when it
+//! stops. On Linux, a unit of systemd (of the user, or of the system with `--system`);
+//! on a Mac, a LaunchAgent of launchd, in the session of the user (where Xcode and the
+//! simulators are, for an agent).
 //!
-//! The token is never in the command line of the service: in a file only its owner
-//! reads (the environment file of the unit, or the property list of the LaunchAgent).
+//! A secret (the token, the address of the database) is never in the command line of
+//! the service: in a file only its owner reads (the environment file of the unit, or
+//! the property list of the LaunchAgent).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::Paint;
 
-/// The name of the service.
-const UNIT: &str = "runix-agent.service";
-const LABEL: &str = "org.runix.agent";
+/// Which part of RUNIX runs as the service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Agent,
+    Server,
+}
 
-/// What the service runs: `runix agent run` and its options.
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Agent => "agent",
+            Kind::Server => "server",
+        }
+    }
+
+    fn unit(self) -> String {
+        format!("runix-{}.service", self.word())
+    }
+
+    fn label(self) -> String {
+        format!("org.runix.{}", self.word())
+    }
+}
+
+/// What the agent service runs: `runix agent run` and its options.
 pub struct Install {
     pub server: String,
     pub token: Option<String>,
@@ -29,13 +51,34 @@ pub struct Install {
     pub start: bool,
 }
 
+/// What the server service runs: `runix server` and its options.
+pub struct ServerInstall {
+    pub listen: String,
+    /// Its folder (by default, one of the user's, or `/var/lib/runix` with `--system`).
+    pub data: Option<PathBuf>,
+    /// The other options of `runix server`, checked already.
+    pub options: Vec<String>,
+    pub system: bool,
+    pub start: bool,
+}
+
+/// The variables of the environment of the server that are secrets: kept with the
+/// service when they are set where it is installed.
+const SERVER_SECRETS: [&str; 5] = [
+    "RUNIX_DATABASE_URL",
+    "RUNIX_WEBHOOK_SECRET",
+    "RUNIX_FORGE_TOKEN",
+    "RUNIX_SECRETS_KEY",
+    "RUNIX_SIGNING_KEY",
+];
+
 /// Where the files of the service go.
 struct Files {
     /// The unit, or the property list.
     definition: PathBuf,
     /// The environment file of the unit (Linux).
     environment: Option<PathBuf>,
-    /// Where the agent writes what it says (macOS).
+    /// Where it writes what it says (macOS).
     log: Option<PathBuf>,
 }
 
@@ -46,27 +89,37 @@ fn home() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME is not set".to_owned())
 }
 
-fn files(system: bool) -> Result<Files, String> {
+fn files(kind: Kind, system: bool) -> Result<Files, String> {
+    let word = kind.word();
     if cfg!(target_os = "macos") {
         if system {
-            return Err("the agent of a Mac runs in the session of a user, where Xcode and the simulators are: install it without --system".into());
+            return Err(format!(
+                "the {word} of a Mac runs in the session of a user: install it without --system"
+            ));
         }
         let home = home()?;
         return Ok(Files {
             definition: home
                 .join("Library/LaunchAgents")
-                .join(format!("{LABEL}.plist")),
+                .join(format!("{}.plist", kind.label())),
             environment: None,
-            log: Some(home.join("Library/Logs/runix-agent.log")),
+            log: Some(home.join(format!("Library/Logs/runix-{word}.log"))),
         });
     }
     if !cfg!(target_os = "linux") {
-        return Err("an agent is installed as a service on Linux (systemd) and macOS (launchd); elsewhere, run `runix agent run`".into());
+        return Err(format!(
+            "the {word} is installed as a service on Linux (systemd) and macOS (launchd); elsewhere, run it with `runix {}`",
+            if kind == Kind::Agent {
+                "agent run"
+            } else {
+                "server"
+            }
+        ));
     }
     if system {
         return Ok(Files {
-            definition: PathBuf::from("/etc/systemd/system").join(UNIT),
-            environment: Some(PathBuf::from("/etc/runix/agent.env")),
+            definition: PathBuf::from("/etc/systemd/system").join(kind.unit()),
+            environment: Some(PathBuf::from(format!("/etc/runix/{word}.env"))),
             log: None,
         });
     }
@@ -75,13 +128,13 @@ fn files(system: bool) -> Result<Files, String> {
         .map(PathBuf::from)
         .map_or_else(|| home().map(|h| h.join(".config")), Ok)?;
     Ok(Files {
-        definition: config.join("systemd/user").join(UNIT),
-        environment: Some(config.join("runix/agent.env")),
+        definition: config.join("systemd/user").join(kind.unit()),
+        environment: Some(config.join(format!("runix/{word}.env"))),
         log: None,
     })
 }
 
-/// The command line of the service.
+/// The command line of the agent service.
 fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     let mut out = vec![
         exe.display().to_string(),
@@ -120,12 +173,12 @@ fn systemd_value(value: &str) -> String {
 }
 
 /// The unit of systemd.
-pub fn unit(arguments: &[String], environment: &Path, system: bool) -> String {
+fn unit(kind: Kind, arguments: &[String], environment: &Path, system: bool) -> String {
     let command: Vec<String> = arguments.iter().map(|a| systemd_word(a)).collect();
     format!(
-        "# Written by `runix agent install`; removed by `runix agent uninstall`.\n\
+        "# Written by `runix {word} install`; removed by `runix {word} uninstall`.\n\
          [Unit]\n\
-         Description=RUNIX agent\n\
+         Description=RUNIX {word}\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
          \n\
@@ -143,7 +196,8 @@ pub fn unit(arguments: &[String], environment: &Path, system: bool) -> String {
             "multi-user.target"
         } else {
             "default.target"
-        }
+        },
+        word = kind.word(),
     )
 }
 
@@ -155,15 +209,17 @@ fn xml(text: &str) -> String {
 }
 
 /// The property list of the LaunchAgent.
-pub fn plist(arguments: &[String], environment: &[(&str, String)], log: &Path) -> String {
-    let mut out = String::from(
+fn plist(kind: Kind, arguments: &[String], environment: &[(&str, String)], log: &Path) -> String {
+    let word = kind.word();
+    let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-         <!-- Written by `runix agent install`; removed by `runix agent uninstall`. -->\n\
-         <plist version=\"1.0\">\n<dict>\n",
+         <!-- Written by `runix {word} install`; removed by `runix {word} uninstall`. -->\n\
+         <plist version=\"1.0\">\n<dict>\n"
     );
     out.push_str(&format!(
-        "  <key>Label</key>\n  <string>{LABEL}</string>\n  <key>ProgramArguments</key>\n  <array>\n"
+        "  <key>Label</key>\n  <string>{}</string>\n  <key>ProgramArguments</key>\n  <array>\n",
+        kind.label()
     ));
     for a in arguments {
         out.push_str(&format!("    <string>{}</string>\n", xml(a)));
@@ -243,65 +299,64 @@ fn systemctl(system: bool, args: &[&str]) -> Result<(), String> {
     run("systemctl", &all)
 }
 
-/// `runix agent install`.
-pub fn install(install: Install, paint: &Paint) -> ExitCode {
-    let fail = |why: String| {
-        eprintln!("{} {why}", paint.err("✗"));
-        ExitCode::FAILURE
-    };
-    let Some(token) = install
-        .token
-        .clone()
+/// The token of the service, from `given` or RUNIX_TOKEN.
+fn token(given: Option<String>, what: &str) -> Result<String, String> {
+    let token = given
         .or_else(|| std::env::var("RUNIX_TOKEN").ok())
         .filter(|t| !t.is_empty())
-    else {
-        return fail("a registration token is needed: RUNIX_TOKEN (or --token)".into());
-    };
+        .ok_or_else(|| format!("{what} is needed: RUNIX_TOKEN"))?;
     if !token
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._~+/=-".contains(&b))
     {
-        return fail("the token has characters a token never has".into());
+        return Err("the token has characters a token never has".into());
     }
-    if !(install.server.starts_with("http://") || install.server.starts_with("https://")) {
-        return fail(format!(
-            "`{}` is not the address of a server: http://… or https://…",
-            install.server
-        ));
-    }
-    let files = match files(install.system) {
+    Ok(token)
+}
+
+fn current_exe() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .and_then(|e| e.canonicalize())
+        .map_err(|e| format!("where this runix is: {e}"))
+}
+
+/// Writes the service `kind` that runs `arguments` with `environment`, and starts it
+/// when asked.
+fn write(
+    kind: Kind,
+    arguments: &[String],
+    mut environment: Vec<(&str, String)>,
+    system: bool,
+    start: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let fail = |why: String| {
+        eprintln!("{} {why}", paint.err("✗"));
+        ExitCode::FAILURE
+    };
+    let word = kind.word();
+    let files = match files(kind, system) {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
-    let exe = match std::env::current_exe().and_then(|e| e.canonicalize()) {
-        Ok(e) => e,
-        Err(e) => return fail(format!("where this runix is: {e}")),
-    };
-    let arguments = arguments(&install, &exe);
     // The service finds the tools this shell finds.
-    let path = std::env::var("PATH").unwrap_or_default();
+    environment.push(("PATH", std::env::var("PATH").unwrap_or_default()));
+    if let Some((name, _)) = environment.iter().find(|(_, v)| v.contains('\n')) {
+        return fail(format!("{name} has a line break: it cannot be kept"));
+    }
     let written = match (&files.environment, &files.log) {
-        (Some(environment), _) => private(
-            environment,
-            &format!(
-                "# The environment of the RUNIX agent: its token stays here.\nRUNIX_TOKEN={}\nPATH={}\n",
-                systemd_value(&token),
-                systemd_value(&path)
-            ),
-        )
-        .and_then(|()| {
-            private(
-                &files.definition,
-                &unit(&arguments, environment, install.system),
-            )
-        }),
+        (Some(file), _) => {
+            let mut text =
+                format!("# The environment of the RUNIX {word}: its secrets stay here.\n");
+            for (name, value) in &environment {
+                text.push_str(&format!("{name}={}\n", systemd_value(value)));
+            }
+            private(file, &text)
+                .and_then(|()| private(&files.definition, &unit(kind, arguments, file, system)))
+        }
         (None, Some(log)) => private(
             &files.definition,
-            &plist(
-                &arguments,
-                &[("RUNIX_TOKEN", token.clone()), ("PATH", path)],
-                log,
-            ),
+            &plist(kind, arguments, &environment, log),
         ),
         (None, None) => unreachable!("a unit has its environment, a LaunchAgent its log"),
     };
@@ -309,15 +364,26 @@ pub fn install(install: Install, paint: &Paint) -> ExitCode {
         return fail(format!("{}: {e}", files.definition.display()));
     }
     println!(
-        "{} the agent is installed: {}",
+        "{} the {word} is installed: {}",
         paint.ok("✓"),
         files.definition.display()
     );
-    if let Some(environment) = &files.environment {
-        println!("  its token in {} (yours only)", environment.display());
+    let secrets: Vec<&str> = environment
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| *n != "PATH")
+        .collect();
+    match &files.environment {
+        Some(file) => println!(
+            "  {} in {} (yours only)",
+            secrets.join(", "),
+            file.display()
+        ),
+        None => println!("  {} in it (yours only)", secrets.join(", ")),
     }
-    let label = format!("{}/{LABEL}", domain().unwrap_or_default());
-    if !install.start {
+    let label = kind.label();
+    let unit_name = kind.unit();
+    if !start {
         if cfg!(target_os = "macos") {
             println!(
                 "{}",
@@ -328,29 +394,29 @@ pub fn install(install: Install, paint: &Paint) -> ExitCode {
                 ))
             );
         } else {
-            let user = if install.system { "" } else { "--user " };
+            let user = if system { "" } else { "--user " };
             println!(
                 "{}",
                 paint.dim(&format!(
-                    "start it: systemctl {user}daemon-reload && systemctl {user}enable --now {UNIT}"
+                    "start it: systemctl {user}daemon-reload && systemctl {user}enable --now {unit_name}"
                 ))
             );
         }
         return ExitCode::SUCCESS;
     }
     let started = if cfg!(target_os = "macos") {
-        // A LaunchAgent loaded already is replaced by the new one.
-        let _ = run("launchctl", &["bootout", &label]);
         domain().and_then(|d| {
+            // One loaded already is replaced by the new one.
+            let _ = run("launchctl", &["bootout", &format!("{d}/{label}")]);
             run(
                 "launchctl",
                 &["bootstrap", &d, &files.definition.display().to_string()],
             )
         })
     } else {
-        systemctl(install.system, &["daemon-reload"])
-            .and_then(|()| systemctl(install.system, &["enable", "--now", UNIT]))
-            .and_then(|()| systemctl(install.system, &["restart", UNIT]))
+        systemctl(system, &["daemon-reload"])
+            .and_then(|()| systemctl(system, &["enable", "--now", &unit_name]))
+            .and_then(|()| systemctl(system, &["restart", &unit_name]))
     };
     match started {
         Ok(()) => {
@@ -361,9 +427,125 @@ pub fn install(install: Install, paint: &Paint) -> ExitCode {
     }
 }
 
-/// `runix agent uninstall`.
-pub fn uninstall(system: bool, paint: &Paint) -> ExitCode {
-    let files = match files(system) {
+/// `runix agent install`.
+pub fn install(install: Install, paint: &Paint) -> ExitCode {
+    let fail = |why: String| {
+        eprintln!("{} {why}", paint.err("✗"));
+        ExitCode::FAILURE
+    };
+    let token = match token(install.token.clone(), "a registration token") {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    if !(install.server.starts_with("http://") || install.server.starts_with("https://")) {
+        return fail(format!(
+            "`{}` is not the address of a server: http://… or https://…",
+            install.server
+        ));
+    }
+    let exe = match current_exe() {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    write(
+        Kind::Agent,
+        &arguments(&install, &exe),
+        vec![("RUNIX_TOKEN", token)],
+        install.system,
+        install.start,
+        paint,
+    )
+}
+
+/// The folder of a server installed for the user, or for the system.
+fn default_data(system: bool) -> Result<PathBuf, String> {
+    if system {
+        return Ok(PathBuf::from("/var/lib/runix"));
+    }
+    if cfg!(target_os = "macos") {
+        return Ok(home()?.join("Library/Application Support/RUNIX"));
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("runix"))
+        .map_or_else(|| home().map(|h| h.join(".local/share/runix")), Ok)
+}
+
+/// `runix server install`.
+pub fn install_server(install: ServerInstall, paint: &Paint) -> ExitCode {
+    let fail = |why: String| {
+        eprintln!("{} {why}", paint.err("✗"));
+        ExitCode::FAILURE
+    };
+    let token = match token(None, "the token of the server") {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    // The folder, as the service will find it wherever it starts.
+    let data = match install
+        .data
+        .map_or_else(|| default_data(install.system), Ok)
+    {
+        Ok(d) if d.is_absolute() => d,
+        Ok(d) => match std::env::current_dir() {
+            Ok(here) => here.join(d),
+            Err(e) => return fail(format!("where this is: {e}")),
+        },
+        Err(e) => return fail(e),
+    };
+    let created = std::fs::create_dir_all(&data).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    });
+    if let Err(e) = created {
+        return fail(format!("{}: {e}", data.display()));
+    }
+    let exe = match current_exe() {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let mut arguments = vec![
+        exe.display().to_string(),
+        "server".into(),
+        "--listen".into(),
+        install.listen,
+        "--data".into(),
+        data.display().to_string(),
+    ];
+    arguments.extend(install.options);
+    let mut environment = vec![("RUNIX_TOKEN", token)];
+    for name in SERVER_SECRETS {
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            environment.push((name, value));
+        }
+    }
+    if !environment.iter().any(|(n, _)| *n == "RUNIX_DATABASE_URL") {
+        println!(
+            "{}",
+            paint.dim("no RUNIX_DATABASE_URL: the server will keep its state in memory only")
+        );
+    }
+    println!("  its folder: {}", data.display());
+    write(
+        Kind::Server,
+        &arguments,
+        environment,
+        install.system,
+        install.start,
+        paint,
+    )
+}
+
+/// `runix agent uninstall`, `runix server uninstall`.
+pub fn uninstall(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
+    let word = kind.word();
+    let files = match files(kind, system) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -372,7 +554,7 @@ pub fn uninstall(system: bool, paint: &Paint) -> ExitCode {
     };
     if !files.definition.exists() {
         println!(
-            "{} no agent is installed here ({})",
+            "{} no {word} is installed here ({})",
             paint.ok("✓"),
             files.definition.display()
         );
@@ -381,10 +563,10 @@ pub fn uninstall(system: bool, paint: &Paint) -> ExitCode {
     // Stopped if it runs; not running is not a failure.
     if cfg!(target_os = "macos") {
         if let Ok(d) = domain() {
-            let _ = run("launchctl", &["bootout", &format!("{d}/{LABEL}")]);
+            let _ = run("launchctl", &["bootout", &format!("{d}/{}", kind.label())]);
         }
     } else {
-        let _ = systemctl(system, &["disable", "--now", UNIT]);
+        let _ = systemctl(system, &["disable", "--now", &kind.unit()]);
     }
     for path in [Some(&files.definition), files.environment.as_ref()]
         .into_iter()
@@ -401,10 +583,16 @@ pub fn uninstall(system: bool, paint: &Paint) -> ExitCode {
         let _ = systemctl(system, &["daemon-reload"]);
     }
     println!(
-        "{} the agent is uninstalled: {} removed",
+        "{} the {word} is uninstalled: {} removed",
         paint.ok("✓"),
         files.definition.display()
     );
+    if kind == Kind::Server {
+        println!(
+            "{}",
+            paint.dim("its folder and its database are kept: they are its data")
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -428,14 +616,31 @@ mod tests {
     #[test]
     fn a_unit_of_systemd_quotes_its_command() {
         let args = arguments(&sample(), Path::new("/usr/local/bin/runix"));
-        let text = unit(&args, Path::new("/home/me/.config/runix/agent.env"), false);
+        let text = unit(
+            Kind::Agent,
+            &args,
+            Path::new("/home/me/.config/runix/agent.env"),
+            false,
+        );
         assert!(text.contains(
             "ExecStart=\"/usr/local/bin/runix\" \"agent\" \"run\" \"--server\" \"https://ci.example.org\" \
              \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\"\n"
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));
-        assert!(unit(&args, Path::new("/etc/runix/agent.env"), true).contains("multi-user.target"));
+        assert!(
+            unit(Kind::Agent, &args, Path::new("/etc/runix/agent.env"), true)
+                .contains("multi-user.target")
+        );
+        assert!(
+            unit(
+                Kind::Server,
+                &args,
+                Path::new("/etc/runix/server.env"),
+                true
+            )
+            .contains("Description=RUNIX server\n")
+        );
         assert_eq!(systemd_word("$HOME"), "\"$$HOME\"");
     }
 
@@ -443,6 +648,7 @@ mod tests {
     fn a_launch_agent_escapes_its_strings() {
         let args = arguments(&sample(), Path::new("/opt/runix/bin/runix"));
         let text = plist(
+            Kind::Agent,
             &args,
             &[("RUNIX_TOKEN", "a&b".into())],
             Path::new("/Users/me/Library/Logs/runix-agent.log"),
@@ -452,7 +658,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("<key>RUNIX_TOKEN</key>\n    <string>a&amp;b</string>"));
-        assert!(text.contains(&format!("<string>{LABEL}</string>")));
+        assert!(text.contains("<string>org.runix.agent</string>"));
         assert!(text.contains("<key>KeepAlive</key>\n  <true/>"));
     }
 }
