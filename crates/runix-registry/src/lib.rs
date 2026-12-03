@@ -8,7 +8,10 @@
 //!   OCI's, tags), so `docker push` and `docker pull` work with it.
 //! - An **npm registry**, as the npm client speaks to one (publishing, the package
 //!   documents and tarballs `npm install` reads, dist-tags, search, `whoami`).
+//! - A **Python package index**: the upload API `twine` uses, and the simple
+//!   repository API (PEP 503) `pip install` reads, for wheels and source distributions.
 
 pub mod cargo;
 pub mod npm;
 pub mod oci;
+pub mod pypi;

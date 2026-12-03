@@ -27,6 +27,7 @@ mod notify;
 mod npm;
 mod observe;
 mod oci;
+mod pypi;
 mod registry;
 mod releases;
 mod replay;
@@ -293,6 +294,8 @@ struct Inner {
     images: Vec<runix_registry::oci::Stored>,
     /// The packages of the npm registry.
     npm: Vec<runix_registry::npm::Package>,
+    /// The files of the Python package index, the oldest first.
+    pypi: Vec<runix_registry::pypi::Stored>,
 }
 
 struct Server {
@@ -363,6 +366,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.crates = db.crates().await?;
     inner.images = db.images().await?;
     inner.npm = db.npm_packages().await?;
+    inner.pypi = db.pypi_files().await?;
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     let mut named = Vec::new();
@@ -599,6 +603,15 @@ fn routes(server: Server) -> Router {
                     runix_registry::npm::MAX_TARBALL * 4 / 3 + 1024 * 1024,
                 ),
             ),
+        )
+        .route("/registry/pypi/simple/", get(pypi::index))
+        .route("/registry/pypi/simple/{project}/", get(pypi::project))
+        .route("/registry/pypi/files/{filename}", get(pypi::file))
+        .route(
+            "/registry/pypi/legacy/",
+            axum::routing::post(pypi::upload).layer(axum::extract::DefaultBodyLimit::max(
+                runix_registry::pypi::MAX_FILE + 1024 * 1024,
+            )),
         )
         .route(
             "/v2/",

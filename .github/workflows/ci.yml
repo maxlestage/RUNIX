@@ -29,6 +29,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (browser, WebAssembly)
         run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: twine, for the tests of the Python package index
+        run: pipx install twine
       - name: Tests (website and platform)
         run: cargo test --workspace
       - name: RUNIX checks its own pipeline

@@ -539,6 +539,28 @@ impl Db {
             .collect()
     }
 
+    /// Keeps a file of the Python package index.
+    pub async fn save_pypi_file(&self, file: &runix_registry::pypi::Stored) -> Result<(), Error> {
+        sqlx::query("INSERT INTO pypi_files (filename, project, body) VALUES ($1, $2, $3)")
+            .bind(&file.filename)
+            .bind(&file.project)
+            .bind(Json(file))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Every file of the Python package index, the oldest first.
+    pub async fn pypi_files(&self) -> Result<Vec<runix_registry::pypi::Stored>, Error> {
+        let rows =
+            sqlx::query("SELECT body FROM pypi_files ORDER BY (body->>'at')::bigint, filename")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|row| decode("Python file", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
         sqlx::query(
