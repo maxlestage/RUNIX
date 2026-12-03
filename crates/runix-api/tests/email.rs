@@ -251,13 +251,20 @@ fn a_stuck_job_and_a_failure_arrive_by_email() {
     let failed = submit(format!(
         "    test:\n      runner: {os}\n      steps:\n        - run: exit 4\n"
     ));
-    let mail = wait(2);
-    assert!(
-        mail.iter()
-            .any(|m| m.0 == format!("[RUNIX] app #{failed} failed")
-                && m.2.contains("test: failed at step 1 (exit code 4)")),
-        "{mail:?}"
-    );
+    // The first pipeline runs now too (and fails, without a Makefile): its mail may come
+    // first, so the one of the second is waited for itself.
+    let started = Instant::now();
+    loop {
+        let mail = mailpit.messages();
+        if mail.iter().any(|m| {
+            m.0 == format!("[RUNIX] app #{failed} failed")
+                && m.2.contains("test: failed at step 1 (exit code 4)")
+        }) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{mail:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(
         mailpit
