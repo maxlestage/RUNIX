@@ -65,9 +65,22 @@ jobs:
       - name: A server hands real jobs to the agent of a Mac
         run: cargo test -p runix-api -p runix-runner
 
+  image:
+    name: Container image (from source)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: docker build
+        run: docker build --tag runix .
+      - name: The image runs RUNIX
+        run: |
+          docker run --rm runix --version
+          docker run --rm runix agent status
+          test "$(docker run --rm --entrypoint id runix -u)" = 10001
+
   merge:
     name: Merge into master
-    needs: [test, mac-agent]
+    needs: [test, mac-agent, image]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')

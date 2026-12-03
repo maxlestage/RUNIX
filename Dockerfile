@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1
+# The image of RUNIX: the `runix` command alone, its server by default, run as a user
+# of its own; its folder is a volume.
+#
+#   docker build -t runix .
+#
+# From a `runix` built already (the binary, named `runix`, alone in the context):
+#
+#   docker build --build-arg BINARY=prebuilt -f Dockerfile -t runix DIR
+ARG BINARY=source
+
+FROM rust:1-trixie AS source
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p runix-cli && cp target/release/runix /runix
+
+FROM scratch AS prebuilt
+COPY runix /runix
+
+FROM ${BINARY} AS binary
+
+FROM debian:trixie-slim
+# Git: an agent clones the sources of its jobs; the certificates: HTTPS.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --user-group --home-dir /var/lib/runix --create-home runix
+COPY --from=binary /runix /usr/local/bin/runix
+USER runix
+WORKDIR /var/lib/runix
+VOLUME /var/lib/runix
+EXPOSE 7878
+ENTRYPOINT ["runix"]
+CMD ["server", "--listen", "0.0.0.0:7878", "--data", "/var/lib/runix"]
