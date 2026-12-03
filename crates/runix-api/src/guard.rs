@@ -165,6 +165,39 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             format!("package.{last}"),
             values.get(1).map(|v| format!("crate {}@{v}", values[0])),
         ),
+        (m, "/v2/{*rest}") => {
+            use runix_registry::oci::Route;
+            let image = |name: &str, reference: &str| {
+                let at = if reference.starts_with("sha256:") {
+                    '@'
+                } else {
+                    ':'
+                };
+                Some(format!("image {name}{at}{reference}"))
+            };
+            match (
+                m,
+                runix_registry::oci::route(path.strip_prefix("/v2/").unwrap_or("")),
+            ) {
+                ("PUT", Some(Route::Manifest(name, reference))) => {
+                    ("image.push".to_owned(), image(&name, &reference))
+                }
+                ("DELETE", Some(Route::Manifest(name, reference))) => {
+                    ("image.delete".to_owned(), image(&name, &reference))
+                }
+                ("POST" | "PATCH" | "PUT", Some(Route::Uploads(name) | Route::Upload(name, _))) => {
+                    (
+                        "image.upload".to_owned(),
+                        Some(format!("repository {name}")),
+                    )
+                }
+                ("DELETE", Some(Route::Upload(name, _))) => (
+                    "image.upload.cancel".to_owned(),
+                    Some(format!("repository {name}")),
+                ),
+                (m, _) => (format!("{} /v2/", m.to_lowercase()), None),
+            }
+        }
         ("POST", "/api/v1/hooks/git") => ("webhook.receive".to_owned(), None),
         ("POST", "/login") => ("session.open".to_owned(), None),
         ("POST", "/logout") => ("session.close".to_owned(), None),
@@ -268,8 +301,13 @@ pub(crate) async fn limit(State(server): State<Shared>, request: Request, next: 
             client.tokens -= 1.0;
         }
     }
+    // A failed authentication is one that tried credentials: a request without any is
+    // asked for them (as Docker and Cargo are first), not guessing.
+    let tried =
+        request.headers().contains_key(header::AUTHORIZATION) || request.uri().path() == "/login";
     let mut response = next.run(request).await;
-    if response.status() == StatusCode::UNAUTHORIZED
+    if tried
+        && response.status() == StatusCode::UNAUTHORIZED
         && let Ok(mut guard) = server.guard.lock()
         && let Some(client) = guard.clients.get_mut(&ip)
     {
@@ -291,10 +329,10 @@ pub(crate) async fn limit(State(server): State<Shared>, request: Request, next: 
 /// Who sent the request, without any secret.
 async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> String {
     if let Some(token) = crate::bearer(headers) {
-        return match server.identity(token) {
+        return match server.identity(&token) {
             // A token the server started with: told apart by the start of its SHA-256.
             Some(who) if who.name == runix_auth::SERVER => {
-                let sha = crate::hash(token);
+                let sha = crate::hash(&token);
                 let hex: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
                 format!("token:{hex}")
             }

@@ -96,6 +96,13 @@ fn failed_authentications_lock_the_address_out() {
         auth_failures: 3,
     };
     let server = start(move || runix_api::router(config("auth", limits)));
+    // Asked for credentials without sending any (as Docker and Cargo first are): no
+    // guess, nothing counted.
+    for _ in 0..5 {
+        let asked = http().get(format!("{server}/v2/")).call().unwrap();
+        assert_eq!(asked.status(), 401);
+    }
+    assert_eq!(get(&server, protocol::AGENTS, TOKEN).status(), 200);
     for _ in 0..3 {
         assert_eq!(
             get(&server, protocol::AGENTS, "guessed-token").status(),

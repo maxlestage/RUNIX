@@ -25,6 +25,7 @@ mod hooks;
 mod lab;
 mod notify;
 mod observe;
+mod oci;
 mod registry;
 mod releases;
 mod replay;
@@ -287,6 +288,8 @@ struct Inner {
     faults: Vec<protocol::Fault>,
     /// The versions of the crates of the Cargo registry, in the order they were published.
     crates: Vec<runix_registry::cargo::Published>,
+    /// The manifests of the container registry, the oldest first.
+    images: Vec<runix_registry::oci::Stored>,
 }
 
 struct Server {
@@ -355,6 +358,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.secrets = db.secrets().await?;
     inner.releases = db.releases().await?;
     inner.crates = db.crates().await?;
+    inner.images = db.images().await?;
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     let mut named = Vec::new();
@@ -584,6 +588,19 @@ fn routes(server: Server) -> Router {
             "/registry/cargo/api/v1/crates/{name}/{version}/unyank",
             axum::routing::put(registry::unyank),
         )
+        .route(
+            "/v2/",
+            get(oci::base).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v2/{*rest}",
+            get(oci::any)
+                .post(oci::any)
+                .put(oci::any)
+                .patch(oci::any)
+                .delete(oci::any)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
             access::check,
@@ -669,15 +686,24 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The token of a request: `Authorization: Bearer TOKEN`, or the token alone, as Cargo
-/// sends it to a registry.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+/// The token of a request: `Authorization: Bearer TOKEN`; the token alone, as Cargo
+/// sends it to a registry; or the password of `Basic` credentials, as Docker sends them
+/// to a container registry (whatever the user name).
+fn bearer(headers: &HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
+    use base64::Engine;
     let value = headers.get("authorization")?.to_str().ok()?;
-    match value.strip_prefix("Bearer ") {
-        Some(token) => Some(token),
-        None if !value.is_empty() && !value.contains(' ') => Some(value),
-        None => None,
+    if let Some(token) = value.strip_prefix("Bearer ") {
+        return Some(token.into());
     }
+    if let Some(encoded) = value.strip_prefix("Basic ") {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()?;
+        let text = String::from_utf8(decoded).ok()?;
+        let (_, password) = text.split_once(':')?;
+        return (!password.is_empty()).then(|| password.to_owned().into());
+    }
+    (!value.is_empty() && !value.contains(' ')).then_some(value.into())
 }
 
 /// A request refused, with its status and why.
@@ -732,7 +758,7 @@ impl Server {
     /// A person or a tool with a token of the server.
     fn user(&self, headers: &HeaderMap) -> Result<(), Refusal> {
         match bearer(headers) {
-            Some(token) if self.token_ok(token) => Ok(()),
+            Some(token) if self.token_ok(&token) => Ok(()),
             _ => Err(refuse(
                 StatusCode::UNAUTHORIZED,
                 "a token of the server is needed",
@@ -876,7 +902,7 @@ impl Server {
 impl Inner {
     /// The agent that sent the request; it is seen now.
     fn agent(&mut self, headers: &HeaderMap) -> Result<usize, Refusal> {
-        let secret = bearer(headers).map(hash);
+        let secret = bearer(headers).map(|s| hash(&s));
         let found = secret.and_then(|s| self.agents.iter().position(|a| same(&a.secret, &s)));
         match found {
             Some(i) => {

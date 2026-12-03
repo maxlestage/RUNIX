@@ -134,7 +134,7 @@ async fn views(cluster: &Cluster) -> Vec<NodeView> {
 /// `GET /api/v1/nodes`: answered by any node, leader or not.
 async fn nodes(State(cluster): State<Arc<Cluster>>, headers: HeaderMap) -> Response {
     let token_ok = crate::bearer(&headers).is_some_and(|given| {
-        let given = crate::hash(given);
+        let given = crate::hash(&given);
         cluster
             .config
             .tokens

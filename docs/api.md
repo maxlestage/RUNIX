@@ -22,7 +22,8 @@ replaying, cancelling, pausing and resuming pipelines need `run`; approving or c
 a deployment, `approve`; environments and deployments, `deploy`; releases, `release`;
 setting and removing secrets, `secrets`; registering an agent, `runners`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
-`admin`. Publishing, yanking and unyanking a crate need `release`. The web interface is held to the role of the token it was signed in with.
+`admin`. Publishing, yanking and unyanking a crate, and pushing or deleting an image,
+need `release`. The web interface is held to the role of the token it was signed in with.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -92,6 +93,12 @@ everything but `/api/v1/nodes`.
 | `GET` | `/registry/cargo/api/v1/crates/{name}/{version}/download` | token | The `.crate` file |
 | `DELETE` | `/registry/cargo/api/v1/crates/{name}/{version}/yank` | token | `cargo yank`: new projects no longer pick it |
 | `PUT` | `/registry/cargo/api/v1/crates/{name}/{version}/unyank` | token | `cargo yank --undo` |
+| `GET` | `/v2/` | token | The container registry (OCI Distribution): 200 with a token; 401 with `WWW-Authenticate: Basic` without one, so that `docker login` sends it |
+| `GET` | `/v2/{*rest}` | token | `NAME/manifests/REFERENCE` (a tag or a digest; also `HEAD`), `NAME/blobs/DIGEST` (also `HEAD`), `NAME/tags/list` (`?n=&last=`), `_catalog`, `NAME/blobs/uploads/ID` (how much of an upload arrived) |
+| `POST` | `/v2/{*rest}` | token | `NAME/blobs/uploads/`: an upload starts (202 and where to send it); with `?digest=`, the whole blob in one request; with `?mount=&from=`, a blob kept already |
+| `PATCH` | `/v2/{*rest}` | token | `NAME/blobs/uploads/ID`: a piece of a blob |
+| `PUT` | `/v2/{*rest}` | token | `NAME/blobs/uploads/ID?digest=`: the upload ends, checked against its digest; `NAME/manifests/REFERENCE`: a manifest (an image or an index, Docker's or OCI's), refused if a blob it needs was never pushed |
+| `DELETE` | `/v2/{*rest}` | token | `NAME/manifests/TAG`: the tag; `NAME/manifests/DIGEST`: the manifest and its tags; `NAME/blobs/uploads/ID`: an upload given up |
 | `GET` | `/health` | none | `ok`, for a load balancer |
 | `GET` | `/` | web session | The web interface: the pipelines and the agents |
 | `GET` | `/ui.css` | none | Its style sheet |

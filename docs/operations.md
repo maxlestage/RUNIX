@@ -77,7 +77,7 @@ runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --i
 
 A backup is a folder: every table of the database, row by row in JSON, read as one
 snapshot (the server may keep running), with the migrations it had; and the files of
-the server, its artifacts, the crates of its registry and the keys of the secrets and of the releases (keep the
+the server, its artifacts, the crates and images of its registries and the keys of the secrets and of the releases (keep the
 backup as safe as they are). A restore goes into an empty database, brought to the
 schema of this version of RUNIX first (the backup of an older one restores into it, the
 tables added since stay empty), and into a folder without other keys; the sequences go
@@ -265,12 +265,33 @@ cargo search --registry runix hello
 A project depends on a crate of the registry with
 `hello-runix = { version = "0.1", registry = "runix" }`.
 
+## Container registry
+
+The server is a container registry, as the OCI Distribution Specification defines one
+(under `/v2/`), checked by the tests with the official `docker` client: `docker login`,
+`docker push`, `docker pull`. Docker's manifests and OCI's are taken, images and indexes;
+a blob is checked against its digest and kept once, whatever repository it was pushed
+to; a manifest is refused when a blob it needs was never pushed. Log in with a token as
+the password (the user name is not looked at): pulling needs `read`, pushing and
+deleting `release`. The blobs and manifests are kept in `DATA/registry/oci` (and in the
+backups), the repositories and their tags in PostgreSQL when there is one.
+
+```sh
+docker login ci.example.org -u ci --password-stdin < token.txt
+docker push ci.example.org/team/app:1.4.0
+docker pull ci.example.org/team/app:1.4.0
+```
+
+Docker sends credentials only over HTTPS, except to `127.0.0.1` and to the registries it
+is told are insecure (`insecure-registries` in `daemon.json`).
+
 ## Limits and audit
 
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by
   default, twice as many at once): beyond, 429 with `Retry-After`, which agents wait out.
 - An address whose authentications fail 20 times in a minute (`--auth-failures`) gets
-  429 until the minute ends.
+  429 until the minute ends (a request without credentials, answered 401 so that its
+  client sends them, is not a failure).
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
   jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
   named token, a fingerprint for a token the server started with, never the token;
