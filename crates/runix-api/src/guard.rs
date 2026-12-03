@@ -171,6 +171,16 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             values.get(1).map(|v| format!("crate {}@{v}", values[0])),
         ),
         ("POST", "/registry/pypi/legacy/") => ("package.publish".to_owned(), None),
+        ("PUT", "/registry/maven/{*path}") => {
+            let rest = path.strip_prefix("/registry/maven/").unwrap_or("");
+            match runix_registry::maven::kind(rest) {
+                Ok(runix_registry::maven::Kind::File { .. }) => {
+                    ("package.publish".to_owned(), Some(format!("maven {rest}")))
+                }
+                Ok(_) => ("package.metadata".to_owned(), Some(format!("maven {rest}"))),
+                Err(_) => ("put /registry/maven/".to_owned(), None),
+            }
+        }
         ("PUT", "/registry/releases/{version}/{*file}") => ("release.attach".to_owned(), None),
         ("PUT", "/registry/generic/{*rest}") => {
             use runix_registry::generic::Route;

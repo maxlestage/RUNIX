@@ -76,6 +76,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         // Uploading a Python distribution, putting a file of a generic package.
         | "/registry/pypi/legacy/"
         | "/registry/generic/{*rest}"
+        // Deploying to the Maven repository.
+        | "/registry/maven/{*path}"
         // Attaching a file to the draft of a release.
         | "/registry/releases/{version}/{*file}"
         // Pushing an image (or deleting one).
@@ -118,6 +120,8 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
                 crate::oci::error(StatusCode::FORBIDDEN, "DENIED", why)
             } else if route.starts_with("/registry/npm/") {
                 crate::npm::error(StatusCode::FORBIDDEN, why)
+            } else if route.starts_with("/registry/maven/") {
+                crate::maven::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/generic/") {
                 crate::generic::error(StatusCode::FORBIDDEN, why)
             } else if route.starts_with("/registry/pypi/") {
