@@ -300,7 +300,10 @@ fn a_pull_request_gets_its_preview_until_it_is_closed() {
 
     let answer = pull_request(&s.server, &s.forge, &s.repo, (1, "opened", false), &s.sha);
     assert!(answer["pipeline"].is_u64(), "{answer}");
-    wait_until("the preview deployed", || file.exists());
+    // Written by the deploy script in two steps: read once it has written both.
+    wait_until("the preview deployed", || {
+        std::fs::read_to_string(&file).is_ok_and(|t| t.ends_with("the app"))
+    });
     let deployed = std::fs::read_to_string(&file).unwrap();
     assert_eq!(
         deployed,
@@ -396,7 +399,10 @@ fn a_preview_is_destroyed_when_it_expires() {
     let s = setup("expires", Some(2));
     let file = s.out.join("pr-1");
     pull_request(&s.server, &s.forge, &s.repo, (1, "opened", false), &s.sha);
-    wait_until("the preview deployed", || file.exists());
+    // Written by the deploy script in two steps: read once it has written both.
+    wait_until("the preview deployed", || {
+        std::fs::read_to_string(&file).is_ok_and(|t| t.ends_with("the app"))
+    });
     let body = preview_comment(&s.comments, "**Destroyed**");
     assert!(body.contains("**Destroyed**: it expired"), "{body}");
     assert!(!file.exists());
