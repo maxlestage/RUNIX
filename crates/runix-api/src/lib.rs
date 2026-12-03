@@ -20,6 +20,7 @@ mod cluster;
 mod control;
 mod deploys;
 mod forge;
+mod generic;
 mod guard;
 mod hooks;
 mod lab;
@@ -296,6 +297,8 @@ struct Inner {
     npm: Vec<runix_registry::npm::Package>,
     /// The files of the Python package index, the oldest first.
     pypi: Vec<runix_registry::pypi::Stored>,
+    /// The files of the generic packages, the oldest first.
+    generic: Vec<runix_registry::generic::Stored>,
 }
 
 struct Server {
@@ -367,6 +370,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.images = db.images().await?;
     inner.npm = db.npm_packages().await?;
     inner.pypi = db.pypi_files().await?;
+    inner.generic = db.generic_files().await?;
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     let mut named = Vec::new();
@@ -603,6 +607,15 @@ fn routes(server: Server) -> Router {
                     runix_registry::npm::MAX_TARBALL * 4 / 3 + 1024 * 1024,
                 ),
             ),
+        )
+        .route("/registry/generic/", get(generic::list))
+        .route(
+            "/registry/generic/{*rest}",
+            get(generic::any)
+                .head(generic::any)
+                .put(generic::any)
+                .delete(generic::any)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/registry/pypi/simple/", get(pypi::index))
         .route("/registry/pypi/simple/{project}/", get(pypi::project))

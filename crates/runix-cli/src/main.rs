@@ -299,6 +299,12 @@ enum Command {
         #[command(subcommand)]
         command: ReleaseCommand,
     },
+    /// Generic packages: any file under a package and a version, put into a server
+    /// (`push`), fetched and checked (`pull`), listed.
+    Package {
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
     /// The named tokens of a server and their roles (owner, admin, maintainer,
     /// developer, viewer, runner-admin, security-admin): made, listed, revoked.
     Token {
@@ -743,6 +749,51 @@ pub(crate) enum LabCommand {
         server: String,
         #[arg(long)]
         token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PackageCommand {
+    /// Put files into a version of a generic package of a server: each kept with its
+    /// SHA-256, never replaced.
+    Push {
+        /// The package, e.g. `tools`.
+        package: String,
+        /// Its version, e.g. `1.4.0`.
+        version: String,
+        /// The files, put under their own names.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Fetch a file of a generic package, checked against its SHA-256.
+    Pull {
+        package: String,
+        version: String,
+        file: String,
+        /// Where to write it: its name in the current folder otherwise.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The generic packages of a server, or the versions and files of one.
+    List {
+        package: Option<String>,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1732,6 +1783,7 @@ fn main() -> ExitCode {
         ),
         Command::Secret { command } => remote::secret(command, &paint),
         Command::Token { command } => remote::tokens(command, &paint),
+        Command::Package { command } => remote::package(command, &paint),
         Command::Lab {
             command:
                 LabCommand::Benchmark {

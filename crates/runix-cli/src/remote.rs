@@ -2064,6 +2064,147 @@ pub fn lab_fault(
     )
 }
 
+/// An agent for files: no limit on how long a transfer takes, only on connecting.
+fn transfers() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// `runix package push|pull|list`.
+pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
+    use crate::PackageCommand as C;
+    let (server, token) = match &command {
+        C::Push { server, token, .. }
+        | C::Pull { server, token, .. }
+        | C::List { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(calls) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let base = format!("{}/registry/generic", calls.server);
+    let result = match command {
+        C::Push {
+            package,
+            version,
+            files,
+            ..
+        } => files.iter().try_for_each(|path| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("{}: not a file name", path.display()))?;
+            let sha =
+                runix_artifacts::sha256_of(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let text = calls.answer(
+                transfers()
+                    .put(format!("{base}/{package}/{version}/{name}"))
+                    .header("Authorization", &calls.auth)
+                    .header("X-Checksum-Sha256", &sha)
+                    .send(file),
+            )?;
+            let stored: runix_registry::generic::Stored = parse(text)?;
+            println!(
+                "{} {package} {version} {name} · {} bytes · sha256 {}",
+                paint.ok("✓"),
+                stored.size,
+                stored.sha256
+            );
+            Ok(())
+        }),
+        C::Pull {
+            package,
+            version,
+            file,
+            output,
+            ..
+        } => (|| {
+            let target = output.unwrap_or_else(|| PathBuf::from(&file));
+            let mut r = transfers()
+                .get(format!("{base}/{package}/{version}/{file}"))
+                .header("Authorization", &calls.auth)
+                .call()
+                .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+            if r.status() != 200 {
+                return Err(format!(
+                    "refused ({}): {}",
+                    r.status().as_u16(),
+                    r.body_mut().read_to_string().unwrap_or_default()
+                ));
+            }
+            let expected = r
+                .headers()
+                .get("x-checksum-sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .ok_or("the server gave no SHA-256")?;
+            let part = target.with_extension("part");
+            let written = (|| {
+                let mut out = std::fs::File::create(&part)?;
+                std::io::copy(&mut r.body_mut().as_reader(), &mut out)?;
+                out.sync_all()
+            })();
+            if let Err(e) = written {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("{}: {e}", target.display()));
+            }
+            let got = runix_artifacts::sha256_of(&part).map_err(|e| e.to_string())?;
+            if got != expected {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!(
+                    "{file} arrived as {got}, not the {expected} the server keeps: not written"
+                ));
+            }
+            std::fs::rename(&part, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+            println!(
+                "{} {} · sha256 {got} checked",
+                paint.ok("✓"),
+                target.display()
+            );
+            Ok(())
+        })(),
+        C::List { package, json, .. } => (|| {
+            let path = match &package {
+                Some(p) => format!("/registry/generic/{p}"),
+                None => "/registry/generic/".to_owned(),
+            };
+            let text = calls.get(&path)?;
+            if json {
+                println!("{text}");
+                return Ok(());
+            }
+            let packages: Vec<runix_registry::generic::Package> = match package {
+                Some(_) => vec![parse(text)?],
+                None => parse(text)?,
+            };
+            if packages.is_empty() {
+                println!("no package");
+            }
+            for p in packages {
+                println!("{}", paint.wrap("1", &p.package));
+                for v in p.versions {
+                    println!("  {}", v.version);
+                    for f in v.files {
+                        println!(
+                            "    {}  {} bytes  sha256 {}  by {} · {}",
+                            f.file,
+                            f.size,
+                            f.sha256,
+                            f.by,
+                            utc(f.at)
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })(),
+    };
+    done(result, paint)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

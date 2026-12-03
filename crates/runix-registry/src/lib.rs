@@ -10,8 +10,11 @@
 //!   documents and tarballs `npm install` reads, dist-tags, search, `whoami`).
 //! - A **Python package index**: the upload API `twine` uses, and the simple
 //!   repository API (PEP 503) `pip install` reads, for wheels and source distributions.
+//! - **Generic packages**: any file under a package and a version, put and fetched with
+//!   plain HTTP.
 
 pub mod cargo;
+pub mod generic;
 pub mod npm;
 pub mod oci;
 pub mod pypi;

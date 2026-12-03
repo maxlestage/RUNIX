@@ -23,7 +23,7 @@ a deployment, `approve`; environments and deployments, `deploy`; releases, `rele
 setting and removing secrets, `secrets`; registering an agent, `runners`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
-changing its dist-tags, uploading a Python distribution, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
+changing its dist-tags, uploading a Python distribution, putting a file of a generic package, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -96,6 +96,10 @@ everything but `/api/v1/nodes`.
 | `GET` | `/registry/npm/{*rest}` | token | The npm registry: `NAME` (`@scope%2fname`: every version, the dist-tags, when each was published; the tarballs at this server), `NAME/-/FILE.tgz`, `-/package/NAME/dist-tags`, `-/whoami`, `-/ping`, `-/v1/search?text=&size=` |
 | `PUT` | `/registry/npm/{*rest}` | token | `NAME`: `npm publish`, one new version, never one already published (409), checked against its tarball and its `integrity`; `-/package/NAME/dist-tags/TAG`: a dist-tag |
 | `DELETE` | `/registry/npm/{*rest}` | token | `-/package/NAME/dist-tags/TAG`: a dist-tag removed (never `latest`); a version is never unpublished (403) |
+| `GET` | `/registry/generic/` | token | Every generic package: its versions, their files (`file`, `sha256`, `size`, `by`, `at`) |
+| `GET` | `/registry/generic/{*rest}` | token | `PACKAGE`: its versions and their files; `PACKAGE/VERSION/FILE`: the file, with `X-Checksum-Sha256` (`HEAD`: only its headers) |
+| `PUT` | `/registry/generic/{*rest}` | token | `PACKAGE/VERSION/FILE`: the body is the file (streamed, up to 1 GiB), checked against `X-Checksum-Sha256` when given; never replaced (409); 201 with what is kept of it |
+| `DELETE` | `/registry/generic/{*rest}` | token | A file is never removed (403) |
 | `GET` | `/registry/pypi/simple/` | token (Basic, any user) | The Python package index (PEP 503): a link to each project |
 | `GET` | `/registry/pypi/simple/{project}/` | token (Basic, any user) | A link to each file of the project, with its SHA-256 and `data-requires-python`; a name not normalized is sent to its normalized page (301) |
 | `GET` | `/registry/pypi/files/{filename}` | token (Basic, any user) | A wheel or a source distribution |

@@ -168,6 +168,19 @@ A deployment is a real pipeline at the commit of the release, cut by its strateg
 `RUNIX_WITH_VERSION`, `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_INSTANCE` and, in
 blue/green, `RUNIX_WITH_SLOT`.
 
+## Generic packages
+
+```sh
+runix package push tools 1.4.0 dist/tool-linux dist/tool-macos --server http://127.0.0.1:7878
+runix package pull tools 1.4.0 tool-linux --output bin/tool --server http://127.0.0.1:7878
+runix package list --server http://127.0.0.1:7878
+runix package list tools --json --server http://127.0.0.1:7878
+```
+
+`push` sends each file with its SHA-256, which the server checks; a file is never
+replaced (exit code 1). `pull` writes the file only once its SHA-256 is the one the
+server keeps. Putting a file needs the `release` permission.
+
 ## RUNIX LAB
 
 ```sh
