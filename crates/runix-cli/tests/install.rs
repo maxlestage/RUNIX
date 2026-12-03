@@ -343,6 +343,29 @@ fn an_installed_server_serves() {
     }
     let (ok, said) = runix(&home, None, &["server", "install"]);
     assert!(!ok && said.contains("RUNIX_TOKEN"), "{said}");
+    // The peers of its `federate` steps: from a path it finds, their tokens set.
+    let peers = home.join("peers.yml");
+    std::fs::write(
+        &peers,
+        "peers:\n  - name: eu\n    url: https://ci-eu.example.org\n    token_env: RUNIX_PEER_EU_TOKEN\n    repositories: [\"*\"]\n",
+    )
+    .unwrap();
+    let peers = peers.to_str().unwrap();
+    let (ok, said) = runix(
+        &home,
+        Some(TOKEN),
+        &["server", "install", "--", "--peers", "peers.yml"],
+    );
+    assert!(!ok && said.contains("give the path from /"), "{said}");
+    let (ok, said) = runix(
+        &home,
+        Some(TOKEN),
+        &["server", "install", "--", "--peers", peers],
+    );
+    assert!(
+        !ok && said.contains("peer 1 (eu): RUNIX_PEER_EU_TOKEN is not set"),
+        "{said}"
+    );
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
     command
@@ -354,8 +377,11 @@ fn an_installed_server_serves() {
             "--",
             "--artifact-retention",
             "7d",
+            "--peers",
+            peers,
         ])
         .env("HOME", &home)
+        .env("RUNIX_PEER_EU_TOKEN", "a-token-of-the-peer")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
         .env("RUNIX_TOKEN", TOKEN)
@@ -385,13 +411,20 @@ fn an_installed_server_serves() {
             "--data",
             data.to_str().unwrap(),
             "--artifact-retention",
-            "7d"
+            "7d",
+            "--peers",
+            peers
         ]
     );
     assert!(data.is_dir());
     assert_eq!(mode(&data), 0o700);
     assert!(
         env.iter().any(|(k, v)| k == "RUNIX_TOKEN" && v == TOKEN),
+        "{env:?}"
+    );
+    assert!(
+        env.iter()
+            .any(|(k, v)| k == "RUNIX_PEER_EU_TOKEN" && v == "a-token-of-the-peer"),
         "{env:?}"
     );
     if let Some(db) = &postgres {

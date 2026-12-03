@@ -12,6 +12,7 @@
 
 mod checkout;
 pub mod docker;
+pub mod federation;
 mod process;
 mod services;
 
@@ -181,6 +182,8 @@ pub struct Options {
     pub secrets: Vec<(String, runix_secrets::Value)>,
     /// The commit of the project, when it is a clean checkout of it.
     pub commit: Option<String>,
+    /// The other RUNIX a `federate` step may run a pipeline on (`--peers`).
+    pub peers: Vec<federation::Peer>,
 }
 
 impl Options {
@@ -198,6 +201,7 @@ impl Options {
             machine: None,
             secrets: Vec::new(),
             commit: None,
+            peers: Vec::new(),
         }
     }
 
@@ -268,6 +272,24 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         // A local run is stopped with Ctrl-C, which stops its commands with it.
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cache: options.project.join(runix_cache::DIR),
+        // A peer clones the project where it is, at its commit.
+        source: options
+            .commit
+            .clone()
+            .map(|commit| (options.project.display().to_string(), commit)),
+        peers: {
+            let repository = options.project.display().to_string();
+            options
+                .peers
+                .iter()
+                .filter(|p| p.allows(&repository))
+                .map(|p| federation::PeerAccess {
+                    name: p.name.clone(),
+                    url: p.url.clone(),
+                    token: p.token.clone(),
+                })
+                .collect()
+        },
     });
 
     loop {
@@ -525,6 +547,10 @@ pub struct Single {
     /// Where the results of its cache are kept, when not in the project (an agent keeps
     /// them from one clone to the next).
     pub cache: Option<PathBuf>,
+    /// Its repository and commit, as a peer clones them.
+    pub source: Option<(String, String)>,
+    /// The peers its `federate` steps may use, given by the server.
+    pub peers: Vec<federation::PeerAccess>,
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -543,6 +569,8 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
             .cache
             .clone()
             .unwrap_or_else(|| single.project.join(runix_cache::DIR)),
+        source: single.source.clone(),
+        peers: single.peers.clone(),
     };
     let result = run_job(job, &context);
     (context.emit)(&Event::Finished(result.clone()));
@@ -561,6 +589,9 @@ struct RunContext {
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Where the results of the cache are kept.
     cache: PathBuf,
+    /// The repository and the commit of the job, for a peer.
+    source: Option<(String, String)>,
+    peers: Vec<federation::PeerAccess>,
 }
 
 impl RunContext {
@@ -633,6 +664,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 .secrets_of(job)
                 .into_iter()
                 .map(|(_, v)| v)
+                .chain(context.peers.iter().map(|p| p.token.clone()))
                 .collect(),
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
@@ -1047,6 +1079,79 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 if let Some(failed) = ended(end, step, output) {
                     result = Some(failed);
                     continue;
+                }
+            }
+            Action::Federate {
+                peer,
+                workflow,
+                branch,
+                event,
+            } => {
+                output.line(Stream::Runix, &format!("$ federate {workflow} to {peer}"));
+                let Some(access) = context.peers.iter().find(|p| p.name == *peer) else {
+                    output.line(
+                        Stream::Runix,
+                        &format!(
+                            "no access to the peer `{peer}`: it is not declared (--peers), or not for this repository"
+                        ),
+                    );
+                    result = Some(Attempt::Failed { step, code: None });
+                    continue;
+                };
+                let Some((repository, revision)) = &context.source else {
+                    output.line(
+                        Stream::Runix,
+                        "a peer runs a commit: the project is not a clean checkout of one",
+                    );
+                    result = Some(Attempt::Failed { step, code: None });
+                    continue;
+                };
+                let text = safe_relative(workflow).and_then(|relative| {
+                    fs::read_to_string(workdir.join(relative))
+                        .map_err(|e| format!("{workflow}: {e} (is it checked out?)"))
+                });
+                let text = match text {
+                    Ok(text) => text,
+                    Err(e) => {
+                        output.line(Stream::Runix, &e);
+                        result = Some(Attempt::Failed { step, code: None });
+                        continue;
+                    }
+                };
+                let request = federation::Request {
+                    peer: access,
+                    workflow: text,
+                    repository,
+                    revision,
+                    branch: branch.as_deref(),
+                    event: event.as_deref(),
+                };
+                let ended = federation::run(
+                    &request,
+                    &|line| output.line(Stream::Runix, line),
+                    deadline,
+                    &|| output.cancelled(),
+                );
+                match ended {
+                    federation::Ended::Passed => {}
+                    federation::Ended::Failed(why) => {
+                        output.line(Stream::Runix, &why);
+                        result = Some(Attempt::Failed { step, code: None });
+                        continue;
+                    }
+                    federation::Ended::TimedOut => {
+                        output.line(
+                            Stream::Runix,
+                            "out of time: the pipeline of the peer is cancelled",
+                        );
+                        result = Some(Attempt::TimedOut { step });
+                        continue;
+                    }
+                    federation::Ended::Cancelled => {
+                        output.line(Stream::Runix, "cancelled: the pipeline of the peer too");
+                        result = Some(Attempt::Cancelled { step });
+                        continue;
+                    }
                 }
             }
             Action::Tests { report } => {

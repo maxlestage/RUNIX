@@ -315,6 +315,11 @@ pub fn play(
             Action::Plugin { plugin, .. } => {
                 say(format!("$ plugin {plugin} (simulated: not run)"));
             }
+            Action::Federate { peer, workflow, .. } => {
+                say(format!(
+                    "$ federate {workflow} to {peer} (simulated: nothing submitted)"
+                ));
+            }
             Action::Artifact { upload, name, .. } => {
                 say(format!(
                     "$ artifact upload {upload} as {name} (nothing kept: simulated)"
@@ -439,6 +444,7 @@ mod tests {
             job: plan.jobs[0].clone(),
             attempt: 1,
             secrets: Vec::new(),
+            peers: Vec::new(),
         }
     }
 

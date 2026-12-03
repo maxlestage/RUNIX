@@ -483,6 +483,11 @@ enum Command {
         /// Policy: the assistant is sent the whole log of a job, not only its last lines.
         #[arg(long)]
         assistant_full_logs: bool,
+        /// The other RUNIX the `federate` steps of the jobs may run pipelines on, and
+        /// for which repositories: a file of peers, their tokens in the environment
+        /// variables it names.
+        #[arg(long)]
+        peers: Option<PathBuf>,
     },
 }
 
@@ -1134,6 +1139,10 @@ enum PipelineCommand {
         /// (monorepo; when in doubt, every job runs).
         #[arg(long)]
         since: Option<String>,
+        /// The other RUNIX its `federate` steps may run pipelines on: a file of peers,
+        /// their tokens in the environment variables it names.
+        #[arg(long)]
+        peers: Option<PathBuf>,
     },
     /// Send the pipeline to a RUNIX server, which hands its jobs to the agents of the
     /// machines that can run them. The source is this repository at its current commit.
@@ -1737,6 +1746,13 @@ fn seconds(duration: Duration) -> String {
     format!("{:.1}s", duration.as_secs_f64())
 }
 
+/// The peers of a file (`--peers`), their tokens read from the environment.
+pub(crate) fn read_peers(path: &Path) -> Result<Vec<runix_executor::federation::Peer>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    runix_executor::federation::peers(&text, |name| std::env::var(name).ok())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// `runix pipeline run`.
 /// How a pipeline is started: what for, and whether it retries an earlier run.
 struct Start {
@@ -1745,6 +1761,8 @@ struct Start {
     retry: Option<runix_executor::Report>,
     /// Only what the changes since this Git reference touch.
     since: Option<String>,
+    /// The other RUNIX its `federate` steps may use (`--peers`).
+    peers: Vec<runix_executor::federation::Peer>,
 }
 
 fn run_pipeline(
@@ -1760,6 +1778,7 @@ fn run_pipeline(
         context,
         retry,
         since,
+        peers,
     } = start;
     let mut plan = runix_workflow::plan(workflow, &context);
     if let Some(reference) = &since {
@@ -1856,6 +1875,7 @@ fn run_pipeline(
     names.sort();
     names.dedup();
     options.commit = clean_commit();
+    options.peers = peers;
     options.secrets = names
         .into_iter()
         .filter_map(|name| {
@@ -1962,10 +1982,18 @@ fn main() -> ExitCode {
                     jobs,
                     keep,
                     since,
+                    peers,
                 },
         } => {
             let Ok((workflow, source)) = load_with_source(&file, &paint) else {
                 return ExitCode::FAILURE;
+            };
+            let peers = match peers.as_deref().map(read_peers).transpose() {
+                Ok(peers) => peers.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
             };
             let start = Start {
                 source,
@@ -1976,6 +2004,7 @@ fn main() -> ExitCode {
                 },
                 retry: None,
                 since,
+                peers,
             };
             run_pipeline(&workflow, start, approve, jobs, keep, &paint)
         }
@@ -2015,6 +2044,7 @@ fn main() -> ExitCode {
                 },
                 retry: Some(previous),
                 since: None,
+                peers: Vec::new(),
             };
             run_pipeline(&workflow, start, approve, jobs, keep, &paint)
         }
@@ -2272,11 +2302,12 @@ fn main() -> ExitCode {
                 start,
                 options,
             } => match server_options(&options) {
-                Ok(()) => service::install_server(
+                Ok(secrets) => service::install_server(
                     service::ServerInstall {
                         listen,
                         data,
                         options,
+                        secrets,
                         system,
                         start,
                     },
@@ -2321,6 +2352,7 @@ fn main() -> ExitCode {
             assistant_model,
             assistant_lines,
             assistant_full_logs,
+            peers,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -2361,6 +2393,7 @@ fn main() -> ExitCode {
                         full_logs: assistant_full_logs,
                     }
                 }),
+                peers,
             },
             &paint,
         ),
@@ -2892,7 +2925,9 @@ fn job_logs(job: &str, run: Option<u32>, paint: &Paint) -> ExitCode {
 
 /// The options of `runix server` a service is installed with: options of the server,
 /// none of them a secret (those go in its environment) nor given by the install itself.
-fn server_options(options: &[String]) -> Result<(), String> {
+/// Checks the options of `runix server` a service runs with, and gives the secrets they
+/// read from the environment besides those of the server (the tokens of `--peers`).
+fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
     for option in options {
         let name = option.split('=').next().unwrap_or("");
         match name {
@@ -2921,8 +2956,30 @@ fn server_options(options: &[String]) -> Result<(), String> {
         .chain(options.iter().cloned());
     match Cli::try_parse_from(line) {
         Ok(Cli {
-            command: Command::Server { action: None, .. },
-        }) => Ok(()),
+            command:
+                Command::Server {
+                    action: None,
+                    peers,
+                    ..
+                },
+        }) => {
+            let Some(path) = peers else {
+                return Ok(Vec::new());
+            };
+            if path.is_relative() {
+                return Err(format!(
+                    "--peers {}: the service starts elsewhere, give the path from /",
+                    path.display()
+                ));
+            }
+            // Checked as the server will read it, tokens included.
+            read_peers(&path)?;
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            Ok(runix_executor::federation::variables(&text)?
+                .into_iter()
+                .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
+                .collect())
+        }
         Ok(_) => Err("these are not options of `runix server`".into()),
         Err(e) => Err(format!(
             "not options of `runix server`: {}",

@@ -425,3 +425,75 @@ fn a_plugin_step_names_a_plugin_and_its_inputs() {
     );
     assert_eq!(found.len(), 3, "{found:#?}");
 }
+
+#[test]
+fn a_federate_step_names_a_peer_and_a_workflow_of_the_project() {
+    let workflow = parse(
+        r#"jobs:
+  release:
+    runner: linux
+    matrix:
+      region: [eu, us]
+    steps:
+      - checkout
+      - federate: { peer: "${{ matrix.region }}" }
+      - federate:
+          peer: lab-2
+          workflow: ci/hardware.yml
+          branch: main
+          event: release
+"#,
+    )
+    .unwrap();
+    let plan = plan(&workflow, &Context::default());
+    assert_eq!(plan.jobs.len(), 2);
+    assert_eq!(
+        plan.jobs[1].steps,
+        [
+            "checkout",
+            "federate .runix/pipeline.yml to us",
+            "federate ci/hardware.yml to lab-2"
+        ]
+    );
+    assert_eq!(
+        plan.jobs[0].actions[1..],
+        [
+            runix_workflow::Action::Federate {
+                peer: "eu".into(),
+                workflow: runix_workflow::FEDERATED_WORKFLOW.into(),
+                branch: None,
+                event: None,
+            },
+            runix_workflow::Action::Federate {
+                peer: "lab-2".into(),
+                workflow: "ci/hardware.yml".into(),
+                branch: Some("main".into()),
+                event: Some("release".into()),
+            }
+        ]
+    );
+
+    let found = problems(
+        "jobs:\n  a:\n    runner: linux\n    steps:\n      - federate: { peer: EU }\n      - federate: { peer: eu, workflow: ../other/ci.yml }\n      - federate: { peer: eu, workflow: /etc/ci.yml }\n      - federate: { peer: eu, shell: zsh }\n",
+    );
+    assert!(
+        found[0].contains("step 1: federate: `EU` is not the name of a peer"),
+        "{found:#?}"
+    );
+    assert!(
+        found[1].contains(
+            "step 2: federate: the workflow is a file of the project, not `../other/ci.yml`"
+        ),
+        "{found:#?}"
+    );
+    assert!(
+        found[2]
+            .contains("step 3: federate: the workflow is a file of the project, not `/etc/ci.yml`"),
+        "{found:#?}"
+    );
+    assert!(
+        found[3].contains("step 4: `federate` is not a step"),
+        "{found:#?}"
+    );
+    assert_eq!(found.len(), 4, "{found:#?}");
+}

@@ -165,6 +165,15 @@ fn every_workflow_of_the_docs_is_valid() {
                 }
                 continue;
             }
+            // The peers of `--peers`, read by their own parser (every token is set).
+            if block.starts_with("peers:") {
+                if let Err(e) =
+                    runix_executor::federation::peers(&block, |_| Some("a-token".into()))
+                {
+                    panic!("docs/{page}:\n{block}\n{e}");
+                }
+                continue;
+            }
             count += 1;
             if let Err(e) = runix_workflow::parse(&block) {
                 panic!("docs/{page}:\n{block}\n{}", e.problems().join("\n"));

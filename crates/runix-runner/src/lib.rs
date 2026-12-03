@@ -698,6 +698,11 @@ fn execute(
         secrets: assignment.secrets.clone(),
         cancel,
         cache: Some(cache),
+        source: Some((
+            assignment.source.repository.clone(),
+            assignment.source.revision.clone(),
+        )),
+        peers: assignment.peers.clone(),
     };
     // The folder is removed by the agent, once the artifacts are sent; the cache stays.
     runix_executor::run_one(&assignment.job, &single)

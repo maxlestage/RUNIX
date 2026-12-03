@@ -51,7 +51,20 @@ pub enum Action {
         plugin: String,
         with: IndexMap<String, String>,
     },
+    /// A pipeline run by another RUNIX (a peer of the server), at the same commit, from
+    /// a workflow file of the project; the step waits for it and takes its result.
+    Federate {
+        peer: String,
+        workflow: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event: Option<String>,
+    },
 }
+
+/// The workflow a `federate` step runs when it names none.
+pub const FEDERATED_WORKFLOW: &str = ".runix/pipeline.yml";
 
 /// What a cached job reads: globs of files of the project, all of them when empty.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +264,15 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
                 .map(|(k, v)| (k.clone(), fill(&v.to_string(), values)))
                 .collect(),
         },
+        Step::Federate(f) => Action::Federate {
+            peer: fill(&f.federate.peer, values),
+            workflow: fill(
+                f.federate.workflow.as_deref().unwrap_or(FEDERATED_WORKFLOW),
+                values,
+            ),
+            branch: f.federate.branch.as_deref().map(|b| fill(b, values)),
+            event: f.federate.event.as_deref().map(|e| fill(e, values)),
+        },
         Step::Unknown(_) => return None,
     })
 }
@@ -309,6 +331,14 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         Step::Tests(t) => format!("tests {}", fill(&t.tests, values)),
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
+        Step::Federate(f) => format!(
+            "federate {} to {}",
+            fill(
+                f.federate.workflow.as_deref().unwrap_or(FEDERATED_WORKFLOW),
+                values
+            ),
+            fill(&f.federate.peer, values)
+        ),
         Step::Unknown(_) => String::new(),
     }
 }

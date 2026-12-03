@@ -58,6 +58,8 @@ pub struct ServerInstall {
     pub data: Option<PathBuf>,
     /// The other options of `runix server`, checked already.
     pub options: Vec<String>,
+    /// The secrets these options read from the environment (the tokens of the peers).
+    pub secrets: Vec<(String, String)>,
     pub system: bool,
     pub start: bool,
 }
@@ -528,6 +530,9 @@ pub fn install_server(install: ServerInstall, paint: &Paint) -> ExitCode {
         {
             environment.push((name, value));
         }
+    }
+    for (name, value) in &install.secrets {
+        environment.push((name.as_str(), value.clone()));
     }
     if !environment.iter().any(|(n, _)| *n == "RUNIX_DATABASE_URL") {
         println!(

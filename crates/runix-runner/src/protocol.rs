@@ -188,6 +188,9 @@ pub struct Assignment {
     /// The secrets the job asked for (never shown in debug output).
     #[serde(default)]
     pub secrets: Vec<(String, runix_secrets::Value)>,
+    /// The peers its `federate` steps may use: their addresses and tokens.
+    #[serde(default)]
+    pub peers: Vec<runix_executor::federation::PeerAccess>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

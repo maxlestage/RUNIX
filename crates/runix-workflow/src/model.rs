@@ -294,6 +294,9 @@ pub enum Step {
     Coverage(CoverageStep),
     /// `plugin: greet@1.2`, with its inputs under `with:`.
     Plugin(PluginStep),
+    /// `federate: { peer: eu, workflow: ci/release.yml }`: a pipeline run by another
+    /// RUNIX, at the same commit, waited for.
+    Federate(FederateStep),
     /// Anything else: reported by the validation, with its keys.
     Unknown(IndexMap<String, IgnoredAny>),
 }
@@ -306,6 +309,27 @@ pub struct RunStep {
     pub name: Option<String>,
     #[serde(default)]
     pub with: IndexMap<String, Scalar>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FederateStep {
+    pub federate: Federate,
+}
+
+/// A pipeline of another RUNIX: the peer (as the server names it), its workflow, and
+/// what it runs for.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Federate {
+    pub peer: String,
+    /// The workflow file, in the project: `.runix/pipeline.yml` when absent.
+    #[serde(default)]
+    pub workflow: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub event: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

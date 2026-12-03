@@ -18,6 +18,7 @@ runix pipeline inspect --here
 runix pipeline run
 runix pipeline run --branch main --event push --approve deploy --jobs 4
 runix pipeline run --since main
+runix pipeline run --peers peers.yml
 runix pipeline list
 runix pipeline retry
 runix pipeline retry --run 3
@@ -91,6 +92,7 @@ runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --isolate-forks
 runix server --public-url https://ci.example.org
 runix server --notify notify.yml
+runix server --peers /etc/runix/peers.yml
 runix backup --database postgres://runix@db/runix --data /var/lib/runix --output /backups/runix-2026-12-02
 runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --input /backups/runix-2026-12-02
 runix server upgrade --database postgres://runix@db/runix --check
