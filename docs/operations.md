@@ -36,18 +36,28 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   (`pull_request:`), at its head commit, from the repository it comes from. A pull
   request from a fork is code from outside: no secret is ever given to its jobs (a job
   that asks for one does not run), and with `--isolate-forks` its jobs run only in a
-  container (`container:`), the others not at all.
+  container (`container:`), the others not at all. GitLab sends the secret itself
+  (its *secret token*, `X-Gitlab-Token`) rather than a signature: its push, tag push
+  and merge request events are taken the same way, a merge request when it is opened,
+  reopened or updated with new commits (an edit of its title runs nothing), from
+  another project a fork; closed or merged, its previews go. GitLab tells up to 20
+  commits of a push, and not whether it was forced: beyond 20, every job of a monorepo
+  runs.
 - **Status checks**: with a token of the forge allowed to set commit statuses
   (`RUNIX_FORGE_TOKEN`, or `--forge-token`), a pipeline started by a webhook reports
   `pending` on its commit when it is created, then `success`, `failure` (naming the
   jobs that failed) or `error` (cancelled) when it ends, in the context `runix/NAME`,
   linked to the pipeline (`--public-url`); a pull request shows it. GitHub gives the
-  address in its payloads; Gitea and Forgejo take the same request on their API. The
-  statuses go out in the order they were made.
+  address in its payloads; Gitea and Forgejo take the same request on their API.
+  GitLab gets them on its API v4 (`/api/v4/projects/ID/statuses/SHA`, the address of
+  the instance found from the web address of the project), in its own words
+  (`failed`, `canceled`) and named `runix/NAME`, with a token allowed to use the API
+  (`api` scope). The statuses go out in the order they were made.
 - **Pull request comment**: with the same token, the pipeline of a pull request writes
   one comment on it when it ends, replaced (not repeated) when the pull request is
   updated: its result, each job with its tests and its coverage, the failed tests with
   their message, and what the scans found (credentials in the logs and the artifacts).
+  On GitLab, it is a note of the merge request.
 - **Preview environments**: an environment set with `--preview-url` and
   `--preview-destroy` (`runix env set`) deploys every pull request whose pipeline
   passes to its own environment, at its head commit, and tells it its address in a
