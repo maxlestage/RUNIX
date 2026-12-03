@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "Places the jobs of RUNIX on the machines that can run them: operating system, architecture, pool, Docker, load."
+description = "Places the jobs of RUNIX on the machines that can run them: operating system, architecture, pool, Docker, load, and how long each job took on each machine."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]

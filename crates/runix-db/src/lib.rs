@@ -78,6 +78,19 @@ pub struct Stored {
     pub jobs: Vec<(JobRow, Vec<Line>)>,
 }
 
+/// How long a job took on a machine, when it passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DurationRow {
+    pub repository: String,
+    pub pipeline: String,
+    pub job: String,
+    pub machine: String,
+    pub millis: u64,
+}
+
+/// The runs of a job on a machine kept in the database (the scheduler reads as many).
+pub const DURATIONS_KEPT: i64 = 5;
+
 /// A node of a cluster, as it last said.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeRow {
@@ -623,6 +636,60 @@ impl Db {
             .await?;
         rows.into_iter()
             .map(|row| decode("gem", row.try_get("body")?))
+            .collect()
+    }
+
+    /// A job passed on a machine: how long it took. Only the last
+    /// [`DURATIONS_KEPT`] runs of the job on the machine stay.
+    pub async fn save_duration(&self, run: &DurationRow) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO job_durations (repository, pipeline, job, machine, millis)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&run.repository)
+        .bind(&run.pipeline)
+        .bind(&run.job)
+        .bind(&run.machine)
+        .bind(i64::try_from(run.millis).unwrap_or(i64::MAX))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM job_durations
+             WHERE repository = $1 AND pipeline = $2 AND job = $3 AND machine = $4
+               AND id NOT IN (
+                 SELECT id FROM job_durations
+                 WHERE repository = $1 AND pipeline = $2 AND job = $3 AND machine = $4
+                 ORDER BY id DESC LIMIT $5)",
+        )
+        .bind(&run.repository)
+        .bind(&run.pipeline)
+        .bind(&run.job)
+        .bind(&run.machine)
+        .bind(DURATIONS_KEPT)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The durations kept, the oldest first.
+    pub async fn durations(&self) -> Result<Vec<DurationRow>, Error> {
+        let rows = sqlx::query(
+            "SELECT repository, pipeline, job, machine, millis FROM job_durations ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(DurationRow {
+                    repository: row.try_get("repository")?,
+                    pipeline: row.try_get("pipeline")?,
+                    job: row.try_get("job")?,
+                    machine: row.try_get("machine")?,
+                    millis: u64::try_from(row.try_get::<i64, _>("millis")?).unwrap_or(0),
+                })
+            })
             .collect()
     }
 

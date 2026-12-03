@@ -309,6 +309,8 @@ struct Inner {
     maven: maven::Files,
     /// The gems of the RubyGems repository, the oldest first.
     gems: Vec<runix_registry::rubygems::Stored>,
+    /// How long the jobs took when they passed, machine by machine.
+    history: runix_scheduler::History,
 }
 
 struct Server {
@@ -382,6 +384,17 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.pypi = db.pypi_files().await?;
     inner.generic = db.generic_files().await?;
     inner.gems = db.gems().await?;
+    for run in db.durations().await? {
+        inner.history.record(
+            runix_scheduler::JobKey {
+                repository: run.repository,
+                pipeline: run.pipeline,
+                job: run.job,
+            },
+            &run.machine,
+            std::time::Duration::from_millis(run.millis),
+        );
+    }
     inner.maven = db
         .maven_files()
         .await?
@@ -1365,7 +1378,12 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             }
         })
         .collect();
-    let mut placed: Vec<(Need, Placement)> = Vec::new();
+    let names: Vec<&str> = order
+        .iter()
+        .map(|&i| inner.agents[i].name.as_str())
+        .collect();
+    // A need already placed in this request is placed once, with the same times.
+    let mut placed: Vec<(Need, Vec<Option<std::time::Duration>>, Placement)> = Vec::new();
     for pipeline in &mut inner.pipelines {
         // A pipeline whose every job is done, or paused, has nothing to hand out.
         if pipeline.done || pipeline.paused {
@@ -1386,11 +1404,13 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             if runix_scheduler::fits(&need, slots[0].profile).is_err() {
                 continue;
             }
-            let placement = match placed.iter().find(|(n, _)| *n == need) {
-                Some((_, p)) => p.clone(),
+            // How long it took on each machine, if it passed before: the fastest first.
+            let took = inner.history.of(&job_key(pipeline, i), &names);
+            let placement = match placed.iter().find(|(n, t, _)| *n == need && *t == took) {
+                Some((_, _, p)) => p.clone(),
                 None => {
-                    let p = runix_scheduler::place(&need, &slots);
-                    placed.push((need, p.clone()));
+                    let p = runix_scheduler::place_timed(&need, &slots, &took);
+                    placed.push((need, took.clone(), p.clone()));
                     p
                 }
             };
@@ -1442,6 +1462,20 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         }
                     }
                     job.waiting = None;
+                    // Placed by what it took before: said in its log.
+                    if let Some(Some(typical)) = took.first() {
+                        let known = took.iter().flatten().count();
+                        job.log.push(Line {
+                            stream: Stream::Runix,
+                            text: format!(
+                                "placed on {}, where it passed in {} (the median of its last runs; timed on {} {})",
+                                agent.name,
+                                runix_scheduler::readable(*typical),
+                                known,
+                                if known == 1 { "machine" } else { "machines" },
+                            ),
+                        });
+                    }
                     job.masks = given.iter().map(|(_, v)| v.0.clone()).collect();
                     job.tools = tools_of(&agent.profile);
                     agent.running.push(task);
@@ -1466,6 +1500,15 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
     }
     server.persist(inner).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// A job of a pipeline, from one run to the next: what the scheduler remembers.
+fn job_key(pipeline: &Pipeline, job: usize) -> runix_scheduler::JobKey {
+    runix_scheduler::JobKey {
+        repository: pipeline.source.repository.clone(),
+        pipeline: pipeline.plan.name.clone(),
+        job: pipeline.plan.jobs[job].id.clone(),
+    }
 }
 
 /// What a report of an agent about a job is.
@@ -1630,8 +1673,29 @@ async fn finish(
             p.jobs[job].tests = result.tests;
             p.jobs[job].coverage = result.coverage;
         }
+        // What a job that passed took, on this machine: where it goes next time.
+        let took = (status == Status::Passed)
+            .then(|| p.jobs[job].started?.elapsed().ok())
+            .flatten();
         p.jobs[job].state = JobState::Done(status);
+        let key = job_key(p, job);
         settle(p);
+        if let Some(took) = took {
+            let machine = inner.agents[me].name.clone();
+            inner.history.record(key.clone(), &machine, took);
+            if let Some(db) = &server.db {
+                let run = runix_db::DurationRow {
+                    repository: key.repository,
+                    pipeline: key.pipeline,
+                    job: key.job,
+                    machine,
+                    millis: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                };
+                if let Err(e) = db.save_duration(&run).await {
+                    eprintln!("database: the duration of a job is not kept: {e}");
+                }
+            }
+        }
     }
     // A deployment whose pipeline ended: succeeded, or failed (and rolled back).
     deploys::progress(&mut inner);

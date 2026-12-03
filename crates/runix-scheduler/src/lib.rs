@@ -3,10 +3,94 @@
 //! pool, Docker for a container), the least loaded of them. When no machine fits, the
 //! scheduler says why, machine by machine.
 //!
+//! It learns from the jobs that passed: between free machines, a job goes to the one
+//! where it passed the fastest (the median of its last runs there, [`History`]); a job
+//! no machine has run yet goes to the least loaded.
+//!
 //! Simulated jobs are not placed: no machine runs them.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use runix_runner_agent::Profile;
 use runix_workflow::PlannedJob;
+
+/// The runs of a job remembered per machine: its median is taken over these.
+pub const REMEMBERED: usize = 5;
+
+/// A job, from one pipeline to the next: the repository, the pipeline, the job (its
+/// id, with the values of its matrix).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JobKey {
+    pub repository: String,
+    pub pipeline: String,
+    pub job: String,
+}
+
+/// How long the jobs took when they passed, machine by machine: the last
+/// [`REMEMBERED`] runs of each job on each machine.
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    runs: HashMap<JobKey, HashMap<String, VecDeque<Duration>>>,
+}
+
+impl History {
+    /// The job passed on the machine, in `took`.
+    pub fn record(&mut self, key: JobKey, machine: &str, took: Duration) {
+        let runs = self
+            .runs
+            .entry(key)
+            .or_default()
+            .entry(machine.to_owned())
+            .or_default();
+        runs.push_back(took);
+        while runs.len() > REMEMBERED {
+            runs.pop_front();
+        }
+    }
+
+    /// How long the job takes on the machine: the median of its last runs there.
+    pub fn typical(&self, key: &JobKey, machine: &str) -> Option<Duration> {
+        let mut runs: Vec<Duration> = self.runs.get(key)?.get(machine)?.iter().copied().collect();
+        if runs.is_empty() {
+            return None;
+        }
+        runs.sort();
+        let middle = runs.len() / 2;
+        Some(if runs.len() % 2 == 1 {
+            runs[middle]
+        } else {
+            (runs[middle - 1] + runs[middle]) / 2
+        })
+    }
+
+    /// Whether any machine ran the job.
+    pub fn knows(&self, key: &JobKey) -> bool {
+        self.runs.get(key).is_some_and(|m| !m.is_empty())
+    }
+
+    /// How long the job takes on each of the machines (its median there), in their
+    /// order; empty when no machine ran it.
+    pub fn of(&self, key: &JobKey, machines: &[&str]) -> Vec<Option<Duration>> {
+        if !self.knows(key) {
+            return Vec::new();
+        }
+        machines.iter().map(|m| self.typical(key, m)).collect()
+    }
+}
+
+/// A duration as people read it: `850 ms`, `42 s`, `3 min 5 s`.
+pub fn readable(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else if ms < 60_000 {
+        format!("{:.1} s", d.as_secs_f64())
+    } else {
+        let s = d.as_secs();
+        format!("{} min {} s", s / 60, s % 60)
+    }
+}
 
 /// What a job needs from a machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -117,6 +201,14 @@ pub enum Placement {
 
 /// Places a job: the least loaded compatible machine that is online and has room.
 pub fn place(need: &Need, slots: &[Slot]) -> Placement {
+    place_timed(need, slots, &[])
+}
+
+/// Places a job that ran before: `took` says how long it takes on each slot (the same
+/// order; `None` where it never passed). Among the compatible machines that have room,
+/// the one where it passed the fastest; machines it never ran on come after them, the
+/// least loaded first. With no time at all, [`place`].
+pub fn place_timed(need: &Need, slots: &[Slot], took: &[Option<Duration>]) -> Placement {
     let mut reasons = Vec::new();
     let mut compatible = Vec::new();
     for (i, slot) in slots.iter().enumerate() {
@@ -135,14 +227,22 @@ pub fn place(need: &Need, slots: &[Slot]) -> Placement {
         }
         return Placement::Nowhere(reasons);
     }
-    // The lowest load first (running / capacity), then the first registered.
+    // The fastest it passed first; then the lowest load (running / capacity), then the
+    // first registered.
+    let time = |i: usize| took.get(i).copied().flatten();
     let free = compatible
         .iter()
         .copied()
         .filter(|&i| slots[i].running < slots[i].capacity)
         .min_by(|&a, &b| {
             let load = |i: usize| slots[i].running as f64 / slots[i].capacity.max(1) as f64;
-            load(a).total_cmp(&load(b)).then(a.cmp(&b))
+            let by_time = match (time(a), time(b)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            by_time.then(load(a).total_cmp(&load(b))).then(a.cmp(&b))
         });
     match free {
         Some(i) => Placement::On(i),
@@ -285,6 +385,95 @@ mod tests {
             panic!();
         };
         assert!(reasons.contains(&"linux-01: offline".to_owned()));
+    }
+
+    fn key(job: &str) -> JobKey {
+        JobKey {
+            repository: "https://example.org/app.git".into(),
+            pipeline: "ci".into(),
+            job: job.into(),
+        }
+    }
+
+    #[test]
+    fn the_history_keeps_the_median_of_the_last_runs() {
+        let mut history = History::default();
+        let build = key("build");
+        assert_eq!(history.typical(&build, "linux-01"), None);
+        assert!(!history.knows(&build));
+        for s in [10, 30, 20] {
+            history.record(build.clone(), "linux-01", Duration::from_secs(s));
+        }
+        assert_eq!(
+            history.typical(&build, "linux-01"),
+            Some(Duration::from_secs(20))
+        );
+        history.record(build.clone(), "linux-01", Duration::from_secs(40));
+        assert_eq!(
+            history.typical(&build, "linux-01"),
+            Some(Duration::from_secs(25))
+        );
+        // Only the last runs count: a slow start is forgotten.
+        for _ in 0..REMEMBERED {
+            history.record(build.clone(), "linux-01", Duration::from_secs(5));
+        }
+        assert_eq!(
+            history.typical(&build, "linux-01"),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(history.typical(&build, "linux-02"), None);
+        assert_eq!(history.typical(&key("test"), "linux-01"), None);
+        let fleet = ["linux-01", "linux-02", "mac-01"];
+        assert_eq!(
+            history.of(&build, &fleet),
+            vec![Some(Duration::from_secs(5)), None, None]
+        );
+        assert!(history.of(&key("test"), &fleet).is_empty());
+    }
+
+    #[test]
+    fn a_job_goes_where_it_passed_the_fastest() {
+        let mut fleet = fleet();
+        let any_linux = need(Some("linux"), None, None, false);
+        let secs = |s| Some(Duration::from_secs(s));
+        // Faster on linux-02: it goes there, though linux-01 comes first.
+        assert_eq!(
+            place_timed(&any_linux, &fleet, &[secs(90), secs(30), None, None]),
+            Placement::On(1)
+        );
+        // Even busier, as long as it has room.
+        fleet[1].running = 1;
+        assert_eq!(
+            place_timed(&any_linux, &fleet, &[secs(90), secs(30), None, None]),
+            Placement::On(1)
+        );
+        // Full: the next fastest.
+        fleet[1].running = 2;
+        assert_eq!(
+            place_timed(&any_linux, &fleet, &[secs(90), secs(30), None, None]),
+            Placement::On(0)
+        );
+        // A machine it passed on comes before one it never ran on.
+        fleet[1].running = 0;
+        assert_eq!(
+            place_timed(&any_linux, &fleet, &[None, secs(300), None, None]),
+            Placement::On(1)
+        );
+        // A time on a machine that cannot run it changes nothing.
+        assert_eq!(
+            place_timed(&any_linux, &fleet, &[None, None, secs(1), None]),
+            Placement::On(0)
+        );
+        // No time: the least loaded, as always.
+        fleet[0].running = 1;
+        assert_eq!(place_timed(&any_linux, &fleet, &[]), Placement::On(1));
+    }
+
+    #[test]
+    fn durations_read_as_people_say_them() {
+        assert_eq!(readable(Duration::from_millis(850)), "850 ms");
+        assert_eq!(readable(Duration::from_millis(42_300)), "42.3 s");
+        assert_eq!(readable(Duration::from_secs(185)), "3 min 5 s");
     }
 
     #[test]
