@@ -1,0 +1,7 @@
+# What the image is not built from.
+.git/
+target/
+pkg/
+dist/
+.runix/runs/
+.runix/artifacts/

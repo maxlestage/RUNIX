@@ -77,6 +77,24 @@ or in the property list (macOS), readable by its owner only; `--database`, `--to
 and the like are refused after `--`. `runix server uninstall` stops it and removes the
 service; its folder and its database stay.
 
+### In a container
+
+```sh
+docker build --tag runix .
+docker volume create runix-data
+docker run --detach --name runix --publish 7878:7878 \
+  --env RUNIX_TOKEN --env RUNIX_DATABASE_URL --volume runix-data:/var/lib/runix runix
+docker run --detach --env RUNIX_TOKEN runix agent run --server http://ci.example.org:7878
+```
+
+The `Dockerfile` of the repository builds `runix` from its sources (`--build-arg
+BINARY=prebuilt` takes a `runix` built already, alone in the context) into an image of
+Debian with Git and the certificates, run as a user of its own (`runix`, 10001). By
+default it runs the server on `0.0.0.0:7878` with its folder in `/var/lib/runix`, a
+volume: keep it (it holds the keys of the secrets and of the signatures). Any command
+of `runix` runs in it, `agent run` among others. The secrets come from the environment
+(`RUNIX_TOKEN`, `RUNIX_DATABASE_URL`…), never from the command line.
+
 ## Diagnosis
 
 ```sh
