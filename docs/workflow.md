@@ -161,6 +161,7 @@ pipeline:
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server |
 | `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
+| `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 
 ```yaml
 jobs:
@@ -211,6 +212,51 @@ jobs:
           upload: sbom
           name: sbom
 ```
+
+### Plugins
+
+A plugin is a step that a project, or a machine, provides: a folder named after it,
+with its manifest, `plugin.yml`, and what its command needs (scripts or programs, in any
+language).
+
+```yaml
+name: greet
+version: 1.2.0
+description: Says hello
+run: sh "$RUNIX_PLUGIN_DIR/greet.sh"
+inputs:
+  who:
+    description: Whom to greet
+    required: true
+  punctuation:
+    default: "!"
+```
+
+A step names it, and the versions it takes as Cargo writes them (`greet@1.2` takes
+1.2.0 and later 1.x, `greet@=1.2.0` only that one):
+
+```yaml
+jobs:
+  hello:
+    runner: linux
+    steps:
+      - checkout
+      - plugin: greet@1.2
+        with:
+          who: Ada
+```
+
+It is looked for in the project, in `.runix/plugins/NAME` (checked out with the
+project), then on the machine that runs the job, in the folders of `RUNIX_PLUGIN_PATH`
+(separated as `PATH` is; `runix agent install` keeps it): the first whose version the
+step takes. Its command runs as a `run` step does, by the shell, in the working
+directory of the job, with the environment of the job, each input as
+`RUNIX_INPUT_NAME` (given, or its default) and the folder of the plugin as
+`RUNIX_PLUGIN_DIR`; its exit code is that of the step. A plugin that is not found, an
+input it does not declare or a required input not given fail the step before anything
+runs. In a container (`container:`), only a plugin of the project is there. `runix
+plugin list` shows the plugins a job run here would find; `runix plugin check DIR`
+checks a manifest.
 
 ## Machines that are not there
 

@@ -982,36 +982,71 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     Some(c) => c.run(command, &step_env, deadline, output),
                     None => process::run(command, &workdir, &step_env, deadline, output),
                 };
-                match end {
-                    process::End::Exited(0) => {}
-                    process::End::Exited(code) => {
-                        output.line(Stream::Runix, &format!("exit code {code}"));
-                        result = Some(Attempt::Failed {
-                            step,
-                            code: Some(code),
-                        });
-                        continue;
-                    }
-                    process::End::Killed => {
-                        output.line(Stream::Runix, "stopped by a signal");
+                if let Some(failed) = ended(end, step, output) {
+                    result = Some(failed);
+                    continue;
+                }
+            }
+            Action::Plugin { plugin, with } => {
+                output.line(Stream::Runix, &format!("$ plugin {plugin}"));
+                // Looked for in the project (as checked out), then on the machine.
+                let found = runix_plugin::Reference::parse(plugin).and_then(|reference| {
+                    let plugin =
+                        runix_plugin::find(&reference, &runix_plugin::folders(Some(&workdir)))?;
+                    let inputs = runix_plugin::inputs(&plugin.manifest, with)?;
+                    Ok((plugin, inputs))
+                });
+                let (found, inputs) = match found {
+                    Ok(found) => found,
+                    Err(e) => {
+                        output.line(Stream::Runix, &e);
                         result = Some(Attempt::Failed { step, code: None });
                         continue;
                     }
-                    process::End::TimedOut => {
-                        output.line(Stream::Runix, "out of time: stopped");
-                        result = Some(Attempt::TimedOut { step });
-                        continue;
-                    }
-                    process::End::Cancelled => {
-                        output.line(Stream::Runix, "cancelled: stopped");
-                        result = Some(Attempt::Cancelled { step });
-                        continue;
-                    }
-                    process::End::Error(e) => {
-                        output.line(Stream::Runix, &format!("cannot start: {e}"));
+                };
+                // In a container, only a plugin of the project is there.
+                let dir = match (&container, found.origin) {
+                    (None, _) => found.dir.display().to_string(),
+                    (Some(_), runix_plugin::Origin::Project) => format!(
+                        "{}/{}/{}",
+                        docker::WORKSPACE,
+                        runix_plugin::PROJECT_DIR,
+                        found.manifest.name
+                    ),
+                    (Some(_), runix_plugin::Origin::Machine) => {
+                        output.line(
+                            Stream::Runix,
+                            &format!(
+                                "the plugin `{}` is on the machine, not in the container of the job: put it in {} of the project",
+                                found.manifest.name,
+                                runix_plugin::PROJECT_DIR
+                            ),
+                        );
                         result = Some(Attempt::Failed { step, code: None });
                         continue;
                     }
+                };
+                output.line(
+                    Stream::Runix,
+                    &format!(
+                        "{} {} of the {} ({})",
+                        found.manifest.name,
+                        found.manifest.version,
+                        found.origin,
+                        found.dir.display()
+                    ),
+                );
+                let mut step_env = env.clone();
+                step_env.extend(inputs);
+                step_env.push(("RUNIX_PLUGIN_DIR".into(), dir));
+                let command = &found.manifest.run;
+                let end = match &container {
+                    Some(c) => c.run(command, &step_env, deadline, output),
+                    None => process::run(command, &workdir, &step_env, deadline, output),
+                };
+                if let Some(failed) = ended(end, step, output) {
+                    result = Some(failed);
+                    continue;
                 }
             }
             Action::Tests { report } => {
@@ -1159,6 +1194,36 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         let _ = fs::remove_dir_all(&workdir);
     }
     result.unwrap_or(Attempt::Passed(artifacts))
+}
+
+/// How a command of a step ended, when it did not pass.
+fn ended(end: process::End, step: usize, output: &Output) -> Option<Attempt> {
+    match end {
+        process::End::Exited(0) => None,
+        process::End::Exited(code) => {
+            output.line(Stream::Runix, &format!("exit code {code}"));
+            Some(Attempt::Failed {
+                step,
+                code: Some(code),
+            })
+        }
+        process::End::Killed => {
+            output.line(Stream::Runix, "stopped by a signal");
+            Some(Attempt::Failed { step, code: None })
+        }
+        process::End::TimedOut => {
+            output.line(Stream::Runix, "out of time: stopped");
+            Some(Attempt::TimedOut { step })
+        }
+        process::End::Cancelled => {
+            output.line(Stream::Runix, "cancelled: stopped");
+            Some(Attempt::Cancelled { step })
+        }
+        process::End::Error(e) => {
+            output.line(Stream::Runix, &format!("cannot start: {e}"));
+            Some(Attempt::Failed { step, code: None })
+        }
+    }
 }
 
 /// `destination` → `DESTINATION`, `dry-run` → `DRY_RUN`.

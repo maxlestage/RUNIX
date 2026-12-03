@@ -374,3 +374,54 @@ fn a_pipeline_has_a_priority_normal_by_default() {
     let read: runix_workflow::Plan = serde_json::from_value(old).unwrap();
     assert_eq!(read.priority, Priority::Normal);
 }
+
+#[test]
+fn a_plugin_step_names_a_plugin_and_its_inputs() {
+    let workflow = parse(
+        r#"jobs:
+  notify:
+    runner: linux
+    matrix:
+      channel: [builds, releases]
+    steps:
+      - plugin: slack-notify@1.2
+        name: Tell the team
+        with:
+          channel: ${{ matrix.channel }}
+          urgent: true
+"#,
+    )
+    .unwrap();
+    let plan = plan(&workflow, &Context::default());
+    assert_eq!(plan.jobs.len(), 2);
+    assert_eq!(plan.jobs[0].steps, ["plugin slack-notify@1.2"]);
+    assert_eq!(
+        plan.jobs[1].actions,
+        [runix_workflow::Action::Plugin {
+            plugin: "slack-notify@1.2".into(),
+            with: [
+                ("channel".to_owned(), "releases".to_owned()),
+                ("urgent".to_owned(), "true".to_owned())
+            ]
+            .into_iter()
+            .collect(),
+        }]
+    );
+
+    let found = problems(
+        "jobs:\n  a:\n    runner: linux\n    steps:\n      - plugin: Slack\n      - plugin: greet@one\n      - plugin: greet\n        shell: zsh\n",
+    );
+    assert!(
+        found[0].contains("step 1: plugin: `Slack` is not a name of a plugin"),
+        "{found:#?}"
+    );
+    assert!(
+        found[1].contains("step 2: plugin: `one` is not a version requirement"),
+        "{found:#?}"
+    );
+    assert!(
+        found[2].contains("step 3: `plugin`, `shell` is not a step"),
+        "{found:#?}"
+    );
+    assert_eq!(found.len(), 3, "{found:#?}");
+}

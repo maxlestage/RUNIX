@@ -10,6 +10,7 @@ repository = "https://github.com/maxlestage/RUNIX"
 [dependencies]
 globset = "0.4"
 indexmap = { version = "2", features = ["serde"] }
+runix-plugin = { path = "../runix-plugin" }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 

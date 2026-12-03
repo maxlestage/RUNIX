@@ -1,0 +1,14 @@
+[package]
+name = "runix-plugin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "RUNIX plugins: a step a workflow names (`plugin: NAME`), a folder with its manifest and its command, in the project or on the machine."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "2"

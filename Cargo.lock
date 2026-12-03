@@ -2218,6 +2218,7 @@ dependencies = [
  "runix-executor",
  "runix-monorepo",
  "runix-notifications",
+ "runix-plugin",
  "runix-registry",
  "runix-runner",
  "runix-runner-agent",
@@ -2265,6 +2266,7 @@ name = "runix-executor"
 version = "0.1.0"
 dependencies = [
  "runix-cache",
+ "runix-plugin",
  "runix-runner-agent",
  "runix-scheduler",
  "runix-secrets",
@@ -2296,6 +2298,16 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "runix-plugin"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "semver",
+ "serde",
+ "serde-saphyr",
 ]
 
 [[package]]
@@ -2410,6 +2422,7 @@ version = "0.1.0"
 dependencies = [
  "globset",
  "indexmap",
+ "runix-plugin",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -2529,6 +2542,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "serde"

@@ -303,6 +303,12 @@ enum Command {
         #[command(subcommand)]
         command: ReleaseCommand,
     },
+    /// Plugins: steps a workflow names (`plugin: NAME`), in .runix/plugins of the
+    /// project, then in the folders of RUNIX_PLUGIN_PATH on this machine.
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
     /// Generic packages: any file under a package and a version, put into a server
     /// (`push`), fetched and checked (`pull`), listed.
     Package {
@@ -824,6 +830,22 @@ pub(crate) enum LabCommand {
         server: String,
         #[arg(long)]
         token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// The plugins a job run here would find, in the order they are looked for, and
+    /// those whose manifest is wrong (exit code 1).
+    List {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the manifest of a plugin, in its folder.
+    Check {
+        /// The folder of the plugin, e.g. .runix/plugins/greet.
+        dir: PathBuf,
     },
 }
 
@@ -1491,6 +1513,115 @@ fn init(force: bool, paint: &Paint) -> ExitCode {
     }
 }
 
+fn plugins(command: PluginCommand, paint: &Paint) -> ExitCode {
+    fn describe(plugin: &runix_plugin::Plugin) -> (&runix_plugin::Manifest, Vec<String>) {
+        let m = &plugin.manifest;
+        let inputs: Vec<String> = m
+            .inputs
+            .iter()
+            .map(|(name, input)| match (&input.default, input.required) {
+                (Some(default), _) => format!("{name} = {default}"),
+                (None, true) => format!("{name} (required)"),
+                (None, false) => name.clone(),
+            })
+            .collect();
+        (m, inputs)
+    }
+    match command {
+        PluginCommand::Check { dir } => {
+            match runix_plugin::load(&dir, runix_plugin::Origin::Project) {
+                Ok(plugin) => {
+                    let (m, inputs) = describe(&plugin);
+                    println!(
+                        "{} plugin {} {} · run: {}{}",
+                        paint.ok("✓"),
+                        m.name,
+                        m.version,
+                        m.run,
+                        if inputs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · inputs: {}", inputs.join(", "))
+                        }
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        PluginCommand::List { json } => {
+            let here = std::env::current_dir().unwrap_or_default();
+            let folders = runix_plugin::folders(Some(&here));
+            let found = runix_plugin::list(&folders);
+            let wrong = found.iter().any(Result::is_err);
+            if json {
+                let items: Vec<serde_json::Value> = found
+                    .iter()
+                    .map(|plugin| match plugin {
+                        Ok(plugin) => {
+                            let m = &plugin.manifest;
+                            serde_json::json!({
+                                "name": m.name,
+                                "version": m.version.to_string(),
+                                "origin": plugin.origin.to_string(),
+                                "dir": plugin.dir,
+                                "description": m.description,
+                                "run": m.run,
+                                "inputs": m.inputs.iter().map(|(name, input)| serde_json::json!({
+                                    "name": name,
+                                    "required": input.required,
+                                    "default": input.default.as_ref().map(ToString::to_string),
+                                    "description": input.description,
+                                })).collect::<Vec<_>>(),
+                            })
+                        }
+                        Err(e) => serde_json::json!({ "error": e }),
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_default()
+                );
+            } else if found.is_empty() {
+                println!(
+                    "no plugin: none in {} here, none in the folders of {}",
+                    runix_plugin::PROJECT_DIR,
+                    runix_plugin::PATH_VARIABLE
+                );
+            } else {
+                for plugin in &found {
+                    match plugin {
+                        Ok(plugin) => {
+                            let (m, inputs) = describe(plugin);
+                            println!(
+                                "{} {} {} {}{}",
+                                m.name,
+                                m.version,
+                                paint.dim(&format!("{} · {}", plugin.origin, plugin.dir.display())),
+                                m.description.as_deref().unwrap_or(""),
+                                if inputs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\n  inputs: {}", inputs.join(", "))
+                                }
+                            );
+                        }
+                        Err(e) => println!("{} {e}", paint.err("✗")),
+                    }
+                }
+            }
+            if wrong {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}
+
 fn validate(file: &Path, paint: &Paint) -> ExitCode {
     let Ok(workflow) = load(file, paint) else {
         return ExitCode::FAILURE;
@@ -1943,6 +2074,7 @@ fn main() -> ExitCode {
         Command::Secret { command } => remote::secret(command, &paint),
         Command::Token { command } => remote::tokens(command, &paint),
         Command::Package { command } => remote::package(command, &paint),
+        Command::Plugin { command } => plugins(command, &paint),
         Command::Lab {
             command:
                 LabCommand::Benchmark {

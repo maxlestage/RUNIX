@@ -206,6 +206,13 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
             }
             Step::Tests(t) => texts.push(&t.tests),
             Step::Coverage(c) => texts.push(&c.coverage),
+            Step::Plugin(p) => {
+                texts.push(&p.plugin);
+                texts.extend(p.with.values().filter_map(|v| match v {
+                    model::Scalar::Text(t) => Some(t.as_str()),
+                    _ => None,
+                }));
+            }
             Step::Unknown(_) => {}
         }
     }
@@ -378,10 +385,16 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         c.coverage
                     ));
                 }
+                // A plugin of a matrix is checked once filled in, when it runs.
+                Step::Plugin(p) if !p.plugin.contains("${{") => {
+                    if let Err(e) = runix_plugin::Reference::parse(&p.plugin) {
+                        say(format!("step {n}: plugin: {e}"));
+                    }
+                }
                 Step::Unknown(keys) => {
                     let keys: Vec<String> = keys.keys().map(|k| format!("`{k}`")).collect();
                     say(format!(
-                        "step {n}: {} is not a step (use an action such as `checkout`, `run`, `artifact` or `tests`)",
+                        "step {n}: {} is not a step (use an action such as `checkout`, `run`, `artifact`, `tests` or `plugin`)",
                         keys.join(", ")
                     ));
                 }

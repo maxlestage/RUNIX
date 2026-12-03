@@ -312,6 +312,9 @@ pub fn play(
             Action::Tests { report } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
             }
+            Action::Plugin { plugin, .. } => {
+                say(format!("$ plugin {plugin} (simulated: not run)"));
+            }
             Action::Artifact { upload, name, .. } => {
                 say(format!(
                     "$ artifact upload {upload} as {name} (nothing kept: simulated)"

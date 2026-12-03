@@ -340,8 +340,11 @@ fn write(
         Ok(f) => f,
         Err(e) => return fail(e),
     };
-    // The service finds the tools this shell finds.
+    // The service finds the tools this shell finds, and its plugins.
     environment.push(("PATH", std::env::var("PATH").unwrap_or_default()));
+    if let Ok(plugins) = std::env::var(runix_plugin::PATH_VARIABLE) {
+        environment.push((runix_plugin::PATH_VARIABLE, plugins));
+    }
     if let Some((name, _)) = environment.iter().find(|(_, v)| v.contains('\n')) {
         return fail(format!("{name} has a line break: it cannot be kept"));
     }
@@ -372,7 +375,7 @@ fn write(
     let secrets: Vec<&str> = environment
         .iter()
         .map(|(n, _)| *n)
-        .filter(|n| *n != "PATH")
+        .filter(|n| *n != "PATH" && *n != runix_plugin::PATH_VARIABLE)
         .collect();
     match &files.environment {
         Some(file) => println!(

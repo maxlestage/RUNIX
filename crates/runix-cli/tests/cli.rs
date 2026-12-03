@@ -553,3 +553,142 @@ fn benchmarks_run_against_the_real_code_and_compare_with_the_previous_one() {
     let out = runix(&dir, &["lab", "benchmark", "everything"]);
     assert!(!out.status.success());
 }
+
+/// Writes a plugin: its manifest and its script.
+fn plugin(dir: &Path, manifest: &str, script: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("plugin.yml"), manifest).unwrap();
+    std::fs::write(dir.join("main.sh"), script).unwrap();
+}
+
+#[test]
+fn plugins_of_the_project_and_of_the_machine_run_here_and_on_an_agent() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-test-token-plugins-0123456789";
+    let dir = folder("plugins");
+    let machine = folder("plugins-machine");
+    let written = folder("plugins-written");
+    plugin(
+        &dir.join(".runix/plugins/greet"),
+        "name: greet\nversion: 1.2.0\ndescription: Says hello\nrun: sh \"$RUNIX_PLUGIN_DIR/main.sh\"\ninputs:\n  who:\n    required: true\n  punctuation:\n    default: \"!\"\n",
+        "echo \"hello, $RUNIX_INPUT_WHO$RUNIX_INPUT_PUNCTUATION\"\n",
+    );
+    plugin(
+        &machine.join("notify"),
+        "name: notify\nversion: 0.3.0\ndescription: Leaves a note on the machine\nrun: sh \"$RUNIX_PLUGIN_DIR/main.sh\"\ninputs:\n  to:\n    required: true\n  text:\n    required: true\n",
+        "printf '%s from %s\\n' \"$RUNIX_INPUT_TEXT\" \"$RUNIX_JOB\" > \"$RUNIX_INPUT_TO\" && echo noted\n",
+    );
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  hello:\n    runner: {os}\n    steps:\n      - checkout\n      - plugin: greet@1\n        with: {{ who: Ada }}\n      - plugin: notify@0.3\n        with:\n          to: \"{}\"\n          text: done\n",
+            written.join("note").display()
+        ),
+    )
+    .unwrap();
+    let runix = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_PLUGIN_PATH", &machine)
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+
+    let out = runix(&["validate"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = runix(&["plugin", "list"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("greet 1.2.0 project · ")
+            && stdout.contains("inputs: who (required), punctuation = !"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("notify 0.3.0 machine · "), "{stdout}");
+    let out = runix(&["plugin", "check", ".runix/plugins/greet"]);
+    assert_eq!(
+        text(&out.stdout),
+        "✓ plugin greet 1.2.0 · run: sh \"$RUNIX_PLUGIN_DIR/main.sh\" · inputs: who (required), punctuation = !\n"
+    );
+
+    // Here, with the shell of this machine.
+    let out = runix(&["pipeline", "run"]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert_eq!(
+        std::fs::read_to_string(written.join("note")).unwrap(),
+        "done from hello\n"
+    );
+    let log = runix(&["job", "logs", "hello"]);
+    let log = text(&log.stdout);
+    assert!(log.contains("hello, Ada!"), "{log}");
+    assert!(log.contains("notify 0.3.0 of the machine"), "{log}");
+    std::fs::remove_file(written.join("note")).unwrap();
+
+    // On an agent whose machine has the plugin, through a server.
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .env("RUNIX_PLUGIN_PATH", &machine)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut server = spawn(&["server", "--listen", "127.0.0.1:0"]);
+    let mut first = String::new();
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("plugins-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    std::fs::write(dir.join(".gitignore"), ".runix/runs/\n.runix/artifacts/\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "plugins"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["pipeline", "submit", "--server", &address, "--wait"])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.ends_with("✓ pipeline #1 passed\n"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(written.join("note")).unwrap(),
+        "done from hello\n"
+    );
+}

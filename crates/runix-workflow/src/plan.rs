@@ -45,6 +45,12 @@ pub enum Action {
     Tests { report: String },
     /// A coverage report to read (LCOV or Cobertura XML).
     Coverage { report: String },
+    /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
+    /// its inputs.
+    Plugin {
+        plugin: String,
+        with: IndexMap<String, String>,
+    },
 }
 
 /// What a cached job reads: globs of files of the project, all of them when empty.
@@ -237,6 +243,14 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         Step::Coverage(c) => Action::Coverage {
             report: fill(&c.coverage, values),
         },
+        Step::Plugin(p) => Action::Plugin {
+            plugin: fill(&p.plugin, values),
+            with: p
+                .with
+                .iter()
+                .map(|(k, v)| (k.clone(), fill(&v.to_string(), values)))
+                .collect(),
+        },
         Step::Unknown(_) => return None,
     })
 }
@@ -294,6 +308,7 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         ),
         Step::Tests(t) => format!("tests {}", fill(&t.tests, values)),
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
+        Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Unknown(_) => String::new(),
     }
 }
