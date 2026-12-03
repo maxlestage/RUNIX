@@ -513,6 +513,32 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates a package of the npm registry.
+    pub async fn save_npm_package(
+        &self,
+        package: &runix_registry::npm::Package,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO npm_packages (name, body) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(&package.name)
+        .bind(Json(package))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every package of the npm registry.
+    pub async fn npm_packages(&self) -> Result<Vec<runix_registry::npm::Package>, Error> {
+        let rows = sqlx::query("SELECT body FROM npm_packages ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("npm package", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates an environment.
     pub async fn save_environment(&self, env: &runix_deploy::Environment) -> Result<(), Error> {
         sqlx::query(

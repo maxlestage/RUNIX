@@ -6,6 +6,9 @@
 //! - A **container registry**, as the OCI Distribution Specification defines it (blobs
 //!   uploaded in one piece or in chunks, image manifests and indexes, Docker's and
 //!   OCI's, tags), so `docker push` and `docker pull` work with it.
+//! - An **npm registry**, as the npm client speaks to one (publishing, the package
+//!   documents and tarballs `npm install` reads, dist-tags, search, `whoami`).
 
 pub mod cargo;
+pub mod npm;
 pub mod oci;

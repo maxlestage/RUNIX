@@ -24,6 +24,7 @@ mod guard;
 mod hooks;
 mod lab;
 mod notify;
+mod npm;
 mod observe;
 mod oci;
 mod registry;
@@ -290,6 +291,8 @@ struct Inner {
     crates: Vec<runix_registry::cargo::Published>,
     /// The manifests of the container registry, the oldest first.
     images: Vec<runix_registry::oci::Stored>,
+    /// The packages of the npm registry.
+    npm: Vec<runix_registry::npm::Package>,
 }
 
 struct Server {
@@ -359,6 +362,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.releases = db.releases().await?;
     inner.crates = db.crates().await?;
     inner.images = db.images().await?;
+    inner.npm = db.npm_packages().await?;
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     let mut named = Vec::new();
@@ -587,6 +591,14 @@ fn routes(server: Server) -> Router {
         .route(
             "/registry/cargo/api/v1/crates/{name}/{version}/unyank",
             axum::routing::put(registry::unyank),
+        )
+        .route(
+            "/registry/npm/{*rest}",
+            get(npm::any).put(npm::any).delete(npm::any).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    runix_registry::npm::MAX_TARBALL * 4 / 3 + 1024 * 1024,
+                ),
+            ),
         )
         .route(
             "/v2/",
