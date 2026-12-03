@@ -47,7 +47,7 @@ pub use guard::{Addresses, Limits};
 pub use retention::Retention;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
@@ -393,6 +393,21 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             },
             &run.machine,
             std::time::Duration::from_millis(run.millis),
+        );
+    }
+    let kept_since = SystemTime::now()
+        .checked_sub(runix_scheduler::CACHE_KEPT)
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    for row in db.caches(kept_since).await? {
+        inner.history.record_cache(
+            runix_scheduler::JobKey {
+                repository: row.repository,
+                pipeline: row.pipeline,
+                job: row.job,
+            },
+            &row.machine,
+            UNIX_EPOCH + std::time::Duration::from_secs(row.kept_at),
         );
     }
     inner.maven = db
@@ -1382,8 +1397,8 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         .iter()
         .map(|&i| inner.agents[i].name.as_str())
         .collect();
-    // A need already placed in this request is placed once, with the same times.
-    let mut placed: Vec<(Need, Vec<Option<std::time::Duration>>, Placement)> = Vec::new();
+    // A need already placed in this request is placed once, with the same knowledge.
+    let mut placed: Vec<(Need, runix_scheduler::Known, Placement)> = Vec::new();
     // A pipeline whose every job is done, or paused, has nothing to hand out. The
     // pipelines of a higher priority first; between equals, the oldest first.
     let mut by_priority: Vec<usize> = (0..inner.pipelines.len())
@@ -1407,13 +1422,13 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             if runix_scheduler::fits(&need, slots[0].profile).is_err() {
                 continue;
             }
-            // How long it took on each machine, if it passed before: the fastest first.
-            let took = inner.history.of(&job_key(pipeline, i), &names);
-            let placement = match placed.iter().find(|(n, t, _)| *n == need && *t == took) {
+            // Where its cache is, and how long it took on each machine, if it ran before.
+            let known = inner.history.known(&job_key(pipeline, i), &names);
+            let placement = match placed.iter().find(|(n, k, _)| *n == need && *k == known) {
                 Some((_, _, p)) => p.clone(),
                 None => {
-                    let p = runix_scheduler::place_timed(&need, &slots, &took);
-                    placed.push((need, took.clone(), p.clone()));
+                    let p = runix_scheduler::place_known(&need, &slots, &known);
+                    placed.push((need, known.clone(), p.clone()));
                     p
                 }
             };
@@ -1465,18 +1480,26 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         }
                     }
                     job.waiting = None;
-                    // Placed by what it took before: said in its log.
-                    if let Some(Some(typical)) = took.first() {
-                        let known = took.iter().flatten().count();
+                    // Placed by its cache, or by what it took before: said in its log.
+                    let timed = known.took.iter().flatten().count();
+                    let why = match (known.warm(0), known.took(0)) {
+                        (true, _) => Some(format!(
+                            "placed on {}, which holds its cache: its result may be reused",
+                            agent.name
+                        )),
+                        (false, Some(typical)) => Some(format!(
+                            "placed on {}, where it passed in {} (the median of its last runs; timed on {} {})",
+                            agent.name,
+                            runix_scheduler::readable(typical),
+                            timed,
+                            if timed == 1 { "machine" } else { "machines" },
+                        )),
+                        (false, None) => None,
+                    };
+                    if let Some(text) = why {
                         job.log.push(Line {
                             stream: Stream::Runix,
-                            text: format!(
-                                "placed on {}, where it passed in {} (the median of its last runs; timed on {} {})",
-                                agent.name,
-                                runix_scheduler::readable(*typical),
-                                known,
-                                if known == 1 { "machine" } else { "machines" },
-                            ),
+                            text,
                         });
                     }
                     job.masks = given.iter().map(|(_, v)| v.0.clone()).collect();
@@ -1646,6 +1669,8 @@ async fn finish(
             Status::Passed if simulated => Status::Simulated,
             Status::Simulated if simulated => Status::Simulated,
             s @ (Status::Passed | Status::Failed { .. } | Status::TimedOut { .. }) => s,
+            // Its cache on the agent: the result of an earlier run, reused there.
+            s @ Status::Reused(_) if !simulated => s,
             other => {
                 p.jobs[job].log.push(Line {
                     stream: Stream::Runix,
@@ -1680,9 +1705,29 @@ async fn finish(
         let took = (status == Status::Passed)
             .then(|| p.jobs[job].started?.elapsed().ok())
             .flatten();
+        // A job that keeps a cache, passed or reused: the agent holds its result.
+        let cached = p.plan.jobs[job].cache.is_some()
+            && matches!(status, Status::Passed | Status::Reused(_));
         p.jobs[job].state = JobState::Done(status);
         let key = job_key(p, job);
         settle(p);
+        if cached {
+            let machine = inner.agents[me].name.clone();
+            let now = SystemTime::now();
+            inner.history.record_cache(key.clone(), &machine, now);
+            if let Some(db) = &server.db {
+                let row = runix_db::CacheRow {
+                    repository: key.repository.clone(),
+                    pipeline: key.pipeline.clone(),
+                    job: key.job.clone(),
+                    machine,
+                    kept_at: now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                };
+                if let Err(e) = db.save_cache(&row).await {
+                    eprintln!("database: the cache of a job is not kept: {e}");
+                }
+            }
+        }
         if let Some(took) = took {
             let machine = inner.agents[me].name.clone();
             inner.history.record(key.clone(), &machine, took);

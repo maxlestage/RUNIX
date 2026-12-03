@@ -2320,6 +2320,7 @@ name = "runix-runner"
 version = "0.1.0"
 dependencies = [
  "runix-artifacts",
+ "runix-cache",
  "runix-executor",
  "runix-runner-agent",
  "runix-secrets",
