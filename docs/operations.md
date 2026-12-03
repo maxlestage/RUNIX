@@ -77,7 +77,7 @@ runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --i
 
 A backup is a folder: every table of the database, row by row in JSON, read as one
 snapshot (the server may keep running), with the migrations it had; and the files of
-the server, its artifacts, the crates and images of its registries and the keys of the secrets and of the releases (keep the
+the server, its artifacts, the crates, packages and images of its registries and the keys of the secrets and of the releases (keep the
 backup as safe as they are). A restore goes into an empty database, brought to the
 schema of this version of RUNIX first (the backup of an older one restores into it, the
 tables added since stay empty), and into a folder without other keys; the sequences go
@@ -264,6 +264,30 @@ cargo search --registry runix hello
 
 A project depends on a crate of the registry with
 `hello-runix = { version = "0.1", registry = "runix" }`.
+
+## npm registry
+
+The server is an npm registry, checked by the tests with the official `npm` client:
+`npm publish`, `npm install`, `npm view`, `npm dist-tag`, `npm search`, `npm whoami`.
+Publishing and changing dist-tags need `release`; a version is never replaced nor
+unpublished; a tarball is refused unless its `package.json` is the package and version
+it is published as, and its SHA-512 the `integrity` it came with. The tarballs are kept
+in `DATA/registry/npm` (and in the backups), the packages in PostgreSQL when there is
+one.
+
+In `.npmrc` (of a project, or of the user), for every package, or for one scope only
+(`@team:registry=…`):
+
+```ini
+registry=https://ci.example.org/registry/npm/
+//ci.example.org/registry/npm/:_authToken=${RUNIX_TOKEN}
+```
+
+```sh
+npm publish
+npm install @team/app
+npm dist-tag add @team/app@1.4.0 stable
+```
 
 ## Container registry
 

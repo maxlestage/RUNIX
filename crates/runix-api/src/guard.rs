@@ -165,6 +165,23 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             format!("package.{last}"),
             values.get(1).map(|v| format!("crate {}@{v}", values[0])),
         ),
+        (m, "/registry/npm/{*rest}") => {
+            use runix_registry::npm::Route;
+            let rest = path.strip_prefix("/registry/npm/").unwrap_or("");
+            match (m, runix_registry::npm::route(rest)) {
+                ("PUT", Some(Route::Package(name))) => {
+                    ("package.publish".to_owned(), Some(format!("npm {name}")))
+                }
+                ("PUT", Some(Route::Tag(name, tag))) => {
+                    ("package.tag".to_owned(), Some(format!("npm {name} {tag}")))
+                }
+                ("DELETE", Some(Route::Tag(name, tag))) => (
+                    "package.untag".to_owned(),
+                    Some(format!("npm {name} {tag}")),
+                ),
+                (m, _) => (format!("{} /registry/npm/", m.to_lowercase()), None),
+            }
+        }
         (m, "/v2/{*rest}") => {
             use runix_registry::oci::Route;
             let image = |name: &str, reference: &str| {
