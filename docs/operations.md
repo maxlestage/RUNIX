@@ -84,6 +84,24 @@ tables added since stay empty), and into a folder without other keys; the sequen
 on after the rows restored. Restored, the server carries on: the same pipelines, logs,
 artifacts, secrets, signed releases and audit trail.
 
+## Upgrades
+
+```sh
+runix server upgrade --database postgres://runix@db/runix --check
+runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
+```
+
+A new version of RUNIX brings migrations of the database. `runix server upgrade`, run
+with the new version, says how many the database has and which ones it lacks (with
+`--check`, only that); then backs the server up (the database and the files, as
+`runix backup` does: `--backup DIR`, or `--no-backup` to go without) and applies them.
+It refuses a database a later RUNIX wrote (this version is too old for it), and a
+database a RUNIX server is connected to (its connections are named `runix-server` in
+PostgreSQL): stop every server, every node of a cluster, then upgrade, then start the
+new version. If a migration fails, the backup restores the database as it was
+(`runix restore`, with the version that made it). A server started on an older database
+applies the missing migrations itself; the upgrade does it beforehand, after a backup.
+
 ## Agents
 
 ```sh

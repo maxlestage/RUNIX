@@ -50,6 +50,29 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
+/// Copies the files of a server worth keeping into a backup: the artifacts, the files
+/// of the registries, and the keys without which the secrets and the signatures are
+/// lost. How many, and bytes.
+fn files(data: &Path, output: &Path) -> std::io::Result<(u64, u64)> {
+    let (mut files, mut bytes) = copy_tree(
+        &data.join("artifacts/blobs"),
+        &output.join("data/artifacts/blobs"),
+    )?;
+    let (registry, registry_bytes) =
+        copy_tree(&data.join("registry"), &output.join("data/registry"))?;
+    files += registry;
+    bytes += registry_bytes;
+    for key in KEYS {
+        let from = data.join(key);
+        if from.exists() {
+            std::fs::create_dir_all(output.join("data"))?;
+            bytes += std::fs::copy(&from, output.join("data").join(key))?;
+            files += 1;
+        }
+    }
+    Ok((files, bytes))
+}
+
 /// `runix backup`.
 pub fn backup(database_url: Option<String>, data: &Path, output: &Path, paint: &Paint) -> ExitCode {
     let Some(url) = database(database_url, paint) else {
@@ -68,27 +91,7 @@ pub fn backup(database_url: Option<String>, data: &Path, output: &Path, paint: &
             return ExitCode::FAILURE;
         }
     };
-    // The files: the artifacts, and the keys without which the secrets and the
-    // signatures are lost.
-    let files = (|| -> std::io::Result<(u64, u64)> {
-        let (mut files, mut bytes) = copy_tree(
-            &data.join("artifacts/blobs"),
-            &output.join("data/artifacts/blobs"),
-        )?;
-        let (crates, crate_bytes) =
-            copy_tree(&data.join("registry"), &output.join("data/registry"))?;
-        files += crates;
-        bytes += crate_bytes;
-        for key in KEYS {
-            let from = data.join(key);
-            if from.exists() {
-                std::fs::create_dir_all(output.join("data"))?;
-                bytes += std::fs::copy(&from, output.join("data").join(key))?;
-                files += 1;
-            }
-        }
-        Ok((files, bytes))
-    })();
+    let files = files(data, output);
     match files {
         Ok((files, bytes)) => {
             let rows: u64 = manifest.tables.iter().map(|(_, n)| n).sum();
@@ -157,6 +160,126 @@ pub fn restore(database_url: Option<String>, data: &Path, input: &Path, paint: &
         }
         Err(e) => {
             eprintln!("{} {}: {e}", paint.err("✗"), data.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix server upgrade`: the migrations of this version applied to the database of a
+/// server, after a backup of it; never on a database a later RUNIX wrote, nor while a
+/// server is connected to it.
+pub fn upgrade(
+    database_url: Option<String>,
+    data: &Path,
+    backup: Option<&Path>,
+    check: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(url) = database(database_url, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let runtime = runtime();
+    let plan = match runtime.block_on(runix_db::upgrade_plan(&url)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} database: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let known = runix_db::known_migrations().len();
+    println!(
+        "PostgreSQL {}: {} migrations applied, {known} in RUNIX {}",
+        plan.postgres,
+        plan.applied.len(),
+        env!("CARGO_PKG_VERSION")
+    );
+    if !plan.unknown.is_empty() {
+        eprintln!(
+            "{} migrations {:?} come from a later RUNIX: this version is older than the database, run the later one",
+            paint.err("✗"),
+            plan.unknown
+        );
+        return ExitCode::FAILURE;
+    }
+    if plan.pending.is_empty() {
+        println!("{} up to date: nothing to do", paint.ok("✓"));
+        return ExitCode::SUCCESS;
+    }
+    println!("to apply:");
+    for (version, description) in &plan.pending {
+        println!("  {version:04} {description}");
+    }
+    if check {
+        println!("{}", paint.dim("--check: nothing was changed"));
+        return ExitCode::SUCCESS;
+    }
+    if plan.servers > 0 {
+        eprintln!(
+            "{} {} connections of a RUNIX server are open on the database: stop every server (every node) first, then upgrade",
+            paint.err("✗"),
+            plan.servers
+        );
+        return ExitCode::FAILURE;
+    }
+    if let Some(output) = backup {
+        if plan.applied.is_empty() {
+            println!("a new database: nothing to back up");
+        } else {
+            let manifest = runtime.block_on(async {
+                let db = runix_db::Db::connect_as_is(&url)
+                    .await
+                    .map_err(|e| format!("database: {e}"))?;
+                db.backup(&output.join("database")).await
+            });
+            let manifest = match manifest {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{} backup: {e}: nothing was changed", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            match files(data, output) {
+                Ok((files, bytes)) => {
+                    let rows: u64 = manifest.tables.iter().map(|(_, n)| n).sum();
+                    println!(
+                        "{} backup in {}: {} tables, {rows} rows; {files} files, {bytes} bytes",
+                        paint.ok("✓"),
+                        output.display(),
+                        manifest.tables.len()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{} backup: {}: {e}: nothing was changed",
+                        paint.err("✗"),
+                        data.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    match runtime.block_on(runix_db::upgrade(&url, None)) {
+        Ok(applied) => {
+            println!(
+                "{} {} migrations applied: the database is at the schema of RUNIX {}",
+                paint.ok("✓"),
+                applied.len(),
+                env!("CARGO_PKG_VERSION")
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} upgrade: {e}", paint.err("✗"));
+            if let Some(output) = backup {
+                eprintln!(
+                    "{}",
+                    paint.dim(&format!(
+                        "the backup in {} restores the database as it was (runix restore)",
+                        output.display()
+                    ))
+                );
+            }
             ExitCode::FAILURE
         }
     }

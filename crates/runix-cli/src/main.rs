@@ -88,6 +88,9 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once, then taken apart: the size of its largest variant (the options of a
+// server) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Create a workflow to start from, in .runix/pipeline.yml.
@@ -358,7 +361,10 @@ enum Command {
     },
     /// Run a RUNIX server: agents register with it and take its jobs; pipelines are
     /// submitted to it. The token comes from RUNIX_TOKEN (at least 16 characters).
+    #[command(args_conflicts_with_subcommands = true)]
     Server {
+        #[command(subcommand)]
+        action: Option<ServerCommand>,
         /// The address to listen on.
         #[arg(long, default_value = "127.0.0.1:7878")]
         listen: String,
@@ -455,6 +461,30 @@ enum Command {
         /// teams, matrix), each with its events, pipelines, branches, environments.
         #[arg(long)]
         notify: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerCommand {
+    /// Upgrade the database of a server to this version of RUNIX: say which migrations
+    /// are missing, back the server up, apply them. Refused on a database a later RUNIX
+    /// wrote, and while a server is connected to it.
+    Upgrade {
+        /// The database (postgres://…, or RUNIX_DATABASE_URL).
+        #[arg(long)]
+        database: Option<String>,
+        /// The folder of the server's files, backed up with the database.
+        #[arg(long, default_value = "runix-data")]
+        data: PathBuf,
+        /// The folder of the backup made first (new, or empty).
+        #[arg(long, required_unless_present_any = ["no_backup", "check"], conflicts_with = "no_backup")]
+        backup: Option<PathBuf>,
+        /// Upgrade without a backup.
+        #[arg(long)]
+        no_backup: bool,
+        /// Only say what would be done.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -1953,6 +1983,19 @@ fn main() -> ExitCode {
                 },
         } => remote::control(pipeline, "resume", None, &server, token, &paint),
         Command::Server {
+            action: Some(action),
+            ..
+        } => match action {
+            ServerCommand::Upgrade {
+                database,
+                data,
+                backup,
+                no_backup: _,
+                check,
+            } => backup::upgrade(database, &data, backup.as_deref(), check, &paint),
+        },
+        Command::Server {
+            action: None,
             listen,
             offline_after,
             token,
