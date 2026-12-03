@@ -55,6 +55,28 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   and so does one older than `--preview-expires`. A fork is never deployed. Destroying
   is held back neither by an approval nor by a lock; deploying is.
 
+### As a service
+
+```sh
+RUNIX_TOKEN=… RUNIX_DATABASE_URL=postgres://runix@db/runix runix server install --listen 0.0.0.0:7878 --start -- --artifact-retention 7d
+runix server uninstall
+```
+
+`runix server install` makes the server a service of its machine, started with it and
+again whenever it stops: on Linux, a unit of systemd of the user
+(`~/.config/systemd/user/runix-server.service`; with `--system`, as root, one of the
+system), on a Mac a LaunchAgent (`~/Library/LaunchAgents/org.runix.server.plist`, its
+output in `~/Library/Logs/runix-server.log`). It runs this `runix` with `--listen`, its
+folder (`--data`; by default `~/.local/share/runix`, `~/Library/Application
+Support/RUNIX` on a Mac, `/var/lib/runix` with `--system`, created readable by its owner
+only) and the other options of `runix server` given after `--`, checked first. Its
+secrets are never on its command line: `RUNIX_TOKEN` and, when they are set where it is
+installed, `RUNIX_DATABASE_URL`, `RUNIX_WEBHOOK_SECRET`, `RUNIX_FORGE_TOKEN`,
+`RUNIX_SECRETS_KEY` and `RUNIX_SIGNING_KEY` go in `~/.config/runix/server.env` (Linux)
+or in the property list (macOS), readable by its owner only; `--database`, `--token`
+and the like are refused after `--`. `runix server uninstall` stops it and removes the
+service; its folder and its database stay.
+
 ## Diagnosis
 
 ```sh

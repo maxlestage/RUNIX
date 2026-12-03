@@ -487,6 +487,35 @@ enum ServerCommand {
         #[arg(long)]
         check: bool,
     },
+    /// Install the server as a service of this machine, started with it and again when
+    /// it stops: a unit of systemd on Linux (of the user; of the system with --system),
+    /// a LaunchAgent of launchd on a Mac. Its token (RUNIX_TOKEN) and, when they are
+    /// set, RUNIX_DATABASE_URL and the other secrets of the server go in a file only you
+    /// read; the other options of `runix server` come after `--`.
+    Install {
+        /// The address to listen on.
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        listen: String,
+        /// Its folder (by default ~/.local/share/runix, ~/Library/Application
+        /// Support/RUNIX on a Mac, /var/lib/runix with --system).
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// A service of the system (Linux, as root) rather than of the user.
+        #[arg(long)]
+        system: bool,
+        /// Start it now.
+        #[arg(long)]
+        start: bool,
+        /// The other options of `runix server`, e.g. -- --artifact-retention 7d.
+        #[arg(last = true)]
+        options: Vec<String>,
+    },
+    /// Stop the service of the server and remove it (its folder and its database stay).
+    Uninstall {
+        /// The service of the system (Linux, as root).
+        #[arg(long)]
+        system: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1854,7 +1883,7 @@ fn main() -> ExitCode {
         ),
         Command::Agent {
             command: AgentCommand::Uninstall { system },
-        } => service::uninstall(system, &paint),
+        } => service::uninstall(service::Kind::Agent, system, &paint),
         Command::Agent {
             command:
                 AgentCommand::Run {
@@ -2058,6 +2087,31 @@ fn main() -> ExitCode {
                 no_backup: _,
                 check,
             } => backup::upgrade(database, &data, backup.as_deref(), check, &paint),
+            ServerCommand::Install {
+                listen,
+                data,
+                system,
+                start,
+                options,
+            } => match server_options(&options) {
+                Ok(()) => service::install_server(
+                    service::ServerInstall {
+                        listen,
+                        data,
+                        options,
+                        system,
+                        start,
+                    },
+                    &paint,
+                ),
+                Err(e) => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    ExitCode::FAILURE
+                }
+            },
+            ServerCommand::Uninstall { system } => {
+                service::uninstall(service::Kind::Server, system, &paint)
+            }
         },
         Command::Server {
             action: None,
@@ -2641,6 +2695,51 @@ fn job_logs(job: &str, run: Option<u32>, paint: &Paint) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The options of `runix server` a service is installed with: options of the server,
+/// none of them a secret (those go in its environment) nor given by the install itself.
+fn server_options(options: &[String]) -> Result<(), String> {
+    for option in options {
+        let name = option.split('=').next().unwrap_or("");
+        match name {
+            "--token" | "--database" | "--webhook-secret" | "--forge-token" => {
+                let variable = match name {
+                    "--token" => "RUNIX_TOKEN",
+                    "--database" => "RUNIX_DATABASE_URL",
+                    "--webhook-secret" => "RUNIX_WEBHOOK_SECRET",
+                    _ => "RUNIX_FORGE_TOKEN",
+                };
+                return Err(format!(
+                    "{name} would be on the command line of the service: set {variable} instead, it goes in a file only you read"
+                ));
+            }
+            "--listen" | "--data" => {
+                return Err(format!(
+                    "{name} is an option of `runix server install` itself: give it before --"
+                ));
+            }
+            _ => {}
+        }
+    }
+    let line = ["runix", "server"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(options.iter().cloned());
+    match Cli::try_parse_from(line) {
+        Ok(Cli {
+            command: Command::Server { action: None, .. },
+        }) => Ok(()),
+        Ok(_) => Err("these are not options of `runix server`".into()),
+        Err(e) => Err(format!(
+            "not options of `runix server`: {}",
+            e.to_string()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("error: ")
+        )),
+    }
 }
 
 #[cfg(test)]

@@ -84,6 +84,8 @@ runix server --notify notify.yml
 runix backup --database postgres://runix@db/runix --data /var/lib/runix --output /backups/runix-2026-12-02
 runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --input /backups/runix-2026-12-02
 runix server upgrade --database postgres://runix@db/runix --check
+runix server install --listen 0.0.0.0:7878 --start -- --artifact-retention 7d
+runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
 runix artifacts collect --server http://127.0.0.1:7878
 ```
