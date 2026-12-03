@@ -171,6 +171,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             values.get(1).map(|v| format!("crate {}@{v}", values[0])),
         ),
         ("POST", "/registry/pypi/legacy/") => ("package.publish".to_owned(), None),
+        ("PUT", "/registry/releases/{version}/{*file}") => ("release.attach".to_owned(), None),
         ("PUT", "/registry/generic/{*rest}") => {
             use runix_registry::generic::Route;
             let rest = path.strip_prefix("/registry/generic/").unwrap_or("");

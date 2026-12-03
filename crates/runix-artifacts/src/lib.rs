@@ -269,6 +269,28 @@ impl Store {
         incoming.finish()
     }
 
+    /// Keeps a file already written elsewhere (on the same disk), whatever its
+    /// SHA-256: it is moved into the store, or removed if the store already has it. Its
+    /// SHA-256 and its size.
+    pub fn adopt(&self, file: &Path) -> Result<(String, u64), PutError> {
+        let size = fs::metadata(file)?.len();
+        if size > self.max_size {
+            let _ = fs::remove_file(file);
+            return Err(PutError::TooLarge(self.max_size));
+        }
+        let sha256 = sha256_of(file)?;
+        if self.has(&sha256) {
+            fs::remove_file(file)?;
+        } else {
+            let target = self.path(&sha256);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(file, &target)?;
+        }
+        Ok((sha256, size))
+    }
+
     /// The path of a kept file, once its content is checked again: a file damaged on
     /// disk is an error, never served.
     pub fn checked(&self, sha256: &str) -> io::Result<PathBuf> {

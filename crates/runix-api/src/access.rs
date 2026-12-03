@@ -76,6 +76,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         // Uploading a Python distribution, putting a file of a generic package.
         | "/registry/pypi/legacy/"
         | "/registry/generic/{*rest}"
+        // Attaching a file to the draft of a release.
+        | "/registry/releases/{version}/{*file}"
         // Pushing an image (or deleting one).
         | "/v2/"
         | "/v2/{*rest}" => Release,

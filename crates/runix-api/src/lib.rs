@@ -18,6 +18,7 @@ mod access;
 mod artifacts;
 mod cluster;
 mod control;
+mod deliverables;
 mod deploys;
 mod forge;
 mod generic;
@@ -212,6 +213,8 @@ struct Pipeline {
     source: Source,
     /// The branch it runs for, if any: secrets scoped to branches depend on it.
     branch: Option<String>,
+    /// The Git tag it runs for, if any: its releases carry it.
+    tag: Option<String>,
     /// The pipeline it replays.
     replay_of: Option<u64>,
     plan: Plan,
@@ -256,6 +259,7 @@ impl Pipeline {
             id: self.id,
             source: self.source.clone(),
             branch: self.branch.clone(),
+            tag: self.tag.clone(),
             replay_of: self.replay_of,
             plan: self.plan.clone(),
             approve: self.approve.clone(),
@@ -441,6 +445,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             id,
             source: stored.pipeline.source,
             branch: stored.pipeline.branch,
+            tag: stored.pipeline.tag,
             replay_of: stored.pipeline.replay_of,
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
@@ -607,6 +612,14 @@ fn routes(server: Server) -> Router {
                     runix_registry::npm::MAX_TARBALL * 4 / 3 + 1024 * 1024,
                 ),
             ),
+        )
+        .route("/registry/releases/", get(deliverables::list))
+        .route(
+            "/registry/releases/{version}/{*file}",
+            get(deliverables::any)
+                .head(deliverables::any)
+                .put(deliverables::any)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/registry/generic/", get(generic::list))
         .route(
@@ -1685,6 +1698,7 @@ impl Inner {
             id,
             source,
             branch: context.branch.clone(),
+            tag: context.tag.clone(),
             replay_of: None,
             plan,
             approve,

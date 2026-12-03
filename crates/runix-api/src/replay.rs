@@ -152,6 +152,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         id: new,
         source: original.source.clone(),
         branch: original.branch.clone(),
+        tag: original.tag.clone(),
         plan: original.plan.clone(),
         approve: original.approve.clone(),
         jobs: original.plan.jobs.iter().map(|_| Job::queued()).collect(),

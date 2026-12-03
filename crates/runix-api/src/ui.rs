@@ -383,12 +383,16 @@ pub(crate) async fn release(
     let p = &r.provenance;
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{} · <a href=\"/pipelines/{}\">pipeline #{}</a></p><pre class=\"log\">{}</pre>",
+        "</div><p class=\"sub\">{} @ {}{}{} · <a href=\"/pipelines/{}\">pipeline #{}</a></p><pre class=\"log\">{}</pre>",
         esc(&p.repository),
         esc(short(&p.commit)),
         p.branch
             .as_deref()
             .map(|b| format!(" · {}", esc(b)))
+            .unwrap_or_default(),
+        p.tag
+            .as_deref()
+            .map(|t| format!(" · tag {}", esc(t)))
             .unwrap_or_default(),
         p.pipeline,
         p.pipeline,
@@ -415,15 +419,20 @@ pub(crate) async fn release(
     } else {
         body.push_str("<ul class=\"list\"><li class=\"card\"><ul class=\"files\">");
         for a in &r.assets {
-            let href = runix_runner::protocol::artifact_file(
-                runix_runner::protocol::Task {
-                    pipeline: p.pipeline,
-                    job: a.job,
-                },
-                &a.artifact,
-                &a.path,
-            )
-            .replacen("/api/v1", "", 1);
+            // A file attached to the draft is in the registry of the releases only.
+            let href = if a.attached.is_some() {
+                format!("/registry/releases/{}/{}", r.version, a.name())
+            } else {
+                runix_runner::protocol::artifact_file(
+                    runix_runner::protocol::Task {
+                        pipeline: p.pipeline,
+                        job: a.job,
+                    },
+                    &a.artifact,
+                    &a.path,
+                )
+                .replacen("/api/v1", "", 1)
+            };
             let _ = write!(
                 body,
                 "<li><a href=\"{}\" download>{}/{}</a> <span class=\"meta\">{} · sha256 {}</span></li>",
