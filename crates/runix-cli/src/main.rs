@@ -35,6 +35,7 @@ mod bench;
 mod docs;
 mod doctor;
 mod remote;
+mod service;
 
 use clap::{Parser, Subcommand};
 use runix_executor::{Event, Options, Outcome, Status, Stream};
@@ -939,6 +940,42 @@ enum AgentCommand {
         #[arg(long)]
         keep: bool,
     },
+    /// Install the agent as a service of this machine, started with it and again when it
+    /// stops: a unit of systemd on Linux (of the user; of the system with --system), a
+    /// LaunchAgent of launchd on a Mac (in the session of the user, where Xcode and the
+    /// simulators are). The token goes in a file only you read (RUNIX_TOKEN).
+    Install {
+        /// The server, e.g. https://ci.example.org.
+        #[arg(long)]
+        server: String,
+        /// The registration token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// The name of this agent (by default, the name of the machine).
+        #[arg(long)]
+        name: Option<String>,
+        /// Jobs it runs at the same time.
+        #[arg(long, default_value_t = 1)]
+        capacity: usize,
+        /// Where the sources of the jobs go while they run.
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// Keep the sources and working directories after the jobs.
+        #[arg(long)]
+        keep: bool,
+        /// A service of the system (Linux, as root) rather than of the user.
+        #[arg(long)]
+        system: bool,
+        /// Start it now.
+        #[arg(long)]
+        start: bool,
+    },
+    /// Stop the service of the agent and remove it.
+    Uninstall {
+        /// The service of the system (Linux, as root).
+        #[arg(long)]
+        system: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1790,6 +1827,34 @@ fn main() -> ExitCode {
         Command::Agent {
             command: AgentCommand::Status { json },
         } => agent_status(json, &paint),
+        Command::Agent {
+            command:
+                AgentCommand::Install {
+                    server,
+                    token,
+                    name,
+                    capacity,
+                    work,
+                    keep,
+                    system,
+                    start,
+                },
+        } => service::install(
+            service::Install {
+                server,
+                token,
+                name,
+                capacity,
+                work,
+                keep,
+                system,
+                start,
+            },
+            &paint,
+        ),
+        Command::Agent {
+            command: AgentCommand::Uninstall { system },
+        } => service::uninstall(system, &paint),
         Command::Agent {
             command:
                 AgentCommand::Run {

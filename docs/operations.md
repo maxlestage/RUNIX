@@ -116,6 +116,25 @@ first, and says why a job waits. Each job gets a fresh clone of its source. Whil
 server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back.
 
+```sh
+RUNIX_TOKEN=… runix agent install --server https://ci.example.org --capacity 2 --start
+runix agent uninstall
+```
+
+`runix agent install` makes the agent a service of its machine, started with it and
+again whenever it stops: on Linux, a unit of systemd of the user
+(`~/.config/systemd/user/runix-agent.service`; with `--system`, as root, one of the
+system in `/etc/systemd/system`), on a Mac a LaunchAgent of launchd
+(`~/Library/LaunchAgents/org.runix.agent.plist`, its output in
+`~/Library/Logs/runix-agent.log`), in the session of the user, where Xcode and the
+simulators are. The service runs this `runix` with the options given, and the `PATH` of
+the shell it was installed from, so it finds the same tools. The token is never on its
+command line: in `~/.config/runix/agent.env` (Linux) or in the property list (macOS),
+readable by its owner only. Without `--start`, it says how to start it (`systemctl
+--user enable --now runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
+service of Linux runs when the user is logged in, or always after `loginctl
+enable-linger`. `runix agent uninstall` stops it and removes its files.
+
 ## A cluster of nodes
 
 ```sh
