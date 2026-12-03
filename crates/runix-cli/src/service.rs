@@ -64,12 +64,13 @@ pub struct ServerInstall {
 
 /// The variables of the environment of the server that are secrets: kept with the
 /// service when they are set where it is installed.
-const SERVER_SECRETS: [&str; 5] = [
+const SERVER_SECRETS: [&str; 6] = [
     "RUNIX_DATABASE_URL",
     "RUNIX_WEBHOOK_SECRET",
     "RUNIX_FORGE_TOKEN",
     "RUNIX_SECRETS_KEY",
     "RUNIX_SIGNING_KEY",
+    "RUNIX_ASSISTANT_KEY",
 ];
 
 /// Where the files of the service go.

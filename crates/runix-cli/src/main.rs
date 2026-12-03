@@ -462,6 +462,21 @@ enum Command {
         /// teams, matrix), each with its events, pipelines, branches, environments.
         #[arg(long)]
         notify: Option<PathBuf>,
+        /// An assistant that explains failed jobs (optional): the base of a chat
+        /// completions API, such as a local model server
+        /// (`http://127.0.0.1:11434/v1`). Its key, if it needs one: RUNIX_ASSISTANT_KEY.
+        #[arg(long, requires = "assistant_model")]
+        assistant_url: Option<String>,
+        /// The model it runs.
+        #[arg(long, requires = "assistant_url")]
+        assistant_model: Option<String>,
+        /// Policy: the last lines of a log the assistant is sent (the secrets of the job
+        /// masked).
+        #[arg(long, default_value_t = runix_api::ASSISTANT_LINES)]
+        assistant_lines: usize,
+        /// Policy: the assistant is sent the whole log of a job, not only its last lines.
+        #[arg(long)]
+        assistant_full_logs: bool,
     },
 }
 
@@ -1016,6 +1031,17 @@ enum JobCommand {
         /// The number of the run.
         #[arg(long)]
         run: Option<u32>,
+    },
+    /// Ask the assistant of a RUNIX server why a job of a pipeline failed (when the
+    /// server has one: it is optional).
+    Explain {
+        pipeline: u64,
+        /// The job: its name, or its full id for a job of a matrix.
+        job: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -1853,6 +1879,15 @@ fn main() -> ExitCode {
         Command::Job {
             command: JobCommand::Logs { job, run },
         } => job_logs(&job, run, &paint),
+        Command::Job {
+            command:
+                JobCommand::Explain {
+                    pipeline,
+                    job,
+                    server,
+                    token,
+                },
+        } => remote::explain(pipeline, &job, &server, token, &paint),
         Command::Agent {
             command: AgentCommand::Status { json },
         } => agent_status(json, &paint),
@@ -2139,6 +2174,10 @@ fn main() -> ExitCode {
             forge_token,
             public_url,
             notify,
+            assistant_url,
+            assistant_model,
+            assistant_lines,
+            assistant_full_logs,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -2168,6 +2207,17 @@ fn main() -> ExitCode {
                 forge_token,
                 public_url,
                 notify,
+                assistant: assistant_url.zip(assistant_model).map(|(url, model)| {
+                    runix_api::Assistant {
+                        url,
+                        model,
+                        key: std::env::var("RUNIX_ASSISTANT_KEY")
+                            .ok()
+                            .filter(|k| !k.is_empty()),
+                        lines: assistant_lines,
+                        full_logs: assistant_full_logs,
+                    }
+                }),
             },
             &paint,
         ),

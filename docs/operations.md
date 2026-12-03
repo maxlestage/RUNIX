@@ -72,7 +72,7 @@ Support/RUNIX` on a Mac, `/var/lib/runix` with `--system`, created readable by i
 only) and the other options of `runix server` given after `--`, checked first. Its
 secrets are never on its command line: `RUNIX_TOKEN` and, when they are set where it is
 installed, `RUNIX_DATABASE_URL`, `RUNIX_WEBHOOK_SECRET`, `RUNIX_FORGE_TOKEN`,
-`RUNIX_SECRETS_KEY` and `RUNIX_SIGNING_KEY` go in `~/.config/runix/server.env` (Linux)
+`RUNIX_SECRETS_KEY`, `RUNIX_SIGNING_KEY` and `RUNIX_ASSISTANT_KEY` go in `~/.config/runix/server.env` (Linux)
 or in the property list (macOS), readable by its owner only; `--database`, `--token`
 and the like are refused after `--`. `runix server uninstall` stops it and removes the
 service; its folder and its database stay.
@@ -289,6 +289,25 @@ gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflo
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
 happened.
+
+## The assistant (optional)
+
+RUNIX never needs a model to work. A server can be given one to explain why a job
+failed: a local model server, or a provider, through the chat completions protocol
+they speak (`POST {url}/chat/completions`).
+
+```sh
+runix server --assistant-url http://127.0.0.1:11434/v1 --assistant-model qwen2.5-coder
+RUNIX_ASSISTANT_KEY=… runix server --assistant-url https://models.example.org/v1 --assistant-model m
+runix job explain 12 test --server https://ci.example.org
+```
+
+What it is sent is fenced by the policy of the server: the pipeline, the job, where it
+runs, its failed step and the last 60 lines of its log (`--assistant-lines`), with the
+values of the secrets given to the job masked; the whole log only with
+`--assistant-full-logs`. It never gets a secret, an artifact or another job. Only a
+job that failed or ran out of time is explained; without an assistant the server says
+so (404), and an assistant that refuses or does not answer is reported (502).
 
 ## Credentials in the logs and the artifacts
 

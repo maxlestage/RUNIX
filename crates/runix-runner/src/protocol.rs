@@ -459,6 +459,16 @@ pub const FAULTS: &str = "/api/v1/lab/faults";
 /// references (a [`Collection`]).
 pub const COLLECT: &str = "/api/v1/artifacts/collect";
 
+/// Why a job failed, as the assistant of the server explains it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Explanation {
+    pub explanation: String,
+    /// The model that answered.
+    pub model: String,
+    /// The lines of the log it was sent.
+    pub lines: usize,
+}
+
 /// What a collection of the artifacts did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {

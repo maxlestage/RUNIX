@@ -53,6 +53,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/pipelines/{pipeline}/pause` | token | Pause it: none of its jobs is handed out |
 | `POST` | `/api/v1/pipelines/{pipeline}/resume` | token | Resume it |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/log` | token | The log of a job, as text |
+| `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/explain` | token | Why a failed job failed, from the assistant of the server when it has one (404 otherwise): the explanation, the model, the lines of the log it was sent |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | token | A file of an artifact, checked against its SHA-256 |
 | `GET` | `/api/v1/tests` | token | The tests of the pipelines: `?runs=N&branch=…&runner=…&platform=…` |
 | `GET` | `/api/v1/secrets` | token | The secrets, without their values |
