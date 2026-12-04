@@ -13,7 +13,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use runix_executor::{Outcome, Status};
 use runix_runner::protocol::{
-    Asset, JobProvenance, JobState, NewRelease, Provenance, Release, ReleaseState,
+    Asset, JobProvenance, JobState, Lineage, LineageDeployment, Link, LinkCheck, NewRelease,
+    Provenance, Release, ReleaseState, Source, StoredArtifact,
 };
 
 use crate::{Pipeline, Refusal, Shared, refuse, view};
@@ -518,6 +519,398 @@ pub(crate) async fn unpublish(
     match change(&server, &version, false).await {
         Ok(r) => Json(r).into_response(),
         Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// What the lineage of a release is checked against, taken from the server at once.
+struct Held {
+    release: Release,
+    /// Its pipeline, if the server still has it: its source, its outcome, and each job
+    /// with its result and artifacts.
+    pipeline: Option<(Source, Option<Outcome>, Vec<HeldJob>)>,
+    /// Its deployments, each with the source of its pipeline.
+    deployments: Vec<(runix_deploy::Deployment, Option<Source>)>,
+    active_in: Vec<String>,
+}
+
+struct HeldJob {
+    id: String,
+    result: String,
+    artifacts: Vec<StoredArtifact>,
+}
+
+fn held(inner: &crate::Inner, version: &str) -> Option<Held> {
+    let release = inner
+        .releases
+        .iter()
+        .find(|r| r.version == version)?
+        .clone();
+    let pipeline = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == release.provenance.pipeline)
+        .map(|p| {
+            let jobs = p
+                .jobs
+                .iter()
+                .zip(&p.plan.jobs)
+                .map(|(job, planned)| HeldJob {
+                    id: planned.id.clone(),
+                    result: result(&job.state),
+                    artifacts: job.artifacts.clone(),
+                })
+                .collect();
+            (p.source.clone(), view(p).outcome, jobs)
+        });
+    let deployments = inner
+        .deployments
+        .iter()
+        .filter(|d| {
+            d.version == version
+                && matches!(
+                    d.kind,
+                    runix_deploy::Kind::Deploy | runix_deploy::Kind::Rollback
+                )
+        })
+        .map(|d| {
+            let source = d.pipeline.and_then(|id| {
+                inner
+                    .pipelines
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.source.clone())
+            });
+            (d.clone(), source)
+        })
+        .collect();
+    let active_in = inner
+        .environments
+        .iter()
+        .filter(|e| e.active.as_deref() == Some(version))
+        .map(|e| e.name.clone())
+        .collect();
+    Some(Held {
+        release,
+        pipeline,
+        deployments,
+        active_in,
+    })
+}
+
+/// A value as its JSON name: `succeeded`, `rollback`…
+fn named<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The lineage of a release: each link, checked. It reads the files of the release
+/// (their SHA-256), so it runs away from the lock.
+fn trace(server: &crate::Server, held: Held) -> Lineage {
+    let Held {
+        release,
+        pipeline,
+        deployments,
+        active_in,
+    } = held;
+    let p = &release.provenance;
+    let mut links = Vec::new();
+    let link = |kind: &str, name: String, detail: String, check: LinkCheck| Link {
+        kind: kind.into(),
+        name,
+        detail,
+        check,
+    };
+    let file = |sha256: &str| -> Result<std::path::PathBuf, LinkCheck> {
+        server.store.checked(sha256).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                LinkCheck::Unchecked("its file is no longer on the server".into())
+            }
+            _ => LinkCheck::Broken(e.to_string()),
+        })
+    };
+
+    // The commit, and the pipeline that ran it.
+    let mut detail = p.repository.clone();
+    for (what, value) in [("branch", &p.branch), ("tag", &p.tag)] {
+        if let Some(v) = value {
+            detail.push_str(&format!(" · {what} {v}"));
+        }
+    }
+    let gone = || {
+        LinkCheck::Broken(format!(
+            "pipeline #{} is no longer on the server",
+            p.pipeline
+        ))
+    };
+    links.push(link(
+        "commit",
+        p.commit.clone(),
+        detail,
+        match &pipeline {
+            None => gone(),
+            Some((source, _, _)) if source.revision != p.commit => LinkCheck::Broken(format!(
+                "pipeline #{} now says commit {}",
+                p.pipeline, source.revision
+            )),
+            Some((source, _, _)) if source.repository != p.repository => {
+                LinkCheck::Broken(format!(
+                    "pipeline #{} now says repository {}",
+                    p.pipeline, source.repository
+                ))
+            }
+            Some(_) => LinkCheck::Holds,
+        },
+    ));
+    links.push(link(
+        "pipeline",
+        format!("#{}", p.pipeline),
+        format!("{} · {}", p.pipeline_name, named(&p.outcome).to_lowercase()),
+        match &pipeline {
+            None => gone(),
+            Some((_, outcome, _)) if *outcome != Some(p.outcome) => LinkCheck::Broken(format!(
+                "its outcome is now {}",
+                outcome
+                    .as_ref()
+                    .map_or("unknown".into(), |o| named(o).to_lowercase())
+            )),
+            Some(_) => LinkCheck::Holds,
+        },
+    ));
+
+    // Each job, with its machine, its tools and its tests.
+    let jobs = pipeline.as_ref().map(|(_, _, jobs)| jobs.as_slice());
+    for job in &p.jobs {
+        let mut detail = job.result.clone();
+        if let Some(agent) = &job.agent {
+            detail.push_str(&format!(" · on {agent}"));
+        }
+        let t = job.tests;
+        if t.passed + t.failed + t.skipped > 0 {
+            detail.push_str(&format!(
+                " · tests {} passed, {} failed, {} skipped",
+                t.passed, t.failed, t.skipped
+            ));
+        }
+        if !job.tools.is_empty() {
+            let tools: Vec<&str> = job.tools.iter().map(|t| t.name.as_str()).collect();
+            detail.push_str(&format!(" · tools {}", tools.join(", ")));
+        }
+        let check = match jobs.map(|j| j.iter().find(|h| h.id == job.id)) {
+            None => gone(),
+            Some(None) => LinkCheck::Broken("the pipeline no longer has this job".into()),
+            Some(Some(h)) if h.result != job.result => {
+                LinkCheck::Broken(format!("its result is now {}", h.result))
+            }
+            Some(Some(_)) => LinkCheck::Holds,
+        };
+        links.push(link("job", job.id.clone(), detail, check));
+    }
+
+    // Each artifact: its files as the pipeline kept them, intact, and signed by the
+    // server.
+    let mut seen = std::collections::BTreeSet::new();
+    for asset in release.assets.iter().filter(|a| a.attached.is_none()) {
+        if !seen.insert((asset.job, asset.artifact.clone())) {
+            continue;
+        }
+        let files: Vec<_> = release
+            .assets
+            .iter()
+            .filter(|a| a.attached.is_none() && a.job == asset.job && a.artifact == asset.artifact)
+            .collect();
+        let size: u64 = files.iter().map(|f| f.size).sum();
+        let detail = format!(
+            "{} file{}, {size} bytes",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        );
+        let kept = jobs.map(|j| {
+            j.get(asset.job)
+                .filter(|h| h.id == asset.job_id)
+                .and_then(|h| h.artifacts.iter().find(|a| a.name == asset.artifact))
+        });
+        let check = (|| {
+            let artifact = match kept {
+                None => return gone(),
+                Some(None) => {
+                    return LinkCheck::Broken(format!(
+                        "job {} no longer has this artifact",
+                        asset.job_id
+                    ));
+                }
+                Some(Some(a)) => a,
+            };
+            for f in &files {
+                if !artifact
+                    .files
+                    .iter()
+                    .any(|k| k.path == f.path && k.sha256 == f.sha256)
+                {
+                    return LinkCheck::Broken(format!("{} is not the file the job kept", f.path));
+                }
+            }
+            let mut unchecked = None;
+            for f in &files {
+                match file(&f.sha256) {
+                    Ok(_) => {}
+                    Err(LinkCheck::Broken(why)) => {
+                        return LinkCheck::Broken(format!("{}: {why}", f.path));
+                    }
+                    Err(other) => unchecked = Some(other),
+                }
+            }
+            if artifact.signature.is_none() {
+                return LinkCheck::Unchecked(
+                    "not signed by the server (kept before signatures)".into(),
+                );
+            }
+            if let Some(why) = crate::artifacts::unsigned(
+                server,
+                &Source {
+                    repository: p.repository.clone(),
+                    revision: p.commit.clone(),
+                },
+                p.pipeline,
+                &asset.job_id,
+                artifact,
+            ) {
+                return LinkCheck::Broken(why);
+            }
+            unchecked.unwrap_or(LinkCheck::Holds)
+        })();
+        links.push(link(
+            "artifact",
+            format!("{}/{}", asset.job_id, asset.artifact),
+            detail,
+            check,
+        ));
+    }
+    for asset in release.assets.iter().filter(|a| a.attached.is_some()) {
+        let by = asset
+            .attached
+            .as_ref()
+            .map(|a| a.by.as_str())
+            .unwrap_or_default();
+        links.push(link(
+            "attached",
+            asset.name(),
+            format!("{} bytes · attached by {by}", asset.size),
+            match file(&asset.sha256) {
+                Ok(_) => LinkCheck::Holds,
+                Err(check) => check,
+            },
+        ));
+    }
+
+    // Its SBOM.
+    links.push(match &release.sbom {
+        None => link(
+            "sbom",
+            String::new(),
+            String::new(),
+            LinkCheck::Unchecked("no SBOM among its files".into()),
+        ),
+        Some(sbom) => {
+            let check = match file(&sbom.sha256) {
+                Err(check) => check,
+                Ok(path) => match std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|t| runix_security::read_sbom(&t))
+                {
+                    Some((_, packages)) if packages.len() == sbom.packages => LinkCheck::Holds,
+                    Some((_, packages)) => {
+                        LinkCheck::Broken(format!("it now lists {} packages", packages.len()))
+                    }
+                    None => LinkCheck::Broken("it can no longer be read".into()),
+                },
+            };
+            link(
+                "sbom",
+                sbom.file.clone(),
+                format!("{} · {} packages", sbom.format, sbom.packages),
+                check,
+            )
+        }
+    });
+
+    // Its own signature, over all of the above.
+    let check = match (&release.signature, &server.signing) {
+        (None, _) if release.state == ReleaseState::Draft => {
+            LinkCheck::Unchecked("a draft: signed when it is published".into())
+        }
+        (None, _) => LinkCheck::Broken("published without a signature".into()),
+        (Some(_), Err(e)) => LinkCheck::Unchecked(format!("the key of the server: {e}")),
+        (Some(signature), Ok(key)) => {
+            match runix_secrets::verify(&key.public(), &release.statement(), signature) {
+                Ok(()) => LinkCheck::Holds,
+                Err(e) => LinkCheck::Broken(format!("it no longer holds ({e})")),
+            }
+        }
+    };
+    links.push(link(
+        "signature",
+        release.signed_by.clone().unwrap_or_default(),
+        format!("ed25519 · {}", named(&release.state)),
+        check,
+    ));
+
+    // Where it went: each deployment ran at its commit.
+    let deployments: Vec<LineageDeployment> = deployments
+        .into_iter()
+        .map(|(d, source)| LineageDeployment {
+            check: match (d.pipeline, source) {
+                (None, _) => LinkCheck::Unchecked("it never started".into()),
+                (Some(id), None) => {
+                    LinkCheck::Broken(format!("pipeline #{id} is no longer on the server"))
+                }
+                (Some(id), Some(s)) if s.revision != p.commit => LinkCheck::Broken(format!(
+                    "pipeline #{id} ran commit {}, not the commit of the release",
+                    s.revision
+                )),
+                (Some(_), Some(_)) => LinkCheck::Holds,
+            },
+            id: d.id,
+            environment: d.environment,
+            kind: named(&d.kind),
+            state: named(&d.state),
+            pipeline: d.pipeline,
+            at: d.finished_at.unwrap_or(d.created_at),
+        })
+        .collect();
+    let holds = links
+        .iter()
+        .map(|l| &l.check)
+        .chain(deployments.iter().map(|d| &d.check))
+        .all(|c| !matches!(c, LinkCheck::Broken(_)));
+    Lineage {
+        version: release.version,
+        state: release.state,
+        simulated: release.simulated,
+        links,
+        deployments,
+        active_in,
+        holds,
+    }
+}
+
+/// `GET /api/v1/releases/{version}/lineage`.
+pub(crate) async fn lineage(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let Some(held) = held(&*server.inner.lock().await, &version) else {
+        return refuse(StatusCode::NOT_FOUND, "no such release").into_response();
+    };
+    let server = server.clone();
+    match tokio::task::spawn_blocking(move || trace(&server, held)).await {
+        Ok(lineage) => Json(lineage).into_response(),
+        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

@@ -216,6 +216,8 @@ runix release list --server http://127.0.0.1:7878
 runix release show 1.2.0 --server http://127.0.0.1:7878
 runix release key --server http://127.0.0.1:7878
 runix release verify 1.2.0 --key runix-release.pub dist/app --server http://127.0.0.1:7878
+runix release lineage 1.2.0 --server http://127.0.0.1:7878
+runix release lineage --file ./app --server http://127.0.0.1:7878
 runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --strategy blue-green --switch "./switch.sh" --approval --published-only --auto-rollback
@@ -248,6 +250,17 @@ repository, commit, pipeline, date of publication and the checksum of every file
 `runix release key` prints the public key; keep it, and `runix release verify` checks
 a release against it, and that the files given are files of the release, byte for
 byte (exit code 1 otherwise).
+
+`runix release lineage` traces a release link by link: its commit, its pipeline, each
+job (its result, the machine and tools that ran it, its tests), each artifact (its
+files as the job kept them, intact on the server, and the signature of the server over
+them), its SBOM, its own signature, then each deployment of it (its pipeline ran the
+commit of the release) and the environments it runs in now. Each link is checked
+against what the server holds at that moment: `✓` it holds, `✗` it is broken (a file
+changed on the disk of the server, a signature that no longer holds…), `·` it cannot
+be checked (a draft is not signed yet, an artifact kept before signatures). Exit code
+1 when a link is broken. `--file` starts from a file, wherever it was found: the
+releases it is a file of, by its SHA-256, and their lineage.
 
 A deployment is a real pipeline at the commit of the release, cut by its strategy:
 `rolling`, `recreate`, `blue-green` or `canary`. The deploy and check commands get

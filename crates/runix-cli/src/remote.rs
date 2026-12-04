@@ -1296,6 +1296,77 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
     }
 }
 
+/// A lineage, link by link.
+fn print_lineage(l: &protocol::Lineage, paint: &Paint) {
+    use protocol::LinkCheck;
+    let mark = |check: &LinkCheck| match check {
+        LinkCheck::Holds => (paint.ok("✓"), String::new()),
+        LinkCheck::Broken(why) => (paint.err("✗"), format!(" — {}", paint.err(why))),
+        LinkCheck::Unchecked(why) => (paint.dim("·"), paint.dim(&format!(" — {why}"))),
+    };
+    let state = serde_json::to_value(l.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    println!(
+        "{} {}{}",
+        paint.wrap("1", &format!("release {}", l.version)),
+        state,
+        if l.simulated { " · simulated" } else { "" }
+    );
+    // A commit or a key: its first characters.
+    let short = |name: &str| {
+        if name.len() == 40 || name.len() == 64 {
+            format!("{}…", &name[..12])
+        } else if name.is_empty() {
+            "(none)".to_owned()
+        } else {
+            name.to_owned()
+        }
+    };
+    let width = l
+        .links
+        .iter()
+        .map(|k| short(&k.name).chars().count())
+        .max()
+        .unwrap_or(0);
+    for link in &l.links {
+        let (m, why) = mark(&link.check);
+        let name = short(&link.name);
+        let pad = width.saturating_sub(name.chars().count());
+        println!(
+            "{m} {:<9} {name}{}  {}{why}",
+            link.kind,
+            " ".repeat(pad),
+            paint.dim(&link.detail)
+        );
+    }
+    if l.deployments.is_empty() {
+        println!("{} {}", paint.dim("·"), paint.dim("never deployed"));
+    }
+    for d in &l.deployments {
+        let (m, why) = mark(&d.check);
+        println!(
+            "{m} {:<9} #{} {} · {} {}{}  {}{why}",
+            "deployed",
+            d.id,
+            d.environment,
+            d.kind,
+            d.state,
+            d.pipeline
+                .map(|p| format!(" · pipeline #{p}"))
+                .unwrap_or_default(),
+            paint.dim(&utc(d.at))
+        );
+    }
+    if !l.active_in.is_empty() {
+        println!("  runs now in {}", l.active_in.join(", "));
+    }
+    if l.holds {
+        println!("{} the lineage holds", paint.ok("✓"));
+    }
+}
+
 fn print_release(r: &protocol::Release, paint: &Paint) {
     let state = if r.simulated {
         paint.wrap("35", "simulated")
@@ -1365,6 +1436,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         | C::List { server, token }
         | C::Show { server, token, .. }
         | C::Key { server, token }
+        | C::Lineage { server, token, .. }
         | C::Verify { server, token, .. } => {
             (server.trim_end_matches('/').to_owned(), token.clone())
         }
@@ -1539,6 +1611,83 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 }
             }
             Ok(())
+        })(),
+        C::Lineage {
+            version,
+            file,
+            json,
+            ..
+        } => (|| -> Result<(), String> {
+            let get = |path: String| {
+                answer(
+                    http()
+                        .get(format!("{server}{path}"))
+                        .header("Authorization", &auth)
+                        .call(),
+                )
+            };
+            // The versions to trace: the one given, or those the file is part of.
+            let mut versions = Vec::new();
+            if let Some(file) = &file {
+                let sha = runix_artifacts::sha256_of(file)
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+                let releases: Vec<protocol::Release> =
+                    get(protocol::RELEASES.to_owned()).and_then(parse)?;
+                for r in &releases {
+                    if let Some(asset) = r.assets.iter().find(|a| a.sha256 == sha) {
+                        if !json {
+                            println!(
+                                "{} {} is {} of release {}",
+                                paint.ok("✓"),
+                                file.display(),
+                                asset.name(),
+                                r.version
+                            );
+                        }
+                        versions.push(r.version.clone());
+                    }
+                }
+                if versions.is_empty() {
+                    return Err(format!(
+                        "{} is a file of no release of {server} (sha256 {})",
+                        file.display(),
+                        &sha[..12]
+                    ));
+                }
+            }
+            versions.extend(version);
+            let lineages = versions
+                .iter()
+                .map(|v| {
+                    get(format!("{}/lineage", protocol::release(v)))
+                        .and_then(parse::<protocol::Lineage>)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            if json {
+                let text = if file.is_some() {
+                    serde_json::to_string(&lineages)
+                } else {
+                    serde_json::to_string(&lineages[0])
+                };
+                println!("{}", text.map_err(|e| e.to_string())?);
+            } else {
+                for l in &lineages {
+                    print_lineage(l, paint);
+                }
+            }
+            let broken: Vec<&str> = lineages
+                .iter()
+                .filter(|l| !l.holds)
+                .map(|l| l.version.as_str())
+                .collect();
+            if broken.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the lineage of {} does not hold",
+                    broken.join(", ")
+                ))
+            }
         })(),
         C::Show { version, .. } => answer(
             http()
