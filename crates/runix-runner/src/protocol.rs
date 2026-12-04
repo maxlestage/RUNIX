@@ -171,6 +171,47 @@ pub fn pipeline(id: u64) -> String {
     format!("{PIPELINES}/{id}")
 }
 
+/// `POST`: the job run again, alone, to be debugged: its checkouts, then a shell. Body
+/// [`DebugRequest`]; answer [`Submitted`] (the new pipeline, its job 0).
+pub fn debug(task: Task) -> String {
+    format!("{PIPELINES}/{}/jobs/{}/debug", task.pipeline, task.job)
+}
+
+/// How long the shell of a job run to be debugged may stay open (`30m` when not said;
+/// [`DEBUG_MAX`] at most).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DebugRequest {
+    #[serde(default)]
+    pub time: Option<String>,
+}
+
+/// The longest a shell of a job run to be debugged stays open: 2 hours.
+pub const DEBUG_MAX: u64 = 2 * 3600;
+
+/// `POST`: lines typed in the shell of a job run to be debugged. Body [`Typed`].
+pub fn input(task: Task) -> String {
+    format!("{PIPELINES}/{}/jobs/{}/input", task.pipeline, task.job)
+}
+
+/// `POST` (by its agent): what was typed in the shell of a job since it last asked;
+/// answer [`Typed`].
+pub fn agent_input(task: Task, attempt: u32) -> String {
+    format!(
+        "/api/v1/agents/jobs/{}/{}/input?attempt={attempt}",
+        task.pipeline, task.job
+    )
+}
+
+/// Lines typed in the shell of a job; `end`: nothing more will be (its shell reads the
+/// end of its input).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Typed {
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub end: bool,
+}
+
 /// `GET`: the log of a job of a pipeline, as text.
 pub fn log(task: Task) -> String {
     format!("{PIPELINES}/{}/jobs/{}/log", task.pipeline, task.job)

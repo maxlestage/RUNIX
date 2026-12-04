@@ -67,6 +67,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel"
         | "/pipelines/{pipeline}/replay" => Run,
         "/api/v1/deployments/{id}/{action}" | "/deployments/{id}/{action}" => Approve,
+        "/api/v1/pipelines/{pipeline}/jobs/{job}/debug"
+        | "/api/v1/pipelines/{pipeline}/jobs/{job}/input" => Debug,
         "/api/v1/environments/{name}"
         | "/api/v1/environments/{name}/deploy"
         | "/api/v1/environments/{name}/{action}" => Deploy,
@@ -159,6 +161,7 @@ fn describe(p: Permission) -> &'static str {
         Permission::Runners => "register agents",
         Permission::Audit => "read the audit trail",
         Permission::Admin => "do this",
+        Permission::Debug => "debug jobs",
     }
 }
 

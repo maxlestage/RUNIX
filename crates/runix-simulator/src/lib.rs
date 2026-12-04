@@ -372,7 +372,8 @@ pub fn player(settings: Settings) -> runix_runner::Play {
               _dir: &Path,
               _keep: bool,
               lines: Arc<Mutex<Vec<Line>>>,
-              cancel: Arc<std::sync::atomic::AtomicBool>| {
+              cancel: Arc<std::sync::atomic::AtomicBool>,
+              _input: Option<Arc<runix_executor::Input>>| {
             play(&settings, assignment, &lines, &cancel)
         },
     )

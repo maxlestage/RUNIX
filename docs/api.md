@@ -11,7 +11,7 @@ starts with are owner tokens; the others are named tokens (`/api/v1/tokens`):
 
 - `owner`: everything; makes and revokes tokens of any role;
 - `admin`: everything; makes and revokes tokens of the roles below;
-- `maintainer`: `read`, `run`, `approve`, `deploy`, `release`;
+- `maintainer`: `read`, `run`, `approve`, `deploy`, `release`, `debug`;
 - `developer`: `read`, `run`;
 - `viewer`: `read`;
 - `runner-admin`: `read`, `runners` (registers agents);
@@ -20,7 +20,8 @@ starts with are owner tokens; the others are named tokens (`/api/v1/tokens`):
 Every `GET` needs `read` (the audit trail: `audit`; the tokens: `admin`); starting,
 replaying, cancelling, pausing and resuming pipelines need `run`; approving or cancelling
 a deployment, `approve`; environments and deployments, `deploy`; releases, `release`;
-setting and removing secrets, `secrets`; registering an agent, `runners`; anything else
+setting and removing secrets, `secrets`; registering an agent, `runners`; debugging a
+job and typing in its shell, `debug`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
 changing its dist-tags, uploading a Python distribution, pushing a gem, deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
@@ -38,6 +39,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs; the answer names those of them cancelled, which it stops |
 | `POST` | `/api/v1/agents/jobs/next` | agent | The next job this machine can run, if any (204 otherwise) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/lines` | agent | Lines of a job's log; `?attempt=A&from=N` numbers them, and a batch sent again is kept once |
+| `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/input` | agent | What was typed in the shell of a job run to be debugged since the agent last asked, and whether its input ended (`{"lines": [...], "end": false}`) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/finish` | agent | The result of a job, with its artifacts and tests; sent again with its attempt, it is received once |
 | `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
 | `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256 |
@@ -54,6 +56,8 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/pipelines/{pipeline}/pause` | token | Pause it: none of its jobs is handed out |
 | `POST` | `/api/v1/pipelines/{pipeline}/resume` | token | Resume it |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/log` | token | The log of a job, as text |
+| `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/debug` | token (`debug`) | Run the job again, alone, to be debugged (`{"time": "30m"}`, 2h at most): a new pipeline (201), whose job opens a shell once its checkouts are done |
+| `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/input` | token (`debug`) | Lines typed in the shell of a job run to be debugged (`{"lines": ["ls"], "end": false}`; `end`: its input ends); 409 for any other job, or once it ended |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/explain` | token | Why a failed job failed, from the assistant of the server when it has one (404 otherwise): the explanation, the model, the lines of the log it was sent |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | token | A file of an artifact, checked against its SHA-256 (409 under `--require-signed-artifacts` when the signature of the artifact no longer holds) |
 | `GET` | `/api/v1/tests` | token | The tests of the pipelines: `?runs=N&branch=…&runner=…&platform=…` |

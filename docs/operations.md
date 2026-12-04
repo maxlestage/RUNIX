@@ -488,6 +488,23 @@ may do. An owner makes tokens of any role, an admin of the roles below admin. A 
 shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
 restart), and refused once revoked or expired; revoking it ends its web sessions.
 
+### Debugging a job
+
+`runix job debug 12 test --server …` runs the job `test` of pipeline 12 again, as
+Travis CI's debug mode does: alone, in a new pipeline at the same commit, on a machine
+that can run it, with its environment, its secrets, its container and its services. Its
+`checkout` steps done, a shell opens in its workspace instead of its other steps, each
+of which is written in `$RUNIX_STEPS` (`sh $RUNIX_STEPS/2.sh` runs step 2). What is
+typed goes to the server, which hands it to the agent of the job, one command a line (a
+line that is not a whole command is said, and the shell stays open); what the shell
+prints is the log of the job, secrets masked, and comes back to the terminal. Ctrl-D (the
+end of the input), `exit`, or the end of its time (`--time`, 30 minutes when not said,
+2 hours at most) ends it; its result is that of the last command. Only the roles with
+the `debug` permission may (owner, admin, maintainer): the shell sees what the job
+sees. The audit trail says who opened it and who typed in it, never what. The pipeline
+of a debugged job reports no status to the forge and does not change the badge of its
+branch.
+
 ```sh
 runix token create ci-bot --role developer --expires 90d --server http://127.0.0.1:7878
 runix token create build-machines --role runner-admin --server http://127.0.0.1:7878

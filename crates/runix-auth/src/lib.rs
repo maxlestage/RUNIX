@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `owner` | everything, and the tokens of owners and admins |
 //! | `admin` | everything, and the tokens of the roles below |
-//! | `maintainer` | read, run, approve, deploy, release |
+//! | `maintainer` | read, run, approve, deploy, release, debug |
 //! | `developer` | read, run |
 //! | `viewer` | read |
 //! | `runner-admin` | read, runners |
@@ -44,10 +44,13 @@ pub enum Permission {
     Audit,
     /// The tokens, the faults of the lab, the collection of artifacts.
     Admin,
+    /// Run a job again to debug it, and type in its shell: on its machine, with its
+    /// secrets (`runix job debug`).
+    Debug,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 9] = [
+    pub const ALL: [Permission; 10] = [
         Permission::Read,
         Permission::Run,
         Permission::Approve,
@@ -57,6 +60,7 @@ impl Permission {
         Permission::Runners,
         Permission::Audit,
         Permission::Admin,
+        Permission::Debug,
     ];
 
     pub fn name(self) -> &'static str {
@@ -70,6 +74,7 @@ impl Permission {
             Permission::Runners => "runners",
             Permission::Audit => "audit",
             Permission::Admin => "admin",
+            Permission::Debug => "debug",
         }
     }
 }
@@ -125,7 +130,7 @@ impl Role {
         use Permission::*;
         match self {
             Role::Owner | Role::Admin => &Permission::ALL,
-            Role::Maintainer => &[Read, Run, Approve, Deploy, Release],
+            Role::Maintainer => &[Read, Run, Approve, Deploy, Release, Debug],
             Role::Developer => &[Read, Run],
             Role::Viewer => &[Read],
             Role::RunnerAdmin => &[Read, Runners],
@@ -262,12 +267,15 @@ mod tests {
         assert_eq!(can(Role::Developer), ["read", "run"]);
         assert_eq!(
             can(Role::Maintainer),
-            ["read", "run", "approve", "deploy", "release"]
+            ["read", "run", "approve", "deploy", "release", "debug"]
         );
         assert_eq!(can(Role::RunnerAdmin), ["read", "runners"]);
         assert_eq!(can(Role::SecurityAdmin), ["read", "secrets", "audit"]);
         assert!(Role::Admin.can(Admin) && Role::Owner.can(Admin));
         assert!(!Role::Maintainer.can(Secrets));
+        // A shell where a job runs sees its secrets: not for a developer.
+        assert!(!Role::Developer.can(Debug));
+        assert!(Role::Admin.can(Debug) && Role::Owner.can(Debug));
         for role in Role::ALL {
             assert!(role.can(Read), "{role}");
             assert_eq!(Role::parse(role.name()), Some(role));

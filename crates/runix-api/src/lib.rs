@@ -20,6 +20,7 @@ mod assistant;
 mod badge;
 mod cluster;
 mod control;
+mod debug;
 mod deliverables;
 mod deploys;
 mod forge;
@@ -204,6 +205,10 @@ struct Job {
     queued_at: Option<std::time::Instant>,
     /// Lines received from the agent of the current attempt.
     received: u64,
+    /// Lines typed in its shell (a job run to be debugged) its agent has not taken yet,
+    /// and whether nothing more will be.
+    typed: Vec<String>,
+    typed_end: bool,
     /// When it was queued, taken by an agent, and done (for its span).
     queued: Option<SystemTime>,
     started: Option<SystemTime>,
@@ -568,6 +573,9 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 started: row.started_at.map(from_millis),
                 ended: row.ended_at.map(from_millis),
                 saved: Some(row),
+                // What was typed and not taken is lost with the server.
+                typed: Vec::new(),
+                typed_end: false,
             });
         }
         inner.pipelines.push(Pipeline {
@@ -616,6 +624,10 @@ fn routes(server: Server) -> Router {
         .route(protocol::NEXT, post(next))
         .route("/api/v1/agents/jobs/{pipeline}/{job}/lines", post(lines))
         .route("/api/v1/agents/jobs/{pipeline}/{job}/finish", post(finish))
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/input",
+            post(debug::take),
+        )
         .route(protocol::AGENTS, get(agents))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route(protocol::SIMULATE, post(simulate::simulate))
@@ -630,6 +642,14 @@ fn routes(server: Server) -> Router {
         )
         .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
+        .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/debug",
+            post(debug::start),
+        )
+        .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/input",
+            post(debug::input),
+        )
         .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/explain",
             post(assistant::explain),

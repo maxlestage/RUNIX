@@ -1,8 +1,12 @@
 //! Runs one command in the shell of the machine, line by line, within a deadline.
 
+use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use crate::{Output, Stream};
@@ -77,13 +81,66 @@ pub fn run(
     };
     cmd.current_dir(workdir)
         .envs(env.iter().map(|(k, v)| (k, v)));
-    follow(cmd, deadline, output, sandbox)
+    follow(cmd, deadline, output, sandbox, None)
+}
+
+/// What a command reads: the lines a person sends it, as they come.
+pub type Input = Mutex<Receiver<String>>;
+
+/// [`run`], fed with `input`: each line is written to the command (and shown in the
+/// output); it reads the end when nothing more can come.
+pub fn run_fed(
+    command: &str,
+    workdir: &Path,
+    env: &[(String, String)],
+    deadline: Option<Instant>,
+    output: &Output,
+    sandbox: Option<&runix_sandbox::Sandbox>,
+    input: &Input,
+) -> End {
+    let mut cmd = match sandbox {
+        Some(sandbox) if !cfg!(windows) => sandbox.command("sh", &["-c", command]),
+        _ => shell(command),
+    };
+    cmd.current_dir(workdir)
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    follow(cmd, deadline, output, sandbox, Some(input))
+}
+
+/// [`run_command`], fed with `input` (see [`run_fed`]).
+pub fn run_command_fed(
+    cmd: Command,
+    deadline: Option<Instant>,
+    output: &Output,
+    input: &Input,
+) -> End {
+    follow(cmd, deadline, output, None, Some(input))
+}
+
+/// Writes the lines of `input` to `to`, until `done` or nothing more can come.
+fn feed(mut to: std::process::ChildStdin, input: &Input, output: &Output, done: &AtomicBool) {
+    let Ok(input) = input.lock() else {
+        return;
+    };
+    while !done.load(Ordering::Relaxed) {
+        match input.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                output.line(Stream::Runix, &format!("> {line}"));
+                if writeln!(to, "{line}").and_then(|()| to.flush()).is_err() {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // The end of what it reads.
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
 }
 
 /// Runs a prepared command: its lines go to the output, and it is stopped at the
 /// deadline.
 pub fn run_command(cmd: Command, deadline: Option<Instant>, output: &Output) -> End {
-    follow(cmd, deadline, output, None)
+    follow(cmd, deadline, output, None, None)
 }
 
 /// [`run_command`], its process group followed by the sandbox of the job.
@@ -92,10 +149,15 @@ fn follow(
     deadline: Option<Instant>,
     output: &Output,
     sandbox: Option<&runix_sandbox::Sandbox>,
+    input: Option<&Input>,
 ) -> End {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -110,6 +172,8 @@ fn follow(
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
+    let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         if let Some(out) = stdout {
             scope.spawn(|| forward(out, Stream::Stdout, output));
@@ -117,6 +181,19 @@ fn follow(
         if let Some(err) = stderr {
             scope.spawn(|| forward(err, Stream::Stderr, output));
         }
+        if let (Some(to), Some(input)) = (stdin, input) {
+            let done = &done;
+            scope.spawn(move || feed(to, input, output, done));
+        }
+        let end = wait(&mut child, deadline, output);
+        done.store(true, Ordering::Relaxed);
+        end
+    })
+}
+
+/// Waits for the command, stopped at the deadline or when the job is cancelled.
+fn wait(child: &mut std::process::Child, deadline: Option<Instant>, output: &Output) -> End {
+    {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -129,16 +206,16 @@ fn follow(
                 Err(e) => return End::Error(e.to_string()),
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                stop(&mut child);
+                stop(child);
                 let _ = child.wait();
                 return End::TimedOut;
             }
             if output.cancelled() {
-                stop(&mut child);
+                stop(child);
                 let _ = child.wait();
                 return End::Cancelled;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-    })
+    }
 }

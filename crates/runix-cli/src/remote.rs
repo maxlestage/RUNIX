@@ -1044,6 +1044,132 @@ pub fn explain(
     }
 }
 
+/// `runix job debug PIPELINE JOB --server …`: the job run again, alone, to be debugged;
+/// what is typed here goes to its shell, line by line, and what it prints comes back.
+/// The end of the input (Ctrl-D) ends the shell; so does `exit`, or its time.
+pub fn debug(
+    pipeline: u64,
+    job: &str,
+    server: &str,
+    token: Option<String>,
+    time: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let started = (|| -> Result<(Task, String), String> {
+        let view: PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let index = view
+            .jobs
+            .iter()
+            .position(|j| j.id == job)
+            .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
+        let submitted: protocol::Submitted = parse(calls.post(
+            &protocol::debug(Task {
+                pipeline,
+                job: index,
+            }),
+            &protocol::DebugRequest { time },
+        )?)?;
+        Ok((
+            Task {
+                pipeline: submitted.pipeline,
+                job: 0,
+            },
+            view.jobs[index].id.clone(),
+        ))
+    })();
+    let (task, id) = match started {
+        Ok(started) => started,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!(
+        "{} {id} run again to be debugged: pipeline #{}; its shell opens once a machine takes it (one command a line; Ctrl-D or `exit` ends it)",
+        paint.wrap("36", "▶"),
+        task.pipeline
+    );
+    // What is typed, sent as it comes; the end of the input, said.
+    {
+        let calls = Calls {
+            server: calls.server.clone(),
+            auth: calls.auth.clone(),
+        };
+        std::thread::spawn(move || {
+            let send = |typed: protocol::Typed| calls.post(&protocol::input(task), &typed);
+            for line in std::io::stdin().lines() {
+                let Ok(line) = line else { break };
+                if send(protocol::Typed {
+                    lines: vec![line],
+                    end: false,
+                })
+                .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = send(protocol::Typed {
+                lines: Vec::new(),
+                end: true,
+            });
+        });
+    }
+    let mut printed = 0;
+    loop {
+        let log = calls.get(&protocol::log(task)).unwrap_or_default();
+        for line in log.lines().skip(printed) {
+            printed += 1;
+            match line.split_once(" | ") {
+                Some(("  out", text)) => println!("{text}"),
+                Some(("  err", text)) => eprintln!("{text}"),
+                Some((_, text)) => eprintln!("{}", paint.dim(text)),
+                None => println!("{line}"),
+            }
+        }
+        let view: Result<PipelineView, String> = calls
+            .get(&protocol::pipeline(task.pipeline))
+            .and_then(parse);
+        match view.map(|v| v.jobs.into_iter().next().map(|j| j.state)) {
+            Ok(Some(JobState::Done(status))) if printed >= log.lines().count() => {
+                // The last lines, then its end.
+                let log = calls.get(&protocol::log(task)).unwrap_or_default();
+                for line in log.lines().skip(printed) {
+                    if let Some((_, text)) = line.split_once(" | ") {
+                        eprintln!("{}", paint.dim(text));
+                    }
+                }
+                return if status == Status::Passed {
+                    eprintln!("{} the shell of {id} ended", paint.ok("✓"));
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!(
+                        "{} the shell of {id} ended: {}",
+                        paint.err("✗"),
+                        match &status {
+                            Status::Failed {
+                                code: Some(code), ..
+                            } => format!("exit code {code}"),
+                            Status::TimedOut { .. } => "its time is up".to_owned(),
+                            Status::Cancelled(why) => format!("cancelled ({why})"),
+                            other => format!("{other:?}"),
+                        }
+                    );
+                    ExitCode::FAILURE
+                };
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// `runix artifacts collect --server …`.
 pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {

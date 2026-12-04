@@ -126,6 +126,19 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("POST", protocol::REGISTER) => ("agent.register".to_owned(), None),
         ("POST", protocol::PIPELINES) => ("pipeline.create".to_owned(), None),
         ("POST", protocol::SIMULATE) => ("pipeline.simulate".to_owned(), None),
+        ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/debug") => (
+            "job.debug".to_owned(),
+            values
+                .get(1)
+                .map(|j| format!("job {j} of pipeline {}", values[0])),
+        ),
+        // Who typed in the shell of a job, not what.
+        ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/input") => (
+            "job.input".to_owned(),
+            values
+                .get(1)
+                .map(|j| format!("job {j} of pipeline {}", values[0])),
+        ),
         ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel") => (
             "job.cancel".to_owned(),
             values

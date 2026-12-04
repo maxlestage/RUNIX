@@ -1277,6 +1277,25 @@ enum JobCommand {
         #[arg(long)]
         run: Option<u32>,
     },
+    /// Debug a job of a pipeline of a RUNIX server: it runs again, alone, on a machine
+    /// that can run it, with its environment, its secrets, its container and its
+    /// services; its checkouts done, a shell opens in its workspace instead of its other
+    /// steps (each one written in $RUNIX_STEPS: `sh $RUNIX_STEPS/2.sh` runs step 2).
+    /// What is typed here goes to that shell, one command a line; Ctrl-D, `exit` or the
+    /// end of its time ends it. Only the roles with the `debug` permission (owner, admin,
+    /// maintainer) may.
+    Debug {
+        pipeline: u64,
+        /// The job: its name, or its full id for a job of a matrix.
+        job: String,
+        /// How long its shell may stay open: 30m when not said, 2h at most.
+        #[arg(long)]
+        time: Option<String>,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Ask the assistant of a RUNIX server why a job of a pipeline failed (when the
     /// server has one: it is optional).
     Explain {
@@ -2631,6 +2650,16 @@ fn main() -> ExitCode {
                     token,
                 },
         } => remote::explain(pipeline, &job, &server, token, &paint),
+        Command::Job {
+            command:
+                JobCommand::Debug {
+                    pipeline,
+                    job,
+                    time,
+                    server,
+                    token,
+                },
+        } => remote::debug(pipeline, &job, &server, token, time, &paint),
         Command::Agent {
             command: AgentCommand::Status { json },
         } => agent_status(json, &paint),

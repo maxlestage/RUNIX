@@ -276,8 +276,34 @@ impl Container {
         deadline: Option<Instant>,
         output: &Output,
     ) -> End {
+        self.exec(command, env, deadline, output, None)
+    }
+
+    /// [`Container::run`], fed with `input` (see [`process::run_fed`]).
+    pub(crate) fn run_fed(
+        &self,
+        command: &str,
+        env: &[(String, String)],
+        deadline: Option<Instant>,
+        output: &Output,
+        input: &process::Input,
+    ) -> End {
+        self.exec(command, env, deadline, output, Some(input))
+    }
+
+    fn exec(
+        &self,
+        command: &str,
+        env: &[(String, String)],
+        deadline: Option<Instant>,
+        output: &Output,
+        input: Option<&process::Input>,
+    ) -> End {
         let mut exec = docker();
         exec.args(["exec", "--workdir", WORKSPACE]);
+        if input.is_some() {
+            exec.arg("--interactive");
+        }
         // The names only: the values go through the environment of the docker
         // command, never its arguments (which any user of the machine can list).
         for (key, value) in env {
@@ -288,7 +314,10 @@ impl Container {
         if let Some(disk) = &self.disk {
             disk.running.store(true, Ordering::SeqCst);
         }
-        let end = process::run_command(exec, deadline, output);
+        let end = match input {
+            Some(input) => process::run_command_fed(exec, deadline, output, input),
+            None => process::run_command(exec, deadline, output),
+        };
         if let Some(disk) = &self.disk {
             disk.running.store(false, Ordering::SeqCst);
             let kills = disk.kills.load(Ordering::SeqCst);
