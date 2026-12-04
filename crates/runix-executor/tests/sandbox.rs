@@ -41,6 +41,7 @@ fn go(dir: &PathBuf, workflow: &str) -> (Report, Vec<String>) {
     (report, lines)
 }
 
+#[cfg(target_os = "linux")]
 fn said(lines: &[String], start: &str) -> bool {
     lines.iter().any(|l| l.starts_with(start))
 }

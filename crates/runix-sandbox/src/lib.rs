@@ -83,7 +83,7 @@ pub enum Isolation {
 
 /// The Seatbelt profile of a command without network: everything else as usual, the
 /// loopback and the local sockets (name resolution included) still there.
-pub const SEATBELT: &str = "(version 1)\n(allow default)\n(deny network*)\n(allow network* (local ip \"localhost:*\"))\n(allow network* (remote ip \"localhost:*\"))\n(allow network* (remote unix-socket))\n";
+pub const SEATBELT: &str = "(version 1)\n(allow default)\n(deny network*)\n(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n(allow network-outbound (remote ip \"localhost:*\"))\n(allow network-outbound (remote unix-socket))\n";
 
 /// Where `sandbox-exec` is on macOS.
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";

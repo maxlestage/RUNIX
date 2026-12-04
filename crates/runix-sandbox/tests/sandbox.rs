@@ -269,7 +269,9 @@ fn no_network_on_a_mac_but_the_loopback() {
     );
     assert_eq!(text(&out.stdout), "ok", "{out:?}");
     assert!(server.join().unwrap());
-    // Elsewhere: refused.
+    // Elsewhere: refused, by address as by name.
+    let out = sh(&sandbox, "curl -sS -m 10 -o /dev/null http://1.1.1.1/");
+    assert!(!out.status.success(), "{out:?}");
     let out = sh(&sandbox, "curl -sS -m 10 -o /dev/null https://github.com");
     assert!(!out.status.success(), "{out:?}");
     // The same request without the sandbox goes through, where this Mac has a network.
