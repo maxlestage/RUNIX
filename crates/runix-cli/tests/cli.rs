@@ -1217,3 +1217,65 @@ fn an_artifact_signed_by_the_server_is_verified() {
         "{out:?}"
     );
 }
+
+/// `runix dast` against a small application that reflects its parameter: high, so the
+/// step fails; ignored, it passes; as JSON.
+#[test]
+fn the_dynamic_analysis_of_a_running_application() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let app = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let target = line.split(' ').nth(1).unwrap_or("/").to_owned();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let (status, body) = match target.split_once('?') {
+                None if target == "/" => (200, "<a href=\"/hello?name=you\">hi</a>".to_owned()),
+                Some(("/hello", query)) => {
+                    let name = query.trim_start_matches("name=");
+                    let name = name
+                        .replace("%22", "\"")
+                        .replace("%27", "'")
+                        .replace("%3C", "<")
+                        .replace("%3E", ">");
+                    (200, format!("<p>Hello {name}</p>"))
+                }
+                _ => (404, "nothing".to_owned()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = folder("dast");
+    let out = runix(&dir, &["dast", &app]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "high xss-reflected {app}/hello parameter name comes back unescaped\n✗ 1 finding on 2 pages\n"
+        )
+    );
+    let out = runix(&dir, &["dast", &app, "--ignore", "xss-reflected"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "✓ 0 findings on 2 pages\n");
+    let out = runix(&dir, &["dast", &app, "--json", "--fail-on", "never"]);
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["pages"], 2);
+    assert_eq!(json["findings"][0]["rule"], "xss-reflected");
+    assert_eq!(json["findings"][0]["severity"], "high");
+    let out = runix(&dir, &["dast", "http://127.0.0.1:9/"]);
+    assert_eq!(out.status.code(), Some(1));
+}

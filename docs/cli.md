@@ -44,6 +44,8 @@ runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
 runix leaks
 runix leaks --history --json
+runix dast http://127.0.0.1:8080/
+runix dast https://pr-12.preview.example.org/ --max-pages 200 --fail-on medium --ignore version-disclosed --json
 runix iac
 runix iac --fail-on critical --json
 runix plugin list
@@ -86,7 +88,19 @@ code is 1.
 known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
 private keys) in the files of the project, and with `--history` in every commit of
 every branch, with the commit that added each one; it never shows them whole, ignores a
-line marked `runix:allow`, and exits with 1 when it finds one. `runix iac` checks the
+line marked `runix:allow`, and exits with 1 when it finds one. `runix dast URL` is the dynamic analysis of a running application, in a controlled
+environment (a preview, a staging, a container of the pipeline): only that origin is
+visited (same scheme, host and port), with `GET` requests, up to `--max-pages` (50).
+Its links and redirects are followed; each answer is checked: no
+Content-Security-Policy, no protection against framing, no `nosniff`, no HSTS over
+HTTPS (medium or low), cookies without `HttpOnly`, `Secure` or `SameSite`, versions
+given away by `Server` or `X-Powered-By`, CORS that answers any origin (high with
+credentials), folders listed, error traces (Python, Rust, Java, PHP, SQL, .NET);
+`/.git/config` and `/.env` served (high); and each parameter of the addresses found is
+given quotes and a tag, reported when they come back unescaped (reflected XSS, high)
+or break the application. A weakness seen on several pages is counted once. Exit code 1
+at `--fail-on` (`high` by default); `--ignore RULE,…` leaves rules out.
+`runix iac` checks the
 infrastructure as code of the project: its Dockerfiles (`Dockerfile`, `Containerfile`,
 `*.Dockerfile`), the Kubernetes workloads of its YAML files (Pod, Deployment,
 StatefulSet, DaemonSet, ReplicaSet, Job, CronJob) and its Compose files. Critical: a

@@ -195,6 +195,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Dynamic analysis of a running application (DAST), in a controlled environment:
+    /// only the origin given is visited, with GET requests, up to --max-pages pages.
+    /// Its security headers, cookies and CORS, versions disclosed, directory listings,
+    /// error traces, `/.git/config` and `/.env` served, parameters reflected unescaped.
+    /// Exit code 1 when a weakness is at least as serious as --fail-on.
+    Dast {
+        /// The address of the application (http or https).
+        url: String,
+        /// The most pages visited.
+        #[arg(long, default_value_t = 50)]
+        max_pages: usize,
+        /// critical, high, medium, low, or never.
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// Rules not reported, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        ignore: Vec<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Secrets that leaked: credentials of known services (AWS, GitHub, GitLab, Slack,
     /// Stripe, npm, Google, private keys…) in the files of the project, and with
     /// --history in every commit of its Git history. Never shown whole. A line is
@@ -1546,6 +1567,103 @@ fn image_packages(image: &str) -> Result<runix_security::image::Image, String> {
     read
 }
 
+/// `runix dast`.
+fn dast(
+    url: &str,
+    max_pages: usize,
+    fail_on: &str,
+    ignore: &[String],
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_security::vulns::Severity;
+    let threshold = match fail_on {
+        "never" => None,
+        other => match Severity::parse(other) {
+            Some(s) => Some(s),
+            None => {
+                eprintln!(
+                    "{} --fail-on: critical, high, medium, low or never",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let options = runix_security::dast::Options {
+        max_pages,
+        ..Default::default()
+    };
+    let report = match runix_security::dast::scan(url, &options) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| !ignore.iter().any(|i| i == f.rule))
+        .collect();
+    let failing = threshold.is_some_and(|t| findings.iter().any(|f| f.severity >= t));
+    if json {
+        let list: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "rule": f.rule,
+                    "severity": f.severity.name(),
+                    "url": f.url,
+                    "detail": f.detail,
+                    "also": f.also,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({ "pages": report.pages.len(), "findings": list })
+        );
+    } else {
+        for f in &findings {
+            let label = f.severity.name();
+            let mark = match f.severity {
+                Severity::Critical | Severity::High => paint.err(label),
+                Severity::Medium => paint.wrap("33", label),
+                _ => paint.dim(label),
+            };
+            println!(
+                "{mark} {} {} {}{}",
+                f.rule,
+                f.url,
+                f.detail,
+                if f.also > 0 {
+                    paint.dim(&format!(" · and {} other pages", f.also))
+                } else {
+                    String::new()
+                }
+            );
+        }
+        let mark = if failing {
+            paint.err("✗")
+        } else {
+            paint.ok("✓")
+        };
+        println!(
+            "{mark} {} finding{} on {} page{}",
+            findings.len(),
+            if findings.len() == 1 { "" } else { "s" },
+            report.pages.len(),
+            if report.pages.len() == 1 { "" } else { "s" }
+        );
+    }
+    if failing {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// `runix licenses`.
 fn licenses(
     project: &Path,
@@ -2493,6 +2611,13 @@ fn main() -> ExitCode {
             osv,
             json,
         } => vulns(&project, image.as_deref(), &fail_on, osv, json, &paint),
+        Command::Dast {
+            url,
+            max_pages,
+            fail_on,
+            ignore,
+            json,
+        } => dast(&url, max_pages, &fail_on, &ignore, json, &paint),
         Command::Licenses {
             project,
             deny,
