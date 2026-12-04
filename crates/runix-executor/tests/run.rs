@@ -617,3 +617,57 @@ fn jobs_allowed_to_fail_neither_fail_the_pipeline_nor_stop_what_follows() {
         Status::Skipped(why) if why == "test (nightly) did not pass"
     ));
 }
+
+#[test]
+fn fast_finish_ends_the_pipeline_once_the_jobs_that_must_pass_are_done() {
+    let dir = project("fast-finish");
+    let workflow = r#"pipeline:
+  fast_finish: true
+  jobs:
+    quick:
+      runner: linux
+      steps:
+        - run: echo done quickly
+    slow:
+      runner: linux
+      allow_failure: true
+      steps:
+        - run: sleep 30
+        - run: echo never
+    after:
+      runner: linux
+      allow_failure: true
+      needs: [slow]
+      steps:
+        - run: echo never
+"#;
+    let started = Instant::now();
+    let (report, lines) = go(&dir, workflow, |_| {});
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:#?}",
+        report.jobs
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{:#?}", report.jobs);
+    assert_eq!(*status(&report, "quick"), Status::Passed);
+    for id in ["slow", "after"] {
+        assert_eq!(
+            *status(&report, id),
+            Status::Cancelled(runix_executor::FAST_FINISH.to_owned()),
+            "{id}"
+        );
+    }
+    assert!(!lines.iter().any(|(_, text)| text == "never"), "{lines:?}");
+    // Without it, the pipeline waits for every job.
+    let started = Instant::now();
+    let (report, _) = go(
+        &dir,
+        &workflow
+            .replace("fast_finish: true", "fast_finish: false")
+            .replace("sleep 30", "sleep 1"),
+        |_| {},
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(report.outcome, Outcome::Passed);
+    assert_eq!(*status(&report, "after"), Status::Passed);
+}

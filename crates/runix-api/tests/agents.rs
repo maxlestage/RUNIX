@@ -661,3 +661,69 @@ jobs:
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);
 }
+
+#[test]
+fn fast_finish_ends_a_pipeline_and_its_agent_stops_what_still_runs() {
+    let server = start(Duration::from_secs(30));
+    let (repo, commit) = repository("fast-finish");
+    let work = temp("fast-finish-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "this-machine".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let os = std::env::consts::OS;
+    let workflow = format!(
+        r#"
+pipeline:
+  fast_finish: true
+  jobs:
+    slow:
+      runner: {os}
+      allow_failure: true
+      steps:
+        - run: sleep 60
+    quick:
+      runner: {os}
+      steps:
+        - run: sleep 1 && echo done
+"#
+    );
+    let started = Instant::now();
+    let id = submit(
+        &server,
+        &workflow,
+        Source {
+            repository: repo.display().to_string(),
+            revision: commit,
+        },
+    );
+    wait_until("the pipeline", || view(&server, id).outcome.is_some());
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let v = view(&server, id);
+    assert_eq!(v.outcome, Some(runix_executor::Outcome::Passed));
+    assert_eq!(state(&v, "quick"), &JobState::Done(Status::Passed));
+    assert_eq!(
+        state(&v, "slow"),
+        &JobState::Done(Status::Cancelled(runix_executor::FAST_FINISH.into()))
+    );
+    // The agent stops it, and says so.
+    wait_until("the agent stops the slow job", || {
+        log(&server, id, 0).contains("the agent stopped it")
+    });
+    assert!(started.elapsed() < Duration::from_secs(40));
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}

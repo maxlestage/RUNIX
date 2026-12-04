@@ -52,6 +52,9 @@ pub struct Workflow {
     pub concurrency: Option<model::Concurrency>,
     /// Its jobs before those of pipelines of a lower priority.
     pub priority: model::Priority,
+    /// It ends once its jobs that must pass are done: those allowed to fail that still
+    /// run are cancelled.
+    pub fast_finish: bool,
     pub jobs: IndexMap<String, Job>,
 }
 
@@ -103,28 +106,39 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
             }
         },
     };
-    let (name, trigger, concurrency, priority, jobs) = match (document.pipeline, document.jobs) {
-        (Some(_), Some(_)) => {
-            return Err(Error::Invalid(vec![
-                "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
-            ]));
-        }
-        (Some(pipeline), None) => (
-            pipeline.name.or(document.name),
-            pipeline.trigger,
-            pipeline.concurrency,
-            pipeline.priority.unwrap_or_default(),
-            pipeline.jobs,
-        ),
-        (None, Some(jobs)) => (document.name, None, None, Default::default(), jobs),
-        (None, None) => (
-            document.name,
-            None,
-            None,
-            Default::default(),
-            IndexMap::new(),
-        ),
-    };
+    let top_fast_finish = document.fast_finish;
+    let (name, trigger, concurrency, priority, fast_finish, jobs) =
+        match (document.pipeline, document.jobs) {
+            (Some(_), Some(_)) => {
+                return Err(Error::Invalid(vec![
+                    "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
+                ]));
+            }
+            (Some(pipeline), None) => (
+                pipeline.name.or(document.name),
+                pipeline.trigger,
+                pipeline.concurrency,
+                pipeline.priority.unwrap_or_default(),
+                pipeline.fast_finish.or(top_fast_finish).unwrap_or(false),
+                pipeline.jobs,
+            ),
+            (None, Some(jobs)) => (
+                document.name,
+                None,
+                None,
+                Default::default(),
+                top_fast_finish.unwrap_or(false),
+                jobs,
+            ),
+            (None, None) => (
+                document.name,
+                None,
+                None,
+                Default::default(),
+                false,
+                IndexMap::new(),
+            ),
+        };
     let workflow = Workflow {
         version,
         project: document.project,
@@ -132,6 +146,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         trigger,
         concurrency,
         priority,
+        fast_finish,
         jobs,
     };
     check(&workflow, &mut problems);
