@@ -3,11 +3,15 @@
 //! `checkout` copies the project into the container, each `run` step is a `docker exec`
 //! in `/workspace`, and artifacts are copied out of it. The resources of the job are
 //! enforced by Docker: CPUs, memory (without extra swap), processes, and the network.
-//! Docker is driven through its command line.
+//! Its disk is what the container writes (its writable layer, the workspace included),
+//! measured every [`runix_sandbox::DISK_WATCH`]: beyond the limit, the step that runs
+//! is stopped, and the log says so. Docker is driven through its command line.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use runix_workflow::model::{Network, Resources};
 use runix_workflow::units::parse_size;
@@ -84,9 +88,6 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
         }
         Some(Network::Full) | None => {}
     }
-    if resources.disk.is_some() {
-        notes.push("disk: the limit is not enforced by the Docker executor yet".to_owned());
-    }
     (args, notes)
 }
 
@@ -117,6 +118,97 @@ pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
 /// A running container, removed when dropped.
 pub(crate) struct Container {
     pub(crate) name: String,
+    disk: Option<DiskWatch>,
+}
+
+/// The watcher of what a container writes: beyond `limit` bytes, while a step runs, it
+/// is stopped.
+struct DiskWatch {
+    limit: u64,
+    stop: Arc<AtomicBool>,
+    /// A step runs.
+    running: Arc<AtomicBool>,
+    kills: Arc<AtomicU64>,
+    seen: AtomicU64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The bytes a container wrote: its writable layer.
+pub fn written(name: &str) -> Option<u64> {
+    let out = docker()
+        .args([
+            "container",
+            "inspect",
+            "--size",
+            "--format",
+            "{{.SizeRw}}",
+            name,
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+impl DiskWatch {
+    fn start(name: &str, limit: u64) -> DiskWatch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(false));
+        let kills = Arc::new(AtomicU64::new(0));
+        let thread = {
+            let (stop, running, kills, name) = (
+                stop.clone(),
+                running.clone(),
+                kills.clone(),
+                name.to_owned(),
+            );
+            std::thread::Builder::new()
+                .name("runix-container-disk".into())
+                .spawn(move || {
+                    let mut waited = Duration::ZERO;
+                    while !stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(50));
+                        waited += Duration::from_millis(50);
+                        if waited < runix_sandbox::DISK_WATCH {
+                            continue;
+                        }
+                        waited = Duration::ZERO;
+                        if !running.load(Ordering::SeqCst)
+                            || written(&name).is_none_or(|bytes| bytes <= limit)
+                        {
+                            continue;
+                        }
+                        // Counted first: the step is seen to end once stopped. Every
+                        // process of the container but its first (which waits for the
+                        // steps) is stopped.
+                        kills.fetch_add(1, Ordering::SeqCst);
+                        let _ = docker()
+                            .args(["exec", &name, "sh", "-c", "kill -9 -1"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                })
+                .ok()
+        };
+        DiskWatch {
+            limit,
+            stop,
+            running,
+            kills,
+            seen: AtomicU64::new(0),
+            thread,
+        }
+    }
+}
+
+impl Drop for DiskWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Container {
@@ -156,8 +248,23 @@ impl Container {
                 }
             ),
         );
+        let disk = resources
+            .and_then(|r| r.disk.as_deref())
+            .and_then(|d| parse_size(d).ok())
+            .map(|limit| {
+                output.line(
+                    Stream::Runix,
+                    &format!(
+                        "disk {}: what the container writes, measured every {} s",
+                        size(limit),
+                        runix_sandbox::DISK_WATCH.as_secs()
+                    ),
+                );
+                DiskWatch::start(name, limit)
+            });
         Ok(Container {
             name: name.to_owned(),
+            disk,
         })
     }
 
@@ -178,7 +285,24 @@ impl Container {
             exec.env(key, value);
         }
         exec.args([&self.name, "sh", "-c", command]);
-        process::run_command(exec, deadline, output)
+        if let Some(disk) = &self.disk {
+            disk.running.store(true, Ordering::SeqCst);
+        }
+        let end = process::run_command(exec, deadline, output);
+        if let Some(disk) = &self.disk {
+            disk.running.store(false, Ordering::SeqCst);
+            let kills = disk.kills.load(Ordering::SeqCst);
+            if kills > disk.seen.swap(kills, Ordering::SeqCst) {
+                output.line(
+                    Stream::Runix,
+                    &format!(
+                        "container: stopped for lack of disk (the job may write {} in it)",
+                        size(disk.limit)
+                    ),
+                );
+            }
+        }
+        end
     }
 
     /// Copies the content of `dir` into the workspace.
@@ -212,8 +336,21 @@ impl Container {
     }
 }
 
+/// A size, for the log: `10 MB`, `2 GB`.
+fn size(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= 1024 * MB && bytes.is_multiple_of(1024 * MB) {
+        format!("{} GB", bytes / (1024 * MB))
+    } else if bytes >= MB {
+        format!("{} MB", bytes / MB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 impl Drop for Container {
     fn drop(&mut self) {
+        self.disk.take();
         let _ = docker()
             .args(["rm", "--force", "--volumes", &self.name])
             .stdout(Stdio::null())
@@ -244,7 +381,8 @@ mod tests {
         );
         assert!(text.contains("--network none"), "{text}");
         assert!(text.starts_with("--pids-limit 1024 --security-opt no-new-privileges"));
-        assert_eq!(notes.len(), 2, "{notes:?}");
+        // Restricted network is cut (the disk is measured once the container runs).
+        assert_eq!(notes.len(), 1, "{notes:?}");
         let (args, notes) = limits(None);
         assert_eq!(args.len(), 4);
         assert!(notes.is_empty());
