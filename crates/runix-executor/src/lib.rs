@@ -1130,6 +1130,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
             match runix_toolchains::ensure(&home, language, version) {
                 Ok(toolchain) => {
                     output.line(Stream::Runix, &toolchain.describe());
+                    env.extend(toolchain.env);
                     bins.push(toolchain.bin);
                 }
                 Err(e) => {
