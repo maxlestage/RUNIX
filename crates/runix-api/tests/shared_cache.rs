@@ -171,10 +171,20 @@ fn run(server: &str, source: &Source) -> (JobState, String, String) {
         })
     ));
     let job = &view.jobs[0];
+    // What its cache decided, as the server keeps it.
+    let note = job
+        .cache
+        .clone()
+        .expect("a job that keeps a cache has a note");
+    let decided = match (&note.reused, &note.miss) {
+        (Some(run), _) => format!("reused #{run}{}", if note.shared { " shared" } else { "" }),
+        (None, Some(cause)) => format!("ran: {}", cause.kind()),
+        (None, None) => "ran".into(),
+    };
     (
         job.state.clone(),
         job.agent.clone().unwrap_or_default(),
-        log,
+        format!("{decided}\n{log}"),
     )
 }
 
@@ -223,6 +233,7 @@ fn a_result_cached_on_one_machine_is_reused_on_another() {
     };
     assert_eq!(state, JobState::Done(Status::Passed), "{log}");
     assert_eq!(machine, "first");
+    assert!(log.starts_with("ran: new\n"), "{log}");
     assert!(log.contains("cache miss: no earlier result"), "{log}");
     assert!(
         log.contains(&format!(
@@ -238,6 +249,7 @@ fn a_result_cached_on_one_machine_is_reused_on_another() {
     };
     assert_eq!(machine, "second");
     assert_eq!(state, JobState::Done(Status::Reused(1)), "{log}");
+    assert!(log.starts_with("reused #1 shared\n"), "{log}");
     assert!(
         log.contains(
             "shared cache: the server has the result of run #1 of this job, on a machine like this one"
@@ -253,12 +265,19 @@ fn a_result_cached_on_one_machine_is_reused_on_another() {
     drop(first);
     let address = server.trim_start_matches("http://").to_owned();
     let (server, second) = start(&address, &postgres.url, &data);
+    // What the cache decided for the runs before is still known.
+    let before: PipelineView =
+        serde_json::from_str(&get(&format!("{server}{}", protocol::pipeline(2)))).unwrap();
+    let note = before.jobs[0].cache.clone().unwrap();
+    assert_eq!((note.reused, note.shared), (Some(1), true), "{note:?}");
+    assert!(note.saved_ms >= 200, "{note:?}");
     let (state, machine, log) = {
         let _c = Agent::start(&server, "third");
         run(&server, &source)
     };
     assert_eq!(machine, "third");
     assert_eq!(state, JobState::Done(Status::Reused(1)), "{log}");
+    assert!(log.starts_with("reused #1 shared\n"), "{log}");
 
     // A file changed: the next machine runs it, says why, and shares the new result.
     std::fs::write(repo.join("src/app.txt"), "two\n").unwrap();
@@ -272,6 +291,7 @@ fn a_result_cached_on_one_machine_is_reused_on_another() {
         run(&server, &changed)
     };
     assert_eq!(state, JobState::Done(Status::Passed), "{log}");
+    assert!(log.starts_with("ran: inputs\n"), "{log}");
     assert!(log.contains("cache miss: src/app.txt changed"), "{log}");
     assert!(log.contains("shared cache: its result is shared"), "{log}");
     let (state, machine, _) = {

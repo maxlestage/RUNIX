@@ -354,6 +354,30 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// How the caches of the jobs did over a period, from the pipelines of a server:
+    /// how often each job that keeps a cache was reused (on its machine, or from
+    /// another one through the server), the machine time that saved, what made it run
+    /// anyway (no earlier result, its steps or its inputs changed, an expired result),
+    /// the input files that invalidate the caches the most, and what keeps a job that
+    /// is rarely reused from being reused.
+    Cache {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// From this moment on: a date (2026-12-01), a time (2026-12-01T09:00:00Z), or
+        /// how long ago (7d, 12h).
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// Before this moment (the same forms); now by default.
+        #[arg(long)]
+        until: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The state of a RUNIX server: every service checked (database, artifact store,
     /// secrets, agents) and the alerts in force. Fails when a service is down or an
     /// alert is critical.
@@ -2793,6 +2817,13 @@ fn main() -> ExitCode {
             json,
             &paint,
         ),
+        Command::Cache {
+            server,
+            token,
+            since,
+            until,
+            json,
+        } => remote::cache(&server, token, &since, until.as_deref(), json, &paint),
         Command::Tests {
             runs,
             server: Some(server),

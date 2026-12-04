@@ -132,6 +132,8 @@ runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-r
 runix status --server http://127.0.0.1:7878
 runix efficiency --server http://127.0.0.1:7878 --since 7d
 runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
+runix cache --server http://127.0.0.1:7878 --since 7d
+runix cache --server http://127.0.0.1:7878 --since 2026-11-01 --json
 runix audit --server http://127.0.0.1:7878 --limit 20
 runix audit --server http://127.0.0.1:7878 --since 7d --actor token:ci-bot
 runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --format csv
@@ -171,6 +173,18 @@ apart. A cost is shown only with `--rate RUNNER=COST_PER_MINUTE`, matched to a r
 by its whole name (`macos · mac-native`) or its first word (`macos`): RUNIX knows no
 price. `--json` gives the whole report. The times of the jobs are kept in the database
 and survive a restart.
+
+`runix cache` reads the pipelines of the server and reports, over the period, how the
+cache of each job that keeps one (`cache:` in its workflow) did: its runs, how many
+reused an earlier result (and how many of those came from another machine, through the
+shared cache), the machine time saved, the time its misses took, and its last decision.
+Then what made the jobs run anyway, by cause (`new`: no earlier result on the machine;
+`steps`: its commands, image or matrix changed; `inputs`: input files changed, were
+added or removed; `expired`; `artifacts gone`; `unavailable`), and the input files that
+invalidated the caches the most. For a job of 3 runs or more reused in fewer than half,
+it says what keeps it from being reused: the file that changes the most, steps that are
+not the same from one run to the next, machines that never ran it. Each job keeps the
+decision of its cache in the database: the report survives a restart.
 
 ## Pipelines on a server
 

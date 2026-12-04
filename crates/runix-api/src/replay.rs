@@ -255,6 +255,7 @@ mod tests {
             ready_at: None,
             started_at: None,
             ended_at: None,
+            cache: None,
         }
     }
 

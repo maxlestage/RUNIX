@@ -201,6 +201,7 @@ fn failed_pipeline(server: &str) -> u64 {
                     artifacts: Vec::new(),
                     tests: Vec::new(),
                     coverage: None,
+                    cache: None,
                 },
             )
             .unwrap();

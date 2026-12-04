@@ -186,7 +186,9 @@ of a fork, the agent sends its result to the server, which keeps it in the datab
 agent of the same system and architecture that never ran the job receives it with the
 job and reuses it, if its steps and inputs are unchanged, without running it (the log
 says `shared cache: the server has the result of run #N of this job, on a machine like
-this one`, then `cache hit`); otherwise it runs it and says what changed. Then,
+this one`, then `cache hit`); otherwise it runs it and says what changed. The server
+keeps what the cache of each job decided (reused, from which run and from which
+machine, or what invalidated it), which `runix cache` reports over a period. Then,
 a job goes to the machine where it passed the fastest: the server keeps the last 5
 times of each job (repository, pipeline, job) on each machine, in the database, and
 takes their median. It never waits for such a machine while it is busy; a job no

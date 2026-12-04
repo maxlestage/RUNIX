@@ -54,6 +54,7 @@ fn job(state: JobState) -> JobRow {
         queued_at: None,
         started_at: None,
         ended_at: None,
+        cache: None,
     }
 }
 
@@ -127,6 +128,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         queued_at: Some(1_764_000_000_123),
         started_at: Some(1_764_000_004_567),
         ended_at: None,
+        cache: None,
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![

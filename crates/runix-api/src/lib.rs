@@ -189,6 +189,8 @@ struct Job {
     tests: Vec<runix_tests::TestCase>,
     /// Its code coverage, from its reports.
     coverage: Option<runix_tests::coverage::Coverage>,
+    /// What its cache decided, when it keeps one.
+    cache: Option<runix_cache::Note>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -224,6 +226,7 @@ impl Job {
             tools: self.tools.clone(),
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
+            cache: self.cache.clone(),
             received: self.received,
             queued_at: self.queued.map(epoch_millis),
             started_at: self.started.map(epoch_millis),
@@ -553,6 +556,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 tools: row.tools.clone(),
                 tests: row.tests.clone(),
                 coverage: row.coverage.clone(),
+                cache: row.cache.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 received: row.received,
                 queued: row.queued_at.map(from_millis),
@@ -1864,6 +1868,7 @@ async fn finish(
         if !simulated {
             p.jobs[job].tests = result.tests;
             p.jobs[job].coverage = result.coverage;
+            p.jobs[job].cache = result.cache.clone();
         }
         // What a job that passed took, on this machine: where it goes next time.
         let took = (status == Status::Passed)
@@ -2131,6 +2136,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                cache: None,
             }),
             _ => None,
         })
@@ -2171,6 +2177,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 tools: job.tools.clone(),
                 tests: job.tests.clone(),
                 coverage: job.coverage.clone(),
+                cache: job.cache.clone(),
             })
             .collect(),
         replay_of: p.replay_of,
