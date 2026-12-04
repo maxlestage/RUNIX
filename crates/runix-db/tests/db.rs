@@ -51,6 +51,9 @@ fn job(state: JobState) -> JobRow {
         tests: Vec::new(),
         coverage: None,
         received: 0,
+        queued_at: None,
+        started_at: None,
+        ended_at: None,
     }
 }
 
@@ -120,6 +123,10 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             files: vec![("src/lib.rs".into(), 3, 4)],
         }),
         received: 2,
+        // Milliseconds since 1970: they come back to the millisecond.
+        queued_at: Some(1_764_000_000_123),
+        started_at: Some(1_764_000_004_567),
+        ended_at: None,
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![
@@ -152,6 +159,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             leaks: Vec::new(),
             signature: None,
         }],
+        ended_at: Some(1_764_000_065_890),
         ..running
     };
     db.save_job(1, 0, "build", &failed).await.unwrap();

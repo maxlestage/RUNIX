@@ -7,6 +7,7 @@
 //! a job for a Mac is only ever handed to a Mac.
 
 pub mod credentials;
+pub mod efficiency;
 pub mod protocol;
 
 use std::collections::HashMap;

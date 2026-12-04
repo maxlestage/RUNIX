@@ -1279,3 +1279,165 @@ fn the_dynamic_analysis_of_a_running_application() {
     let out = runix(&dir, &["dast", "http://127.0.0.1:9/"]);
     assert_eq!(out.status.code(), Some(1));
 }
+
+/// The cost and efficiency of the runners, from a real server where a real agent ran a
+/// job that passed and one that failed after it: their machine time, their wait for a
+/// machine, the capacity lost, and the cost from the rates given.
+#[test]
+fn the_cost_and_efficiency_of_the_runners() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-efficiency-token-0123456789";
+    let dir = folder("efficiency");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("efficiency-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: sleep 1\n  check:\n    runner: {os}\n    needs: [build]\n    steps:\n      - run: sleep 1 && exit 3\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    // The pipeline fails: its second job does.
+    let out = run(&["pipeline", "submit", "--wait"]);
+    assert!(!out.status.success(), "{out:?}");
+
+    let out = run(&[
+        "efficiency",
+        "--since",
+        "1h",
+        "--rate",
+        &format!("{os}=0.5"),
+        "--json",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (r["pipelines"].as_u64(), r["jobs"].as_u64()),
+        (Some(1), Some(2)),
+        "{r}"
+    );
+    let busy = r["busy_ms"].as_u64().unwrap();
+    assert!((2_000..60_000).contains(&busy), "{r}");
+    let runner = &r["by_runner"][0];
+    assert_eq!(
+        (runner["name"].as_str(), runner["jobs"].as_u64()),
+        (Some(os), Some(2)),
+        "{r}"
+    );
+    assert_eq!(runner["busy_ms"].as_u64(), Some(busy));
+    let failed = r["lost"]["failed_ms"].as_u64().unwrap();
+    assert!((1_000..busy).contains(&failed), "{r}");
+    assert_eq!(runner["lost_ms"].as_u64(), Some(failed));
+    assert_eq!(r["by_machine"][0]["jobs"].as_u64(), Some(2), "{r}");
+    // Both waited for the machine once they could start: the first from its submission,
+    // the second from the end of the first.
+    assert_eq!(r["queue"]["jobs"].as_u64(), Some(2), "{r}");
+    assert!(r["queue"]["max_ms"].as_u64().unwrap() < 30_000, "{r}");
+    assert_eq!(r["queue"]["waiting_now"].as_u64(), Some(0));
+    let cost = r["cost"]["total"].as_f64().unwrap();
+    assert!((cost - busy as f64 / 60_000.0 * 0.5).abs() < 1e-9, "{r}");
+
+    let out = run(&[
+        "efficiency",
+        "--since",
+        "1h",
+        "--rate",
+        &format!("{os}=0.5"),
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(shown.contains("1 pipeline · 2 jobs · "), "{shown}");
+    assert!(
+        shown.contains("Queue 2 jobs for a machine once ready"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Capacity lost ") && shown.contains("0 jobs retried"),
+        "{shown}"
+    );
+    assert!(shown.contains("Estimated cost "), "{shown}");
+    // Without rates, no cost; before the period, nothing.
+    let out = run(&["efficiency", "--since", "1h"]);
+    assert!(!text(&out.stdout).contains("cost"), "{out:?}");
+    let out = run(&[
+        "efficiency",
+        "--since",
+        "2020-01-01",
+        "--until",
+        "2020-02-01",
+        "--json",
+    ]);
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (r["jobs"].as_u64(), r["queue"]["jobs"].as_u64()),
+        (Some(0), Some(0))
+    );
+    let out = run(&["efficiency", "--rate", "linux"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("RUNNER=COST_PER_MINUTE"),
+        "{out:?}"
+    );
+}

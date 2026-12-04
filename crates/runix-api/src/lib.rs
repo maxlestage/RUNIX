@@ -224,8 +224,22 @@ impl Job {
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
             received: self.received,
+            queued_at: self.queued.map(epoch_millis),
+            started_at: self.started.map(epoch_millis),
+            ended_at: self.ended.map(epoch_millis),
         }
     }
+}
+
+/// A time, in milliseconds since 1970.
+fn epoch_millis(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A time kept in milliseconds since 1970.
+fn from_millis(millis: u64) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_millis(millis)
 }
 
 struct Pipeline {
@@ -504,9 +518,9 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 coverage: row.coverage.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 received: row.received,
-                queued: None,
-                started: None,
-                ended: None,
+                queued: row.queued_at.map(from_millis),
+                started: row.started_at.map(from_millis),
+                ended: row.ended_at.map(from_millis),
                 saved: Some(row),
             });
         }
@@ -2027,6 +2041,22 @@ fn view(p: &Pipeline) -> PipelineView {
             .zip(&p.plan.jobs)
             .map(|(job, planned)| JobView {
                 id: planned.id.clone(),
+                runner: Some(planned.target.clone()),
+                // Ready once queued and its dependencies done; a manual job waits for a
+                // person, not for a machine.
+                ready_at: (!planned.manual)
+                    .then(|| {
+                        planned
+                            .needs
+                            .iter()
+                            .map(|n| p.jobs.get(*n).and_then(|j| j.ended))
+                            .try_fold(job.queued?, |at, ended| Some(at.max(ended?)))
+                    })
+                    .flatten()
+                    .map(epoch_millis),
+                queued_at: job.queued.map(epoch_millis),
+                started_at: job.started.map(epoch_millis),
+                ended_at: job.ended.map(epoch_millis),
                 state: job.state.clone(),
                 agent: job.agent.clone(),
                 attempts: job.attempts,
