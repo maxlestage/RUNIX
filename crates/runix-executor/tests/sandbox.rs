@@ -1,5 +1,6 @@
 //! Jobs on the machine itself, held by the sandbox: a job that asks for 64 MB and takes
-//! more is killed, and its log says why; a job without network sees only a loopback
+//! more is killed, and its log says why (a control group on Linux, a watcher of its
+//! processes on macOS); a job without network sees only a loopback
 //! (Linux); what a job leaves running is stopped with it (Linux and macOS). Where this
 //! machine allows none of it, the log of the job says what is not enforced, and the job
 //! runs.
@@ -41,40 +42,41 @@ fn go(dir: &PathBuf, workflow: &str) -> (Report, Vec<String>) {
     (report, lines)
 }
 
-#[cfg(target_os = "linux")]
 fn said(lines: &[String], start: &str) -> bool {
     lines.iter().any(|l| l.starts_with(start))
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_job_on_the_machine_is_held_to_its_resources() {
     let dir = project("memory");
+    let os = std::env::consts::OS;
     let (report, lines) = go(
         &dir,
-        r#"jobs:
+        &format!(
+            r#"jobs:
   greedy:
-    runner: linux
+    runner: {os}
     resources:
       memory: 64MB
       disk: 1GB
     steps:
       - run: echo within && head -c 16000000 /dev/zero | tail -c 1 | wc -c
-      - run: head -c 300000000 /dev/zero | tail > /dev/null
-"#,
+      - run: (head -c 300000000 /dev/zero; sleep 10) | tail > /dev/null
+"#
+        ),
     );
     assert!(
         said(&lines, "runix: sandbox: not enforced: disk: "),
         "{lines:#?}"
     );
-    if said(&lines, "runix: sandbox: not enforced: memory 64 MB") {
-        eprintln!("skipped: memory is not held on this machine: {lines:#?}");
-        return;
-    }
+    // Held by a control group, or else watched.
     assert!(
         said(
             &lines,
             "runix: sandbox: memory 64 MB, 1024 processes (cgroup v"
+        ) || said(
+            &lines,
+            "runix: sandbox: memory 64 MB, 1024 processes (watched every 100 ms"
         ),
         "{lines:#?}"
     );

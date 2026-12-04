@@ -33,7 +33,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn memory_beyond_the_limit_is_killed_and_said() {
     let mut sandbox = Sandbox::new(
@@ -44,28 +43,26 @@ fn memory_beyond_the_limit_is_killed_and_said() {
         },
     );
     let report = sandbox.report();
-    if sandbox.groups().is_none() {
-        assert!(
-            report
-                .iter()
-                .any(|l| l.starts_with("sandbox: not enforced: memory 64 MB, 1024 processes: ")),
-            "{report:?}"
-        );
-        eprintln!("skipped: {report:?}");
-        return;
-    }
+    // Held by a control group, or else watched.
     assert!(
-        report[0].starts_with("sandbox: memory 64 MB, 1024 processes (cgroup v"),
+        report[0].starts_with("sandbox: memory 64 MB, 1024 processes (cgroup v")
+            || report[0].starts_with(
+                "sandbox: memory 64 MB, 1024 processes (watched every 100 ms: its process groups)"
+            ),
+        "{report:?}"
+    );
+    assert!(
+        !report.iter().any(|l| l.contains("not enforced")),
         "{report:?}"
     );
     // Within the limit: fine.
     let out = sh(&sandbox, "head -c 16000000 /dev/zero | tail -c 1 | wc -c");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(sandbox.out_of_memory(), None);
-    // `tail` keeps the last line, which never ends: 300 MB in memory.
+    // `tail` keeps the last line, which never ends: 300 MB in memory, kept 10 seconds.
     let out = sh(
         &sandbox,
-        "head -c 300000000 /dev/zero | tail -c 1 >/dev/null; head -c 300000000 /dev/zero | tail > /dev/null",
+        "head -c 300000000 /dev/zero | tail -c 1 >/dev/null; (head -c 300000000 /dev/zero; sleep 10) | tail > /dev/null",
     );
     assert!(!out.status.success(), "{out:?}");
     assert_eq!(
@@ -194,6 +191,54 @@ fn no_network_but_a_loopback() {
         text(&out.stdout).trim().parse::<u32>().unwrap() > 1,
         "{out:?}"
     );
+}
+
+#[test]
+fn too_many_processes_without_a_group_are_stopped_and_said() {
+    let mut sandbox = Sandbox::new(
+        &name("crowd"),
+        &Limits {
+            cpu: Some(1),
+            processes: Some(8),
+            ..Limits::default()
+        },
+    );
+    if sandbox.groups().is_some() {
+        eprintln!(
+            "skipped: a control group holds them here: {:?}",
+            sandbox.report()
+        );
+        return;
+    }
+    let report = sandbox.report();
+    assert_eq!(
+        report[0],
+        "sandbox: 8 processes (watched every 100 ms: its process groups); what it leaves running is stopped (its process groups)",
+    );
+    assert!(
+        report[1].starts_with("sandbox: not enforced: 1 CPU: "),
+        "{report:?}"
+    );
+    // Within the limit: fine.
+    let out = sh(&sandbox, "sleep 0.3 & sleep 0.3 & wait; echo fine");
+    assert_eq!(text(&out.stdout).trim(), "fine", "{out:?}");
+    assert_eq!(sandbox.too_many_processes(), None);
+    // Twelve at once, for 10 seconds: stopped.
+    let started = std::time::Instant::now();
+    let out = sh(
+        &sandbox,
+        "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 10 & done; wait; echo all",
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "{out:?}"
+    );
+    assert_ne!(text(&out.stdout).trim(), "all", "{out:?}");
+    assert_eq!(
+        sandbox.kills(),
+        ["sandbox: stopped for too many processes (the job may run 8 at once)"]
+    );
+    assert_eq!(sandbox.kills(), Vec::<String>::new());
 }
 
 #[test]
