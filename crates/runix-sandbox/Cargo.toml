@@ -7,5 +7,5 @@ publish = false
 description = "The sandbox of a RUNIX job that runs on its machine: its memory, CPUs and processes held in a cgroup of its own (v1 or v2), no network in a namespace of its own, the processes it leaves behind stopped, and what cannot be enforced said."
 repository = "https://github.com/maxlestage/RUNIX"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -182,9 +182,13 @@ which every command of the job joins before it starts; a network namespace of it
 for `network: none` (a user namespace first, where the agent is not root and the system
 allows one); and every process it leaves running stopped at its end. What the system
 does not allow is said in the log of the job (`sandbox: not enforced: …`), and the job
-runs anyway; `runix agent status` says what this machine can hold a job to. A limit of
-disk is not held on the machine yet. On another system than Linux, nothing is held
-yet, and the log says so.
+runs anyway; `runix agent status` says what this machine can hold a job to. On a Mac,
+`network: none` runs every command of the job under a Seatbelt profile
+(`/usr/bin/sandbox-exec`) that refuses the network but the loopback and Unix sockets;
+each command starts a process group of its own, and the groups still alive at the end of
+the job are stopped, as on Linux where no cgroup can be made. A limit of disk is not
+held on the machine yet, nor the memory, CPUs and processes of a job on a Mac; the log
+says so.
 
 Between the compatible machines that have room, a job with `cache` goes first to a
 machine that holds its cache: an agent keeps the cache of each repository from one job

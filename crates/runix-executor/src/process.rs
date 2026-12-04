@@ -71,18 +71,28 @@ pub fn run(
     output: &Output,
     sandbox: Option<&runix_sandbox::Sandbox>,
 ) -> End {
-    let mut cmd = shell(command);
+    let mut cmd = match sandbox {
+        Some(sandbox) if !cfg!(windows) => sandbox.command("sh", &["-c", command]),
+        _ => shell(command),
+    };
     cmd.current_dir(workdir)
         .envs(env.iter().map(|(k, v)| (k, v)));
-    if let Some(sandbox) = sandbox {
-        sandbox.apply(&mut cmd);
-    }
-    run_command(cmd, deadline, output)
+    follow(cmd, deadline, output, sandbox)
 }
 
 /// Runs a prepared command: its lines go to the output, and it is stopped at the
 /// deadline.
-pub fn run_command(mut cmd: Command, deadline: Option<Instant>, output: &Output) -> End {
+pub fn run_command(cmd: Command, deadline: Option<Instant>, output: &Output) -> End {
+    follow(cmd, deadline, output, None)
+}
+
+/// [`run_command`], its process group followed by the sandbox of the job.
+fn follow(
+    mut cmd: Command,
+    deadline: Option<Instant>,
+    output: &Output,
+    sandbox: Option<&runix_sandbox::Sandbox>,
+) -> End {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -95,6 +105,9 @@ pub fn run_command(mut cmd: Command, deadline: Option<Instant>, output: &Output)
         Ok(child) => child,
         Err(e) => return End::Error(e.to_string()),
     };
+    if let Some(sandbox) = sandbox {
+        sandbox.track(child.id());
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     std::thread::scope(|scope| {

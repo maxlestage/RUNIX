@@ -1,30 +1,39 @@
-//! The sandbox, for real, on the Linux it runs on: a command that takes more memory
+//! The sandbox, for real, on the system it runs on. On Linux: a command that takes more memory
 //! than allowed is killed and said so; it cannot start more processes than allowed; it
 //! has no network but a loopback; what it leaves running is stopped at the end. Where
 //! this machine allows none of it (no cgroup the tests may create, no namespace), the
 //! sandbox says what is not enforced, and the job runs anyway.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
+#[cfg(target_os = "macos")]
+use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use runix_sandbox::{Groups, Limits, Sandbox};
+#[cfg(target_os = "linux")]
+use runix_sandbox::Groups;
+use runix_sandbox::{Limits, Sandbox};
 
 fn name(test: &str) -> String {
     format!("runix-test-{test}-{}", std::process::id())
 }
 
 fn sh(sandbox: &Sandbox, script: &str) -> std::process::Output {
-    let mut command = Command::new("sh");
-    command.args(["-c", script]).stdin(Stdio::null());
-    sandbox.apply(&mut command);
-    command.output().unwrap()
+    let mut command = sandbox.command("sh", &["-c", script]);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().unwrap();
+    sandbox.track(child.id());
+    child.wait_with_output().unwrap()
 }
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn memory_beyond_the_limit_is_killed_and_said() {
     let mut sandbox = Sandbox::new(
@@ -37,10 +46,12 @@ fn memory_beyond_the_limit_is_killed_and_said() {
     let report = sandbox.report();
     if sandbox.groups().is_none() {
         assert!(
-            report[0].starts_with("sandbox: not enforced: memory 64 MB, 1024 processes: "),
+            report
+                .iter()
+                .any(|l| l.starts_with("sandbox: not enforced: memory 64 MB, 1024 processes: ")),
             "{report:?}"
         );
-        eprintln!("skipped: {}", report[0]);
+        eprintln!("skipped: {report:?}");
         return;
     }
     assert!(
@@ -65,6 +76,7 @@ fn memory_beyond_the_limit_is_killed_and_said() {
     assert_eq!(sandbox.out_of_memory(), None);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn processes_cpus_and_what_is_left_behind() {
     let sandbox = Sandbox::new(
@@ -149,6 +161,7 @@ fn processes_cpus_and_what_is_left_behind() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn no_network_but_a_loopback() {
     let sandbox = Sandbox::new(
@@ -188,4 +201,85 @@ fn capabilities_in_one_line() {
     let line = runix_sandbox::capabilities();
     assert!(line.starts_with("memory, CPUs and processes: "), "{line}");
     assert!(line.contains("; no network: "), "{line}");
+}
+
+#[test]
+fn what_a_command_leaves_running_is_stopped() {
+    let sandbox = Sandbox::new(&name("left-alone"), &Limits::default());
+    let out = sh(&sandbox, "sleep 60 >/dev/null 2>&1 & echo started");
+    assert_eq!(text(&out.stdout).trim(), "started", "{out:?}");
+    assert_eq!(sandbox.stop_all(), 1, "{:?}", sandbox.report());
+    assert_eq!(sandbox.stop_all(), 0);
+    if sandbox.groups().is_none() {
+        assert!(
+            sandbox
+                .report()
+                .iter()
+                .any(|l| l.contains("what it leaves running is stopped (its process groups)")),
+            "{:?}",
+            sandbox.report()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn no_network_on_a_mac_but_the_loopback() {
+    use std::time::{Duration, Instant};
+
+    let sandbox = Sandbox::new(
+        &name("seatbelt"),
+        &Limits {
+            no_network: true,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(
+        sandbox.network(),
+        Some(runix_sandbox::Isolation::Seatbelt),
+        "{:?}",
+        sandbox.report()
+    );
+    assert!(
+        sandbox.report()[0].contains("no network (a Seatbelt profile)"),
+        "{:?}",
+        sandbox.report()
+    );
+    // The loopback: a server here, reached from inside.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                let mut request = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    });
+    let out = sh(
+        &sandbox,
+        &format!("curl -sS -m 10 http://127.0.0.1:{port}/"),
+    );
+    assert_eq!(text(&out.stdout), "ok", "{out:?}");
+    assert!(server.join().unwrap());
+    // Elsewhere: refused, by address as by name.
+    let out = sh(&sandbox, "curl -sS -m 10 -o /dev/null http://1.1.1.1/");
+    assert!(!out.status.success(), "{out:?}");
+    let out = sh(&sandbox, "curl -sS -m 10 -o /dev/null https://github.com");
+    assert!(!out.status.success(), "{out:?}");
+    // The same request without the sandbox goes through, where this Mac has a network.
+    let plain = Command::new("curl")
+        .args(["-sS", "-m", "10", "-o", "/dev/null", "https://github.com"])
+        .output()
+        .unwrap();
+    if !plain.status.success() {
+        eprintln!("this Mac has no network: only the refusal was checked");
+    }
 }
