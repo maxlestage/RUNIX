@@ -130,6 +130,9 @@ pub struct PlannedJob {
     /// The containers started before its steps and removed after them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<PlannedService>,
+    /// The toolchains its steps use, by language, their versions as asked (`22`).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub toolchains: IndexMap<String, String>,
     /// Run to be debugged (`runix job debug`): its `checkout` steps, then a shell fed
     /// by the person who debugs it, instead of its other steps (written for that shell
     /// in `$RUNIX_STEPS`). Its `timeout` is how long the shell may stay open.
@@ -450,6 +453,11 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 }),
                 resources: job.resources.clone(),
                 secrets: job.secrets.clone(),
+                toolchains: job
+                    .toolchains
+                    .iter()
+                    .map(|(l, v)| (l.clone(), fill(&v.to_string(), &values)))
+                    .collect(),
                 packages: job.packages.clone(),
                 services: job
                     .services

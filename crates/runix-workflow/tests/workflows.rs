@@ -612,3 +612,54 @@ fn fast_finish_under_pipeline_or_at_the_top() {
     let without = parse(&format!("pipeline:\n  jobs:\n{job}")).unwrap();
     assert!(!plan(&without, &Context::default()).fast_finish);
 }
+
+#[test]
+fn toolchains_are_declared_by_language_and_follow_the_matrix() {
+    let workflow = parse(
+        r#"jobs:
+  web:
+    runner: linux
+    matrix:
+      node: [20, "22"]
+    toolchains:
+      node: ${{ matrix.node }}
+      go: "1.23"
+    steps:
+      - run: node --version && go version
+"#,
+    )
+    .unwrap();
+    let plan = plan(&workflow, &Context::default());
+    let asked: Vec<Vec<(String, String)>> = plan
+        .jobs
+        .iter()
+        .map(|j| j.toolchains.clone().into_iter().collect())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            vec![("node".into(), "20".into()), ("go".into(), "1.23".into())],
+            vec![("node".into(), "22".into()), ("go".into(), "1.23".into())],
+        ]
+    );
+    let found = problems(
+        r#"jobs:
+  a:
+    runner: linux
+    toolchains: { cobol: 85, node: true }
+    steps: [{ run: "true" }]
+  b:
+    runner: linux
+    container: node:22
+    toolchains: { node: "22" }
+    steps: [{ run: "true" }]
+"#,
+    );
+    for said in [
+        "toolchains: no `cobol`: RUNIX installs node, go",
+        "toolchains: `node` wants a version",
+        "toolchains: a container brings its own tools",
+    ] {
+        assert!(found.iter().any(|p| p.contains(said)), "{said}: {found:?}");
+    }
+}

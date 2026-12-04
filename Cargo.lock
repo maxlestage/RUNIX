@@ -2278,6 +2278,7 @@ dependencies = [
  "runix-scheduler",
  "runix-secrets",
  "runix-tests",
+ "runix-toolchains",
  "runix-workflow",
  "serde",
  "serde-saphyr",
@@ -2439,6 +2440,18 @@ version = "0.1.0"
 dependencies = [
  "quick-xml",
  "serde",
+]
+
+[[package]]
+name = "runix-toolchains"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "ureq",
 ]
 
 [[package]]

@@ -1122,6 +1122,34 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     for (axis, value) in &job.matrix {
         env.push((format!("RUNIX_MATRIX_{}", variable(axis)), value.clone()));
     }
+    // Its toolchains, from the cache of the machine or installed there, first in its PATH.
+    if !job.toolchains.is_empty() {
+        let home = runix_toolchains::home();
+        let mut bins = Vec::new();
+        for (language, version) in &job.toolchains {
+            match runix_toolchains::ensure(&home, language, version) {
+                Ok(toolchain) => {
+                    output.line(Stream::Runix, &toolchain.describe());
+                    bins.push(toolchain.bin);
+                }
+                Err(e) => {
+                    output.line(Stream::Runix, &e);
+                    if let Some(sandbox) = sandbox.take() {
+                        sandbox.stop_all();
+                    }
+                    let _ = fs::remove_dir_all(&workdir);
+                    return Attempt::Failed {
+                        step: 0,
+                        code: None,
+                    };
+                }
+            }
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined = std::env::join_paths(bins.into_iter().chain(std::env::split_paths(&path)))
+            .unwrap_or(path);
+        env.push(("PATH".into(), joined.to_string_lossy().into_owned()));
+    }
     let mut artifacts = Vec::new();
     let mut result = None;
     for (index, action) in job.actions.iter().enumerate() {

@@ -144,6 +144,10 @@ pub struct Job {
     /// The secrets it is given, by name, as environment variables; masked in its log.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// The toolchains its steps use, by language (`node: 22`, `go: "1.23"`): installed
+    /// on its machine from their official site, kept there, first in its `PATH`.
+    #[serde(default)]
+    pub toolchains: IndexMap<String, Scalar>,
     /// The packages of the monorepo it builds or tests: it runs only when a change
     /// touches one of them (or what they depend on). Every change touches it when empty.
     #[serde(default)]
@@ -449,6 +453,9 @@ pub struct Matrix {
 
 /// The words of a matrix that are not axes.
 pub const MATRIX_WORDS: [&str; 3] = ["exclude", "include", "allow_failures"];
+
+/// The languages whose toolchain a job may declare (`toolchains:`).
+pub const TOOLCHAINS: [&str; 2] = ["node", "go"];
 
 impl<'de> Deserialize<'de> for Matrix {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
