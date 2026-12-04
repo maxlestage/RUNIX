@@ -130,6 +130,11 @@ pub struct PlannedJob {
     /// The containers started before its steps and removed after them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<PlannedService>,
+    /// Run to be debugged (`runix job debug`): its `checkout` steps, then a shell fed
+    /// by the person who debugs it, instead of its other steps (written for that shell
+    /// in `$RUNIX_STEPS`). Its `timeout` is how long the shell may stay open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub debug: bool,
 }
 
 /// A service of a job, as the executor starts it.
@@ -416,6 +421,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             });
             mine.push(jobs.len());
             jobs.push(PlannedJob {
+                debug: false,
                 id,
                 job: name.clone(),
                 steps: job.steps.iter().map(|s| step_text(s, &values)).collect(),

@@ -62,6 +62,8 @@ pub(crate) async fn badge(
             .iter()
             .rev()
             .filter(|p| p.pull_request.is_none())
+            // A job run to be debugged says nothing of its branch.
+            .filter(|p| !p.plan.jobs.iter().any(|j| j.debug))
             .filter(|p| branch.is_none_or(|b| p.branch.as_ref() == Some(b)))
             .filter(|p| name.is_none_or(|n| &p.plan.name == n))
             .find_map(|p| view(p).outcome)

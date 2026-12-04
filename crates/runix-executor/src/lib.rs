@@ -14,6 +14,9 @@ mod checkout;
 pub mod docker;
 pub mod federation;
 mod process;
+
+/// What the shell of a job run to be debugged reads (see [`Single::input`]).
+pub use process::Input;
 mod services;
 
 use std::fs::{self, File};
@@ -312,6 +315,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 })
                 .collect()
         },
+        // Nobody types in a local run.
+        input: None,
     });
 
     loop {
@@ -646,6 +651,9 @@ pub struct Single {
     pub source: Option<(String, String)>,
     /// The peers its `federate` steps may use, given by the server.
     pub peers: Vec<federation::PeerAccess>,
+    /// What the person who debugs it types, line by line, for a job run to be debugged
+    /// (`debug`): its shell reads it.
+    pub input: Option<Arc<process::Input>>,
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -666,6 +674,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
             .unwrap_or_else(|| single.project.join(runix_cache::DIR)),
         source: single.source.clone(),
         peers: single.peers.clone(),
+        input: single.input.clone(),
     };
     let result = run_job(job, &context);
     (context.emit)(&Event::Finished(Box::new(result.clone())));
@@ -688,6 +697,8 @@ struct RunContext {
     /// The repository and the commit of the job, for a peer.
     source: Option<(String, String)>,
     peers: Vec<federation::PeerAccess>,
+    /// What the shell of a job run to be debugged reads.
+    input: Option<Arc<process::Input>>,
 }
 
 impl RunContext {
@@ -1127,6 +1138,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         if result.is_some() && !matches!(action, Action::Tests { .. } | Action::Coverage { .. }) {
             continue;
         }
+        // To be debugged: only its checkouts; the shell does the rest.
+        if job.debug && !matches!(action, Action::Builtin { name } if name == "checkout") {
+            continue;
+        }
         match action {
             Action::Builtin { name } if name == "checkout" => {
                 output.line(Stream::Runix, "$ checkout");
@@ -1462,6 +1477,18 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
             }
         }
     }
+    if job.debug && result.is_none() {
+        result = debug(
+            job,
+            context,
+            output,
+            &workdir,
+            container.as_ref(),
+            &mut sandbox,
+            &env,
+            deadline,
+        );
+    }
     // What the job left running is stopped with it.
     if let Some(sandbox) = sandbox.take() {
         let left = sandbox.stop_all();
@@ -1484,6 +1511,145 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         let _ = fs::remove_dir_all(&workdir);
     }
     result.unwrap_or(Attempt::Passed(artifacts))
+}
+
+/// The shell of a job run to be debugged: in its workspace (its container, its
+/// sandbox), with its environment and its secrets, its steps written in `$RUNIX_STEPS`;
+/// it reads what the person who debugs it types, until `exit`, or its time is up.
+#[allow(clippy::too_many_arguments)]
+fn debug(
+    job: &PlannedJob,
+    context: &RunContext,
+    output: &Output,
+    workdir: &Path,
+    container: Option<&docker::Container>,
+    sandbox: &mut Option<runix_sandbox::Sandbox>,
+    env: &[(String, String)],
+    deadline: Option<Instant>,
+) -> Option<Attempt> {
+    let step = job.actions.len() + 1;
+    let Some(input) = &context.input else {
+        output.line(Stream::Runix, "debug: nobody to type in its shell");
+        return Some(Attempt::Failed { step, code: None });
+    };
+    // Its steps, one script each.
+    let steps = workdir.join(DEBUG_STEPS);
+    let mut written = Vec::new();
+    let wrote = fs::create_dir_all(&steps)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            for (index, action) in job.actions.iter().enumerate() {
+                let text = job.steps.get(index).cloned().unwrap_or_default();
+                if let Action::Run { command, with } = action {
+                    let mut script = String::new();
+                    for (key, value) in with {
+                        script.push_str(&format!(
+                            "export RUNIX_WITH_{}='{}'\n",
+                            variable(key),
+                            value.replace('\'', "'\\''")
+                        ));
+                    }
+                    script.push_str(command);
+                    script.push('\n');
+                    fs::write(steps.join(format!("{}.sh", index + 1)), script)
+                        .map_err(|e| e.to_string())?;
+                    written.push((index + 1, Some(text)));
+                } else {
+                    written.push((index + 1, None::<String>));
+                }
+            }
+            match container {
+                Some(c) => c.copy_in(workdir),
+                None => Ok(()),
+            }
+        });
+    if let Err(e) = wrote {
+        output.line(
+            Stream::Runix,
+            &format!("debug: cannot write its steps: {e}"),
+        );
+        return Some(Attempt::Failed { step, code: None });
+    }
+    let dir = match container {
+        Some(_) => format!("{}/{DEBUG_STEPS}", docker::WORKSPACE),
+        None => steps.display().to_string(),
+    };
+    output.line(
+        Stream::Runix,
+        &format!(
+            "debug: a shell in the workspace of the job{}, until `exit`; its steps are in $RUNIX_STEPS:",
+            job.timeout
+                .map(|t| format!(" for {}", units_text(t)))
+                .unwrap_or_default()
+        ),
+    );
+    for (number, text) in &written {
+        output.line(
+            Stream::Runix,
+            &match text {
+                Some(text) => format!("  sh $RUNIX_STEPS/{number}.sh   # {text}"),
+                None => {
+                    let text = job.steps.get(number - 1).map_or("", String::as_str);
+                    match job.actions.get(number - 1) {
+                        Some(Action::Builtin { name }) if name == "checkout" => {
+                            format!("  step {number} ({text}): done")
+                        }
+                        _ => format!("  step {number} ({text}): a step of RUNIX, not in the shell"),
+                    }
+                }
+            },
+        );
+    }
+    let mut env = env.to_vec();
+    env.push(("RUNIX_STEPS".into(), dir));
+    env.push(("RUNIX_DEBUG".into(), "true".into()));
+    let command = DEBUG_SHELL;
+    let end = match container {
+        Some(c) => c.run_fed(command, &env, deadline, output, input),
+        None => {
+            let end = process::run_fed(
+                command,
+                workdir,
+                &env,
+                deadline,
+                output,
+                sandbox.as_ref(),
+                input,
+            );
+            for line in sandbox.as_mut().map(|s| s.kills()).unwrap_or_default() {
+                output.line(Stream::Runix, &line);
+            }
+            end
+        }
+    };
+    if matches!(end, process::End::TimedOut) {
+        output.line(Stream::Runix, "debug: the time is up");
+    }
+    ended(end, step, output)
+}
+
+/// The shell of a job run to be debugged: one command a line, each checked first, so
+/// that a mistake does not end it (a shell reading a pipe stops at its first syntax
+/// error, even `sh -i`); what a command changes (`cd`, variables) stays.
+const DEBUG_SHELL: &str = r#"while IFS= read -r runix_line || [ -n "$runix_line" ]; do if (sh -n -c "$runix_line") 2>/dev/null; then eval "$runix_line"; else echo "debug: not a whole command (one a line): $runix_line" >&2; fi; done"#;
+
+/// Where the steps of a job run to be debugged are written, in its workspace.
+const DEBUG_STEPS: &str = ".runix-steps";
+
+/// `5400` → `1h30m`.
+fn units_text(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    let mut text = String::new();
+    if h > 0 {
+        text.push_str(&format!("{h}h"));
+    }
+    if m > 0 {
+        text.push_str(&format!("{m}m"));
+    }
+    if s > 0 || text.is_empty() {
+        text.push_str(&format!("{s}s"));
+    }
+    text
 }
 
 /// How a command of a step ended, when it did not pass.

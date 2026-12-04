@@ -159,6 +159,15 @@ impl Client {
             .map(|_| ())
     }
 
+    /// What was typed in the shell of a job run to be debugged since the last time.
+    pub fn typed(&self, task: Task, attempt: u32) -> Result<protocol::Typed, Error> {
+        self.post::<_, protocol::Typed>(
+            &protocol::agent_input(task, attempt),
+            &serde_json::json!({}),
+        )
+        .map(Option::unwrap_or_default)
+    }
+
     pub fn finish(&self, task: Task, result: JobResult) -> Result<(), Error> {
         self.finish_with(task, result, Vec::new())
     }
@@ -295,6 +304,8 @@ struct Running {
     cancel: Arc<AtomicBool>,
     /// Where its cache records its result, when it keeps one.
     share: Option<Share>,
+    /// Run to be debugged: where what is typed in its shell goes, until it ends.
+    typed: Option<std::sync::mpsc::Sender<String>>,
 }
 
 /// Where the cache of a job records its result on this machine: what the agent shares
@@ -421,8 +432,16 @@ pub fn serve(
 /// the folder, and where to put the lines it writes. The real agent runs it with the
 /// executor; a simulated agent plays it.
 /// The flag it gets is set when the job is cancelled: it stops, and ends cancelled.
+/// A job run to be debugged gets what is typed in its shell.
 pub type Play = Arc<
-    dyn Fn(&Assignment, &Path, bool, Arc<Mutex<Vec<Line>>>, Arc<AtomicBool>) -> JobResult
+    dyn Fn(
+            &Assignment,
+            &Path,
+            bool,
+            Arc<Mutex<Vec<Line>>>,
+            Arc<AtomicBool>,
+            Option<Arc<runix_executor::Input>>,
+        ) -> JobResult
         + Send
         + Sync,
 >;
@@ -481,6 +500,21 @@ pub fn serve_with(
                     flush(&client, task, job.attempt, &job.lines, &mut job.sent),
                     say,
                 )?;
+                // What was typed in its shell, handed to it; the end, its end of input.
+                if let Some(to) = &job.typed
+                    && !job.handle.is_finished()
+                {
+                    let typed = match client.typed(task, job.attempt) {
+                        Err(Error::Refused(409, _)) => protocol::Typed::default(),
+                        other => other?,
+                    };
+                    for line in typed.lines {
+                        let _ = to.send(line);
+                    }
+                    if typed.end {
+                        job.typed = None;
+                    }
+                }
                 if job.handle.is_finished() {
                     done.push(task);
                 }
@@ -616,6 +650,12 @@ pub fn serve_with(
                     runix_executor::slug(&assignment.job.id)
                 ));
                 let cancel = Arc::new(AtomicBool::new(false));
+                let (typed, input) = if assignment.job.debug {
+                    let (to, from) = std::sync::mpsc::channel();
+                    (Some(to), Some(Arc::new(Mutex::new(from))))
+                } else {
+                    (None, None)
+                };
                 let mut share = Share::of(&assignment, &dir);
                 if let (Some(share), Some(entry)) = (&mut share, &assignment.cache)
                     && let Some(text) = share.seed(entry)
@@ -632,7 +672,7 @@ pub fn serve_with(
                     let keep = config.keep;
                     let play = play.clone();
                     let cancel = cancel.clone();
-                    std::thread::spawn(move || play(&assignment, &dir, keep, lines, cancel))
+                    std::thread::spawn(move || play(&assignment, &dir, keep, lines, cancel, input))
                 };
                 running.insert(
                     task,
@@ -644,6 +684,7 @@ pub fn serve_with(
                         dir,
                         cancel,
                         share,
+                        typed,
                     },
                 );
             }
@@ -741,6 +782,7 @@ fn execute(
     keep: bool,
     lines: Arc<Mutex<Vec<Line>>>,
     cancel: Arc<AtomicBool>,
+    input: Option<Arc<runix_executor::Input>>,
 ) -> JobResult {
     let say = |stream: Stream, text: String| {
         if let Ok(mut lines) = lines.lock() {
@@ -807,6 +849,7 @@ fn execute(
             assignment.source.revision.clone(),
         )),
         peers: assignment.peers.clone(),
+        input,
     };
     // The folder is removed by the agent, once the artifacts are sent; the cache stays.
     runix_executor::run_one(&assignment.job, &single)
