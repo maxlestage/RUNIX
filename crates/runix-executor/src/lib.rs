@@ -274,6 +274,14 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
     // Jobs handed to a thread.
     let mut handed = vec![false; plan.jobs.len()];
     let mut running = 0usize;
+    // Each job can be stopped on its own (fast_finish), or all with the run.
+    let stops: Vec<Arc<std::sync::atomic::AtomicBool>> = plan
+        .jobs
+        .iter()
+        .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .collect();
+    // fast_finish: the jobs that must pass are done; those still running are stopped.
+    let mut finished = false;
     let (done_tx, done_rx) = mpsc::channel::<(usize, JobResult)>();
     let context = Arc::new(RunContext {
         run,
@@ -334,6 +342,40 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 }
             }
         }
+        // fast_finish: once every job that must pass is done, the pipeline ends; the
+        // jobs allowed to fail that are not done are cancelled.
+        if plan.fast_finish
+            && !finished
+            && plan
+                .jobs
+                .iter()
+                .zip(&results)
+                .all(|(job, result)| job.allow_failure || result.is_some())
+        {
+            finished = true;
+            for (i, job) in plan.jobs.iter().enumerate() {
+                if results[i].is_some() {
+                    continue;
+                }
+                if handed[i] {
+                    stops[i].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let result = JobResult {
+                        id: job.id.clone(),
+                        status: Status::Cancelled(FAST_FINISH.to_owned()),
+                        attempts: 0,
+                        duration: Duration::ZERO,
+                        log: None,
+                        artifacts: Vec::new(),
+                        tests: Vec::new(),
+                        coverage: None,
+                        cache: None,
+                    };
+                    emit(&Event::Finished(Box::new(result.clone())));
+                    results[i] = Some(result);
+                }
+            }
+        }
         // Start what is ready, up to the limit.
         for (i, job) in plan.jobs.iter().enumerate() {
             if running >= options.parallel.max(1) {
@@ -345,7 +387,10 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             handed[i] = true;
             running += 1;
             let job = job.clone();
-            let context = context.clone();
+            let context = RunContext {
+                cancel: stops[i].clone(),
+                ..(*context).clone()
+            };
             let tx = done_tx.clone();
             std::thread::spawn(move || {
                 let result = run_job(&job, &context);
@@ -359,6 +404,14 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             break;
         };
         running -= 1;
+        // Stopped by fast_finish: said so.
+        let result = match result.status {
+            Status::Cancelled(_) if finished => JobResult {
+                status: Status::Cancelled(FAST_FINISH.to_owned()),
+                ..result
+            },
+            _ => result,
+        };
         emit(&Event::Finished(Box::new(result.clone())));
         results[i] = Some(result);
     }
@@ -545,14 +598,19 @@ pub fn outcome(jobs: &[JobResult]) -> Outcome {
     }
 }
 
+/// Why a job allowed to fail was cancelled by `fast_finish`.
+pub const FAST_FINISH: &str = "fast_finish: the jobs that must pass are done";
+
 /// The outcome of a pipeline of `plan`: the failures of its jobs allowed to fail
-/// (`allow_failure`, `allow_failures` of a matrix) do not count.
+/// (`allow_failure`, `allow_failures` of a matrix) do not count, nor their cancelling
+/// by `fast_finish`.
 pub fn outcome_of(plan: &Plan, jobs: &[JobResult]) -> Outcome {
     let counted: Vec<JobResult> = jobs
         .iter()
         .map(|j| {
             let allowed = plan.jobs.iter().any(|p| p.id == j.id && p.allow_failure);
-            if allowed && j.status.is_failure() {
+            let fast_finished = matches!(&j.status, Status::Cancelled(why) if why == FAST_FINISH);
+            if allowed && (j.status.is_failure() || fast_finished) {
                 JobResult {
                     status: Status::Passed,
                     ..j.clone()
@@ -615,6 +673,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
 }
 
 /// What every job of a run shares.
+#[derive(Clone)]
 struct RunContext {
     run: u32,
     dir: PathBuf,

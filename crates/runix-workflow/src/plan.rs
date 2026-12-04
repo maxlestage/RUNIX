@@ -156,6 +156,10 @@ pub struct Plan {
     /// Its jobs before those of pipelines of a lower priority.
     #[serde(default)]
     pub priority: crate::model::Priority,
+    /// It ends once its jobs that must pass are done: those allowed to fail that still
+    /// run are cancelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_finish: bool,
     pub jobs: Vec<PlannedJob>,
     /// Indexes of the jobs of each stage.
     pub stages: Vec<Vec<usize>>,
@@ -528,6 +532,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
     Plan {
         name: workflow.name.clone(),
         priority: workflow.priority,
+        fast_finish: workflow.fast_finish,
         jobs,
         stages,
     }

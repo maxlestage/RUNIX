@@ -1327,6 +1327,32 @@ fn settle(pipeline: &mut Pipeline) {
             }
         }
     }
+    // fast_finish: once every job that must pass is done, the pipeline ends; its jobs
+    // allowed to fail that are not done are cancelled (their agents stop them).
+    if pipeline.plan.fast_finish
+        && pipeline
+            .jobs
+            .iter()
+            .zip(&pipeline.plan.jobs)
+            .all(|(job, planned)| planned.allow_failure || matches!(job.state, JobState::Done(_)))
+    {
+        for job in &mut pipeline.jobs {
+            if matches!(job.state, JobState::Done(_)) {
+                continue;
+            }
+            let running = job.state == JobState::Running;
+            job.state = JobState::Done(Status::Cancelled(runix_executor::FAST_FINISH.into()));
+            job.waiting = None;
+            job.log.push(Line {
+                stream: Stream::Runix,
+                text: if running {
+                    format!("{}: its agent stops it", runix_executor::FAST_FINISH)
+                } else {
+                    runix_executor::FAST_FINISH.to_owned()
+                },
+            });
+        }
+    }
     pipeline.done = pipeline
         .jobs
         .iter()

@@ -600,3 +600,15 @@ fn checks_what_a_matrix_removes_adds_and_allows() {
     // The full matrix above is right as it is.
     parse(FULL_MATRIX).unwrap();
 }
+
+#[test]
+fn fast_finish_under_pipeline_or_at_the_top() {
+    let job = "    a:\n      runner: linux\n      steps: [checkout]\n";
+    let under = parse(&format!("pipeline:\n  fast_finish: true\n  jobs:\n{job}")).unwrap();
+    assert!(plan(&under, &Context::default()).fast_finish);
+    let top = parse("fast_finish: true\njobs:\n  a:\n    runner: linux\n    steps: [checkout]\n")
+        .unwrap();
+    assert!(plan(&top, &Context::default()).fast_finish);
+    let without = parse(&format!("pipeline:\n  jobs:\n{job}")).unwrap();
+    assert!(!plan(&without, &Context::default()).fast_finish);
+}

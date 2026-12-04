@@ -25,6 +25,9 @@ pub struct Document {
     pub pipeline: Option<PipelineSection>,
     #[serde(default)]
     pub jobs: Option<IndexMap<String, Job>>,
+    /// The pipeline ends once its jobs that must pass are done (with `jobs:` at the top).
+    #[serde(default)]
+    pub fast_finish: Option<bool>,
 }
 
 /// `pipeline:`: the name, the triggers, the concurrency and the jobs.
@@ -40,6 +43,10 @@ pub struct PipelineSection {
     /// Its jobs are handed out before those of pipelines of a lower priority.
     #[serde(default)]
     pub priority: Option<Priority>,
+    /// The pipeline ends once its jobs that must pass are done: those allowed to fail
+    /// that still run are cancelled.
+    #[serde(default)]
+    pub fast_finish: Option<bool>,
     #[serde(default)]
     pub jobs: IndexMap<String, Job>,
 }

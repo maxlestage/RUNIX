@@ -62,6 +62,12 @@ are scarce, the server hands out the jobs of `high` pipelines first and those of
 ones last; between pipelines of the same priority, the oldest first. The page of the
 pipeline and `GET /api/v1/pipelines/{pipeline}` show it.
 
+`fast_finish: true` (under `pipeline:`, or at the top of the file with `jobs:`): the
+pipeline ends as soon as every job that must pass is done; its jobs allowed to fail
+(`allow_failure`, `allow_failures` of a matrix) that still run are stopped, those not
+started yet are not started, and both are shown as cancelled by `fast_finish`, which
+does not change the outcome. On a server, the agent that runs one stops it.
+
 ## Jobs
 
 | Key | What it does |
