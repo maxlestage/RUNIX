@@ -379,3 +379,60 @@ fn a_push_runs_only_the_jobs_of_the_packages_it_touches() {
     let v = view(&server, answer["pipeline"].as_u64().unwrap());
     assert!(v.jobs.iter().all(|j| j.state == JobState::Queued), "{v:?}");
 }
+
+fn pipelines(server: &str) -> usize {
+    http()
+        .get(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json::<Vec<PipelineView>>()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn skip_ci_in_the_message_of_the_commit_pushed_starts_no_pipeline() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("skip");
+    let commit = repo.commit(&[
+        (
+            ".runix/pipeline.yml",
+            &WORKFLOW.replace("{OS}", std::env::consts::OS),
+        ),
+        ("src/lib.txt", "version one\n"),
+    ]);
+    // GitHub: the message of `head_commit`.
+    for (message, why) in [
+        ("Fix the docs [skip ci]", "[skip ci] in the commit message"),
+        ("Typo\n\n[CI SKIP]", "[ci skip] in the commit message"),
+        ("Draft [no ci]", "[no ci] in the commit message"),
+        (
+            "Docs\n\nskip-checks: true",
+            "skip-checks: true in the commit message",
+        ),
+    ] {
+        let mut body = push(&repo, "refs/heads/main", &commit, &["src/lib.txt"]);
+        body["head_commit"] = serde_json::json!({ "id": commit, "message": message });
+        let (code, answer) = hook(&server, "push", &body, SECRET);
+        assert_eq!(code, 200, "{answer}");
+        assert_eq!(answer["skipped"].as_str(), Some(why), "{answer}");
+        assert_eq!(answer["commit"].as_str(), Some(commit.as_str()));
+    }
+    // Gitea, Forgejo: the message of the commit pushed, among its commits.
+    let mut body = push(&repo, "refs/heads/main", &commit, &["src/lib.txt"]);
+    body["commits"][0]["message"] = serde_json::json!("Only the changelog [skip runix]");
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(
+        (code, answer["skipped"].as_str()),
+        (200, Some("[skip runix] in the commit message"))
+    );
+    assert_eq!(pipelines(&server), 0);
+    // Without them: the pipeline starts.
+    let mut body = push(&repo, "refs/heads/main", &commit, &["src/lib.txt"]);
+    body["head_commit"] = serde_json::json!({ "id": commit, "message": "Skip nothing" });
+    let (code, answer) = hook(&server, "push", &body, SECRET);
+    assert_eq!(code, 201, "{answer}");
+    assert_eq!(pipelines(&server), 1);
+}

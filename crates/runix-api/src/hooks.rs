@@ -56,6 +56,9 @@ struct Push {
     repository: Repository,
     #[serde(default)]
     commits: Vec<Commit>,
+    /// The commit the branch is at now.
+    #[serde(default)]
+    head_commit: Option<Commit>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +74,10 @@ struct Repository {
 
 #[derive(Deserialize)]
 struct Commit {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    message: String,
     #[serde(default)]
     added: Vec<String>,
     #[serde(default)]
@@ -205,6 +212,17 @@ struct Pushed {
     /// Its commits say no files (Bitbucket): what changed is read with Git.
     diff: bool,
     status_url: Option<String>,
+    /// The message of the commit it is at, when the forge says it.
+    message: Option<String>,
+}
+
+/// The message of the commit `after`, among those of a push (the last one otherwise).
+fn message_of(commits: &[Commit], after: &str) -> Option<String> {
+    commits
+        .iter()
+        .find(|c| c.id == after)
+        .or(commits.last())
+        .map(|c| c.message.clone())
 }
 
 async fn push(server: &Shared, body: &[u8]) -> Response {
@@ -220,6 +238,11 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
         push.repository.url.as_deref(),
         &push.after,
     );
+    let message = push
+        .head_commit
+        .as_ref()
+        .map(|c| c.message.clone())
+        .or_else(|| message_of(&push.commits, &push.after));
     pushed(
         server,
         Pushed {
@@ -233,6 +256,7 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
             complete: true,
             diff: false,
             status_url,
+            message,
         },
     )
     .await
@@ -247,6 +271,25 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
         return answer(
             StatusCode::OK,
             serde_json::json!({ "ignored": "the branch or tag was deleted" }),
+        );
+    }
+    // `[skip ci]` and its kin in the message of the commit pushed: no pipeline, and why.
+    if let Some(why) = push
+        .message
+        .as_deref()
+        .and_then(runix_workflow::trigger::skipped_by)
+    {
+        eprintln!(
+            "runix server: no pipeline for {} at {}: {why}",
+            push.reference, push.after
+        );
+        return answer(
+            StatusCode::OK,
+            serde_json::json!({
+                "skipped": why,
+                "reference": push.reference,
+                "commit": push.after,
+            }),
         );
     }
     // What changed is known for an ordinary push to a branch; for a new branch, a forced
@@ -573,6 +616,8 @@ struct BitbucketReference {
 #[derive(Deserialize)]
 struct BitbucketTarget {
     hash: String,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// A push, as Bitbucket tells it: one change per branch or tag, each started on its
@@ -600,6 +645,7 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
                 complete: false,
                 diff: false,
                 status_url: None,
+                message: None,
             },
             Some(new) => Pushed {
                 reference: match new.kind.as_str() {
@@ -611,6 +657,7 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
                     .repository
                     .api()
                     .map(|api| format!("{api}/commit/{}/statuses/build", new.target.hash)),
+                message: new.target.message,
                 after: new.target.hash,
                 deleted: false,
                 rewritten: change.forced,
@@ -773,6 +820,7 @@ async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
         .api()
         .map(|api| format!("{api}/statuses/{}", push.after));
     let complete = push.commits.len() >= push.total_commits_count;
+    let message = message_of(&push.commits, &push.after);
     pushed(
         server,
         Pushed {
@@ -786,6 +834,7 @@ async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
             complete,
             diff: false,
             status_url,
+            message,
         },
     )
     .await
