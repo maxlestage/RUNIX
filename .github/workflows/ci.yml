@@ -67,6 +67,22 @@ jobs:
       - name: A server hands real jobs to the agent of a Mac
         run: cargo test -p runix-api -p runix-runner
 
+  windows-agent:
+    name: Windows agent
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Agent tests on a real Windows
+        run: cargo test -p runix-runner-agent -- --nocapture
+      - name: runix agent status
+        run: cargo run -p runix-cli -- agent status
+      - name: The steps of a job in PowerShell and cmd, stopped with what they started
+        run: cargo test -p runix-executor --test shells -- --nocapture
+      - name: A server hands real jobs to the agent of a Windows machine
+        run: cargo test -p runix-api --test windows -- --nocapture
+
   image:
     name: Container image (from source)
     runs-on: ubuntu-latest
@@ -82,7 +98,7 @@ jobs:
 
   merge:
     name: Merge into master
-    needs: [test, mac-agent, image]
+    needs: [test, mac-agent, windows-agent, image]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')

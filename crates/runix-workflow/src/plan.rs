@@ -133,6 +133,9 @@ pub struct PlannedJob {
     /// The toolchains its steps use, by language, their versions as asked (`22`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub toolchains: IndexMap<String, String>,
+    /// The shell its steps run in, when it names one (`pwsh`); else that of its machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
     /// Run to be debugged (`runix job debug`): its `checkout` steps, then a shell fed
     /// by the person who debugs it, instead of its other steps (written for that shell
     /// in `$RUNIX_STEPS`). Its `timeout` is how long the shell may stay open.
@@ -337,7 +340,7 @@ pub fn normalize_arch(arch: &str) -> String {
 }
 
 /// The operating system a target names: `linux`, `macos` or `windows`.
-fn os_of(target: &str) -> Option<String> {
+pub(crate) fn os_of(target: &str) -> Option<String> {
     let first = target
         .split(" · ")
         .next()
@@ -458,6 +461,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .iter()
                     .map(|(l, v)| (l.clone(), fill(&v.to_string(), &values)))
                     .collect(),
+                shell: job.shell.clone(),
                 packages: job.packages.clone(),
                 services: job
                     .services

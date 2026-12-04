@@ -663,3 +663,51 @@ fn toolchains_are_declared_by_language_and_follow_the_matrix() {
         assert!(found.iter().any(|p| p.contains(said)), "{said}: {found:?}");
     }
 }
+
+#[test]
+fn a_job_names_its_shell_and_it_must_fit_its_machine() {
+    let workflow = parse(
+        r#"jobs:
+  win:
+    runner: windows
+    shell: cmd
+    steps: [{ run: "echo %PATH%" }]
+  any:
+    runner: linux
+    steps: [{ run: "true" }]
+"#,
+    )
+    .unwrap();
+    let planned = plan(&workflow, &Context::default());
+    assert_eq!(planned.jobs[0].shell.as_deref(), Some("cmd"));
+    assert_eq!(planned.jobs[1].shell, None);
+    let found = problems(
+        r#"jobs:
+  a:
+    runner: linux
+    shell: fish
+    steps: [{ run: "true" }]
+  b:
+    runner: linux
+    container: alpine:3.21
+    shell: pwsh
+    steps: [{ run: "true" }]
+  c:
+    runner: macos
+    shell: powershell
+    steps: [{ run: "true" }]
+  d:
+    runner: windows
+    shell: bash
+    steps: [{ run: "true" }]
+"#,
+    );
+    for said in [
+        "shell: no `fish`: the steps run in sh, bash, pwsh, powershell, cmd",
+        "shell: a container runs `sh` or `bash`, not `pwsh`",
+        "shell: `powershell` is a shell of Windows, not of macos",
+    ] {
+        assert!(found.iter().any(|p| p.contains(said)), "{said}: {found:?}");
+    }
+    assert_eq!(found.len(), 3, "{found:?}");
+}

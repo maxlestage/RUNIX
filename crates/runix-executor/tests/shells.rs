@@ -1,0 +1,177 @@
+//! The shell of the steps of a job: `sh`, or the one it names (`shell:`); on Windows,
+//! PowerShell when it names none. Each runs for real on the machine of the test.
+
+use std::sync::{Arc, Mutex};
+
+use runix_executor::{Event, Options, Status, Stream, run};
+use runix_workflow::{Context, parse, plan};
+
+/// Runs the one job of `workflow`: how it ended and the lines of its log.
+fn job(name: &str, workflow: &str) -> (Status, Vec<(Stream, String)>) {
+    let dir = std::env::temp_dir().join(format!("runix-shells-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let mut options = Options::new(&dir);
+    options.on_event = Arc::new(move |event| {
+        if let Event::Line { stream, text, .. } = event {
+            sink.lock().unwrap().push((*stream, text.clone()));
+        }
+    });
+    let report = run(
+        &plan(&parse(workflow).unwrap(), &Context::default()),
+        &options,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines = lines.lock().unwrap().clone();
+    (report.jobs[0].status.clone(), lines)
+}
+
+fn printed(lines: &[(Stream, String)]) -> Vec<&str> {
+    lines
+        .iter()
+        .filter(|(s, _)| *s == Stream::Stdout)
+        .map(|(_, t)| t.trim())
+        .collect()
+}
+
+fn says(lines: &[(Stream, String)], what: &str) -> bool {
+    lines
+        .iter()
+        .any(|(s, t)| *s == Stream::Runix && t.contains(what))
+}
+
+#[cfg(unix)]
+#[test]
+fn sh_by_default_and_bash_when_the_job_names_it() {
+    let step = r#"if [ -n "$BASH_VERSION" ]; then echo bash; else echo "not bash"; fi"#;
+    let (status, lines) = job(
+        "sh",
+        &format!("jobs:\n  a:\n    runner: linux\n    steps:\n      - run: '{step}'\n"),
+    );
+    assert_eq!(status, Status::Passed, "{lines:?}");
+    assert!(!says(&lines, "shell:"), "{lines:?}");
+    // `sh` is not bash on every machine (dash on Debian): it is not asked for bash.
+    let sh_is_bash = std::fs::read_link("/bin/sh").is_ok_and(|p| p.ends_with("bash"));
+    if !sh_is_bash && !cfg!(target_os = "macos") {
+        assert_eq!(printed(&lines), ["not bash"], "{lines:?}");
+    }
+
+    let (status, lines) = job(
+        "bash",
+        &format!(
+            "jobs:\n  a:\n    runner: linux\n    shell: bash\n    steps:\n      - run: '{step}'\n      - run: |\n          words=(one two three)\n          echo \"${{#words[@]}} words, ${{words[1]}}\"\n      - run: '[[ 1 == 2 ]]'\n"
+        ),
+    );
+    assert!(says(&lines, "shell: bash"), "{lines:?}");
+    assert_eq!(printed(&lines), ["bash", "3 words, two"], "{lines:?}");
+    assert_eq!(
+        status,
+        Status::Failed {
+            step: 3,
+            code: Some(1)
+        },
+        "{lines:?}"
+    );
+}
+
+/// PowerShell by default: a script of several lines, its variables and the
+/// environment; a program that fails fails the step with its exit code, as an error
+/// thrown does.
+#[cfg(windows)]
+#[test]
+fn powershell_by_default_on_windows() {
+    let (status, lines) = job(
+        "pwsh",
+        r#"jobs:
+  a:
+    runner: windows
+    steps:
+      - run: |
+          $name = "RUNIX"
+          Write-Output "hello $name"
+          Write-Output "job $env:RUNIX_JOB"
+          if ($IsWindows -or $env:OS -eq "Windows_NT") { Write-Output "on Windows" }
+      - run: cmd /c exit 3
+      - run: Write-Output "never"
+"#,
+    );
+    let expected = if runix_executor::Shell::here() == runix_executor::Shell::Pwsh {
+        "shell: pwsh"
+    } else {
+        "shell: powershell"
+    };
+    assert!(says(&lines, expected), "{lines:?}");
+    assert_eq!(
+        printed(&lines),
+        ["hello RUNIX", "job a", "on Windows"],
+        "{lines:?}"
+    );
+    assert_eq!(
+        status,
+        Status::Failed {
+            step: 2,
+            code: Some(3)
+        },
+        "{lines:?}"
+    );
+
+    let (status, lines) = job(
+        "throw",
+        "jobs:\n  a:\n    runner: windows\n    steps:\n      - run: |\n          throw \"broken\"\n          Write-Output \"after\"\n",
+    );
+    assert!(
+        matches!(status, Status::Failed { step: 1, .. }),
+        "{lines:?}"
+    );
+    assert!(!printed(&lines).contains(&"after"), "{lines:?}");
+}
+
+/// `cmd` when the job names it: a batch of several lines, its exit code.
+#[cfg(windows)]
+#[test]
+fn cmd_when_the_job_names_it() {
+    let (status, lines) = job(
+        "cmd",
+        r#"jobs:
+  a:
+    runner: windows
+    shell: cmd
+    steps:
+      - run: |
+          set GREETING=hello from cmd
+          echo %GREETING%
+      - run: exit /b 4
+"#,
+    );
+    assert!(says(&lines, "shell: cmd"), "{lines:?}");
+    assert_eq!(printed(&lines), ["hello from cmd"], "{lines:?}");
+    assert_eq!(
+        status,
+        Status::Failed {
+            step: 2,
+            code: Some(4)
+        },
+        "{lines:?}"
+    );
+}
+
+/// Out of time, a step is stopped with what it started: a program still running would
+/// keep its output open, and the job would not end.
+#[cfg(windows)]
+#[test]
+fn out_of_time_the_whole_tree_of_a_step_is_stopped() {
+    let started = std::time::Instant::now();
+    let (status, lines) = job(
+        "timeout",
+        "jobs:\n  a:\n    runner: windows\n    timeout: 3s\n    steps:\n      - run: ping -n 120 127.0.0.1\n",
+    );
+    assert_eq!(status, Status::TimedOut { step: 1 }, "{lines:?}");
+    assert!(
+        started.elapsed().as_secs() < 60,
+        "{:?}: {lines:?}",
+        started.elapsed()
+    );
+}

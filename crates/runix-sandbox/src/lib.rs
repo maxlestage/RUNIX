@@ -574,6 +574,7 @@ struct Member {
 }
 
 /// A time of CPU as `ps` writes it: `1:02.35` (macOS), `01:02:03`, `2-01:02:03`.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn seconds(text: &str) -> Option<f64> {
     let (days, rest) = match text.split_once('-') {
         Some((d, rest)) => (d.parse::<f64>().ok()?, rest),
