@@ -186,9 +186,12 @@ runs anyway; `runix agent status` says what this machine can hold a job to. On a
 `network: none` runs every command of the job under a Seatbelt profile
 (`/usr/bin/sandbox-exec`) that refuses the network but the loopback and Unix sockets;
 each command starts a process group of its own, and the groups still alive at the end of
-the job are stopped, as on Linux where no cgroup can be made. A limit of disk is not
-held on the machine yet, nor the memory, CPUs and processes of a job on a Mac; the log
-says so.
+the job are stopped, as on Linux where no cgroup can be made. There too, a watcher reads
+the processes of these groups every 100 ms: beyond the memory of the job (their
+resident memory together) or its processes, they are all stopped, and the log says so
+(`sandbox: killed for lack of memory …`, `sandbox: stopped for too many processes …`);
+it is after the fact, where a cgroup refuses before. A limit of disk is not held on the
+machine yet, nor the CPUs of a job on a Mac; the log says so.
 
 Between the compatible machines that have room, a job with `cache` goes first to a
 machine that holds its cache: an agent keeps the cache of each repository from one job

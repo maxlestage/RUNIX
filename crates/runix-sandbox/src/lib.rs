@@ -18,18 +18,28 @@
 //!   stopped, and the group removed. Without a group (macOS, or a Linux that allows
 //!   none), each command of the job leads a process group of its own: what is left in
 //!   them is stopped (a process that leaves its group escapes this).
+//! - **memory and processes without a group** (macOS, or a Linux that allows none): a
+//!   watcher reads the process groups of the job every [`WATCH`]; when their resident
+//!   memory, together, goes beyond the limit, or they are more processes than allowed,
+//!   they are all stopped, and the log says why. It is after the fact: between two
+//!   readings, a job can go beyond its limits.
 //!
 //! Where the system does not allow one of them (no cgroup this agent may create, no
-//! namespace, memory and CPUs on macOS), the job still runs, and its log says what is
-//! not enforced, and why.
+//! namespace, CPUs on macOS), the job still runs, and its log says what is not
+//! enforced, and why.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The most processes a job may start, whatever its resources say (as in a container).
 pub const PROCESSES: u64 = 1024;
+
+/// How often the watcher reads the processes of a job, where no control group holds them.
+pub const WATCH: Duration = Duration::from_millis(100);
 
 /// What a job may use.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,8 +76,24 @@ pub struct Sandbox {
     missing: Vec<String>,
     /// Kills for lack of memory already counted.
     seen_oom: u64,
+    /// Kills for too many processes already counted.
+    seen_crowd: u64,
     /// The process groups its commands lead.
-    tracked: Mutex<Vec<i32>>,
+    tracked: Arc<Mutex<Vec<i32>>>,
+    /// Where no group holds them: the watcher of its memory and processes.
+    watch: Option<Watch>,
+}
+
+/// The watcher of the process groups of a job: its memory and processes, read every
+/// [`WATCH`].
+#[derive(Debug)]
+struct Watch {
+    stop: Arc<AtomicBool>,
+    /// Kills for lack of memory.
+    memory: Arc<AtomicU64>,
+    /// Kills for too many processes.
+    crowd: Arc<AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// How the network is cut.
@@ -109,7 +135,9 @@ impl Sandbox {
             enforced: Vec::new(),
             missing: Vec::new(),
             seen_oom: 0,
-            tracked: Mutex::new(Vec::new()),
+            seen_crowd: 0,
+            tracked: Arc::new(Mutex::new(Vec::new())),
+            watch: None,
         };
         let processes = limits.processes.unwrap_or(PROCESSES);
         let mut wanted = Vec::new();
@@ -126,6 +154,30 @@ impl Sandbox {
                     .enforced
                     .push(format!("{} ({how})", wanted.join(", ")));
                 sandbox.groups = Some(groups);
+            }
+            Err(why) if cfg!(unix) => {
+                // Without a group: memory and processes watched, CPUs not held.
+                let mut watched = Vec::new();
+                if let Some(bytes) = limits.memory {
+                    watched.push(format!("memory {}", size(bytes)));
+                }
+                watched.push(format!("{processes} processes"));
+                sandbox.enforced.push(format!(
+                    "{} (watched every {} ms: its process groups)",
+                    watched.join(", "),
+                    WATCH.as_millis()
+                ));
+                if let Some(cpu) = limits.cpu {
+                    sandbox.missing.push(format!(
+                        "{cpu} CPU{}: {why}",
+                        if cpu == 1 { "" } else { "s" }
+                    ));
+                }
+                sandbox.watch = Some(Watch::start(
+                    sandbox.tracked.clone(),
+                    limits.memory,
+                    processes,
+                ));
             }
             Err(why) => sandbox
                 .missing
@@ -207,7 +259,10 @@ impl Sandbox {
     /// Whether a command was killed for lack of memory since the last time it was
     /// asked: what to say in the log, then.
     pub fn out_of_memory(&mut self) -> Option<String> {
-        let count = self.groups.as_ref().map_or(0, imp::oom_kills);
+        let count = match &self.watch {
+            Some(watch) => watch.memory.load(Ordering::SeqCst),
+            None => self.groups.as_ref().map_or(0, imp::oom_kills),
+        };
         if count > self.seen_oom {
             self.seen_oom = count;
             let limit = self.limits.memory.map(size).unwrap_or_default();
@@ -217,6 +272,33 @@ impl Sandbox {
         } else {
             None
         }
+    }
+
+    /// Whether the watcher stopped the job for too many processes since the last time it
+    /// was asked: what to say in the log, then.
+    pub fn too_many_processes(&mut self) -> Option<String> {
+        let count = self
+            .watch
+            .as_ref()
+            .map_or(0, |w| w.crowd.load(Ordering::SeqCst));
+        if count > self.seen_crowd {
+            self.seen_crowd = count;
+            let limit = self.limits.processes.unwrap_or(PROCESSES);
+            Some(format!(
+                "sandbox: stopped for too many processes (the job may run {limit} at once)"
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// What to say in the log after a command: killed for lack of memory, stopped for
+    /// too many processes.
+    pub fn kills(&mut self) -> Vec<String> {
+        self.out_of_memory()
+            .into_iter()
+            .chain(self.too_many_processes())
+            .collect()
     }
 
     /// Stops every process still in its group, or else in the process groups of its
@@ -232,8 +314,71 @@ impl Sandbox {
     }
 }
 
+impl Watch {
+    fn start(tracked: Arc<Mutex<Vec<i32>>>, memory: Option<u64>, processes: u64) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let memory_kills = Arc::new(AtomicU64::new(0));
+        let crowd_kills = Arc::new(AtomicU64::new(0));
+        let thread = {
+            let (stop, memory_kills, crowd_kills) =
+                (stop.clone(), memory_kills.clone(), crowd_kills.clone());
+            std::thread::Builder::new()
+                .name("runix-sandbox-watch".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(WATCH);
+                        let groups = tracked.lock().map(|t| t.clone()).unwrap_or_default();
+                        if groups.is_empty() {
+                            continue;
+                        }
+                        let found = members(&groups);
+                        // A group with no process left is no longer followed (its number
+                        // may be given again to another).
+                        if let Ok(mut t) = tracked.lock() {
+                            t.retain(|g| {
+                                !groups.contains(g) || found.iter().any(|m| m.group == *g)
+                            });
+                        }
+                        let resident: u64 = found.iter().map(|m| m.resident).sum();
+                        let over_memory = memory.is_some_and(|limit| resident > limit);
+                        let crowd = found.len() as u64 > processes;
+                        if over_memory || crowd {
+                            let mut alive: Vec<i32> = found.iter().map(|m| m.group).collect();
+                            alive.sort_unstable();
+                            alive.dedup();
+                            // Counted first: the job sees its command end once stopped.
+                            if over_memory {
+                                memory_kills.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                crowd_kills.fetch_add(1, Ordering::SeqCst);
+                            }
+                            stop_process_groups(&alive);
+                        }
+                    }
+                })
+                .ok()
+        };
+        Watch {
+            stop,
+            memory: memory_kills,
+            crowd: crowd_kills,
+            thread,
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        self.watch.take();
         self.stop_all();
         if let Some(groups) = &self.groups {
             imp::remove(groups);
@@ -241,12 +386,23 @@ impl Drop for Sandbox {
     }
 }
 
-/// The processes of these process groups, by `ps`: (pid, group).
+/// A process of a job.
+#[derive(Clone, Copy, Debug)]
+struct Member {
+    group: i32,
+    /// Its resident memory, in bytes.
+    resident: u64,
+}
+
+/// The processes of these process groups, by `ps` (not the zombies: they hold nothing,
+/// and wait for a parent to collect them).
 #[cfg(unix)]
-fn members(groups: &[i32]) -> Vec<(i32, i32)> {
+fn members(groups: &[i32]) -> Vec<Member> {
     let me = i32::try_from(std::process::id()).unwrap_or(0);
     let Ok(out) = Command::new("ps")
-        .args(["-A", "-o", "pid=", "-o", "pgid="])
+        .args([
+            "-A", "-o", "pid=", "-o", "pgid=", "-o", "rss=", "-o", "stat=",
+        ])
         .stderr(std::process::Stdio::null())
         .output()
     else {
@@ -258,9 +414,20 @@ fn members(groups: &[i32]) -> Vec<(i32, i32)> {
             let mut words = line.split_whitespace();
             let pid: i32 = words.next()?.parse().ok()?;
             let group: i32 = words.next()?.parse().ok()?;
-            (pid != me && groups.contains(&group)).then_some((pid, group))
+            // Kilobytes, on Linux as on macOS.
+            let resident: u64 = words.next()?.parse().ok()?;
+            let zombie = words.next()?.starts_with('Z');
+            (pid != me && !zombie && groups.contains(&group)).then_some(Member {
+                group,
+                resident: resident * 1024,
+            })
         })
         .collect()
+}
+
+#[cfg(not(unix))]
+fn members(_: &[i32]) -> Vec<Member> {
+    Vec::new()
 }
 
 /// Stops what is left in these process groups: how many processes there were.
@@ -275,7 +442,8 @@ fn stop_process_groups(groups: &[i32]) -> usize {
         if left.is_empty() {
             break;
         }
-        let mut alive: Vec<i32> = left.iter().map(|(_, g)| *g).collect();
+        let mut alive: Vec<i32> = left.iter().map(|m| m.group).collect();
+        alive.sort_unstable();
         alive.dedup();
         for group in alive {
             // SAFETY: kill only sends a signal, here to a process group the job led.
@@ -299,6 +467,12 @@ pub fn capabilities() -> String {
     match imp::probe_groups() {
         Ok(how) => {
             let _ = write!(text, "memory, CPUs and processes: {how}");
+        }
+        Err(why) if cfg!(unix) => {
+            let _ = write!(
+                text,
+                "memory, CPUs and processes: memory and processes watched (its process groups), CPUs not enforced ({why})"
+            );
         }
         Err(why) => {
             let _ = write!(text, "memory, CPUs and processes: not enforced ({why})");
@@ -690,7 +864,8 @@ mod imp {
 
     use super::{Groups, Isolation, Limits};
 
-    const WHY: &str = "no control group on this system: memory, CPUs and processes are held on Linux only, for now";
+    const WHY: &str =
+        "no control group on this system: the CPUs of a job are held on Linux only, for now";
 
     pub(super) fn probe_groups() -> Result<&'static str, String> {
         Err(WHY.into())
@@ -749,7 +924,9 @@ mod tests {
             enforced: vec!["memory 64 MB, 1024 processes (cgroup v1)".into()],
             missing: vec!["no network: this agent may make no network namespace".into()],
             seen_oom: 0,
-            tracked: Mutex::new(Vec::new()),
+            seen_crowd: 0,
+            tracked: Arc::new(Mutex::new(Vec::new())),
+            watch: None,
         };
         assert_eq!(
             sandbox.report(),

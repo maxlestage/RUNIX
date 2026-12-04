@@ -1074,7 +1074,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                             output,
                             sandbox.as_ref(),
                         );
-                        if let Some(line) = sandbox.as_mut().and_then(|s| s.out_of_memory()) {
+                        for line in sandbox.as_mut().map(|s| s.kills()).unwrap_or_default() {
                             output.line(Stream::Runix, &line);
                         }
                         end
@@ -1149,7 +1149,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                             output,
                             sandbox.as_ref(),
                         );
-                        if let Some(line) = sandbox.as_mut().and_then(|s| s.out_of_memory()) {
+                        for line in sandbox.as_mut().map(|s| s.kills()).unwrap_or_default() {
                             output.line(Stream::Runix, &line);
                         }
                         end
