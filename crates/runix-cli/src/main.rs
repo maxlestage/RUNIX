@@ -181,6 +181,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The infrastructure as code of the project: its Dockerfiles, Kubernetes manifests
+    /// and Compose files, checked for privileged containers, the Docker socket, the
+    /// namespaces of the host, root, added capabilities, secrets written in them,
+    /// scripts piped from the network and `latest` images. A file ignores a rule with a
+    /// comment `runix:allow RULE`. Exit code 1 when one is at least as serious as
+    /// --fail-on.
+    Iac {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// critical, high, medium, low, or never.
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// What is wrong, and right, with this machine (an agent's needs), the workflow of
     /// the project, a server (--server: version, token, services, clock) and a database
     /// (--database: PostgreSQL, migrations). It only reads. Exit code 1 on a problem.
@@ -1371,6 +1388,81 @@ fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
     }
 }
 
+/// `runix iac`.
+fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
+    use runix_security::vulns::Severity;
+    let threshold = match fail_on {
+        "never" => None,
+        other => match Severity::parse(other).filter(|s| *s > Severity::Unknown) {
+            Some(s) => Some(s),
+            None => {
+                eprintln!(
+                    "{} --fail-on: critical, high, medium, low or never",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    if !project.is_dir() {
+        eprintln!("{} {}: not a folder", paint.err("✗"), project.display());
+        return ExitCode::FAILURE;
+    }
+    let scan = runix_security::iac::scan(project);
+    let failing = threshold.is_some_and(|t| scan.findings.iter().any(|f| f.severity >= t));
+    if json {
+        let list: Vec<serde_json::Value> = scan
+            .findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "rule": f.rule, "severity": f.severity.name(), "file": f.file,
+                    "line": f.line, "place": f.place, "message": f.message,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+    } else {
+        for f in &scan.findings {
+            let label = f.severity.name();
+            let mark = match f.severity {
+                Severity::Critical | Severity::High => paint.err(label),
+                Severity::Medium => paint.wrap("33", label),
+                _ => paint.dim(label),
+            };
+            println!(
+                "{mark} {}:{} {} {} {}",
+                f.file,
+                f.line,
+                f.rule,
+                paint.dim(&format!("({})", f.place)),
+                f.message
+            );
+        }
+        let mark = if failing {
+            paint.err("✗")
+        } else {
+            paint.ok("✓")
+        };
+        println!(
+            "{mark} {} finding{} in {} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}",
+            scan.findings.len(),
+            if scan.findings.len() == 1 { "" } else { "s" },
+            scan.dockerfiles,
+            if scan.dockerfiles == 1 { "" } else { "s" },
+            scan.manifests,
+            if scan.manifests == 1 { "" } else { "s" },
+            scan.compose,
+            if scan.compose == 1 { "" } else { "s" },
+        );
+    }
+    if failing {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// `runix vulns`.
 fn vulns(
     project: &Path,
@@ -2198,6 +2290,11 @@ fn main() -> ExitCode {
             history,
             json,
         } => leaks(&project, history, json, &paint),
+        Command::Iac {
+            project,
+            fail_on,
+            json,
+        } => iac(&project, &fail_on, json, &paint),
         Command::Doctor {
             server,
             token,

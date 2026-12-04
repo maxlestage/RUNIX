@@ -39,6 +39,8 @@ runix vulns
 runix vulns --fail-on high --json
 runix leaks
 runix leaks --history --json
+runix iac
+runix iac --fail-on critical --json
 runix plugin list
 runix plugin list --json
 runix plugin check .runix/plugins/greet
@@ -61,7 +63,19 @@ default, or `high`, `medium`, `low`, `never`). `runix leaks` looks for credentia
 known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
 private keys) in the files of the project, and with `--history` in every commit of
 every branch, with the commit that added each one; it never shows them whole, ignores a
-line marked `runix:allow`, and exits with 1 when it finds one.
+line marked `runix:allow`, and exits with 1 when it finds one. `runix iac` checks the
+infrastructure as code of the project: its Dockerfiles (`Dockerfile`, `Containerfile`,
+`*.Dockerfile`), the Kubernetes workloads of its YAML files (Pod, Deployment,
+StatefulSet, DaemonSet, ReplicaSet, Job, CronJob) and its Compose files. Critical: a
+privileged container, the socket of Docker (or containerd) mounted; high: the image or
+the container runs as root, the namespaces or the folders of the host, dangerous added
+capabilities (`ALL`, `SYS_ADMIN`, `NET_ADMIN`…), a secret written in `ENV`, `ARG` or
+`environment:`, a script from the network piped to a shell; medium: an image without a
+tag or `latest`, `ADD` of a URL without `--checksum`, `sudo`, `chmod 777`, privilege
+escalation allowed, nothing that keeps a pod from root; low: no limits of memory or CPU,
+a writable root filesystem. A file ignores a rule with a comment that names it
+(`# runix:allow k8s-privileged`); a template (Helm) is not read. Exit code 1 when a
+finding is at least as serious as `--fail-on` (`high` by default).
 
 `pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
 simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.

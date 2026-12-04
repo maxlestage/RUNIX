@@ -115,7 +115,7 @@ pub fn in_text(file: &str, text: &str) -> Vec<Leak> {
 
 /// The files of a project: those Git knows or would add, in a repository; all of them
 /// otherwise.
-fn files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn files(root: &Path) -> Vec<PathBuf> {
     let listed = Command::new("git")
         .args([
             "ls-files",
