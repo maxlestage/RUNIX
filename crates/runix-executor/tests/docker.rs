@@ -134,6 +134,51 @@ fn the_resources_of_a_job_are_enforced_by_docker() {
 }
 
 #[test]
+fn a_container_that_writes_beyond_its_disk_is_stopped() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("disk");
+    let started = Instant::now();
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  filler:
+    runner: linux
+    container: {IMAGE}
+    resources:
+      disk: 10MB
+    steps:
+      - run: head -c 4000000 /dev/zero > small && sleep 2 && echo within
+      - run: head -c 50000000 /dev/zero > big && sleep 30 && echo never
+      - run: echo not-run
+"#
+        ),
+    );
+    assert!(started.elapsed() < Duration::from_secs(25), "{lines:#?}");
+    assert_eq!(report.outcome, Outcome::Failed, "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"runix: disk 10 MB: what the container writes, measured every 1 s".to_owned()
+        ),
+        "{lines:#?}"
+    );
+    assert!(lines.contains(&"within".to_owned()), "{lines:#?}");
+    assert!(!lines.contains(&"never".to_owned()), "{lines:#?}");
+    assert!(!lines.contains(&"not-run".to_owned()), "{lines:#?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("runix: container: stopped for lack of disk"))
+            .collect::<Vec<_>>(),
+        ["runix: container: stopped for lack of disk (the job may write 10 MB in it)"],
+        "{lines:#?}"
+    );
+    assert_eq!(leftover_containers("filler"), "");
+}
+
+#[test]
 fn a_failing_or_endless_step_ends_the_job_and_its_container() {
     if !docker_runs() {
         return;
