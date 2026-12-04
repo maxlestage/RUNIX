@@ -88,6 +88,59 @@ fn touches(patterns: &[String], paths: &[String]) -> bool {
     patterns.is_empty() || paths.iter().any(|path| any(patterns, path))
 }
 
+/// The words of a commit message that start no pipeline for its push, as in Travis CI
+/// and the forges (any case): `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip runix]`,
+/// `[runix skip]`, and the trailer `skip-checks: true`.
+pub const SKIP_WORDS: [&str; 5] = [
+    "[skip ci]",
+    "[ci skip]",
+    "[no ci]",
+    "[skip runix]",
+    "[runix skip]",
+];
+
+/// Why the push of a commit with this message starts no pipeline, if it says so.
+pub fn skipped_by(message: &str) -> Option<String> {
+    let lower = message.to_lowercase();
+    if let Some(word) = SKIP_WORDS.iter().find(|w| lower.contains(*w)) {
+        return Some(format!("{word} in the commit message"));
+    }
+    lower
+        .lines()
+        .map(str::trim)
+        .any(|line| {
+            line.strip_prefix("skip-checks:")
+                .is_some_and(|value| value.trim() == "true")
+        })
+        .then(|| "skip-checks: true in the commit message".to_owned())
+}
+
+#[cfg(test)]
+mod skip {
+    use super::skipped_by;
+
+    #[test]
+    fn the_words_that_skip_a_push() {
+        assert_eq!(
+            skipped_by("Fix the docs [skip ci]").as_deref(),
+            Some("[skip ci] in the commit message")
+        );
+        assert_eq!(
+            skipped_by("Typo\n\n[CI SKIP]").as_deref(),
+            Some("[ci skip] in the commit message")
+        );
+        assert!(skipped_by("[no ci] draft").is_some());
+        assert!(skipped_by("[Skip RUNIX] only the readme").is_some());
+        assert_eq!(
+            skipped_by("Docs\n\nskip-checks: true").as_deref(),
+            Some("skip-checks: true in the commit message")
+        );
+        assert_eq!(skipped_by("skip ci without brackets"), None);
+        assert_eq!(skipped_by("Docs\n\nskip-checks: false"), None);
+        assert_eq!(skipped_by(""), None);
+    }
+}
+
 /// `Ok` when the event starts the pipeline, or why it does not.
 pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String> {
     let Some(trigger) = trigger else {

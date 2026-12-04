@@ -286,6 +286,20 @@ fn bitbucket_starts_pipelines_and_is_told_their_results() {
                 "forced": false, "truncated": false, "commits": [] })
     };
 
+    // `[skip ci]` in the message of the commit pushed: no pipeline, and why.
+    let mut skipped = push(vec![change(
+        Some(reference("branch", "main", &first)),
+        Some(reference("branch", "main", &code_change)),
+    )]);
+    skipped["push"]["changes"][0]["new"]["target"]["message"] = json!("Refactor [skip ci]\n");
+    let (code, answer) = hook(&server, "repo:push", HOOK, &skipped);
+    assert_eq!(
+        (code, answer["skipped"].as_str()),
+        (200, Some("[skip ci] in the commit message")),
+        "{answer}"
+    );
+    assert!(states(&kept, &code_change).is_empty());
+
     // Signed with another secret: refused.
     let docs_push = push(vec![change(
         Some(reference("branch", "main", &first)),

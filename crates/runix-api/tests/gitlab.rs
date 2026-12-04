@@ -270,6 +270,17 @@ fn gitlab_starts_pipelines_and_is_told_their_results() {
         401
     );
 
+    // `[ci skip]` in the message of the commit pushed: no pipeline, and why.
+    let mut skipped = push("refs/heads/main", &zeros, &green);
+    skipped["commits"][0]["message"] = json!("Only the docs [ci skip]");
+    let (code, answer) = hook(&server, "Push Hook", Some(HOOK), &skipped);
+    assert_eq!(
+        (code, answer["skipped"].as_str()),
+        (200, Some("[ci skip] in the commit message")),
+        "{answer}"
+    );
+    assert!(states(&kept, &green).is_empty());
+
     // A push to main: its pipeline, pending then success on its commit.
     let (code, answer) = hook(&server, "Push Hook", Some(HOOK), &body);
     assert_eq!(code, 201, "{answer}");

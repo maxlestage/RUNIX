@@ -57,6 +57,14 @@ push or a pull request received by the server's Git webhook (see
 [operations](operations.md)) starts the pipeline when its trigger accepts it; a pull
 request from a fork never gets a secret.
 
+A push whose last commit says so in its message starts no pipeline, as in Travis CI:
+`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip runix]` or `[runix skip]` anywhere in it
+(in any case), or a line `skip-checks: true`. The webhook of GitHub, Gitea, GitLab or
+Bitbucket is answered `200` with why (`{"skipped": "[skip ci] in the commit message",
+...}`), and the server's log says it.
+GitHub Actions and GitLab CI read the same words: in a repository that they build
+too, such a commit is skipped by them as well.
+
 `priority` is `high`, `normal` (when it is not written) or `low`. When the machines
 are scarce, the server hands out the jobs of `high` pipelines first and those of `low`
 ones last; between pipelines of the same priority, the oldest first. The page of the
