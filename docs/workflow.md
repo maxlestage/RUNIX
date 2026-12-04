@@ -74,7 +74,7 @@ pipeline and `GET /api/v1/pipelines/{pipeline}` show it.
 | `manual` | Waits for an approval (`--approve NAME` or `--approve all`, or the web interface) |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps |
 | `steps` | What it does, in order (below) |
-| `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network |
+| `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none` (and `restricted`), and what the job leaves running is stopped; the log says what holds, what does not, and a command killed for lack of memory |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d` |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture |

@@ -2224,6 +2224,7 @@ dependencies = [
  "runix-registry",
  "runix-runner",
  "runix-runner-agent",
+ "runix-sandbox",
  "runix-scheduler",
  "runix-secrets",
  "runix-security",
@@ -2273,6 +2274,7 @@ dependencies = [
  "runix-cache",
  "runix-plugin",
  "runix-runner-agent",
+ "runix-sandbox",
  "runix-scheduler",
  "runix-secrets",
  "runix-tests",
@@ -2362,6 +2364,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+]
+
+[[package]]
+name = "runix-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

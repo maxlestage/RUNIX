@@ -212,6 +212,10 @@ fn the_agent_describes_this_machine() {
     let stdout = text(&out.stdout);
     assert!(stdout.starts_with("machine:\n  name: "), "{stdout}");
     assert!(stdout.contains("\ncapabilities:\n"), "{stdout}");
+    assert!(
+        stdout.contains("\nsandbox: memory, CPUs and processes: "),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

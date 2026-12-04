@@ -8,6 +8,7 @@ description = "Runs the jobs of a RUNIX pipeline on this machine: isolated worki
 repository = "https://github.com/maxlestage/RUNIX"
 [dependencies]
 runix-cache = { path = "../runix-cache" }
+runix-sandbox = { path = "../runix-sandbox" }
 runix-plugin = { path = "../runix-plugin" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-scheduler = { path = "../runix-scheduler" }

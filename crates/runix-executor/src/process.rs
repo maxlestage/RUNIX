@@ -69,10 +69,14 @@ pub fn run(
     env: &[(String, String)],
     deadline: Option<Instant>,
     output: &Output,
+    sandbox: Option<&runix_sandbox::Sandbox>,
 ) -> End {
     let mut cmd = shell(command);
     cmd.current_dir(workdir)
         .envs(env.iter().map(|(k, v)| (k, v)));
+    if let Some(sandbox) = sandbox {
+        sandbox.apply(&mut cmd);
+    }
     run_command(cmd, deadline, output)
 }
 
