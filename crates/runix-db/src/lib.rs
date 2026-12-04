@@ -114,6 +114,19 @@ pub struct CacheRow {
     pub kept_at: u64,
 }
 
+/// An entry of the shared cache: the last result of a job, for a system and an
+/// architecture, as `runix_cache` records it (`entry`), since `recorded_at` (seconds
+/// since 1970).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedCacheRow {
+    pub repository: String,
+    pub job: String,
+    pub platform: String,
+    pub architecture: String,
+    pub entry: serde_json::Value,
+    pub recorded_at: u64,
+}
+
 /// The runs of a job on a machine kept in the database (the scheduler reads as many).
 pub const DURATIONS_KEPT: i64 = 5;
 
@@ -786,6 +799,54 @@ impl Db {
                     job: row.try_get("job")?,
                     machine: row.try_get("machine")?,
                     kept_at: u64::try_from(row.try_get::<i64, _>("kept_at")?).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// An entry of the shared cache, replacing the one of its job, system and
+    /// architecture.
+    pub async fn save_shared_cache(&self, row: &SharedCacheRow) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO shared_cache (repository, job, platform, architecture, entry, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (repository, job, platform, architecture)
+             DO UPDATE SET entry = $5, recorded_at = $6",
+        )
+        .bind(&row.repository)
+        .bind(&row.job)
+        .bind(&row.platform)
+        .bind(&row.architecture)
+        .bind(&row.entry)
+        .bind(i64::try_from(row.recorded_at).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The entries of the shared cache recorded since `since` (seconds since 1970); the
+    /// older ones are removed.
+    pub async fn shared_cache(&self, since: u64) -> Result<Vec<SharedCacheRow>, Error> {
+        let since = i64::try_from(since).unwrap_or(i64::MAX);
+        sqlx::query("DELETE FROM shared_cache WHERE recorded_at < $1")
+            .bind(since)
+            .execute(&self.pool)
+            .await?;
+        let rows = sqlx::query(
+            "SELECT repository, job, platform, architecture, entry, recorded_at FROM shared_cache
+             ORDER BY recorded_at",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(SharedCacheRow {
+                    repository: row.try_get("repository")?,
+                    job: row.try_get("job")?,
+                    platform: row.try_get("platform")?,
+                    architecture: row.try_get("architecture")?,
+                    entry: row.try_get("entry")?,
+                    recorded_at: u64::try_from(row.try_get::<i64, _>("recorded_at")?).unwrap_or(0),
                 })
             })
             .collect()

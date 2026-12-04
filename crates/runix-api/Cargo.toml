@@ -16,6 +16,7 @@ http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http1", "server"] }
 hmac = "0.13"
 runix-artifacts = { path = "../runix-artifacts" }
+runix-cache = { path = "../runix-cache" }
 runix-db = { path = "../runix-db" }
 runix-deploy = { path = "../runix-deploy" }
 runix-executor = { path = "../runix-executor" }
