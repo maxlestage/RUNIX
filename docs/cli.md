@@ -126,6 +126,7 @@ runix token whoami --server http://127.0.0.1:7878
 runix server --artifact-retention 7d --artifact-quota 50GB
 runix server --audit-retention 365d --audit-addresses masked
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
+runix server --require-signed-artifacts
 runix server --isolate-forks
 runix server --public-url https://ci.example.org
 runix server --notify notify.yml
@@ -138,6 +139,7 @@ runix server install --listen 0.0.0.0:7878 --start -- --artifact-retention 7d
 runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
 runix artifacts collect --server http://127.0.0.1:7878
+runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
 ```
 
 See [operations](operations.md) for what the server keeps and how a cluster of nodes

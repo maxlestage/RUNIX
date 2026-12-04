@@ -46,6 +46,7 @@ pub struct ServerOptions {
     pub block_vulnerabilities: Option<String>,
     pub osv: String,
     pub block_leaks: bool,
+    pub require_signed_artifacts: bool,
     pub isolate_forks: bool,
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
@@ -78,6 +79,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         block_vulnerabilities,
         osv,
         block_leaks,
+        require_signed_artifacts,
         isolate_forks,
         forge_token,
         public_url,
@@ -145,6 +147,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         block_vulnerabilities: block,
         osv,
         block_leaks,
+        require_signed_artifacts,
         isolate_forks,
         assistant,
         peers,
@@ -1766,6 +1769,87 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                 );
             }),
     };
+    done(result, paint)
+}
+
+/// `runix artifacts verify`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_artifact(
+    server: &str,
+    token: Option<String>,
+    pipeline: u64,
+    job: &str,
+    name: &str,
+    key: Option<String>,
+    files: &[PathBuf],
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(), String> {
+        let view: protocol::PipelineView =
+            calls.get(&protocol::pipeline(pipeline)).and_then(parse)?;
+        let artifact = view
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?
+            .artifacts
+            .iter()
+            .find(|a| a.name == name)
+            .ok_or_else(|| format!("job {job} of pipeline #{pipeline} kept no artifact {name}"))?;
+        let Some(signature) = &artifact.signature else {
+            return Err(format!(
+                "artifact {name} of {job} (pipeline #{pipeline}) is not signed"
+            ));
+        };
+        let key = match key {
+            Some(key) => std::fs::read_to_string(&key)
+                .unwrap_or(key)
+                .trim()
+                .to_lowercase(),
+            None => {
+                let view: protocol::SigningKeyView =
+                    calls.get(protocol::SIGNING_KEY).and_then(parse)?;
+                eprintln!(
+                    "{} the key comes from the server itself: pass --key with a key you trust",
+                    paint.wrap("33", "!")
+                );
+                view.public_key
+            }
+        };
+        let statement = artifact.statement(
+            &view.source.repository,
+            &view.source.revision,
+            pipeline,
+            job,
+        );
+        runix_secrets::verify(&key, &statement, signature)
+            .map_err(|e| format!("artifact {name} of {job}: {e}"))?;
+        println!(
+            "{} artifact {name} of {job} signed by {}… · commit {} · pipeline #{pipeline} · {} files",
+            paint.ok("✓"),
+            &key[..key.len().min(16)],
+            &view.source.revision[..view.source.revision.len().min(12)],
+            artifact.files.len()
+        );
+        for file in walk_files(files) {
+            let sha = runix_artifacts::sha256_of(&file)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            match artifact.files.iter().find(|f| f.sha256 == sha) {
+                Some(f) => println!("{} {} is {name}/{}", paint.ok("✓"), file.display(), f.path),
+                None => {
+                    return Err(format!(
+                        "{} is not a file of artifact {name} (sha256 {})",
+                        file.display(),
+                        &sha[..12]
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
     done(result, paint)
 }
 

@@ -498,6 +498,11 @@ enum Command {
         /// found in its files.
         #[arg(long)]
         block_leaks: bool,
+        /// Policy: an artifact is served, and a release holding it published, only
+        /// when the signature the server made of it when it received it still holds
+        /// (an artifact kept before, or changed since, is refused).
+        #[arg(long)]
+        require_signed_artifacts: bool,
         /// Policy: the jobs of a pull request from a fork run only in a container
         /// (`container:`); the others are not run. (A fork is never given a secret.)
         #[arg(long)]
@@ -604,6 +609,30 @@ pub(crate) enum ArtifactsCommand {
         #[arg(long)]
         server: String,
         /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Checks the signature the server made of an artifact when it received it
+    /// (repository, commit, pipeline, job, files), against a key you trust, and that
+    /// the files given are files of it, byte for byte. Exit code 1 otherwise.
+    Verify {
+        /// The pipeline.
+        #[arg(long)]
+        pipeline: u64,
+        /// The job that kept it.
+        #[arg(long)]
+        job: String,
+        /// The artifact.
+        #[arg(long)]
+        artifact: String,
+        /// The public key to check with: in hexadecimal, or a file that holds it
+        /// (`runix release key`).
+        #[arg(long)]
+        key: Option<String>,
+        /// Files to check against those of the artifact.
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        server: String,
         #[arg(long)]
         token: Option<String>,
     },
@@ -2438,6 +2467,20 @@ fn main() -> ExitCode {
         Command::Artifacts {
             command: ArtifactsCommand::Collect { server, token },
         } => remote::collect(&server, token, &paint),
+        Command::Artifacts {
+            command:
+                ArtifactsCommand::Verify {
+                    pipeline,
+                    job,
+                    artifact,
+                    key,
+                    files,
+                    server,
+                    token,
+                },
+        } => remote::verify_artifact(
+            &server, token, pipeline, &job, &artifact, key, &files, &paint,
+        ),
         Command::Sbom {
             project,
             format,
@@ -2628,6 +2671,7 @@ fn main() -> ExitCode {
             block_vulnerabilities,
             osv,
             block_leaks,
+            require_signed_artifacts,
             isolate_forks,
             forge_token,
             public_url,
@@ -2663,6 +2707,7 @@ fn main() -> ExitCode {
                 block_vulnerabilities,
                 osv,
                 block_leaks,
+                require_signed_artifacts,
                 isolate_forks,
                 forge_token,
                 public_url,

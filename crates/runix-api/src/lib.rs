@@ -110,6 +110,9 @@ pub struct Policy {
     pub osv: String,
     /// Nor with a credential of a known service in its files.
     pub block_leaks: bool,
+    /// An artifact is served, and a release holding it published, only when the
+    /// signature the server made of it when it received it still holds.
+    pub require_signed_artifacts: bool,
     /// The jobs of a pull request from a fork run only in a container.
     pub isolate_forks: bool,
     /// The assistant that explains failed jobs, and what it may be sent: none, unless
@@ -130,6 +133,7 @@ impl Default for Policy {
             block_vulnerabilities: None,
             osv: "https://api.osv.dev".into(),
             block_leaks: false,
+            require_signed_artifacts: false,
             isolate_forks: false,
             assistant: None,
             peers: Vec::new(),
@@ -1770,6 +1774,22 @@ async fn finish(
                     &artifact.name,
                     at,
                 );
+                // Signed by the server, never by what the agent says.
+                artifact.signature = match &server.signing {
+                    Ok(key) => Some(key.sign(&artifact.statement(
+                        &p.source.repository,
+                        &p.source.revision,
+                        p.id,
+                        &p.plan.jobs[job].id,
+                    ))),
+                    Err(e) => {
+                        p.jobs[job].log.push(Line {
+                            stream: Stream::Runix,
+                            text: format!("artifact {} not signed: {e}", artifact.name),
+                        });
+                        None
+                    }
+                };
             }
             p.jobs[job].artifacts = kept;
         }

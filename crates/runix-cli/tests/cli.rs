@@ -1068,3 +1068,152 @@ fn the_licences_of_the_packages_and_a_policy() {
         ])
     );
 }
+
+/// An artifact kept by a server, its signature checked from the command line against
+/// the key of the server, and files checked against it.
+#[test]
+fn an_artifact_signed_by_the_server_is_verified() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-signed-token-0123456789";
+    let dir = folder("signed");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("signed-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p dist && echo binary > dist/app && echo notes > dist/NOTES\n      - artifact: {{ upload: dist, name: dist }}\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        text(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["pipeline", "submit", "--wait"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run(&["release", "key"]);
+    assert!(out.status.success(), "{out:?}");
+    let key = text(&out.stdout).trim().to_owned();
+    assert_eq!(key.len(), 64, "{key}");
+    std::fs::write(dir.join("server.pub"), &key).unwrap();
+    // The same bytes as the job wrote, here.
+    std::fs::write(dir.join("app"), "binary\n").unwrap();
+    let verify = |key: &str, files: &[&str]| {
+        let mut args = vec![
+            "artifacts",
+            "verify",
+            "--pipeline",
+            "1",
+            "--job",
+            "build",
+            "--artifact",
+            "dist",
+            "--key",
+            key,
+        ];
+        args.extend(files);
+        run(&args)
+    };
+    let out = verify("server.pub", &["app"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "✓ artifact dist of build signed by {}… · commit {} · pipeline #1 · 2 files\n✓ app is dist/app\n",
+            &key[..16],
+            &commit[..12]
+        )
+    );
+    // A file it does not hold.
+    std::fs::write(dir.join("app"), "binary, changed\n").unwrap();
+    let out = verify("server.pub", &["app"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("app is not a file of artifact dist"),
+        "{out:?}"
+    );
+    // Another key: the signature does not hold.
+    let other = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    let out = verify(other, &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("artifact dist of build:"),
+        "{out:?}"
+    );
+    // An artifact it does not have.
+    let out = run(&[
+        "artifacts",
+        "verify",
+        "--pipeline",
+        "1",
+        "--job",
+        "build",
+        "--artifact",
+        "nope",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("job build of pipeline #1 kept no artifact nope"),
+        "{out:?}"
+    );
+}

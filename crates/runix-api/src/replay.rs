@@ -239,6 +239,7 @@ mod tests {
                 kept_at: None,
                 expires_at: None,
                 leaks: Vec::new(),
+                signature: None,
             }],
             tools: tools
                 .iter()

@@ -38,11 +38,30 @@ pub struct StoredArtifact {
     /// `PATH:LINE RULE EXCERPT`, never the credential itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leaks: Vec<String>,
+    /// The signature of the server (Ed25519, in hexadecimal) over its
+    /// [`statement`](StoredArtifact::statement), made when it received it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 impl StoredArtifact {
     pub fn size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// What the server signs of an artifact: where it comes from (repository, commit,
+    /// pipeline, job), its name, when it was received, and each of its files with its
+    /// SHA-256 and size.
+    pub fn statement(&self, repository: &str, commit: &str, pipeline: u64, job: &str) -> String {
+        let mut text = format!(
+            "runix artifact\nrepository {repository}\ncommit {commit}\npipeline {pipeline}\njob {job}\nartifact {}\nkept {}\n\n",
+            self.name,
+            self.kept_at.unwrap_or(0)
+        );
+        for f in &self.files {
+            text.push_str(&format!("{}  {} {}\n", f.sha256, f.size, f.path));
+        }
+        text
     }
 }
 
