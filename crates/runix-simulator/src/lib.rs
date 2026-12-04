@@ -265,6 +265,7 @@ pub fn play(
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                cache: None,
             };
         }
         match action {
@@ -301,6 +302,7 @@ pub fn play(
                                 artifacts: Vec::new(),
                                 tests: Vec::new(),
                                 coverage: None,
+                                cache: None,
                             };
                         }
                     }
@@ -342,6 +344,7 @@ pub fn play(
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                cache: None,
             };
         }
     }
@@ -358,6 +361,7 @@ pub fn play(
         artifacts: Vec::new(),
         tests: Vec::new(),
         coverage: None,
+        cache: None,
     }
 }
 

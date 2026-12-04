@@ -68,6 +68,100 @@ impl Decision {
     }
 }
 
+/// Why a job ran instead of reusing an earlier result: what invalidated its cache.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Cause {
+    /// No earlier result of this job on this machine.
+    New,
+    /// The result of `run` is older than the cache keeps.
+    Expired { run: u32 },
+    /// Its steps changed since `run` (commands, image or matrix).
+    Steps { run: u32 },
+    /// Input files changed, were added or removed since `run`.
+    Inputs {
+        run: u32,
+        changed: Vec<String>,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
+    /// The artifacts of `run`, which a hit hands over, are gone.
+    ArtifactsGone { run: u32 },
+    /// The cache could not be read for this run (an input pattern, a file).
+    Unavailable { why: String },
+}
+
+impl Cause {
+    /// In a few words, as the log says it.
+    pub fn explain(&self) -> String {
+        match self {
+            Cause::New => "no earlier result of this job on this machine".into(),
+            Cause::Expired { run } => format!("the result of run #{run} has expired"),
+            Cause::Steps { run } => {
+                format!("its steps changed since run #{run} (commands, image or matrix)")
+            }
+            Cause::Inputs {
+                changed,
+                added,
+                removed,
+                ..
+            } => describe(changed, added, removed),
+            Cause::ArtifactsGone { run } => format!("the artifacts of run #{run} are gone"),
+            Cause::Unavailable { why } => format!("cache off for this run: {why}"),
+        }
+    }
+
+    /// Its kind, to count causes: `new`, `expired`, `steps`, `inputs`,
+    /// `artifacts gone`, `unavailable`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Cause::New => "new",
+            Cause::Expired { .. } => "expired",
+            Cause::Steps { .. } => "steps",
+            Cause::Inputs { .. } => "inputs",
+            Cause::ArtifactsGone { .. } => "artifacts gone",
+            Cause::Unavailable { .. } => "unavailable",
+        }
+    }
+}
+
+/// What the cache decided for a job that keeps one, as the server records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    /// Reused: the run whose result it reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<u32>,
+    /// The time the reuse saved: how long that run took.
+    #[serde(default)]
+    pub saved_ms: u64,
+    /// Ran: what invalidated its cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss: Option<Cause>,
+    /// The result reused came from another machine, through the server.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+impl Note {
+    pub fn hit(run: u32, saved: Duration) -> Note {
+        Note {
+            reused: Some(run),
+            saved_ms: u64::try_from(saved.as_millis()).unwrap_or(u64::MAX),
+            miss: None,
+            shared: false,
+        }
+    }
+
+    pub fn miss(cause: Cause) -> Note {
+        Note {
+            reused: None,
+            saved_ms: 0,
+            miss: Some(cause),
+            shared: false,
+        }
+    }
+}
+
 /// A cache in a folder.
 pub struct Cache {
     dir: PathBuf,
@@ -133,25 +227,38 @@ pub fn inputs(
     Ok(found)
 }
 
-/// What changed between two sets of inputs, in a few words.
-pub fn changes(before: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> String {
-    let changed: Vec<&str> = now
+/// The files changed, added and removed between two sets of inputs.
+pub fn diff(
+    before: &BTreeMap<String, String>,
+    now: &BTreeMap<String, String>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let changed = now
         .iter()
         .filter(|(path, hash)| before.get(*path).is_some_and(|h| h != *hash))
-        .map(|(p, _)| p.as_str())
+        .map(|(p, _)| p.clone())
         .collect();
-    let added: Vec<&str> = now
+    let added = now
         .keys()
         .filter(|p| !before.contains_key(*p))
-        .map(String::as_str)
+        .cloned()
         .collect();
-    let removed: Vec<&str> = before
+    let removed = before
         .keys()
         .filter(|p| !now.contains_key(*p))
-        .map(String::as_str)
+        .cloned()
         .collect();
-    let list = |paths: &[&str]| {
-        let shown: Vec<&str> = paths.iter().take(3).copied().collect();
+    (changed, added, removed)
+}
+
+/// What changed between two sets of inputs, in a few words.
+pub fn changes(before: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> String {
+    let (changed, added, removed) = diff(before, now);
+    describe(&changed, &added, &removed)
+}
+
+fn describe(changed: &[String], added: &[String], removed: &[String]) -> String {
+    let list = |paths: &[String]| {
+        let shown: Vec<&str> = paths.iter().take(3).map(String::as_str).collect();
         let more = paths.len().saturating_sub(3);
         if more > 0 {
             format!("{} and {more} more", shown.join(", "))
@@ -161,13 +268,13 @@ pub fn changes(before: &BTreeMap<String, String>, now: &BTreeMap<String, String>
     };
     let mut parts = Vec::new();
     if !changed.is_empty() {
-        parts.push(format!("{} changed", list(&changed)));
+        parts.push(format!("{} changed", list(changed)));
     }
     if !added.is_empty() {
-        parts.push(format!("{} added", list(&added)));
+        parts.push(format!("{} added", list(added)));
     }
     if !removed.is_empty() {
-        parts.push(format!("{} removed", list(&removed)));
+        parts.push(format!("{} removed", list(removed)));
     }
     if parts.is_empty() {
         "inputs unchanged".to_owned()
@@ -216,25 +323,39 @@ impl Cache {
 
     /// Hit or miss, and why.
     pub fn check(&self, key: &str, signature: &str, inputs: &BTreeMap<String, String>) -> Decision {
+        match self.verdict(key, signature, inputs) {
+            Ok((run, saved)) => Decision::Hit { run, saved },
+            Err(cause) => Decision::Miss(cause.explain()),
+        }
+    }
+
+    /// The run to reuse and the time it saves, or what invalidated the cache.
+    pub fn verdict(
+        &self,
+        key: &str,
+        signature: &str,
+        inputs: &BTreeMap<String, String>,
+    ) -> Result<(u32, Duration), Cause> {
         let Some(entry) = self.load(key) else {
-            return Decision::Miss("no earlier result of this job on this machine".into());
+            return Err(Cause::New);
         };
+        let run = entry.run;
         if now().saturating_sub(entry.at) > self.max_age.as_secs() {
-            return Decision::Miss(format!("the result of run #{} has expired", entry.run));
+            return Err(Cause::Expired { run });
         }
         if entry.signature != signature {
-            return Decision::Miss(format!(
-                "its steps changed since run #{} (commands, image or matrix)",
-                entry.run
-            ));
+            return Err(Cause::Steps { run });
         }
         if &entry.inputs != inputs {
-            return Decision::Miss(changes(&entry.inputs, inputs));
+            let (changed, added, removed) = diff(&entry.inputs, inputs);
+            return Err(Cause::Inputs {
+                run,
+                changed,
+                added,
+                removed,
+            });
         }
-        Decision::Hit {
-            run: entry.run,
-            saved: Duration::from_millis(entry.duration_ms),
-        }
+        Ok((run, Duration::from_millis(entry.duration_ms)))
     }
 
     /// Records a passing result, then keeps the cache within its age and its quota.

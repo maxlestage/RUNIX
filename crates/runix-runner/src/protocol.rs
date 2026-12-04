@@ -327,6 +327,10 @@ pub struct JobView {
     /// Its code coverage, from its reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What its cache decided, when it keeps one: reused (from this machine or
+    /// another), or what invalidated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<runix_cache::Note>,
     /// Where it runs: `linux`, `macos · mac-native`…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,

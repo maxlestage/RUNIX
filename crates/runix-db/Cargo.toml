@@ -9,6 +9,7 @@ repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
 runix-auth = { path = "../runix-auth" }
+runix-cache = { path = "../runix-cache" }
 runix-deploy = { path = "../runix-deploy" }
 runix-registry = { path = "../runix-registry" }
 runix-runner = { path = "../runix-runner" }

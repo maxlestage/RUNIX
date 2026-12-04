@@ -2241,6 +2241,7 @@ name = "runix-db"
 version = "0.1.0"
 dependencies = [
  "runix-auth",
+ "runix-cache",
  "runix-deploy",
  "runix-executor",
  "runix-registry",

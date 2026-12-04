@@ -6,6 +6,7 @@
 //! The server decides which machine gets a job, from the profile the agent detected:
 //! a job for a Mac is only ever handed to a Mac.
 
+pub mod caching;
 pub mod credentials;
 pub mod efficiency;
 pub mod protocol;
@@ -301,6 +302,8 @@ struct Share {
     cache: PathBuf,
     key: String,
     run: u32,
+    /// The run whose result the server gave this machine for this job.
+    seeded: Option<u32>,
 }
 
 impl Share {
@@ -314,12 +317,13 @@ impl Share {
                 &runix_workflow::normalize_arch(std::env::consts::ARCH),
             ),
             run: u32::try_from(assignment.task.pipeline).unwrap_or(u32::MAX),
+            seeded: None,
         })
     }
 
     /// The entry the server shares, put in the cache of this machine unless it holds
     /// a newer one: the executor decides from it, and says why.
-    fn seed(&self, entry: &runix_cache::Entry) -> Option<String> {
+    fn seed(&mut self, entry: &runix_cache::Entry) -> Option<String> {
         let cache = runix_cache::Cache::in_dir(self.cache.clone());
         if cache
             .get(&self.key)
@@ -328,6 +332,7 @@ impl Share {
             return None;
         }
         cache.store(&self.key, entry).ok()?;
+        self.seeded = Some(entry.run);
         Some(format!(
             "shared cache: the server has the result of run #{} of this job, on a machine like this one",
             entry.run
@@ -493,8 +498,17 @@ pub fn serve_with(
                     artifacts: Vec::new(),
                     tests: Vec::new(),
                     coverage: None,
+                    cache: None,
                 });
                 say(&format!("{}: {:?}", result.id, result.status));
+                let mut result = result;
+                // Reused from the result the server gave: the shared cache.
+                if let (Some(note), Some(share)) = (&mut result.cache, &job.share)
+                    && note.reused.is_some()
+                    && note.reused == share.seeded
+                {
+                    note.shared = true;
+                }
                 ended.push(Ended {
                     task,
                     attempt: job.attempt,
@@ -601,8 +615,8 @@ pub fn serve_with(
                     runix_executor::slug(&assignment.job.id)
                 ));
                 let cancel = Arc::new(AtomicBool::new(false));
-                let share = Share::of(&assignment, &dir);
-                if let (Some(share), Some(entry)) = (&share, &assignment.cache)
+                let mut share = Share::of(&assignment, &dir);
+                if let (Some(share), Some(entry)) = (&mut share, &assignment.cache)
                     && let Some(text) = share.seed(entry)
                     && let Ok(mut lines) = lines.lock()
                 {
@@ -760,6 +774,7 @@ fn execute(
             artifacts: Vec::new(),
             tests: Vec::new(),
             coverage: None,
+            cache: None,
         };
     }
     let on_event: Arc<dyn Fn(&Event) + Send + Sync> = {

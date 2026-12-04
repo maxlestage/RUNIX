@@ -2838,6 +2838,122 @@ pub fn efficiency(
     done(result, paint)
 }
 
+/// `runix cache`: how the caches of the jobs did over a period.
+pub fn cache(
+    server: &str,
+    token: Option<String>,
+    since: &str,
+    until: Option<&str>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_runner::caching::{percent, report};
+    use runix_runner::efficiency::human;
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let since = moment(since, now).map_err(|e| format!("--since: {e}"))?;
+        let until = match until {
+            Some(u) => moment(u, now).map_err(|e| format!("--until: {e}"))?,
+            None => now + 1,
+        };
+        if until <= since {
+            return Err("--until is not after --since".into());
+        }
+        let pipelines = calls
+            .get(protocol::PIPELINES)
+            .and_then(parse::<Vec<PipelineView>>)?;
+        let r = report(&pipelines, since * 1000, until * 1000);
+        if json {
+            println!("{}", serde_json::to_string(&r).map_err(|e| e.to_string())?);
+            return Ok(());
+        }
+        println!(
+            "{} {} → {}",
+            paint.wrap("1", "Cache"),
+            paint.dim(&utc(since)),
+            paint.dim(&utc(until.min(now)))
+        );
+        if r.runs == 0 {
+            println!(
+                "{}",
+                paint.dim("no run of a job that keeps a cache (`cache:` in its workflow)")
+            );
+            return Ok(());
+        }
+        println!(
+            "{} · {}% reused ({} of {}, {} from another machine) · {} saved · {} spent on misses",
+            crate::plural(r.jobs.len(), "job"),
+            percent(r.hits, r.runs),
+            r.hits,
+            crate::plural(r.runs, "run"),
+            r.shared,
+            human(r.saved_ms),
+            human(r.ran_ms)
+        );
+        println!();
+        let width = r
+            .jobs
+            .iter()
+            .map(|j| j.job.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(3);
+        println!(
+            "{}",
+            paint.dim(&format!(
+                "{:<width$}  {:>4}  {:>6}  {:>6}  {:>8}  last",
+                "job", "runs", "reused", "shared", "saved"
+            ))
+        );
+        for j in &r.jobs {
+            println!(
+                "{:<width$}  {:>4}  {:>5}%  {:>6}  {:>8}  {}",
+                j.job,
+                j.runs,
+                percent(j.hits, j.runs),
+                j.shared,
+                human(j.saved_ms),
+                paint.dim(&j.last)
+            );
+        }
+        if !r.causes.is_empty() {
+            println!();
+            let causes: Vec<String> = r
+                .causes
+                .iter()
+                .map(|c| format!("{} {}", c.name, c.count))
+                .collect();
+            println!(
+                "{} {}",
+                paint.wrap("1", "Misses by cause"),
+                causes.join(" · ")
+            );
+        }
+        if !r.files.is_empty() {
+            let files: Vec<String> = r
+                .files
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.count))
+                .collect();
+            println!(
+                "{} {}",
+                paint.wrap("1", "Files that invalidate the most"),
+                files.join(", ")
+            );
+        }
+        for note in &r.notes {
+            println!("{} {note}", paint.wrap("33", "!"));
+        }
+        Ok(())
+    })();
+    done(result, paint)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

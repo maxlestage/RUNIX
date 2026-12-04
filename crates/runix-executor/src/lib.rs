@@ -90,6 +90,9 @@ pub struct JobResult {
     /// The coverage of its reports (`coverage:` steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// What its cache decided, when it keeps one: reused, or what invalidated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<runix_cache::Note>,
 }
 
 /// The result of the whole pipeline.
@@ -152,7 +155,7 @@ pub enum Event {
         stream: Stream,
         text: String,
     },
-    Finished(JobResult),
+    Finished(Box<JobResult>),
 }
 
 /// How to run a pipeline.
@@ -312,8 +315,9 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         artifacts: Vec::new(),
                         tests: Vec::new(),
                         coverage: None,
+                        cache: None,
                     };
-                    emit(&Event::Finished(result.clone()));
+                    emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
                     changed = true;
                 }
@@ -344,7 +348,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             break;
         };
         running -= 1;
-        emit(&Event::Finished(result.clone()));
+        emit(&Event::Finished(Box::new(result.clone())));
         results[i] = Some(result);
     }
 
@@ -361,6 +365,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 artifacts: Vec::new(),
                 tests: Vec::new(),
                 coverage: None,
+                cache: None,
             })
         })
         .collect();
@@ -573,7 +578,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         peers: single.peers.clone(),
     };
     let result = run_job(job, &context);
-    (context.emit)(&Event::Finished(result.clone()));
+    (context.emit)(&Event::Finished(Box::new(result.clone())));
     result
 }
 
@@ -688,33 +693,50 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 artifacts: vec![],
                 tests: Vec::new(),
                 coverage: None,
+                cache: None,
             };
         }
     };
     // The cache: reuse the earlier result when nothing it depends on changed.
     let mut caching = None;
+    let mut note = None;
     if let Some(rule) = &job.cache {
         match look_up(job, rule, context) {
-            Ok((decision, entry, key, signature, inputs)) => {
+            Ok((verdict, entry, key, signature, inputs)) => {
+                let decision = match &verdict {
+                    Ok((run, saved)) => runix_cache::Decision::Hit {
+                        run: *run,
+                        saved: *saved,
+                    },
+                    Err(cause) => runix_cache::Decision::Miss(cause.explain()),
+                };
                 output.line(Stream::Runix, &decision.explain());
-                if let runix_cache::Decision::Hit { run, .. } = decision {
-                    let artifacts = entry
-                        .and_then(|e| serde_json::from_value(e.artifacts).ok())
-                        .unwrap_or_default();
-                    return JobResult {
-                        id: job.id.clone(),
-                        status: Status::Reused(run),
-                        attempts: 0,
-                        duration: started.elapsed(),
-                        log: Some(log_path),
-                        artifacts,
-                        tests: Vec::new(),
-                        coverage: None,
-                    };
+                match verdict {
+                    Ok((run, saved)) => {
+                        let artifacts = entry
+                            .and_then(|e| serde_json::from_value(e.artifacts).ok())
+                            .unwrap_or_default();
+                        return JobResult {
+                            id: job.id.clone(),
+                            status: Status::Reused(run),
+                            attempts: 0,
+                            duration: started.elapsed(),
+                            log: Some(log_path),
+                            artifacts,
+                            tests: Vec::new(),
+                            coverage: None,
+                            cache: Some(runix_cache::Note::hit(run, saved)),
+                        };
+                    }
+                    Err(cause) => note = Some(runix_cache::Note::miss(cause)),
                 }
                 caching = Some((key, signature, inputs));
             }
-            Err(e) => output.line(Stream::Runix, &format!("cache off for this run: {e}")),
+            Err(e) => {
+                let cause = runix_cache::Cause::Unavailable { why: e };
+                output.line(Stream::Runix, &cause.explain());
+                note = Some(runix_cache::Note::miss(cause));
+            }
         }
     }
     if job.resources.is_some() && job.container.is_none() {
@@ -786,6 +808,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .map(|mut t| std::mem::take(&mut *t))
             .unwrap_or_default(),
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
+        cache: note,
     }
 }
 
@@ -816,7 +839,7 @@ fn read_reports(path: &Path) -> Result<Vec<runix_tests::TestCase>, String> {
 }
 
 type LookUp = (
-    runix_cache::Decision,
+    Result<(u32, Duration), runix_cache::Cause>,
     Option<runix_cache::Entry>,
     String,
     String,
@@ -840,16 +863,16 @@ fn look_up(
             .as_bytes(),
     );
     let cache = runix_cache::Cache::in_dir(context.cache.clone());
-    let mut decision = cache.check(&key, &signature, &inputs);
+    let mut verdict = cache.verdict(&key, &signature, &inputs);
     let entry = cache.get(&key);
     // A hit hands over the artifacts it kept: they must still be there.
-    if let (runix_cache::Decision::Hit { run, .. }, Some(e)) = (&decision, &entry) {
+    if let (Ok((run, _)), Some(e)) = (&verdict, &entry) {
         let kept: Vec<Artifact> = serde_json::from_value(e.artifacts.clone()).unwrap_or_default();
         if kept.iter().any(|a| !a.dir.is_dir()) {
-            decision = runix_cache::Decision::Miss(format!("the artifacts of run #{run} are gone"));
+            verdict = Err(runix_cache::Cause::ArtifactsGone { run: *run });
         }
     }
-    Ok((decision, entry, key, signature, inputs))
+    Ok((verdict, entry, key, signature, inputs))
 }
 
 /// Attempts started by this process: each one gets a folder (and a container) of its

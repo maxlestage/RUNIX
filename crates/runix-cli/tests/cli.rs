@@ -1718,3 +1718,162 @@ fn a_pipeline_simulated_on_a_server() {
         .unwrap();
     assert_eq!(text(&pipelines.stdout).trim(), "[]");
 }
+
+/// `runix cache` with a real server and a real agent: a job that keeps a cache runs,
+/// is reused, then runs again twice because `Cargo.lock` changed; the report gives its
+/// runs, how often it was reused, what invalidated it, the file behind it, and what
+/// keeps it from being reused.
+#[test]
+fn the_caches_of_the_jobs_explained() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-cache-token-0123456789";
+    let dir = folder("cache-report");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("cache-report-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/app.txt"), "app\n").unwrap();
+    std::fs::write(dir.join("Cargo.lock"), "1\n").unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    cache:\n      inputs: ['src/**', Cargo.lock]\n    steps:\n      - checkout\n      - run: sleep 0.3 && cat src/app.txt\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    // Before any run, nothing to say.
+    let out = run(&["cache", "--since", "1h"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stdout).contains("no run of a job that keeps a cache"),
+        "{out:?}"
+    );
+    // Ran, then reused; then Cargo.lock changes twice.
+    for lock in [None, None, Some("2\n"), Some("3\n")] {
+        if let Some(lock) = lock {
+            std::fs::write(dir.join("Cargo.lock"), lock).unwrap();
+            git(&["commit", "--quiet", "-am", "lock"]);
+        }
+        let out = run(&["pipeline", "submit", "--wait"]);
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    let out = run(&["cache", "--since", "1h", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (
+            r["runs"].as_u64(),
+            r["hits"].as_u64(),
+            r["misses"].as_u64(),
+            r["shared"].as_u64()
+        ),
+        (Some(4), Some(1), Some(3), Some(0)),
+        "{r}"
+    );
+    assert!(r["saved_ms"].as_u64().unwrap() >= 300, "{r}");
+    assert_eq!(r["causes"][0]["name"], "inputs", "{r}");
+    assert_eq!(r["causes"][0]["count"], 2, "{r}");
+    assert_eq!(r["causes"][1]["name"], "new", "{r}");
+    assert_eq!(r["files"][0]["name"], "Cargo.lock", "{r}");
+    assert_eq!(r["files"][0]["count"], 2, "{r}");
+    let job = &r["jobs"][0];
+    assert_eq!(job["job"], "build", "{r}");
+    assert_eq!(job["last"], "ran: Cargo.lock changed", "{r}");
+
+    let out = run(&["cache", "--since", "1h"]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("1 job · 25% reused (1 of 4 runs, 0 from another machine)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Misses by cause inputs 2 · new 1"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Files that invalidate the most Cargo.lock (2)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "! build: its inputs changed in 2 of its 4 runs, Cargo.lock the most (2 times)"
+        ),
+        "{shown}"
+    );
+    // Before the period, nothing; a period that ends before it starts is refused.
+    let out = run(&[
+        "cache",
+        "--since",
+        "2020-01-01",
+        "--until",
+        "2020-02-01",
+        "--json",
+    ]);
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["runs"].as_u64(), Some(0));
+    let out = run(&["cache", "--since", "1h", "--until", "2h"]);
+    assert!(!out.status.success());
+}
