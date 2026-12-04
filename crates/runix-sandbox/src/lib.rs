@@ -11,17 +11,22 @@
 //!   less. A command killed for lack of memory is said so.
 //! - **no network** (`network: none`, and `restricted` until allow-lists exist): on
 //!   Linux, a network namespace of its own, with only a loopback (a user namespace
-//!   first, where the agent is not root and the system allows one).
+//!   first, where the agent is not root and the system allows one); on macOS, a
+//!   Seatbelt profile (`sandbox-exec`) that denies the network but the loopback and
+//!   the local sockets.
 //! - **what it leaves behind**: when the job ends, every process still in its group is
-//!   stopped, and the group removed.
+//!   stopped, and the group removed. Without a group (macOS, or a Linux that allows
+//!   none), each command of the job leads a process group of its own: what is left in
+//!   them is stopped (a process that leaves its group escapes this).
 //!
 //! Where the system does not allow one of them (no cgroup this agent may create, no
-//! namespace, another system than Linux), the job still runs, and its log says what is
+//! namespace, memory and CPUs on macOS), the job still runs, and its log says what is
 //! not enforced, and why.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 
 /// The most processes a job may start, whatever its resources say (as in a container).
 pub const PROCESSES: u64 = 1024;
@@ -61,6 +66,8 @@ pub struct Sandbox {
     missing: Vec<String>,
     /// Kills for lack of memory already counted.
     seen_oom: u64,
+    /// The process groups its commands lead.
+    tracked: Mutex<Vec<i32>>,
 }
 
 /// How the network is cut.
@@ -70,7 +77,16 @@ pub enum Isolation {
     Namespace,
     /// A user namespace, then a network namespace in it (the agent is not root).
     UserNamespace,
+    /// A Seatbelt profile of macOS, by `sandbox-exec`.
+    Seatbelt,
 }
+
+/// The Seatbelt profile of a command without network: everything else as usual, the
+/// loopback and the local sockets (name resolution included) still there.
+pub const SEATBELT: &str = "(version 1)\n(allow default)\n(deny network*)\n(allow network* (local ip \"localhost:*\"))\n(allow network* (remote ip \"localhost:*\"))\n(allow network* (remote unix-socket))\n";
+
+/// Where `sandbox-exec` is on macOS.
+pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 fn size(bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
@@ -93,6 +109,7 @@ impl Sandbox {
             enforced: Vec::new(),
             missing: Vec::new(),
             seen_oom: 0,
+            tracked: Mutex::new(Vec::new()),
         };
         let processes = limits.processes.unwrap_or(PROCESSES);
         let mut wanted = Vec::new();
@@ -123,10 +140,16 @@ impl Sandbox {
                         Isolation::UserNamespace => {
                             "no network (a user and network namespace of its own)".into()
                         }
+                        Isolation::Seatbelt => "no network (a Seatbelt profile)".into(),
                     });
                 }
                 Err(why) => sandbox.missing.push(format!("no network: {why}")),
             }
+        }
+        if sandbox.groups.is_none() && cfg!(unix) {
+            sandbox
+                .enforced
+                .push("what it leaves running is stopped (its process groups)".into());
         }
         sandbox
     }
@@ -153,9 +176,32 @@ impl Sandbox {
         self.network
     }
 
-    /// Makes a command of the job start in the sandbox.
-    pub fn apply(&self, command: &mut Command) {
-        imp::apply(command, self.groups.as_ref(), self.network);
+    /// A command of the job, `program` with `args`, that starts in the sandbox and
+    /// leads a process group of its own (to [`Sandbox::track`] once spawned).
+    pub fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut command = if self.network == Some(Isolation::Seatbelt) {
+            let mut c = Command::new(SANDBOX_EXEC);
+            c.args(["-p", SEATBELT, program]).args(args);
+            c
+        } else {
+            let mut c = Command::new(program);
+            c.args(args);
+            c
+        };
+        imp::apply(&mut command, self.groups.as_ref(), self.network);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command
+    }
+
+    /// A command of the job started: its process group is followed to the end.
+    pub fn track(&self, pid: u32) {
+        if let (Ok(pid), Ok(mut tracked)) = (i32::try_from(pid), self.tracked.lock()) {
+            tracked.push(pid);
+        }
     }
 
     /// Whether a command was killed for lack of memory since the last time it was
@@ -173,19 +219,78 @@ impl Sandbox {
         }
     }
 
-    /// Stops every process still in its group: how many there were.
+    /// Stops every process still in its group, or else in the process groups of its
+    /// commands: how many there were.
     pub fn stop_all(&self) -> usize {
-        self.groups.as_ref().map_or(0, imp::stop_all)
+        match &self.groups {
+            Some(groups) => imp::stop_all(groups),
+            None => {
+                let tracked = self.tracked.lock().map(|t| t.clone()).unwrap_or_default();
+                stop_process_groups(&tracked)
+            }
+        }
     }
 }
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        self.stop_all();
         if let Some(groups) = &self.groups {
-            imp::stop_all(groups);
             imp::remove(groups);
         }
     }
+}
+
+/// The processes of these process groups, by `ps`: (pid, group).
+#[cfg(unix)]
+fn members(groups: &[i32]) -> Vec<(i32, i32)> {
+    let me = i32::try_from(std::process::id()).unwrap_or(0);
+    let Ok(out) = Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "pgid="])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid: i32 = words.next()?.parse().ok()?;
+            let group: i32 = words.next()?.parse().ok()?;
+            (pid != me && groups.contains(&group)).then_some((pid, group))
+        })
+        .collect()
+}
+
+/// Stops what is left in these process groups: how many processes there were.
+#[cfg(unix)]
+fn stop_process_groups(groups: &[i32]) -> usize {
+    if groups.is_empty() {
+        return 0;
+    }
+    let found = members(groups).len();
+    for _ in 0..50 {
+        let left = members(groups);
+        if left.is_empty() {
+            break;
+        }
+        let mut alive: Vec<i32> = left.iter().map(|(_, g)| *g).collect();
+        alive.dedup();
+        for group in alive {
+            // SAFETY: kill only sends a signal, here to a process group the job led.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    found
+}
+
+#[cfg(not(unix))]
+fn stop_process_groups(_: &[i32]) -> usize {
+    0
 }
 
 /// What the sandbox enforces, as one line (for `runix agent status` and the docs).
@@ -202,6 +307,7 @@ pub fn capabilities() -> String {
     match imp::network() {
         Ok(Isolation::Namespace) => text.push_str("; no network: a namespace"),
         Ok(Isolation::UserNamespace) => text.push_str("; no network: a user namespace"),
+        Ok(Isolation::Seatbelt) => text.push_str("; no network: a Seatbelt profile"),
         Err(why) => {
             let _ = write!(text, "; no network: not enforced ({why})");
         }
@@ -446,7 +552,7 @@ mod imp {
             put(path, b"0")?;
         }
         match p.network {
-            None => {}
+            None | Some(Isolation::Seatbelt) => {}
             Some(Isolation::Namespace) => {
                 // SAFETY: unshare only changes the namespaces of this process.
                 if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
@@ -584,7 +690,7 @@ mod imp {
 
     use super::{Groups, Isolation, Limits};
 
-    const WHY: &str = "the sandbox of a job on its machine is made on Linux only, for now";
+    const WHY: &str = "no control group on this system: memory, CPUs and processes are held on Linux only, for now";
 
     pub(super) fn probe_groups() -> Result<&'static str, String> {
         Err(WHY.into())
@@ -596,8 +702,24 @@ mod imp {
 
     pub(super) fn apply(_: &mut Command, _: Option<&Groups>, _: Option<Isolation>) {}
 
+    /// On macOS, a Seatbelt profile, tried on `true`.
+    #[cfg(target_os = "macos")]
     pub(super) fn network() -> Result<Isolation, String> {
-        Err(WHY.into())
+        let status = Command::new(super::SANDBOX_EXEC)
+            .args(["-p", super::SEATBELT, "/usr/bin/true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match status {
+            Ok(s) if s.success() => Ok(Isolation::Seatbelt),
+            Ok(s) => Err(format!("sandbox-exec refused the profile ({s})")),
+            Err(e) => Err(format!("sandbox-exec cannot run ({e})")),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn network() -> Result<Isolation, String> {
+        Err("the network of a job on its machine is cut on Linux and macOS only".into())
     }
 
     pub(super) fn oom_kills(_: &Groups) -> u64 {
@@ -627,6 +749,7 @@ mod tests {
             enforced: vec!["memory 64 MB, 1024 processes (cgroup v1)".into()],
             missing: vec!["no network: this agent may make no network namespace".into()],
             seen_oom: 0,
+            tracked: Mutex::new(Vec::new()),
         };
         assert_eq!(
             sandbox.report(),

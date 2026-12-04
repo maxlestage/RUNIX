@@ -1,8 +1,9 @@
 //! Jobs on the machine itself, held by the sandbox: a job that asks for 64 MB and takes
-//! more is killed, and its log says why; a job without network sees only a loopback;
-//! what a job leaves running is stopped with it. Where this machine allows none of it,
-//! the log of the job says what is not enforced, and the job runs.
-#![cfg(target_os = "linux")]
+//! more is killed, and its log says why; a job without network sees only a loopback
+//! (Linux); what a job leaves running is stopped with it (Linux and macOS). Where this
+//! machine allows none of it, the log of the job says what is not enforced, and the job
+//! runs.
+#![cfg(unix)]
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,7 @@ fn said(lines: &[String], start: &str) -> bool {
     lines.iter().any(|l| l.starts_with(start))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_job_on_the_machine_is_held_to_its_resources() {
     let dir = project("memory");
@@ -85,6 +87,7 @@ fn a_job_on_the_machine_is_held_to_its_resources() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_job_without_network_and_what_it_leaves_running() {
     let dir = project("network");
@@ -107,10 +110,26 @@ fn a_job_without_network_and_what_it_leaves_running() {
     } else {
         assert!(lines.contains(&"interfaces lo ".to_owned()), "{lines:#?}");
     }
-    if !said(&lines, "runix: sandbox: not enforced: 1024 processes") {
-        assert!(
-            lines.contains(&"runix: sandbox: 1 process left running, stopped".to_owned()),
-            "{lines:#?}"
-        );
-    }
+    assert!(
+        lines.contains(&"runix: sandbox: 1 process left running, stopped".to_owned()),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn what_a_job_leaves_running_is_stopped_with_it() {
+    let dir = project("left");
+    let os = std::env::consts::OS;
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  daemon:\n    runner: {os}\n    resources:\n      cpu: 1\n    steps:\n      - run: sleep 60 > /dev/null 2>&1 &\n      - run: echo done\n"
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    assert!(lines.contains(&"done".to_owned()), "{lines:#?}");
+    assert!(
+        lines.contains(&"runix: sandbox: 1 process left running, stopped".to_owned()),
+        "{lines:#?}"
+    );
 }

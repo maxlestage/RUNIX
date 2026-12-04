@@ -60,6 +60,8 @@ jobs:
         run: cargo test -p runix-runner-agent -- --nocapture
       - name: runix agent status
         run: cargo run -p runix-cli -- agent status
+      - name: The sandbox of a job on a Mac (no network, what it leaves running)
+        run: cargo test -p runix-sandbox -p runix-executor --test sandbox -- --nocapture
       - name: The agent installed as a LaunchAgent
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
