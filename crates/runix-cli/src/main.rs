@@ -788,6 +788,27 @@ pub(crate) enum ReleaseCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Release lineage: where a release comes from, link by link (its commit, its
+    /// pipeline, each job with its machine, tools and tests, each artifact and the
+    /// signature of the server over it, its SBOM, its own signature) and where it went
+    /// (its deployments, the environments it runs in), each link checked against what
+    /// the server holds now. With --file, the releases a file belongs to. Exit code 1
+    /// when a link is broken.
+    Lineage {
+        /// The version.
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        version: Option<String>,
+        /// A file: the releases it is a file of, by its SHA-256.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Simulates a release here: what it would be (provenance from Git, checksums of
     /// the files given), marked simulated; nothing is published.
     Simulate {

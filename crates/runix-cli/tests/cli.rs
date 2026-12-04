@@ -1441,3 +1441,153 @@ fn the_cost_and_efficiency_of_the_runners() {
         "{out:?}"
     );
 }
+
+/// The lineage of a release from the command line: every link holds, a file is traced
+/// back to its release, and a file changed on the server breaks the lineage.
+#[test]
+fn the_lineage_of_a_release() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-lineage-token-0123456789";
+    let dir = folder("lineage");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("lineage-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p dist && echo binary > dist/app\n      - artifact: {{ upload: dist, name: dist }}\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        text(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["pipeline", "submit", "--wait"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run(&["release", "create", "--pipeline", "1", "--version", "1.0.0"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run(&["release", "publish", "1.0.0"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let out = run(&["release", "lineage", "1.0.0"]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out.stdout);
+    for line in [
+        "release 1.0.0 published".to_owned(),
+        format!("✓ commit    {}…", &commit[..12]),
+        "✓ pipeline  #1".to_owned(),
+        "✓ job       build".to_owned(),
+        "✓ artifact  build/dist".to_owned(),
+        "· sbom      (none)".to_owned(),
+        "✓ signature ".to_owned(),
+        "· never deployed".to_owned(),
+        "✓ the lineage holds".to_owned(),
+    ] {
+        assert!(shown.contains(&line), "{line} in\n{shown}");
+    }
+    let out = run(&["release", "lineage", "1.0.0", "--json"]);
+    let l: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(l["holds"], true);
+    assert_eq!(l["links"][3]["check"]["state"], "holds", "{l}");
+
+    // A copy of the file, wherever it is, is traced back to its release.
+    std::fs::write(dir.join("downloaded"), "binary\n").unwrap();
+    let out = run(&["release", "lineage", "--file", "downloaded"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stdout).starts_with("✓ downloaded is dist/app of release 1.0.0\n"),
+        "{out:?}"
+    );
+    std::fs::write(dir.join("other"), "something else\n").unwrap();
+    let out = run(&["release", "lineage", "--file", "other"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("other is a file of no release"),
+        "{out:?}"
+    );
+
+    // The file changed on the disk of the server: the lineage no longer holds.
+    let sha = text(
+        &Command::new("sha256sum")
+            .arg(dir.join("downloaded"))
+            .output()
+            .unwrap()
+            .stdout,
+    )[..64]
+        .to_owned();
+    std::fs::write(
+        data.join("artifacts/blobs").join(&sha[..2]).join(&sha),
+        "tampered\n",
+    )
+    .unwrap();
+    let out = run(&["release", "lineage", "1.0.0"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stdout).contains("✗ artifact  build/dist     1 file, 7 bytes — app: damaged"),
+        "{out:?}"
+    );
+    assert!(
+        text(&out.stderr).contains("the lineage of 1.0.0 does not hold"),
+        "{out:?}"
+    );
+}

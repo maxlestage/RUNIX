@@ -287,7 +287,8 @@ pub struct JobView {
 pub const RELEASES: &str = "/api/v1/releases";
 
 /// `GET`: a release. With `/publish` or `/unpublish` (`POST`), its state changes; with
-/// `/SHA256SUMS` (`GET`), its checksums, as `sha256sum -c` reads them.
+/// `/SHA256SUMS` (`GET`), its checksums, as `sha256sum -c` reads them; with `/lineage`
+/// (`GET`), its [`Lineage`].
 pub fn release(version: &str) -> String {
     format!("{RELEASES}/{}", encode(version))
 }
@@ -407,6 +408,61 @@ pub struct Sbom {
     pub sha256: String,
     /// The packages it lists.
     pub packages: usize,
+}
+
+/// Release lineage: where a release comes from, link by link (its commit, its
+/// pipeline, each job and its tests, each artifact and its signature, its SBOM, its
+/// own signature) and where it went (its deployments), each link checked against what
+/// the server holds now. `GET` [`release`]`(version)/lineage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lineage {
+    pub version: String,
+    pub state: ReleaseState,
+    pub simulated: bool,
+    pub links: Vec<Link>,
+    pub deployments: Vec<LineageDeployment>,
+    /// The environments where it runs now.
+    pub active_in: Vec<String>,
+    /// No link is broken.
+    pub holds: bool,
+}
+
+/// A link of a lineage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    /// `commit`, `pipeline`, `job`, `artifact`, `attached`, `sbom`, `signature`.
+    pub kind: String,
+    /// What it is: `build`, `dist`, the commit…
+    pub name: String,
+    /// What is known of it: its result, its tests, its files…
+    pub detail: String,
+    pub check: LinkCheck,
+}
+
+/// What checking a link found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "why", rename_all = "snake_case")]
+pub enum LinkCheck {
+    Holds,
+    /// It no longer matches: why.
+    Broken(String),
+    /// It cannot be checked: why (not signed, not published…).
+    Unchecked(String),
+}
+
+/// A deployment of a release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageDeployment {
+    pub id: u64,
+    pub environment: String,
+    /// `deploy`, `rollback`, `preview`.
+    pub kind: String,
+    /// `succeeded`, `failed`, `running`…
+    pub state: String,
+    pub pipeline: Option<u64>,
+    /// Seconds since 1970.
+    pub at: u64,
+    pub check: LinkCheck,
 }
 
 impl Release {
