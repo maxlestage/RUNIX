@@ -137,6 +137,7 @@ fn a_release_is_published_only_as_the_policies_say() {
             block_leaks: false,
             require_signed_artifacts: false,
             isolate_forks: false,
+            public_badges: false,
             assistant: None,
             peers: Vec::new(),
             git_credentials: Vec::new(),

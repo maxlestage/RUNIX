@@ -39,7 +39,13 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     }
     if matches!(
         route,
-        "" | "/health" | "/login" | "/logout" | "/ui.css" | "/api/v1/hooks/git"
+        "" | "/health"
+            | "/login"
+            | "/logout"
+            | "/ui.css"
+            | "/api/v1/hooks/git"
+            // Its token may be in its address: checked where it is served.
+            | "/badge.svg"
     ) {
         return None;
     }

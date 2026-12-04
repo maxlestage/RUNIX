@@ -17,6 +17,7 @@
 mod access;
 mod artifacts;
 mod assistant;
+mod badge;
 mod cluster;
 mod control;
 mod deliverables;
@@ -116,6 +117,9 @@ pub struct Policy {
     pub require_signed_artifacts: bool,
     /// The jobs of a pull request from a fork run only in a container.
     pub isolate_forks: bool,
+    /// The badges of the branches (`/badge.svg`) are served to everybody, without a
+    /// token: for a public repository.
+    pub public_badges: bool,
     /// The assistant that explains failed jobs, and what it may be sent: none, unless
     /// the server is told.
     pub assistant: Option<Assistant>,
@@ -136,6 +140,7 @@ impl Default for Policy {
             block_leaks: false,
             require_signed_artifacts: false,
             isolate_forks: false,
+            public_badges: false,
             assistant: None,
             peers: Vec::new(),
             git_credentials: Vec::new(),
@@ -639,6 +644,7 @@ fn routes(server: Server) -> Router {
             get(artifacts::api_download),
         )
         .route("/health", get(|| async { "ok" }))
+        .route("/badge.svg", get(badge::badge))
         .route(
             protocol::FAULTS,
             get(lab::list).post(lab::inject).delete(lab::clear),

@@ -70,6 +70,15 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   their message, and what the scans found (credentials in the logs and the artifacts).
   On GitLab, it is a note of the merge request; on Bitbucket, a comment of the pull
   request.
+- **Status badges**: `/badge.svg?branch=main` is an SVG image of the last pipeline of
+  `main` that ended, for a README: `passing`, `failing`, `cancelled`, `waiting` (for an
+  approval), `simulated`, or `unknown` while none ended. A pipeline still running does
+  not change it, nor do those of pull requests. `pipeline=NAME` counts the pipelines of
+  that name only, `label=TEXT` replaces `build` on its left. It is never cached (an
+  image a forge kept would go on saying an old result). It is read with a token that
+  may read, in its address (`&token=`) since an image sends no header: better a
+  `viewer` token (`runix token create`), which can read and nothing else. With `--public-badges`, the
+  badges are served to everybody, without a token; the rest of the server is not.
 - **Preview environments**: an environment set with `--preview-url` and
   `--preview-destroy` (`runix env set`) deploys every pull request whose pipeline
   passes to its own environment, at its head commit, and tells it its address in a

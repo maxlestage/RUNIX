@@ -126,6 +126,7 @@ everything but `/api/v1/nodes`.
 | `PUT` | `/v2/{*rest}` | token | `NAME/blobs/uploads/ID?digest=`: the upload ends, checked against its digest; `NAME/manifests/REFERENCE`: a manifest (an image or an index, Docker's or OCI's), refused if a blob it needs was never pushed |
 | `DELETE` | `/v2/{*rest}` | token | `NAME/manifests/TAG`: the tag; `NAME/manifests/DIGEST`: the manifest and its tags; `NAME/blobs/uploads/ID`: an upload given up |
 | `GET` | `/health` | none | `ok`, for a load balancer |
+| `GET` | `/badge.svg` | token, or `token=` in the query (none with `--public-badges`) | The badge of a branch (`?branch=`, `pipeline=`, `label=`): an SVG image of its last pipeline that ended |
 | `GET` | `/` | web session | The web interface: the pipelines and the agents |
 | `GET` | `/ui.css` | none | Its style sheet |
 | `GET` | `/login` | none | The sign-in page |

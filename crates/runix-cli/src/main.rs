@@ -609,6 +609,10 @@ enum Command {
         /// (`container:`); the others are not run. (A fork is never given a secret.)
         #[arg(long)]
         isolate_forks: bool,
+        /// The badges of the branches (`/badge.svg?branch=main`) are served to
+        /// everybody, without a token: for a public repository.
+        #[arg(long)]
+        public_badges: bool,
         /// A token of the Git forge allowed to set commit statuses (better:
         /// RUNIX_FORGE_TOKEN): the pipelines started by its webhooks report their state
         /// on their commit, and on their pull request.
@@ -2988,6 +2992,7 @@ fn main() -> ExitCode {
             block_leaks,
             require_signed_artifacts,
             isolate_forks,
+            public_badges,
             forge_token,
             public_url,
             notify,
@@ -3024,6 +3029,7 @@ fn main() -> ExitCode {
                 block_leaks,
                 require_signed_artifacts,
                 isolate_forks,
+                public_badges,
                 forge_token,
                 public_url,
                 notify,
