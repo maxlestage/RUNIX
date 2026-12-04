@@ -22,6 +22,57 @@ pub const HEARTBEAT: &str = "/api/v1/agents/heartbeat";
 pub const NEXT: &str = "/api/v1/agents/jobs/next";
 /// `POST` / `GET`: the pipelines. Body [`Submit`], answer [`Submitted`]; or the list.
 pub const PIPELINES: &str = "/api/v1/pipelines";
+/// `POST`: a pipeline simulated before it runs, on the server as it is now. Body
+/// [`Submit`], answer [`Simulation`]; nothing is queued, nothing runs.
+pub const SIMULATE: &str = "/api/v1/pipelines/simulate";
+
+/// A pipeline simulated before it runs: its plan, where each job would go among the
+/// machines of the server, how long it usually takes there, what would stop it, and
+/// how long the whole would take.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Simulation {
+    pub name: String,
+    pub stages: usize,
+    pub jobs: Vec<SimulatedJob>,
+    /// What would stop it: a job no machine can run, a secret the server would not give.
+    pub problems: Vec<String>,
+    /// What is worth knowing: machines offline, jobs never run here before…
+    pub notes: Vec<String>,
+    /// From the start to the end, if every job took its usual time and found a machine
+    /// at once: the longest chain of jobs. None when no job that runs is known.
+    pub duration_ms: Option<u64>,
+    /// The machine time of the jobs whose time is known.
+    pub machine_ms: u64,
+    /// Jobs that run whose time is not known (never passed on this server).
+    pub unknown: usize,
+}
+
+/// A job of a [`Simulation`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulatedJob {
+    pub id: String,
+    pub stage: usize,
+    pub needs: Vec<String>,
+    /// Where it runs: `linux`, `macos · mac-native`…
+    pub runner: String,
+    /// Marked `execution: simulated`.
+    pub simulated: bool,
+    /// `runs`, `skipped: …`, `waits for an approval`.
+    pub fate: String,
+    /// The machines of the server that can run it, online or not.
+    pub machines: Vec<String>,
+    /// Of those, online now.
+    pub online: usize,
+    /// Where it would go now: `mac-mini`, or why it would wait.
+    pub placement: Option<String>,
+    /// How long it usually takes there (the median of its last runs that passed).
+    pub estimate_ms: Option<u64>,
+    /// Its last runs: `failed 2 of its last 5 runs`.
+    pub history: Option<String>,
+    /// The longest it may run, in seconds.
+    pub timeout: Option<u64>,
+}
+
 /// `GET`: what the server remembers of the tests (`?branch=&runner=&platform=&runs=`),
 /// a `runix_tests::Report`.
 pub const TESTS: &str = "/api/v1/tests";

@@ -51,6 +51,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         });
     }
     Some(match route {
+        // A simulation changes nothing.
+        protocol::SIMULATE => Read,
         protocol::PIPELINES
         | "/api/v1/pipelines/{pipeline}/replay"
         | "/api/v1/pipelines/{pipeline}/cancel"
