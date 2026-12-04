@@ -192,7 +192,7 @@ Three GitHub workflows do the work. Nothing needs a computer.
 | Workflow | When | Does |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | every push | formatting, Clippy (server and WebAssembly), tests, static export; when everything is green, **merges the branch into `master`** (except branches named `wip/...`), then starts the two deployments |
-| [`pages.yml`](.github/workflows/pages.yml) | after each merge, pushes to `master`, by hand | exports the site and publishes it on GitHub Pages |
+| [`pages.yml`](.github/workflows/pages.yml) | by hand only | exports the site and publishes it on GitHub Pages |
 | [`heroku.yml`](.github/workflows/heroku.yml) | after each merge, pushes to `master`, by hand | deploys `master` to Heroku through the Heroku Platform API |
 
 Two settings to make once, in the GitHub app or the mobile website:

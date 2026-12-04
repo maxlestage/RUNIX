@@ -11,13 +11,9 @@
 
 name: Deploy to Heroku
 
-# Started after every merge into master by ci.yml, by a direct push to master, and by
-# hand: Actions → Deploy to Heroku → Run workflow (GitHub app included).
+# Started by hand only: Actions → Deploy to Heroku → Run workflow (GitHub app
+# included). Neither the merges into master nor the pushes to it deploy to Heroku.
 on:
-  push:
-    branches: [master]
-    paths-ignore:
-      - "**.md"
   workflow_dispatch:
 
 concurrency:
