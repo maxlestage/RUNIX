@@ -1,0 +1,116 @@
+//! Jobs on the machine itself, held by the sandbox: a job that asks for 64 MB and takes
+//! more is killed, and its log says why; a job without network sees only a loopback;
+//! what a job leaves running is stopped with it. Where this machine allows none of it,
+//! the log of the job says what is not enforced, and the job runs.
+#![cfg(target_os = "linux")]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use runix_executor::{Event, Options, Outcome, Report, Stream, run};
+use runix_workflow::{Context, parse, plan};
+
+fn project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-sandboxed-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn go(dir: &PathBuf, workflow: &str) -> (Report, Vec<String>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let mut options = Options::new(dir);
+    options.on_event = Arc::new(move |event| {
+        if let Event::Line { stream, text, .. } = event {
+            let mark = if *stream == Stream::Runix {
+                "runix: "
+            } else {
+                ""
+            };
+            sink.lock().unwrap().push(format!("{mark}{text}"));
+        }
+    });
+    let report = run(
+        &plan(&parse(workflow).unwrap(), &Context::default()),
+        &options,
+    )
+    .unwrap();
+    let lines = lines.lock().unwrap().clone();
+    (report, lines)
+}
+
+fn said(lines: &[String], start: &str) -> bool {
+    lines.iter().any(|l| l.starts_with(start))
+}
+
+#[test]
+fn a_job_on_the_machine_is_held_to_its_resources() {
+    let dir = project("memory");
+    let (report, lines) = go(
+        &dir,
+        r#"jobs:
+  greedy:
+    runner: linux
+    resources:
+      memory: 64MB
+      disk: 1GB
+    steps:
+      - run: echo within && head -c 16000000 /dev/zero | tail -c 1 | wc -c
+      - run: head -c 300000000 /dev/zero | tail > /dev/null
+"#,
+    );
+    assert!(
+        said(&lines, "runix: sandbox: not enforced: disk: "),
+        "{lines:#?}"
+    );
+    if said(&lines, "runix: sandbox: not enforced: memory 64 MB") {
+        eprintln!("skipped: memory is not held on this machine: {lines:#?}");
+        return;
+    }
+    assert!(
+        said(
+            &lines,
+            "runix: sandbox: memory 64 MB, 1024 processes (cgroup v"
+        ),
+        "{lines:#?}"
+    );
+    assert_eq!(report.outcome, Outcome::Failed, "{lines:#?}");
+    assert!(lines.contains(&"within".to_owned()), "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"runix: sandbox: killed for lack of memory (the job may use 64 MB)".to_owned()
+        ),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn a_job_without_network_and_what_it_leaves_running() {
+    let dir = project("network");
+    let (report, lines) = go(
+        &dir,
+        r#"jobs:
+  offline:
+    runner: linux
+    resources:
+      network: none
+    steps:
+      - run: |
+          echo "interfaces $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\n' ' ')"
+      - run: sleep 60 > /dev/null 2>&1 &
+"#,
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    if said(&lines, "runix: sandbox: not enforced: no network") {
+        eprintln!("skipped: the network is not cut on this machine: {lines:#?}");
+    } else {
+        assert!(lines.contains(&"interfaces lo ".to_owned()), "{lines:#?}");
+    }
+    if !said(&lines, "runix: sandbox: not enforced: 1024 processes") {
+        assert!(
+            lines.contains(&"runix: sandbox: 1 process left running, stopped".to_owned()),
+            "{lines:#?}"
+        );
+    }
+}

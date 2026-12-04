@@ -1,0 +1,639 @@
+//! The sandbox of a job that runs on its machine, not in a container.
+//!
+//! A job in a container has its limits from Docker. A job on the machine itself
+//! (`runner: linux`, the native agent of a Mac…) gets them here, from what the system
+//! offers, and its log says which hold and which do not:
+//!
+//! - **memory, CPUs, processes**: on Linux, a control group of its own (cgroup v2, or
+//!   the controllers of cgroup v1), joined by every command of the job before it
+//!   starts, so that nothing it starts escapes it. Memory has no swap beyond the limit;
+//!   the CPUs are a quota of time; the processes are at most 1024 unless the job says
+//!   less. A command killed for lack of memory is said so.
+//! - **no network** (`network: none`, and `restricted` until allow-lists exist): on
+//!   Linux, a network namespace of its own, with only a loopback (a user namespace
+//!   first, where the agent is not root and the system allows one).
+//! - **what it leaves behind**: when the job ends, every process still in its group is
+//!   stopped, and the group removed.
+//!
+//! Where the system does not allow one of them (no cgroup this agent may create, no
+//! namespace, another system than Linux), the job still runs, and its log says what is
+//! not enforced, and why.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Command;
+
+/// The most processes a job may start, whatever its resources say (as in a container).
+pub const PROCESSES: u64 = 1024;
+
+/// What a job may use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// CPUs.
+    pub cpu: Option<u32>,
+    /// Bytes of memory.
+    pub memory: Option<u64>,
+    /// Processes at once ([`PROCESSES`] when none is given).
+    pub processes: Option<u64>,
+    /// No network at all.
+    pub no_network: bool,
+}
+
+/// How the limits are enforced here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Groups {
+    /// cgroup v2: one folder.
+    V2(PathBuf),
+    /// cgroup v1: a folder in each controller used (memory, cpu, pids).
+    V1(Vec<PathBuf>),
+}
+
+/// The sandbox of one attempt of a job.
+#[derive(Debug)]
+pub struct Sandbox {
+    limits: Limits,
+    groups: Option<Groups>,
+    /// The network of its commands is cut, by this means.
+    network: Option<Isolation>,
+    /// What holds, for the log.
+    enforced: Vec<String>,
+    /// What does not, and why.
+    missing: Vec<String>,
+    /// Kills for lack of memory already counted.
+    seen_oom: u64,
+}
+
+/// How the network is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    /// A network namespace (the agent may make one).
+    Namespace,
+    /// A user namespace, then a network namespace in it (the agent is not root).
+    UserNamespace,
+}
+
+fn size(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= 1024 * MB && bytes.is_multiple_of(1024 * MB) {
+        format!("{} GB", bytes / (1024 * MB))
+    } else if bytes >= MB {
+        format!("{} MB", bytes / MB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+impl Sandbox {
+    /// The sandbox of a job: `name` is unique among the jobs of this machine.
+    pub fn new(name: &str, limits: &Limits) -> Sandbox {
+        let mut sandbox = Sandbox {
+            limits: limits.clone(),
+            groups: None,
+            network: None,
+            enforced: Vec::new(),
+            missing: Vec::new(),
+            seen_oom: 0,
+        };
+        let processes = limits.processes.unwrap_or(PROCESSES);
+        let mut wanted = Vec::new();
+        if let Some(bytes) = limits.memory {
+            wanted.push(format!("memory {}", size(bytes)));
+        }
+        if let Some(cpu) = limits.cpu {
+            wanted.push(format!("{cpu} CPU{}", if cpu == 1 { "" } else { "s" }));
+        }
+        wanted.push(format!("{processes} processes"));
+        match imp::groups(name, limits, processes) {
+            Ok((groups, how)) => {
+                sandbox
+                    .enforced
+                    .push(format!("{} ({how})", wanted.join(", ")));
+                sandbox.groups = Some(groups);
+            }
+            Err(why) => sandbox
+                .missing
+                .push(format!("{}: {why}", wanted.join(", "))),
+        }
+        if limits.no_network {
+            match imp::network() {
+                Ok(isolation) => {
+                    sandbox.network = Some(isolation);
+                    sandbox.enforced.push(match isolation {
+                        Isolation::Namespace => "no network (a namespace of its own)".into(),
+                        Isolation::UserNamespace => {
+                            "no network (a user and network namespace of its own)".into()
+                        }
+                    });
+                }
+                Err(why) => sandbox.missing.push(format!("no network: {why}")),
+            }
+        }
+        sandbox
+    }
+
+    /// The lines its log starts with: what holds, and what does not.
+    pub fn report(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.enforced.is_empty() {
+            lines.push(format!("sandbox: {}", self.enforced.join("; ")));
+        }
+        for missing in &self.missing {
+            lines.push(format!("sandbox: not enforced: {missing}"));
+        }
+        lines
+    }
+
+    /// How its limits are held, if they are.
+    pub fn groups(&self) -> Option<&Groups> {
+        self.groups.as_ref()
+    }
+
+    /// How its network is cut, if it is.
+    pub fn network(&self) -> Option<Isolation> {
+        self.network
+    }
+
+    /// Makes a command of the job start in the sandbox.
+    pub fn apply(&self, command: &mut Command) {
+        imp::apply(command, self.groups.as_ref(), self.network);
+    }
+
+    /// Whether a command was killed for lack of memory since the last time it was
+    /// asked: what to say in the log, then.
+    pub fn out_of_memory(&mut self) -> Option<String> {
+        let count = self.groups.as_ref().map_or(0, imp::oom_kills);
+        if count > self.seen_oom {
+            self.seen_oom = count;
+            let limit = self.limits.memory.map(size).unwrap_or_default();
+            Some(format!(
+                "sandbox: killed for lack of memory (the job may use {limit})"
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Stops every process still in its group: how many there were.
+    pub fn stop_all(&self) -> usize {
+        self.groups.as_ref().map_or(0, imp::stop_all)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if let Some(groups) = &self.groups {
+            imp::stop_all(groups);
+            imp::remove(groups);
+        }
+    }
+}
+
+/// What the sandbox enforces, as one line (for `runix agent status` and the docs).
+pub fn capabilities() -> String {
+    let mut text = String::new();
+    match imp::probe_groups() {
+        Ok(how) => {
+            let _ = write!(text, "memory, CPUs and processes: {how}");
+        }
+        Err(why) => {
+            let _ = write!(text, "memory, CPUs and processes: not enforced ({why})");
+        }
+    }
+    match imp::network() {
+        Ok(Isolation::Namespace) => text.push_str("; no network: a namespace"),
+        Ok(Isolation::UserNamespace) => text.push_str("; no network: a user namespace"),
+        Err(why) => {
+            let _ = write!(text, "; no network: not enforced ({why})");
+        }
+    }
+    text
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use super::{Groups, Isolation, Limits};
+
+    const ROOT: &str = "/sys/fs/cgroup";
+
+    /// The cgroup of this process, by controller (`""` for v2).
+    fn own() -> Vec<(String, String)> {
+        fs::read_to_string("/proc/self/cgroup")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, ':');
+                let _id = parts.next()?;
+                let controllers = parts.next()?.to_owned();
+                let path = parts.next()?.to_owned();
+                Some((controllers, path))
+            })
+            .collect()
+    }
+
+    fn v2() -> bool {
+        Path::new(ROOT).join("cgroup.controllers").is_file()
+    }
+
+    /// The folder of controller `name` that holds this process, in cgroup v1.
+    fn v1_parent(name: &str) -> Option<PathBuf> {
+        let mount = Path::new(ROOT).join(name);
+        if !mount.join("cgroup.procs").is_file() {
+            return None;
+        }
+        let path = own()
+            .into_iter()
+            .find(|(c, _)| c.split(',').any(|c| c == name))
+            .map(|(_, p)| p)?;
+        let dir = mount.join(path.trim_start_matches('/'));
+        // In a container, its own cgroup may not be visible: the root of the mount is.
+        Some(if dir.is_dir() { dir } else { mount })
+    }
+
+    fn write(dir: &Path, file: &str, value: &str) -> Result<(), String> {
+        fs::write(dir.join(file), value).map_err(|e| format!("{file}: {e}"))
+    }
+
+    fn make(dir: &Path) -> Result<(), String> {
+        match fs::create_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(format!("cannot make {}: {e}", dir.display())),
+        }
+    }
+
+    pub(super) fn probe_groups() -> Result<&'static str, String> {
+        let name = format!("runix-probe-{}", std::process::id());
+        let limits = Limits::default();
+        let (groups, how) = groups(&name, &limits, super::PROCESSES)?;
+        remove(&groups);
+        Ok(how)
+    }
+
+    pub(super) fn groups(
+        name: &str,
+        limits: &Limits,
+        processes: u64,
+    ) -> Result<(Groups, &'static str), String> {
+        if v2() {
+            let path = own()
+                .into_iter()
+                .find(|(c, _)| c.is_empty())
+                .map(|(_, p)| p)
+                .unwrap_or_default();
+            let parent = Path::new(ROOT).join(path.trim_start_matches('/'));
+            let needed: Vec<&str> = [
+                limits.memory.map(|_| "memory"),
+                limits.cpu.map(|_| "cpu"),
+                Some("pids"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            // Its group needs the controllers handed down by the group of the agent.
+            let given =
+                fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
+            for c in &needed {
+                if !given.split_whitespace().any(|g| g == *c) {
+                    write(&parent, "cgroup.subtree_control", &format!("+{c}")).map_err(|e| {
+                        format!(
+                            "cgroup v2: the controller {c} is not handed down to the groups of the agent ({e})"
+                        )
+                    })?;
+                }
+            }
+            let dir = parent.join(name);
+            make(&dir).map_err(|e| format!("cgroup v2: {e}"))?;
+            let set = || -> Result<(), String> {
+                if let Some(bytes) = limits.memory {
+                    write(&dir, "memory.max", &bytes.to_string())?;
+                    // No swap beyond the limit, where swap is counted.
+                    if dir.join("memory.swap.max").is_file() {
+                        write(&dir, "memory.swap.max", "0")?;
+                    }
+                }
+                if let Some(cpu) = limits.cpu {
+                    write(
+                        &dir,
+                        "cpu.max",
+                        &format!("{} 100000", u64::from(cpu) * 100_000),
+                    )?;
+                }
+                write(&dir, "pids.max", &processes.to_string())
+            };
+            if let Err(e) = set() {
+                let _ = fs::remove_dir(&dir);
+                return Err(format!("cgroup v2: {e}"));
+            }
+            return Ok((Groups::V2(dir), "cgroup v2"));
+        }
+        // cgroup v1: one folder in each controller.
+        let mut made = Vec::new();
+        let result = (|| -> Result<(), String> {
+            let mut controllers = vec!["pids"];
+            if limits.memory.is_some() {
+                controllers.push("memory");
+            }
+            if limits.cpu.is_some() {
+                controllers.push("cpu");
+            }
+            for controller in controllers {
+                let parent = v1_parent(controller)
+                    .ok_or_else(|| format!("no cgroup of {controller} here"))?;
+                let dir = parent.join(name);
+                make(&dir)?;
+                made.push(dir.clone());
+                match controller {
+                    "memory" => {
+                        let bytes = limits.memory.unwrap_or(0).to_string();
+                        write(&dir, "memory.limit_in_bytes", &bytes)?;
+                        if dir.join("memory.memsw.limit_in_bytes").is_file() {
+                            write(&dir, "memory.memsw.limit_in_bytes", &bytes)?;
+                        }
+                    }
+                    "cpu" => {
+                        let quota = u64::from(limits.cpu.unwrap_or(1)) * 100_000;
+                        write(&dir, "cpu.cfs_period_us", "100000")?;
+                        write(&dir, "cpu.cfs_quota_us", &quota.to_string())?;
+                    }
+                    _ => write(&dir, "pids.max", &processes.to_string())?,
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok((Groups::V1(made), "cgroup v1")),
+            Err(e) => {
+                for dir in made.iter().rev() {
+                    let _ = fs::remove_dir(dir);
+                }
+                Err(format!("cgroup v1: {e}"))
+            }
+        }
+    }
+
+    fn procs(groups: &Groups) -> Vec<PathBuf> {
+        match groups {
+            Groups::V2(dir) => vec![dir.join("cgroup.procs")],
+            Groups::V1(dirs) => dirs.iter().map(|d| d.join("cgroup.procs")).collect(),
+        }
+    }
+
+    /// What the child does between `fork` and `exec`, prepared before: no allocation
+    /// happens in it.
+    struct Prepared {
+        procs: Vec<CString>,
+        network: Option<Isolation>,
+        setgroups: CString,
+        uid_map: (CString, Vec<u8>),
+        gid_map: (CString, Vec<u8>),
+    }
+
+    fn cstring(path: &Path) -> CString {
+        CString::new(path.as_os_str().as_encoded_bytes()).unwrap_or_default()
+    }
+
+    /// Writes `data` to the file at `path`, in the child (async-signal-safe calls only).
+    fn put(path: &CString, data: &[u8]) -> std::io::Result<()> {
+        // SAFETY: `path` is a valid C string; open, write and close are
+        // async-signal-safe, and nothing is allocated here.
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let written = libc::write(fd, data.as_ptr().cast(), data.len());
+            let error = std::io::Error::last_os_error();
+            libc::close(fd);
+            if written < 0 {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(groups: Option<&Groups>, network: Option<Isolation>) -> Prepared {
+        // SAFETY: getuid and getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        Prepared {
+            procs: groups
+                .map(procs)
+                .unwrap_or_default()
+                .iter()
+                .map(|p| cstring(p))
+                .collect(),
+            network,
+            setgroups: cstring(Path::new("/proc/self/setgroups")),
+            uid_map: (
+                cstring(Path::new("/proc/self/uid_map")),
+                format!("{uid} {uid} 1").into_bytes(),
+            ),
+            gid_map: (
+                cstring(Path::new("/proc/self/gid_map")),
+                format!("{gid} {gid} 1").into_bytes(),
+            ),
+        }
+    }
+
+    fn enter(p: &Prepared) -> std::io::Result<()> {
+        // Into its group first: what it starts stays there.
+        for path in &p.procs {
+            put(path, b"0")?;
+        }
+        match p.network {
+            None => {}
+            Some(Isolation::Namespace) => {
+                // SAFETY: unshare only changes the namespaces of this process.
+                if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Some(Isolation::UserNamespace) => {
+                // SAFETY: as above.
+                if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The same user and group inside as outside.
+                put(&p.setgroups, b"deny")?;
+                put(&p.uid_map.0, &p.uid_map.1)?;
+                put(&p.gid_map.0, &p.gid_map.1)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        command: &mut Command,
+        groups: Option<&Groups>,
+        network: Option<Isolation>,
+    ) {
+        if groups.is_none() && network.is_none() {
+            return;
+        }
+        let prepared = prepare(groups, network);
+        // SAFETY: the closure only makes async-signal-safe calls (open, write, close,
+        // unshare) on data prepared before the fork.
+        unsafe {
+            command.pre_exec(move || enter(&prepared));
+        }
+    }
+
+    /// Which way the network of a command can be cut here, tried on `true`.
+    pub(super) fn network() -> Result<Isolation, String> {
+        let mut last = String::new();
+        for isolation in [Isolation::Namespace, Isolation::UserNamespace] {
+            let mut command = Command::new("true");
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            apply(&mut command, None, Some(isolation));
+            match command.status() {
+                Ok(s) if s.success() => return Ok(isolation),
+                Ok(s) => last = format!("{s}"),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(format!("this agent may make no network namespace ({last})"))
+    }
+
+    pub(super) fn oom_kills(groups: &Groups) -> u64 {
+        let read = |file: PathBuf| {
+            fs::read_to_string(file)
+                .unwrap_or_default()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("oom_kill ")
+                        .map(str::trim)
+                        .map(str::to_owned)
+                })
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        match groups {
+            Groups::V2(dir) => read(dir.join("memory.events")),
+            Groups::V1(dirs) => dirs
+                .iter()
+                .filter(|d| d.join("memory.oom_control").is_file())
+                .map(|d| read(d.join("memory.oom_control")))
+                .sum(),
+        }
+    }
+
+    fn members(groups: &Groups) -> Vec<i32> {
+        let mut pids: Vec<i32> = procs(groups)
+            .into_iter()
+            .flat_map(|f| {
+                fs::read_to_string(f)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|l| l.trim().parse().ok())
+                    .collect::<Vec<i32>>()
+            })
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    pub(super) fn stop_all(groups: &Groups) -> usize {
+        let found = members(groups).len();
+        for _ in 0..50 {
+            let pids = members(groups);
+            if pids.is_empty() {
+                break;
+            }
+            if let Groups::V2(dir) = groups
+                && dir.join("cgroup.kill").is_file()
+            {
+                let _ = fs::write(dir.join("cgroup.kill"), "1");
+            } else {
+                for pid in pids {
+                    // SAFETY: kill only sends a signal.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        found
+    }
+
+    pub(super) fn remove(groups: &Groups) {
+        let dirs = match groups {
+            Groups::V2(dir) => vec![dir.clone()],
+            Groups::V1(dirs) => dirs.clone(),
+        };
+        for dir in dirs {
+            for _ in 0..50 {
+                if fs::remove_dir(&dir).is_ok() || !dir.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use std::process::Command;
+
+    use super::{Groups, Isolation, Limits};
+
+    const WHY: &str = "the sandbox of a job on its machine is made on Linux only, for now";
+
+    pub(super) fn probe_groups() -> Result<&'static str, String> {
+        Err(WHY.into())
+    }
+
+    pub(super) fn groups(_: &str, _: &Limits, _: u64) -> Result<(Groups, &'static str), String> {
+        Err(WHY.into())
+    }
+
+    pub(super) fn apply(_: &mut Command, _: Option<&Groups>, _: Option<Isolation>) {}
+
+    pub(super) fn network() -> Result<Isolation, String> {
+        Err(WHY.into())
+    }
+
+    pub(super) fn oom_kills(_: &Groups) -> u64 {
+        0
+    }
+
+    pub(super) fn stop_all(_: &Groups) -> usize {
+        0
+    }
+
+    pub(super) fn remove(_: &Groups) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_reports() {
+        assert_eq!(size(64 * 1024 * 1024), "64 MB");
+        assert_eq!(size(8 * 1024 * 1024 * 1024), "8 GB");
+        assert_eq!(size(512), "512 bytes");
+        let sandbox = Sandbox {
+            limits: Limits::default(),
+            groups: None,
+            network: None,
+            enforced: vec!["memory 64 MB, 1024 processes (cgroup v1)".into()],
+            missing: vec!["no network: this agent may make no network namespace".into()],
+            seen_oom: 0,
+        };
+        assert_eq!(
+            sandbox.report(),
+            [
+                "sandbox: memory 64 MB, 1024 processes (cgroup v1)",
+                "sandbox: not enforced: no network: this agent may make no network namespace",
+            ]
+        );
+    }
+}

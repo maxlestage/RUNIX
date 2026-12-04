@@ -739,12 +739,6 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             }
         }
     }
-    if job.resources.is_some() && job.container.is_none() {
-        output.line(
-            Stream::Runix,
-            "note: the resources of this job are not enforced by the local executor (that is the job of the sandbox)",
-        );
-    }
     let max_attempts = 1 + job.retry.as_ref().map_or(0, |r| r.max);
     let mut attempt = 0;
     let status = loop {
@@ -875,6 +869,22 @@ fn look_up(
     Ok((verdict, entry, key, signature, inputs))
 }
 
+/// What the sandbox holds a job on its machine to.
+fn sandbox_limits(resources: &runix_workflow::model::Resources) -> runix_sandbox::Limits {
+    runix_sandbox::Limits {
+        cpu: resources.cpu,
+        memory: resources
+            .memory
+            .as_deref()
+            .and_then(|m| runix_workflow::units::parse_size(m).ok()),
+        processes: None,
+        no_network: matches!(
+            resources.network,
+            Some(runix_workflow::model::Network::None | runix_workflow::model::Network::Restricted)
+        ),
+    }
+}
+
 /// Attempts started by this process: each one gets a folder (and a container) of its
 /// own, even when two agents of one process run jobs of the same name and number.
 static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -957,6 +967,26 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         }
         None => None,
     };
+    // On the machine itself: the sandbox holds its resources, where the system allows.
+    let mut sandbox = match (&container, &job.resources) {
+        (None, Some(resources)) => {
+            let sandbox = runix_sandbox::Sandbox::new(
+                &format!("runix-{}-{unique}", std::process::id()),
+                &sandbox_limits(resources),
+            );
+            for line in sandbox.report() {
+                output.line(Stream::Runix, &line);
+            }
+            if resources.disk.is_some() {
+                output.line(
+                    Stream::Runix,
+                    "sandbox: not enforced: disk: a limit of disk is not held on the machine yet",
+                );
+            }
+            Some(sandbox)
+        }
+        _ => None,
+    };
     if let (Some(c), Some(s)) = (&container, &running_services)
         && let Err(e) = s.connect(&c.name)
     {
@@ -1035,7 +1065,20 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 }
                 let end = match &container {
                     Some(c) => c.run(command, &step_env, deadline, output),
-                    None => process::run(command, &workdir, &step_env, deadline, output),
+                    None => {
+                        let end = process::run(
+                            command,
+                            &workdir,
+                            &step_env,
+                            deadline,
+                            output,
+                            sandbox.as_ref(),
+                        );
+                        if let Some(line) = sandbox.as_mut().and_then(|s| s.out_of_memory()) {
+                            output.line(Stream::Runix, &line);
+                        }
+                        end
+                    }
                 };
                 if let Some(failed) = ended(end, step, output) {
                     result = Some(failed);
@@ -1097,7 +1140,20 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 let command = &found.manifest.run;
                 let end = match &container {
                     Some(c) => c.run(command, &step_env, deadline, output),
-                    None => process::run(command, &workdir, &step_env, deadline, output),
+                    None => {
+                        let end = process::run(
+                            command,
+                            &workdir,
+                            &step_env,
+                            deadline,
+                            output,
+                            sandbox.as_ref(),
+                        );
+                        if let Some(line) = sandbox.as_mut().and_then(|s| s.out_of_memory()) {
+                            output.line(Stream::Runix, &line);
+                        }
+                        end
+                    }
                 };
                 if let Some(failed) = ended(end, step, output) {
                     result = Some(failed);
@@ -1311,6 +1367,19 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     }
                 }
             }
+        }
+    }
+    // What the job left running is stopped with it.
+    if let Some(sandbox) = sandbox.take() {
+        let left = sandbox.stop_all();
+        if left > 0 {
+            output.line(
+                Stream::Runix,
+                &format!(
+                    "sandbox: {left} process{} left running, stopped",
+                    if left == 1 { "" } else { "es" }
+                ),
+            );
         }
     }
     if context.keep {

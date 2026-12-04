@@ -3162,6 +3162,8 @@ fn agent_status(json: bool, paint: &Paint) -> ExitCode {
     } else {
         println!("pools: [{}]", profile.pools.join(", "));
     }
+    // What a job on this machine (not in a container) can be held to.
+    println!("sandbox: {}", runix_sandbox::capabilities());
     ExitCode::SUCCESS
 }
 

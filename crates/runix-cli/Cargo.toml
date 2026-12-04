@@ -26,6 +26,7 @@ runix-notifications = { path = "../runix-notifications" }
 runix-plugin = { path = "../runix-plugin" }
 runix-runner = { path = "../runix-runner" }
 runix-runner-agent = { path = "../runix-runner-agent" }
+runix-sandbox = { path = "../runix-sandbox" }
 runix-scheduler = { path = "../runix-scheduler" }
 runix-secrets = { path = "../runix-secrets" }
 runix-security = { path = "../runix-security" }

@@ -174,6 +174,18 @@ runix agent run --server http://ci.example.org:7878 --capacity 2
 An agent detects what its machine is (system, architecture, CPUs, memory, disk, tools
 such as Git, Docker, Xcode, Swift, the simulators of a Mac) and sends it when it
 registers: the scheduler only gives it the jobs it can run, and says why a job waits.
+A job that runs on the machine itself (not in a container) and declares `resources` is
+held to them by the sandbox, on Linux: a cgroup of its own, made under the cgroup of
+the agent (cgroup v2, where the agent's group hands down the controllers `memory`,
+`cpu` and `pids`, as a systemd service with `Delegate=yes` does; or cgroup v1),
+which every command of the job joins before it starts; a network namespace of its own
+for `network: none` (a user namespace first, where the agent is not root and the system
+allows one); and every process it leaves running stopped at its end. What the system
+does not allow is said in the log of the job (`sandbox: not enforced: …`), and the job
+runs anyway; `runix agent status` says what this machine can hold a job to. A limit of
+disk is not held on the machine yet. On another system than Linux, nothing is held
+yet, and the log says so.
+
 Between the compatible machines that have room, a job with `cache` goes first to a
 machine that holds its cache: an agent keeps the cache of each repository from one job
 to the next (in `cache/` of its work folder, out of the fresh clone of each job), and
