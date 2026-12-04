@@ -2,13 +2,15 @@
 //! project, read from its lockfiles (`Cargo.lock`, `package-lock.json`): every
 //! third-party package, at its exact version, with its package URL, its checksum and
 //! what it depends on, written as CycloneDX 1.6 or SPDX 2.3, in JSON; and the known
-//! vulnerabilities of those packages, from OSV ([`vulns`]).
+//! vulnerabilities of those packages, from OSV ([`vulns`]), and of the packages installed
+//! in a container image ([`image`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod iac;
+pub mod image;
 pub mod leaks;
 pub mod vulns;
 
@@ -18,7 +20,7 @@ use serde_json::{Value, json};
 /// A package the project depends on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Component {
-    /// `cargo` or `npm`.
+    /// `cargo` or `npm`; `apk` or `deb` for the packages of an image.
     pub ecosystem: &'static str,
     pub name: String,
     pub version: String,

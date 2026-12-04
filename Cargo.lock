@@ -2385,10 +2385,12 @@ name = "runix-security"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "getrandom 0.4.3",
  "regex",
  "serde-saphyr",
  "serde_json",
+ "tar",
  "toml",
  "ureq",
 ]
