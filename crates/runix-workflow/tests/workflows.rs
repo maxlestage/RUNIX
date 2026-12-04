@@ -497,3 +497,106 @@ fn a_federate_step_names_a_peer_and_a_workflow_of_the_project() {
     );
     assert_eq!(found.len(), 4, "{found:#?}");
 }
+
+/// The matrix of Travis CI and more: combinations removed, added, allowed to fail.
+const FULL_MATRIX: &str = r#"jobs:
+  test:
+    runner: "${{ matrix.os }}"
+    matrix:
+      os: [linux, macos]
+      rust: [stable, beta, nightly]
+      exclude:
+        - { os: macos, rust: beta }
+      include:
+        - { os: linux, rust: "1.85", msrv: true }
+        - { os: linux, rust: stable }
+      allow_failures:
+        - { rust: nightly }
+    steps:
+      - run: rustup default ${{ matrix.rust }} && cargo test
+  lint:
+    runner: linux
+    allow_failure: true
+    steps:
+      - run: cargo clippy
+  report:
+    runner: linux
+    needs: [test, lint]
+    steps:
+      - run: echo done
+"#;
+
+#[test]
+fn a_matrix_with_combinations_removed_added_and_allowed_to_fail() {
+    let plan = plan(&parse(FULL_MATRIX).unwrap(), &Context::default());
+    let ids: Vec<&str> = plan.jobs.iter().map(|j| j.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "test (linux, stable)",
+            "test (linux, beta)",
+            "test (linux, nightly)",
+            "test (macos, stable)",
+            "test (macos, nightly)",
+            "test (linux, 1.85, true)",
+            "lint",
+            "report",
+        ]
+    );
+    let allowed: Vec<&str> = plan
+        .jobs
+        .iter()
+        .filter(|j| j.allow_failure)
+        .map(|j| j.id.as_str())
+        .collect();
+    assert_eq!(
+        allowed,
+        ["test (linux, nightly)", "test (macos, nightly)", "lint"]
+    );
+    assert_eq!(plan.jobs[5].matrix["msrv"], "true");
+    assert_eq!(plan.jobs[5].steps[0], "rustup default 1.85 && cargo test");
+    assert_eq!(plan.jobs[7].needs, vec![0, 1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn a_matrix_of_included_combinations_only() {
+    let plan = plan(
+        &parse("jobs:\n  t:\n    runner: linux\n    matrix:\n      include:\n        - { node: 22 }\n        - { node: 24, experimental: true }\n      allow_failures: [{ experimental: true }]\n    steps: [{ run: \"echo ${{ matrix.node }}\" }]\n").unwrap(),
+        &Context::default(),
+    );
+    let ids: Vec<(&str, bool)> = plan
+        .jobs
+        .iter()
+        .map(|j| (j.id.as_str(), j.allow_failure))
+        .collect();
+    assert_eq!(ids, [("t (22)", false), ("t (24, true)", true)]);
+}
+
+#[test]
+fn checks_what_a_matrix_removes_adds_and_allows() {
+    let found = problems(
+        "jobs:\n  t:\n    runner: linux\n    matrix:\n      os: [linux]\n      exclude: [{ os: windows }, { arch: arm64 }]\n      include: [{}]\n      allow_failures: [{ os: macos }]\n    steps: [checkout]\n",
+    );
+    for expected in [
+        "matrix exclude { os: windows } matches no combination",
+        "matrix exclude { arch: arm64 }: `arch` is not an axis of the matrix",
+        "matrix include: an empty combination",
+        "matrix allow_failures { os: macos } matches no combination",
+    ] {
+        assert!(
+            found.iter().any(|p| p.contains(expected)),
+            "{expected}: {found:?}"
+        );
+    }
+    let Err(Error::Syntax(message)) = parse(
+        "jobs:\n  t:\n    runner: linux\n    matrix:\n      include: [linux]\n    steps: [checkout]\n",
+    ) else {
+        panic!("an include of values must be refused");
+    };
+    assert!(
+        message.contains("matrix `include` is a list of combinations"),
+        "{message}"
+    );
+    // The full matrix above is right as it is.
+    parse(FULL_MATRIX).unwrap();
+}

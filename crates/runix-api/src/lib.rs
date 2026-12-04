@@ -1347,7 +1347,7 @@ fn needs(pipeline: &Pipeline, i: usize) -> Needs {
     let mut all = true;
     for &n in &pipeline.plan.jobs[i].needs {
         match &pipeline.jobs[n].state {
-            JobState::Done(s) if s.lets_through() => {}
+            JobState::Done(s) if s.lets_through_as(pipeline.plan.jobs[n].allow_failure) => {}
             JobState::Done(s) => {
                 let other = &pipeline.plan.jobs[n].id;
                 return Needs::Blocked(Status::Skipped(match s {
@@ -2147,12 +2147,13 @@ fn view(p: &Pipeline) -> PipelineView {
         priority: p.plan.priority,
         source: p.source.clone(),
         branch: p.branch.clone(),
-        outcome: done.map(|jobs| runix_executor::outcome(&jobs)),
+        outcome: done.map(|jobs| runix_executor::outcome_of(&p.plan, &jobs)),
         jobs: p
             .jobs
             .iter()
             .zip(&p.plan.jobs)
             .map(|(job, planned)| JobView {
+                allow_failure: planned.allow_failure,
                 id: planned.id.clone(),
                 runner: Some(planned.target.clone()),
                 // Ready once queued and its dependencies done; a manual job waits for a

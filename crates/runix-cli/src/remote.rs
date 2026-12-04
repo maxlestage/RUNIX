@@ -558,7 +558,11 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
                     }
                 },
             };
-            println!("{line}");
+            if job.allow_failure && matches!(&job.state, JobState::Done(s) if s.is_failure()) {
+                println!("{line} {}", paint.dim("(allowed to fail)"));
+            } else {
+                println!("{line}");
+            }
             if matches!(
                 job.state,
                 JobState::Done(Status::Failed { .. } | Status::TimedOut { .. })

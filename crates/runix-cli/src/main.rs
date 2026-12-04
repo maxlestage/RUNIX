@@ -2354,6 +2354,12 @@ fn run_pipeline(
         context.branch.as_deref().unwrap_or("none")
     );
     let colour = paint.0;
+    let allowed: std::collections::HashSet<String> = plan
+        .jobs
+        .iter()
+        .filter(|j| j.allow_failure)
+        .map(|j| j.id.clone())
+        .collect();
     let print = move |event: &Event| {
         let paint = Paint(colour);
         match event {
@@ -2410,7 +2416,11 @@ fn run_pipeline(
                     }
                     Status::Cancelled(why) => format!("{} {id} cancelled: {why}", paint.dim("⊗")),
                 };
-                println!("{line}");
+                if allowed.contains(id) && result.status.is_failure() {
+                    println!("{line} {}", paint.dim("(allowed to fail)"));
+                } else {
+                    println!("{line}");
+                }
             }
         }
     };

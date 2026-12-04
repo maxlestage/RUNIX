@@ -72,7 +72,8 @@ pipeline and `GET /api/v1/pipelines/{pipeline}` show it.
 | `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
 | `if` | A condition on `branch`, `tag` and `event`, with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
 | `manual` | Waits for an approval (`--approve NAME` or `--approve all`, or the web interface) |
-| `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps |
+| `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
+| `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
 | `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, measured every second), beyond which the running step is stopped; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none` (and `restricted`), and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on both, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
@@ -113,6 +114,43 @@ pipeline:
         - checkout
         - run: ./publish.sh
 ```
+
+### Matrix
+
+Every combination of the values of the axes is a job, named after its values
+(`test (linux, stable)`). Three words of a matrix are not axes:
+
+- `exclude`: the combinations that have all these values are removed;
+- `include`: combinations added after them, unless they are there already; they may
+  give values of their own (`msrv: true`), that only their job has, in its name and in
+  `${{ matrix.NAME }}`; a matrix of `include` alone is a list of jobs;
+- `allow_failures`: the combinations that have all these values may fail, as a job with
+  `allow_failure: true`: the pipeline passes when only they failed, and the jobs that
+  depend on them still run.
+
+A value of these lists that names no axis, or matches no combination, is refused by
+`runix validate`; so is a matrix of more than 256 jobs.
+
+```yaml
+jobs:
+  test:
+    runner: "${{ matrix.os }}"
+    matrix:
+      os: [linux, macos]
+      rust: [stable, beta, nightly]
+      exclude:
+        - { os: macos, rust: beta }
+      include:
+        - { os: linux, rust: "1.85", msrv: true }
+      allow_failures:
+        - { rust: nightly }
+    steps:
+      - run: rustup default ${{ matrix.rust }} && cargo test
+```
+
+Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
+`test (macos, stable)`, `test (macos, nightly)` and `test (linux, 1.85, true)`; the two
+`nightly` ones may fail.
 
 ### Services
 

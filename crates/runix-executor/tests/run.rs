@@ -559,3 +559,61 @@ fn a_job_gets_only_the_secrets_it_names_masked_in_its_log() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn jobs_allowed_to_fail_neither_fail_the_pipeline_nor_stop_what_follows() {
+    let dir = project("allowed");
+    let workflow = r#"jobs:
+  test:
+    runner: linux
+    matrix:
+      channel: [stable, nightly]
+      include:
+        - { channel: beta }
+      allow_failures:
+        - { channel: nightly }
+    steps:
+      - run: test "${{ matrix.channel }}" != nightly && echo "tested on ${{ matrix.channel }}"
+  lint:
+    runner: linux
+    allow_failure: true
+    steps:
+      - run: exit 3
+  report:
+    runner: linux
+    needs: [test, lint]
+    steps:
+      - run: echo reported
+"#;
+    let (report, lines) = go(&dir, workflow, |_| {});
+    assert_eq!(report.outcome, Outcome::Passed, "{:#?}", report.jobs);
+    assert_eq!(*status(&report, "test (stable)"), Status::Passed);
+    assert_eq!(*status(&report, "test (beta)"), Status::Passed);
+    assert!(matches!(
+        status(&report, "test (nightly)"),
+        Status::Failed { .. }
+    ));
+    assert_eq!(
+        *status(&report, "lint"),
+        Status::Failed {
+            step: 1,
+            code: Some(3)
+        }
+    );
+    assert_eq!(*status(&report, "report"), Status::Passed);
+    assert!(lines.contains(&("report".to_owned(), "reported".to_owned())));
+    // A required job that fails still fails the pipeline.
+    let (report, _) = go(
+        &dir,
+        &workflow.replace(
+            "allow_failures:\n        - { channel: nightly }",
+            "exclude:\n        - { channel: stable }",
+        ),
+        |_| {},
+    );
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert!(matches!(
+        status(&report, "report"),
+        Status::Skipped(why) if why == "test (nightly) did not pass"
+    ));
+}

@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::condition::{self, Context};
-use crate::model::{Execution, Job, Resources, RetryReason, Runner, Scalar, Step};
+use crate::model::{Execution, Job, Matrix, Resources, RetryReason, Runner, Scalar, Step};
 use crate::units;
 use crate::{Workflow, matrix_references};
 
@@ -89,6 +89,9 @@ pub struct PlannedJob {
     pub job: String,
     /// The values of its matrix, if any.
     pub matrix: IndexMap<String, String>,
+    /// Its failure does not fail the pipeline, nor stop the jobs that depend on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_failure: bool,
     /// Indexes, in the plan, of the jobs it waits for.
     pub needs: Vec<usize>,
     /// Its stage, from 0.
@@ -165,10 +168,45 @@ impl Plan {
     }
 }
 
-/// Every combination of the values of a matrix, in the order of its axes.
-fn combinations(matrix: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>> {
+/// Every combination of a matrix: those of its axes, in their order, but the
+/// excluded ones, then the included ones that are not there yet.
+pub fn combinations(matrix: &Matrix) -> Vec<IndexMap<String, String>> {
+    let mut out = if matrix.axes.is_empty() {
+        Vec::new()
+    } else {
+        product(&matrix.axes)
+    };
+    out.retain(|combination| !matrix.exclude.iter().any(|e| matches(combination, e)));
+    for added in &matrix.include {
+        // The axes first, in their order, then its own values.
+        let mut combination: IndexMap<String, String> = matrix
+            .axes
+            .keys()
+            .filter_map(|axis| Some((axis.clone(), added.get(axis)?.to_string())))
+            .collect();
+        for (key, value) in added {
+            if !combination.contains_key(key) {
+                combination.insert(key.clone(), value.to_string());
+            }
+        }
+        if !out.contains(&combination) {
+            out.push(combination);
+        }
+    }
+    out
+}
+
+/// The combination has every value of `pattern`.
+pub fn matches(combination: &IndexMap<String, String>, pattern: &IndexMap<String, Scalar>) -> bool {
+    pattern
+        .iter()
+        .all(|(key, value)| combination.get(key) == Some(&value.to_string()))
+}
+
+/// Every combination of the values of the axes, in their order.
+fn product(axes: &IndexMap<String, Vec<Scalar>>) -> Vec<IndexMap<String, String>> {
     let mut out = vec![IndexMap::new()];
-    for (axis, values) in matrix {
+    for (axis, values) in axes {
         let mut next = Vec::with_capacity(out.len() * values.len());
         for partial in &out {
             for value in values {
@@ -355,6 +393,12 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             .as_ref()
             .map_or_else(|| vec![IndexMap::new()], combinations);
         for values in combos {
+            let allow_failure = job.allow_failure
+                || job.matrix.as_ref().is_some_and(|m| {
+                    m.allow_failures
+                        .iter()
+                        .any(|pattern| matches(&values, pattern))
+                });
             let id = if values.is_empty() {
                 name.clone()
             } else {
@@ -425,6 +469,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     _ => None,
                 },
                 matrix: values,
+                allow_failure,
                 needs: Vec::new(),
                 stage: 0,
                 target,
