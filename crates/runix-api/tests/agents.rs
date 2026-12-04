@@ -576,3 +576,88 @@ fn a_server_that_restarts_carries_on_where_it_was() {
             .ok
     );
 }
+
+#[test]
+fn a_pipeline_whose_jobs_allowed_to_fail_failed_still_passes() {
+    let server = start(Duration::from_secs(30));
+    let (repo, commit) = repository("allowed");
+    let work = temp("allowed-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "this-machine".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let os = std::env::consts::OS;
+    let workflow = format!(
+        r#"
+jobs:
+  test:
+    runner: {os}
+    matrix:
+      channel: [stable, nightly]
+      exclude: [{{ channel: stable }}]
+      include: [{{ channel: beta }}]
+      allow_failures: [{{ channel: nightly }}]
+    steps:
+      - run: test "${{{{ matrix.channel }}}}" != nightly
+  lint:
+    runner: {os}
+    allow_failure: true
+    steps:
+      - run: exit 3
+  report:
+    runner: {os}
+    needs: [test, lint]
+    steps:
+      - run: echo reported
+"#
+    );
+    let id = submit(
+        &server,
+        &workflow,
+        Source {
+            repository: repo.display().to_string(),
+            revision: commit,
+        },
+    );
+    wait_until("the pipeline", || view(&server, id).outcome.is_some());
+    let v = view(&server, id);
+    let jobs: Vec<(&str, bool)> = v
+        .jobs
+        .iter()
+        .map(|j| (j.id.as_str(), j.allow_failure))
+        .collect();
+    assert_eq!(
+        jobs,
+        [
+            ("test (nightly)", true),
+            ("test (beta)", false),
+            ("lint", true),
+            ("report", false)
+        ]
+    );
+    assert!(matches!(
+        state(&v, "test (nightly)"),
+        JobState::Done(Status::Failed { .. })
+    ));
+    assert!(matches!(
+        state(&v, "lint"),
+        JobState::Done(Status::Failed { .. })
+    ));
+    assert_eq!(state(&v, "report"), &JobState::Done(Status::Passed));
+    assert_eq!(v.outcome, Some(runix_executor::Outcome::Passed));
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}

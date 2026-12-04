@@ -117,7 +117,11 @@ pub struct Job {
     pub manual: bool,
     /// One job per combination of the values of the axes.
     #[serde(default)]
-    pub matrix: Option<IndexMap<String, Vec<Scalar>>>,
+    pub matrix: Option<Matrix>,
+    /// Its failure does not fail the pipeline, nor stop the jobs that depend on it:
+    /// it is shown, as allowed to fail.
+    #[serde(default)]
+    pub allow_failure: bool,
     #[serde(default)]
     pub steps: Vec<Step>,
     #[serde(default)]
@@ -420,6 +424,64 @@ pub enum RetryReason {
     Timeout,
     /// The job itself failed.
     Failure,
+}
+
+/// The matrix of a job: its axes, whose every combination is a job, then the
+/// combinations removed (`exclude`), added (`include`) and allowed to fail
+/// (`allow_failures`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Matrix {
+    pub axes: IndexMap<String, Vec<Scalar>>,
+    /// Combinations removed: every one that has all these values.
+    pub exclude: Vec<IndexMap<String, Scalar>>,
+    /// Combinations added, after the removed ones (with values of their own, if need be).
+    pub include: Vec<IndexMap<String, Scalar>>,
+    /// The combinations that have all these values may fail.
+    pub allow_failures: Vec<IndexMap<String, Scalar>>,
+}
+
+/// The words of a matrix that are not axes.
+pub const MATRIX_WORDS: [&str; 3] = ["exclude", "include", "allow_failures"];
+
+impl<'de> Deserialize<'de> for Matrix {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Entry {
+            Values(Vec<Scalar>),
+            Combinations(Vec<IndexMap<String, Scalar>>),
+        }
+        let entries = IndexMap::<String, Entry>::deserialize(deserializer)?;
+        let mut matrix = Matrix::default();
+        for (key, entry) in entries {
+            let list = match key.as_str() {
+                "exclude" => &mut matrix.exclude,
+                "include" => &mut matrix.include,
+                "allow_failures" => &mut matrix.allow_failures,
+                _ => match entry {
+                    Entry::Values(values) => {
+                        matrix.axes.insert(key, values);
+                        continue;
+                    }
+                    Entry::Combinations(_) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "matrix axis `{key}` is a list of values, e.g. [stable, beta]"
+                        )));
+                    }
+                },
+            };
+            match entry {
+                Entry::Combinations(combinations) => *list = combinations,
+                Entry::Values(values) if values.is_empty() => {}
+                Entry::Values(_) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "matrix `{key}` is a list of combinations, e.g. [{{ os: linux, toolchain: beta }}]"
+                    )));
+                }
+            }
+        }
+        Ok(matrix)
+    }
 }
 
 /// A value of a matrix or of a parameter: text, a number or a boolean.

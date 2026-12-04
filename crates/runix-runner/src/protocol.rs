@@ -331,6 +331,9 @@ pub struct JobView {
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Note>,
+    /// Its failure does not fail the pipeline, nor stop the jobs that depend on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_failure: bool,
     /// Where it runs: `linux`, `macos · mac-native`…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,

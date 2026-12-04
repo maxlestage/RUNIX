@@ -221,6 +221,7 @@ mod tests {
 
     fn job(state: JobState, files: &[(&str, &str)], tools: &[(&str, &str)]) -> JobView {
         JobView {
+            allow_failure: false,
             id: "build".into(),
             state,
             agent: None,

@@ -450,26 +450,76 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         {
             say(format!("if: {e}"));
         }
-        let axes: Vec<&String> = job.matrix.iter().flat_map(|m| m.keys()).collect();
+        // The names a step may use: the axes, and the values of the included combinations.
+        let mut axes: Vec<&String> = Vec::new();
         if let Some(matrix) = &job.matrix {
-            if matrix.is_empty() {
+            axes.extend(matrix.axes.keys());
+            for added in &matrix.include {
+                for key in added.keys() {
+                    if !axes.contains(&key) {
+                        axes.push(key);
+                    }
+                }
+            }
+            if matrix.axes.is_empty() && matrix.include.is_empty() {
                 say("the matrix has no axis".to_owned());
             }
-            for (axis, values) in matrix {
+            for (axis, values) in &matrix.axes {
                 if values.is_empty() {
                     say(format!("matrix axis `{axis}` has no value"));
                 }
             }
-            let combinations: usize = matrix.values().map(Vec::len).product();
-            if combinations > MAX_MATRIX {
+            let product: usize = matrix.axes.values().map(Vec::len).product();
+            if product > MAX_MATRIX {
                 say(format!(
-                    "the matrix makes {combinations} jobs, more than {MAX_MATRIX}"
+                    "the matrix makes {product} jobs, more than {MAX_MATRIX}"
                 ));
+            } else {
+                let all = plan::combinations(matrix);
+                if all.len() > MAX_MATRIX {
+                    say(format!(
+                        "the matrix makes {} jobs, more than {MAX_MATRIX}",
+                        all.len()
+                    ));
+                }
+                let before_exclude = model::Matrix {
+                    exclude: Vec::new(),
+                    ..matrix.clone()
+                };
+                let every = plan::combinations(&before_exclude);
+                for (word, patterns, among) in [
+                    ("exclude", &matrix.exclude, &every),
+                    ("allow_failures", &matrix.allow_failures, &all),
+                ] {
+                    for pattern in patterns {
+                        let shown = pattern
+                            .iter()
+                            .map(|(k, v)| format!("{k}: {v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if pattern.is_empty() {
+                            say(format!("matrix {word}: an empty combination"));
+                        } else if let Some(key) = pattern.keys().find(|k| !axes.contains(k)) {
+                            say(format!(
+                                "matrix {word} {{ {shown} }}: `{key}` is not an axis of the matrix"
+                            ));
+                        } else if !among.iter().any(|c| plan::matches(c, pattern)) {
+                            say(format!(
+                                "matrix {word} {{ {shown} }} matches no combination"
+                            ));
+                        }
+                    }
+                }
+                for added in &matrix.include {
+                    if added.is_empty() {
+                        say("matrix include: an empty combination".to_owned());
+                    }
+                }
             }
         }
         for text in job_texts(job) {
             for name in matrix_references(text) {
-                if axes.is_empty() {
+                if job.matrix.is_none() {
                     say(format!(
                         "`matrix.{name}` is used, but the job has no matrix"
                     ));

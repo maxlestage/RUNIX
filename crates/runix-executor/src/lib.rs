@@ -63,6 +63,17 @@ impl Status {
     pub fn lets_through(&self) -> bool {
         matches!(self, Status::Passed | Status::Simulated | Status::Reused(_))
     }
+
+    /// It failed, or ran out of time: what a job allowed to fail may do.
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Status::Failed { .. } | Status::TimedOut { .. })
+    }
+
+    /// The jobs that depend on a job with this status may start, when it is allowed to
+    /// fail (`allow_failure`) or not.
+    pub fn lets_through_as(&self, allow_failure: bool) -> bool {
+        self.lets_through() || (allow_failure && self.is_failure())
+    }
 }
 
 /// The files of an artifact, with their SHA-256.
@@ -328,7 +339,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             if running >= options.parallel.max(1) {
                 break;
             }
-            if results[i].is_some() || handed[i] || !ready(job, &results) {
+            if results[i].is_some() || handed[i] || !ready(job, &results, plan) {
                 continue;
             }
             handed[i] = true;
@@ -369,7 +380,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
             })
         })
         .collect();
-    let outcome = outcome(&jobs);
+    let outcome = outcome_of(plan, &jobs);
     let report = Report {
         run,
         pipeline: plan.name.clone(),
@@ -420,12 +431,13 @@ pub fn history(project: &Path) -> Vec<Report> {
 }
 
 /// Every job it waits for has passed (or is simulated).
-fn ready(job: &PlannedJob, results: &[Option<JobResult>]) -> bool {
+fn ready(job: &PlannedJob, results: &[Option<JobResult>], plan: &Plan) -> bool {
     job.skip.is_none()
-        && job
-            .needs
-            .iter()
-            .all(|&n| results[n].as_ref().is_some_and(|r| r.status.lets_through()))
+        && job.needs.iter().all(|&n| {
+            results[n]
+                .as_ref()
+                .is_some_and(|r| r.status.lets_through_as(plan.jobs[n].allow_failure))
+        })
 }
 
 /// The status of a job that will not run, once that is known.
@@ -451,7 +463,7 @@ fn decide(
     for &n in &job.needs {
         match &results[n] {
             None => return None,
-            Some(r) if r.status.lets_through() => {}
+            Some(r) if r.status.lets_through_as(plan.jobs[n].allow_failure) => {}
             Some(r) => {
                 let other = &plan.jobs[n].id;
                 return Some(Status::Skipped(match r.status {
@@ -531,6 +543,26 @@ pub fn outcome(jobs: &[JobResult]) -> Outcome {
     } else {
         Outcome::Passed
     }
+}
+
+/// The outcome of a pipeline of `plan`: the failures of its jobs allowed to fail
+/// (`allow_failure`, `allow_failures` of a matrix) do not count.
+pub fn outcome_of(plan: &Plan, jobs: &[JobResult]) -> Outcome {
+    let counted: Vec<JobResult> = jobs
+        .iter()
+        .map(|j| {
+            let allowed = plan.jobs.iter().any(|p| p.id == j.id && p.allow_failure);
+            if allowed && j.status.is_failure() {
+                JobResult {
+                    status: Status::Passed,
+                    ..j.clone()
+                }
+            } else {
+                j.clone()
+            }
+        })
+        .collect();
+    outcome(&counted)
 }
 
 /// Where one job runs, when it is handed over on its own (by a RUNIX server to an
