@@ -820,3 +820,162 @@ fn the_infrastructure_as_code_is_checked_and_can_stop_a_pipeline() {
     let out = runix(&dir, &["pipeline", "run"]);
     assert!(out.status.success(), "{}", text(&out.stdout));
 }
+
+/// A stand-in for OSV, on a port of its own: busybox of Alpine v3.19 has one flaw. It
+/// keeps the queries it was asked.
+#[cfg(target_os = "linux")]
+fn osv_of_alpine(asked: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = header.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let answer = if path == "/v1/querybatch" {
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let queries = body["queries"].as_array().unwrap().clone();
+                let results: Vec<serde_json::Value> = queries
+                    .iter()
+                    .map(|q| {
+                        if q["package"]
+                            == serde_json::json!({ "name": "busybox", "ecosystem": "Alpine:v3.19" })
+                            && q["version"] == "1.36.1-r15"
+                        {
+                            serde_json::json!({ "vulns": [{ "id": "ALPINE-CVE-2023-42363" }] })
+                        } else {
+                            serde_json::json!({})
+                        }
+                    })
+                    .collect();
+                asked.lock().unwrap().extend(queries);
+                serde_json::json!({ "results": results })
+            } else {
+                serde_json::json!({
+                    "id": "ALPINE-CVE-2023-42363",
+                    "details": "A use-after-free vulnerability was discovered in xasprintf function in xfuncs_printf.c:344 in BusyBox v.1.36.1.",
+                    "upstream": ["CVE-2023-42363"],
+                    "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H" }],
+                    "affected": [
+                        { "package": { "name": "busybox", "ecosystem": "Alpine:v3.18" },
+                          "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.36.1-r7" }] }] },
+                        { "package": { "name": "busybox", "ecosystem": "Alpine:v3.19" },
+                          "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.36.1-r17" }] }] }
+                    ]
+                })
+            };
+            let text = answer.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    address
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_vulnerabilities_of_a_container_image() {
+    let docker = |args: &[&str]| {
+        Command::new("docker")
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let image = "alpine:3.19.0";
+    if !docker(&["image", "inspect", image]) && !docker(&["pull", "-q", image]) {
+        eprintln!("skipped: Docker cannot pull {image} here");
+        return;
+    }
+    let dir = folder("image-vulns");
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let osv = osv_of_alpine(asked.clone());
+    // An image of the local Docker: saved, read, its packages asked of OSV.
+    let out = runix(&dir, &["vulns", "--image", image, "--osv", &osv]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text.contains("medium pkg:apk/alpine/busybox@1.36.1-r15?distro=alpine-3.19.0 ALPINE-CVE-2023-42363 CVE-2023-42363 A use-after-free vulnerability was discovered in xasprintf function in xfuncs_printf.c:344 in BusyBox v.1.36.1. · fixed in 1.36.1-r17"),
+        "{text}"
+    );
+    let packages = asked.lock().unwrap().len();
+    assert!(
+        text.contains(&format!(
+            "✓ 1 vulnerability in {packages} packages (alpine:3.19.0: alpine 3.19.0)"
+        )),
+        "{text}"
+    );
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|q| q["package"]["ecosystem"] == "Alpine:v3.19")
+    );
+    // Its archive, from `docker image save`, as JSON: medium stops the step.
+    let archive = dir.join("alpine.tar");
+    assert!(docker(&[
+        "image",
+        "save",
+        image,
+        "-o",
+        archive.to_str().unwrap()
+    ]));
+    let out = runix(
+        &dir,
+        &[
+            "vulns",
+            "--image",
+            "alpine.tar",
+            "--osv",
+            &osv,
+            "--fail-on",
+            "medium",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        list,
+        serde_json::json!([{
+            "package": "pkg:apk/alpine/busybox@1.36.1-r15?distro=alpine-3.19.0",
+            "ids": ["ALPINE-CVE-2023-42363", "CVE-2023-42363"],
+            "summary": "A use-after-free vulnerability was discovered in xasprintf function in xfuncs_printf.c:344 in BusyBox v.1.36.1.",
+            "severity": "medium",
+            "score": 5.5,
+            "fixed": ["1.36.1-r17"],
+        }])
+    );
+    // Neither an archive nor an image.
+    let out = runix(
+        &dir,
+        &["vulns", "--image", "runix-no-such-image:0", "--osv", &osv],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("runix-no-such-image:0: not an archive, nor an image of the local Docker"),
+        "{out:?}"
+    );
+}

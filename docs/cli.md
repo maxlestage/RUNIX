@@ -37,6 +37,8 @@ runix sbom
 runix sbom --format spdx --output sbom.spdx.json
 runix vulns
 runix vulns --fail-on high --json
+runix vulns --image alpine:3.19.0
+runix vulns --image app.tar --fail-on high
 runix leaks
 runix leaks --history --json
 runix iac
@@ -59,7 +61,13 @@ JSON. `runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm an
 other advisories) about those packages: each known vulnerability once (under all its
 ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
 it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by
-default, or `high`, `medium`, `low`, `never`). `runix leaks` looks for credentials of
+default, or `high`, `medium`, `low`, `never`). With `--image`, it reads the packages
+installed in a container image instead: an archive of `docker image save` (or an image
+of the local Docker, which it saves first), its layers laid one over the other with
+their whiteouts, then the package database of its distribution, Alpine (`apk`), Debian
+or Ubuntu (`dpkg`, and the `status.d` of distroless images); each source package is
+asked of OSV in the advisories of its release (`Alpine:v3.19`, `Debian:13`,
+`Ubuntu:24.04:LTS`), with the versions of that release that fix it. `runix leaks` looks for credentials of
 known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
 private keys) in the files of the project, and with `--history` in every commit of
 every branch, with the commit that added each one; it never shows them whole, ignores a

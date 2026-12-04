@@ -1,0 +1,642 @@
+//! The packages installed in a container image, read from its layers: the archive that
+//! `docker image save` writes (an OCI layout, or the older Docker one), its layers laid
+//! one over the other as a container sees them (with their whiteouts), then the
+//! package database of its distribution: Alpine (`apk`), Debian or Ubuntu (`dpkg`,
+//! and the `status.d` of distroless images). Each package is named after its source
+//! package, the one the advisories of these distributions are about.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::Component;
+
+/// The distribution of an image, from its `os-release`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Distro {
+    /// `alpine`, `debian`, `ubuntu`…
+    pub id: String,
+    /// `3.22.2`, `13`, `24.04`…
+    pub version: String,
+    /// `Alpine Linux v3.22`, `Debian GNU/Linux 13 (trixie)`…
+    pub name: String,
+}
+
+/// What an image is made of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub distro: Distro,
+    /// Its source packages, each once at each version.
+    pub components: Vec<Component>,
+    pub layers: usize,
+    /// Its names (`alpine:3`), when the archive gives them.
+    pub tags: Vec<String>,
+}
+
+/// A file of a layer that matters here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Content {
+    Data(Vec<u8>),
+    /// A symbolic link, to this target (as written).
+    Symlink(String),
+    /// A hard link, to this path of the image.
+    Hardlink(String),
+}
+
+/// What a layer changes among the files that matter.
+#[derive(Clone, Debug, Default)]
+struct Layer {
+    files: BTreeMap<String, Content>,
+    /// Paths it deletes (`.wh.NAME`).
+    removed: Vec<String>,
+    /// Folders whose content below it hides (`.wh..wh..opq`).
+    opaque: Vec<String>,
+}
+
+fn wanted(path: &str) -> bool {
+    matches!(
+        path,
+        "lib/apk/db/installed" | "var/lib/dpkg/status" | "etc/os-release" | "usr/lib/os-release"
+    ) || path
+        .strip_prefix("var/lib/dpkg/status.d/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+/// A path of an archive, without `./` nor `/` in front nor at the end.
+fn clean(path: &str) -> String {
+    let mut path = path.trim_end_matches('/');
+    loop {
+        if let Some(rest) = path.strip_prefix("./") {
+            path = rest;
+        } else if let Some(rest) = path.strip_prefix('/') {
+            path = rest;
+        } else {
+            break;
+        }
+    }
+    path.to_owned()
+}
+
+/// The files that matter of one layer (a tar, compressed with gzip or not).
+fn layer(reader: impl Read) -> Result<Layer, String> {
+    let mut reader = BufReader::new(reader);
+    let head = reader.fill_buf().map_err(|e| e.to_string())?;
+    let magic = head.get(..4).unwrap_or(head).to_vec();
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        return read_layer(flate2::read::GzDecoder::new(reader));
+    }
+    if magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        return Err("a layer compressed with zstd: not read (gzip or none is)".into());
+    }
+    read_layer(reader)
+}
+
+fn read_layer(reader: impl Read) -> Result<Layer, String> {
+    let mut archive = tar::Archive::new(reader);
+    let mut out = Layer::default();
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let path = clean(&entry.path().map_err(|e| e.to_string())?.to_string_lossy());
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((dir, name)) => (format!("{dir}/"), name.to_owned()),
+            None => (String::new(), path.clone()),
+        };
+        if name == ".wh..wh..opq" {
+            out.opaque.push(dir);
+            continue;
+        }
+        if let Some(gone) = name.strip_prefix(".wh.") {
+            out.removed.push(format!("{dir}{gone}"));
+            continue;
+        }
+        if !wanted(&path) {
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        let content = if kind.is_symlink() {
+            let target = entry.link_name().map_err(|e| e.to_string())?;
+            Content::Symlink(
+                target
+                    .map(|t| t.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        } else if kind.is_hard_link() {
+            let target = entry.link_name().map_err(|e| e.to_string())?;
+            Content::Hardlink(clean(
+                &target
+                    .map(|t| t.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ))
+        } else if kind.is_file() {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            Content::Data(data)
+        } else {
+            continue;
+        };
+        out.files.insert(path, content);
+    }
+    Ok(out)
+}
+
+/// The files that matter of the image: its layers, from the first to the last, each
+/// over the one before.
+fn merge(layers: &[Layer]) -> BTreeMap<String, Content> {
+    let mut files: BTreeMap<String, Content> = BTreeMap::new();
+    for layer in layers {
+        for dir in &layer.opaque {
+            files.retain(|path, _| !path.starts_with(dir.as_str()));
+        }
+        for gone in &layer.removed {
+            files.retain(|path, _| path != gone && !path.starts_with(&format!("{gone}/")));
+        }
+        for (path, content) in &layer.files {
+            files.insert(path.clone(), content.clone());
+        }
+    }
+    files
+}
+
+/// A path with its `.` and `..` resolved, without `/` in front.
+fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+/// The content of a file of the image, through its links.
+fn read(files: &BTreeMap<String, Content>, path: &str) -> Option<Vec<u8>> {
+    let mut path = path.to_owned();
+    for _ in 0..8 {
+        match files.get(&path)? {
+            Content::Data(data) => return Some(data.clone()),
+            Content::Hardlink(target) => path = target.clone(),
+            Content::Symlink(target) => {
+                let joined = if target.starts_with('/') {
+                    target.clone()
+                } else {
+                    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    format!("{dir}/{target}")
+                };
+                path = normalize(&joined);
+            }
+        }
+    }
+    None
+}
+
+/// The distribution an `os-release` describes.
+pub fn os_release(text: &str) -> Option<Distro> {
+    let mut fields: BTreeMap<&str, String> = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.trim().split_once('=') {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(value);
+            fields.insert(key.trim(), value.to_owned());
+        }
+    }
+    let id = fields.get("ID")?.clone();
+    Some(Distro {
+        version: fields.get("VERSION_ID").cloned().unwrap_or_default(),
+        name: fields
+            .get("PRETTY_NAME")
+            .or_else(|| fields.get("NAME"))
+            .cloned()
+            .unwrap_or_else(|| id.clone()),
+        id,
+    })
+}
+
+/// The installed packages of an apk database (`lib/apk/db/installed`), as (source
+/// package, version): its origin (`o:`), or its name (`P:`) without one.
+pub fn apk_installed(text: &str) -> Vec<(String, String)> {
+    let mut out = BTreeSet::new();
+    for block in text.split("\n\n") {
+        let (mut name, mut origin, mut version) = (None, None, None);
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("P:") {
+                name = Some(v.trim());
+            } else if let Some(v) = line.strip_prefix("o:") {
+                origin = Some(v.trim());
+            } else if let Some(v) = line.strip_prefix("V:") {
+                version = Some(v.trim());
+            }
+        }
+        if let (Some(source), Some(version)) = (origin.or(name), version) {
+            out.insert((source.to_owned(), version.to_owned()));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The installed packages of a dpkg status file, as (source package, version): the
+/// package's `Source:` (with its own version when it gives one), or the package itself.
+pub fn dpkg_status(text: &str) -> Vec<(String, String)> {
+    let mut out = BTreeSet::new();
+    for stanza in text.split("\n\n") {
+        let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
+        for line in stanza.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once(':') {
+                fields.insert(key.trim(), value.trim());
+            }
+        }
+        // Without `Status:` (the `status.d` of distroless images), it is installed.
+        if fields
+            .get("Status")
+            .is_some_and(|s| !s.ends_with(" installed") || s.contains("not-installed"))
+        {
+            continue;
+        }
+        let (Some(package), Some(version)) = (fields.get("Package"), fields.get("Version")) else {
+            continue;
+        };
+        let (source, version) = match fields.get("Source") {
+            Some(source) => match source.split_once(' ') {
+                Some((name, own)) => (
+                    name.trim(),
+                    own.trim()
+                        .trim_start_matches('(')
+                        .trim_end_matches(')')
+                        .trim(),
+                ),
+                None => (*source, *version),
+            },
+            None => (*package, *version),
+        };
+        out.insert((source.to_owned(), version.to_owned()));
+    }
+    out.into_iter().collect()
+}
+
+/// A part of a package URL, with what it may not hold as such encoded.
+fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '~') {
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// The package URL of a package of a distribution:
+/// `pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2`.
+pub fn purl(distro: &Distro, name: &str, version: &str) -> String {
+    let kind = if distro.id == "alpine" { "apk" } else { "deb" };
+    format!(
+        "pkg:{kind}/{}/{}@{}?distro={}-{}",
+        distro.id,
+        encode(name),
+        encode(version),
+        distro.id,
+        distro.version
+    )
+}
+
+/// What an image is made of, from the files of its layers, laid in order.
+fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
+    let files = merge(layers);
+    let release = read(&files, "etc/os-release")
+        .or_else(|| read(&files, "usr/lib/os-release"))
+        .ok_or("no os-release in the image (etc/os-release, usr/lib/os-release)")?;
+    let distro = os_release(&String::from_utf8_lossy(&release))
+        .ok_or("an os-release without ID in the image")?;
+    let packages = match distro.id.as_str() {
+        "alpine" => {
+            let db = read(&files, "lib/apk/db/installed")
+                .ok_or("no apk database in the image (lib/apk/db/installed)")?;
+            apk_installed(&String::from_utf8_lossy(&db))
+        }
+        "debian" | "ubuntu" => {
+            let mut text = read(&files, "var/lib/dpkg/status")
+                .map(|d| String::from_utf8_lossy(&d).into_owned())
+                .unwrap_or_default();
+            for path in files.keys() {
+                if path.starts_with("var/lib/dpkg/status.d/")
+                    && let Some(data) = read(&files, path)
+                {
+                    text.push_str("\n\n");
+                    text.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+            if text.trim().is_empty() {
+                return Err("no dpkg database in the image (var/lib/dpkg/status)".into());
+            }
+            dpkg_status(&text)
+        }
+        _ => {
+            return Err(format!(
+                "the packages of {} are not read (those of Alpine, Debian and Ubuntu are)",
+                distro.name
+            ));
+        }
+    };
+    let components = packages
+        .into_iter()
+        .map(|(name, version)| Component {
+            ecosystem: if distro.id == "alpine" { "apk" } else { "deb" },
+            purl: purl(&distro, &name, &version),
+            name,
+            version,
+            hash: None,
+            source: None,
+            depends_on: Vec::new(),
+        })
+        .collect();
+    Ok(Image {
+        distro,
+        components,
+        layers: layers.len(),
+        tags,
+    })
+}
+
+/// An entry of the outer archive: a layer read, or a link to another entry.
+enum Entry {
+    Layer(Layer),
+    Link(String),
+}
+
+/// What the image of an archive written by `docker image save` (or `podman save`) is
+/// made of: the first image of its `manifest.json`.
+pub fn read_archive(archive: &Path) -> Result<Image, String> {
+    let open = || {
+        std::fs::File::open(archive)
+            .map(|f| tar::Archive::new(BufReader::new(f)))
+            .map_err(|e| format!("{}: {e}", archive.display()))
+    };
+    let broken = |e: std::io::Error| format!("{}: {e}", archive.display());
+    // Its manifest first: where its layers are, in order.
+    let mut manifest: Option<Value> = None;
+    for entry in open()?.entries().map_err(broken)? {
+        let mut entry = entry.map_err(broken)?;
+        if clean(&entry.path().map_err(broken)?.to_string_lossy()) == "manifest.json" {
+            let mut text = String::new();
+            entry.read_to_string(&mut text).map_err(broken)?;
+            manifest = Some(
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("{}: manifest.json: {e}", archive.display()))?,
+            );
+            break;
+        }
+    }
+    let manifest = manifest.ok_or_else(|| {
+        format!(
+            "{}: not an image archive (no manifest.json): one of `docker image save`",
+            archive.display()
+        )
+    })?;
+    let first = &manifest[0];
+    let names: Vec<String> = first["Layers"]
+        .as_array()
+        .ok_or_else(|| format!("{}: manifest.json without layers", archive.display()))?
+        .iter()
+        .filter_map(|l| l.as_str().map(clean))
+        .collect();
+    let tags = first["RepoTags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_owned))
+        .collect();
+    // Then each layer (the same one is read once, wherever it is used).
+    let mut read: BTreeMap<String, Entry> = BTreeMap::new();
+    for entry in open()?.entries().map_err(broken)? {
+        let entry = entry.map_err(broken)?;
+        let path = clean(&entry.path().map_err(broken)?.to_string_lossy());
+        if !names.contains(&path) || read.contains_key(&path) {
+            continue;
+        }
+        if entry.header().entry_type().is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(broken)?
+                .map(|t| t.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let link = Entry::Link(normalize(&format!("{dir}/{target}")));
+            read.insert(path, link);
+            continue;
+        }
+        let layer = layer(entry).map_err(|e| format!("{}: {path}: {e}", archive.display()))?;
+        read.insert(path, Entry::Layer(layer));
+    }
+    let mut layers = Vec::new();
+    for name in &names {
+        let mut at = name.clone();
+        let layer = loop {
+            match read.get(&at) {
+                Some(Entry::Layer(layer)) => break layer.clone(),
+                Some(Entry::Link(target)) if *target != at => at = target.clone(),
+                _ => {
+                    return Err(format!(
+                        "{}: the layer {name} is not in the archive",
+                        archive.display()
+                    ));
+                }
+            }
+        };
+        layers.push(layer);
+    }
+    inventory(&layers, tags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_databases() {
+        let apk = "C:Q1abc=\nP:busybox\nV:1.37.0-r18\no:busybox\n\nP:ssl_client\nV:1.37.0-r18\no:busybox\n\nP:libcrypto3\nV:3.5.1-r0\no:openssl\n\nP:alpine-baselayout\nV:3.7.0-r0\n";
+        assert_eq!(
+            apk_installed(apk),
+            [
+                ("alpine-baselayout".to_owned(), "3.7.0-r0".to_owned()),
+                ("busybox".into(), "1.37.0-r18".into()),
+                ("openssl".into(), "3.5.1-r0".into()),
+            ]
+        );
+        let dpkg = "Package: libssl3t64\nStatus: install ok installed\nSource: openssl\nVersion: 3.5.1-1\nDescription: Secure Sockets Layer\n toolkit\n\nPackage: libc6\nStatus: install ok installed\nSource: glibc (2.41-12)\nVersion: 2.41-12+b1\n\nPackage: old\nStatus: deinstall ok config-files\nVersion: 1.0\n\nPackage: bash\nStatus: install ok installed\nVersion: 5.2.37-2\n";
+        assert_eq!(
+            dpkg_status(dpkg),
+            [
+                ("bash".to_owned(), "5.2.37-2".to_owned()),
+                ("glibc".into(), "2.41-12".into()),
+                ("openssl".into(), "3.5.1-1".into()),
+            ]
+        );
+        let distro = os_release(
+            "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nID=debian\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                distro.id.as_str(),
+                distro.version.as_str(),
+                distro.name.as_str()
+            ),
+            ("debian", "13", "Debian GNU/Linux 13 (trixie)")
+        );
+        assert_eq!(
+            purl(&distro, "libstdc++", "1:2.0+b1"),
+            "pkg:deb/debian/libstdc%2B%2B@1%3A2.0%2Bb1?distro=debian-13"
+        );
+    }
+
+    /// A tar of these files: (path, content), or (path, `-> target`) for a symlink.
+    fn tar(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, content) in files {
+            let mut header = tar::Header::new_gnu();
+            if let Some(target) = content.strip_prefix("-> ") {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                builder.append_link(&mut header, path, target).unwrap();
+            } else {
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                builder
+                    .append_data(&mut header, path, content.as_bytes())
+                    .unwrap();
+            }
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn the_layers_of_an_archive_laid_one_over_the_other() {
+        use std::io::Write;
+        let base = tar(&[
+            ("etc/os-release", "-> ../usr/lib/os-release"),
+            (
+                "usr/lib/os-release",
+                "ID=debian\nVERSION_ID=\"12\"\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n",
+            ),
+            (
+                "var/lib/dpkg/status",
+                "Package: bash\nStatus: install ok installed\nVersion: 5.2.15-2\n\nPackage: curl\nStatus: install ok installed\nVersion: 7.88.1-10\n",
+            ),
+            (
+                "var/lib/dpkg/status.d/tzdata",
+                "Package: tzdata\nVersion: 2024a-0\n",
+            ),
+            ("var/lib/dpkg/status.d/gone", "Package: gone\nVersion: 1\n"),
+            ("usr/bin/bash", "binary"),
+        ]);
+        // The second layer, compressed: curl removed then upgraded, a file deleted.
+        let top = {
+            let plain = tar(&[
+                (
+                    "var/lib/dpkg/status",
+                    "Package: bash\nStatus: install ok installed\nVersion: 5.2.15-2\n\nPackage: curl\nStatus: install ok installed\nVersion: 7.88.1-10+deb12u5\n",
+                ),
+                ("var/lib/dpkg/status.d/.wh.gone", ""),
+            ]);
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&plain).unwrap();
+            gz.finish().unwrap()
+        };
+        let manifest = r#"[{"Config":"blobs/sha256/c","RepoTags":["app:1"],"Layers":["blobs/sha256/a","blobs/sha256/b","blobs/sha256/a2"]}]"#;
+        // The OCI layout of `docker image save`, the manifest after the layers, and a
+        // layer used twice.
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, path, data).unwrap();
+        };
+        add("blobs/sha256/a", &base);
+        add("blobs/sha256/b", &top);
+        add("manifest.json", manifest.as_bytes());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        builder
+            .append_link(&mut header, "blobs/sha256/a2", "a")
+            .unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let dir = std::env::temp_dir().join(format!("runix-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.tar");
+        std::fs::write(&file, bytes).unwrap();
+
+        // Read with the base layer on top again: the old curl is back.
+        let image = read_archive(&file).unwrap();
+        assert_eq!(image.layers, 3);
+        assert_eq!(image.tags, ["app:1"]);
+        assert_eq!(image.distro.name, "Debian GNU/Linux 12 (bookworm)");
+        let packages: Vec<&str> = image.components.iter().map(|c| c.purl.as_str()).collect();
+        assert_eq!(
+            packages,
+            [
+                "pkg:deb/debian/bash@5.2.15-2?distro=debian-12",
+                "pkg:deb/debian/curl@7.88.1-10?distro=debian-12",
+                "pkg:deb/debian/gone@1?distro=debian-12",
+                "pkg:deb/debian/tzdata@2024a-0?distro=debian-12",
+            ]
+        );
+
+        // Only the two first layers: the whiteout and the new status hold.
+        let manifest = r#"[{"Layers":["blobs/sha256/a","blobs/sha256/b"]}]"#;
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in [
+            ("manifest.json", manifest.as_bytes()),
+            ("blobs/sha256/a", &base),
+            ("blobs/sha256/b", &top),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, path, data).unwrap();
+        }
+        std::fs::write(&file, builder.into_inner().unwrap()).unwrap();
+        let image = read_archive(&file).unwrap();
+        let packages: Vec<(&str, &str)> = image
+            .components
+            .iter()
+            .map(|c| (c.name.as_str(), c.version.as_str()))
+            .collect();
+        assert_eq!(
+            packages,
+            [
+                ("bash", "5.2.15-2"),
+                ("curl", "7.88.1-10+deb12u5"),
+                ("tzdata", "2024a-0"),
+            ]
+        );
+        assert!(image.tags.is_empty());
+
+        // Not an image.
+        std::fs::write(&file, tar(&[("hello.txt", "hi")])).unwrap();
+        assert!(
+            read_archive(&file)
+                .unwrap_err()
+                .contains("no manifest.json")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

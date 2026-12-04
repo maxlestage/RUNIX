@@ -151,11 +151,16 @@ enum Command {
     /// The known vulnerabilities of the packages of the project (its lockfiles), from
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
     /// severity, its ids and the versions that fix it. Exit code 1 when one is at least
-    /// as serious as --fail-on: a step that blocks a release.
+    /// as serious as --fail-on: a step that blocks a release. With --image, those of the
+    /// packages installed in a container image (Alpine, Debian, Ubuntu).
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
         project: PathBuf,
+        /// A container image instead: an archive of `docker image save`, or an image
+        /// of the local Docker (saved first).
+        #[arg(long, conflicts_with = "project")]
+        image: Option<String>,
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "critical")]
         fail_on: String,
@@ -1463,9 +1468,35 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
     }
 }
 
+/// The packages of a container image: an archive of `docker image save`, or an image of
+/// the local Docker, saved to a temporary archive first.
+fn image_packages(image: &str) -> Result<runix_security::image::Image, String> {
+    let path = Path::new(image);
+    if path.is_file() {
+        return runix_security::image::read_archive(path);
+    }
+    let archive = std::env::temp_dir().join(format!("runix-image-{}.tar", std::process::id()));
+    let saved = std::process::Command::new("docker")
+        .args(["image", "save", image, "-o"])
+        .arg(&archive)
+        .output()
+        .map_err(|e| format!("{image}: not an archive, and docker cannot be run ({e})"))?;
+    if !saved.status.success() {
+        let _ = std::fs::remove_file(&archive);
+        return Err(format!(
+            "{image}: not an archive, nor an image of the local Docker ({})",
+            String::from_utf8_lossy(&saved.stderr).trim()
+        ));
+    }
+    let read = runix_security::image::read_archive(&archive);
+    let _ = std::fs::remove_file(&archive);
+    read
+}
+
 /// `runix vulns`.
 fn vulns(
     project: &Path,
+    image: Option<&str>,
     fail_on: &str,
     osv: Option<String>,
     json: bool,
@@ -1485,8 +1516,19 @@ fn vulns(
             }
         },
     };
-    let inventory = match runix_security::inventory(project) {
-        Ok(i) => i,
+    // The packages, and what they were read from.
+    let read = match image {
+        Some(image) => image_packages(image).map(|i| {
+            let mut name = format!("{} {}", i.distro.id, i.distro.version);
+            if let Some(tag) = i.tags.first().filter(|t| t.as_str() != image) {
+                name = format!("{tag}, {name}");
+            }
+            (i.components, format!("{image}: {name}"))
+        }),
+        None => runix_security::inventory(project).map(|i| (i.components, i.lockfiles.join(", "))),
+    };
+    let (components, origin) = match read {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
@@ -1495,7 +1537,7 @@ fn vulns(
     let osv = osv
         .or_else(|| std::env::var("RUNIX_OSV_URL").ok())
         .unwrap_or_else(|| "https://api.osv.dev".into());
-    let findings = match runix_security::vulns::scan(&osv, &inventory.components) {
+    let findings = match runix_security::vulns::scan(&osv, &components) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -1547,8 +1589,8 @@ fn vulns(
             "{mark} {} vulnerabilit{} in {} packages ({})",
             findings.len(),
             if findings.len() == 1 { "y" } else { "ies" },
-            inventory.components.len(),
-            inventory.lockfiles.join(", ")
+            components.len(),
+            origin
         );
     }
     if failing {
@@ -2281,10 +2323,11 @@ fn main() -> ExitCode {
         } => sbom(&project, &format, output.as_deref(), &paint),
         Command::Vulns {
             project,
+            image,
             fail_on,
             osv,
             json,
-        } => vulns(&project, &fail_on, osv, json, &paint),
+        } => vulns(&project, image.as_deref(), &fail_on, osv, json, &paint),
         Command::Leaks {
             project,
             history,
