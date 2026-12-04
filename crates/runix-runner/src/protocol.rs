@@ -245,6 +245,10 @@ pub struct Assignment {
     /// What opens its repository, when it is private: for its clone only.
     #[serde(default)]
     pub git: Option<crate::credentials::GitCredential>,
+    /// The shared cache: the last result of this job recorded on a machine of this
+    /// system and architecture, which it reuses when its steps and inputs are the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<runix_cache::Entry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +266,10 @@ pub struct Finish {
     /// The artifacts it kept, whose files the agent sent first.
     #[serde(default)]
     pub artifacts: Vec<StoredArtifact>,
+    /// The entry its cache recorded when it passed: shared with the other machines of
+    /// this system and architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<runix_cache::Entry>,
 }
 
 /// A pipeline to run.

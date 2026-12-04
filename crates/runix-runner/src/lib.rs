@@ -174,6 +174,7 @@ impl Client {
                 result,
                 attempt: None,
                 artifacts,
+                cache: None,
             },
         )
         .map(|_| ())
@@ -187,12 +188,25 @@ impl Client {
         result: JobResult,
         artifacts: Vec<protocol::StoredArtifact>,
     ) -> Result<(), Error> {
+        self.report_cached(task, attempt, result, artifacts, None)
+    }
+
+    /// [`Client::report`], with the entry its cache recorded, for the shared cache.
+    pub fn report_cached(
+        &self,
+        task: Task,
+        attempt: u32,
+        result: JobResult,
+        artifacts: Vec<protocol::StoredArtifact>,
+        cache: Option<runix_cache::Entry>,
+    ) -> Result<(), Error> {
         self.post::<_, serde_json::Value>(
             &protocol::finish(task),
             &Finish {
                 result,
                 attempt: Some(attempt),
                 artifacts,
+                cache,
             },
         )
         .map(|_| ())
@@ -277,6 +291,60 @@ struct Running {
     dir: PathBuf,
     /// Set when the server says it was cancelled.
     cancel: Arc<AtomicBool>,
+    /// Where its cache records its result, when it keeps one.
+    share: Option<Share>,
+}
+
+/// Where the cache of a job records its result on this machine: what the agent shares
+/// with the server once the job passed.
+struct Share {
+    cache: PathBuf,
+    key: String,
+    run: u32,
+}
+
+impl Share {
+    fn of(assignment: &Assignment, dir: &Path) -> Option<Share> {
+        assignment.job.cache.as_ref()?;
+        Some(Share {
+            cache: cache_dir(dir, &assignment.source.repository),
+            key: runix_cache::Cache::key(
+                &assignment.job.id,
+                std::env::consts::OS,
+                &runix_workflow::normalize_arch(std::env::consts::ARCH),
+            ),
+            run: u32::try_from(assignment.task.pipeline).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// The entry the server shares, put in the cache of this machine unless it holds
+    /// a newer one: the executor decides from it, and says why.
+    fn seed(&self, entry: &runix_cache::Entry) -> Option<String> {
+        let cache = runix_cache::Cache::in_dir(self.cache.clone());
+        if cache
+            .get(&self.key)
+            .is_some_and(|local| local.at >= entry.at)
+        {
+            return None;
+        }
+        cache.store(&self.key, entry).ok()?;
+        Some(format!(
+            "shared cache: the server has the result of run #{} of this job, on a machine like this one",
+            entry.run
+        ))
+    }
+
+    /// The entry recorded by this run, if it passed and kept no artifact (another
+    /// machine would not have its files).
+    fn recorded(&self) -> Option<runix_cache::Entry> {
+        let entry = runix_cache::Cache::in_dir(self.cache.clone()).get(&self.key)?;
+        let kept = match &entry.artifacts {
+            serde_json::Value::Null => false,
+            serde_json::Value::Array(a) => !a.is_empty(),
+            _ => true,
+        };
+        (entry.run == self.run && !kept).then_some(entry)
+    }
 }
 
 /// A job that ended, until the server has its result: kept through a server that
@@ -290,6 +358,7 @@ struct Ended {
     /// Its artifacts as the server keeps them, once their files were sent.
     stored: Option<Vec<StoredArtifact>>,
     dir: PathBuf,
+    share: Option<Share>,
 }
 
 /// Sends the files of the artifacts the server does not have yet; the artifacts as
@@ -434,6 +503,7 @@ pub fn serve_with(
                     sent: job.sent,
                     stored: None,
                     dir: job.dir,
+                    share: job.share,
                 });
             }
             // Their results, in order, until the server has them.
@@ -473,12 +543,16 @@ pub fn serve_with(
                     flush(&client, job.task, job.attempt, &job.lines, &mut job.sent),
                     say,
                 )?;
+                let recorded = (job.result.status == Status::Passed)
+                    .then(|| job.share.as_ref().and_then(Share::recorded))
+                    .flatten();
                 given_back(
-                    client.report(
+                    client.report_cached(
                         job.task,
                         job.attempt,
                         job.result.clone(),
                         job.stored.clone().unwrap_or_default(),
+                        recorded,
                     ),
                     say,
                 )?;
@@ -527,6 +601,16 @@ pub fn serve_with(
                     runix_executor::slug(&assignment.job.id)
                 ));
                 let cancel = Arc::new(AtomicBool::new(false));
+                let share = Share::of(&assignment, &dir);
+                if let (Some(share), Some(entry)) = (&share, &assignment.cache)
+                    && let Some(text) = share.seed(entry)
+                    && let Ok(mut lines) = lines.lock()
+                {
+                    lines.push(Line {
+                        stream: Stream::Runix,
+                        text,
+                    });
+                }
                 let handle = {
                     let lines = lines.clone();
                     let dir = dir.clone();
@@ -544,6 +628,7 @@ pub fn serve_with(
                         sent: 0,
                         dir,
                         cancel,
+                        share,
                     },
                 );
             }

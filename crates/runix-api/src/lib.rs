@@ -344,6 +344,33 @@ struct Inner {
     gems: Vec<runix_registry::rubygems::Stored>,
     /// How long the jobs took when they passed, machine by machine.
     history: runix_scheduler::History,
+    /// The shared cache: the last result of each job that keeps a cache, by repository,
+    /// job, system and architecture.
+    shared: std::collections::HashMap<SharedKey, runix_cache::Entry>,
+}
+
+/// An entry of the shared cache: repository, job, system (`linux`), architecture.
+type SharedKey = (String, String, String, String);
+
+/// How long an entry of the shared cache is offered: as long as a cache keeps it.
+const SHARED_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
+/// The most entries of the shared cache kept; the oldest go first.
+const SHARED_MAX: usize = 10_000;
+
+/// The key of a job of a pipeline in the shared cache, on a machine.
+fn shared_key(pipeline: &Pipeline, job: usize, profile: &Profile) -> SharedKey {
+    (
+        pipeline.source.repository.clone(),
+        pipeline.plan.jobs[job].id.clone(),
+        profile.machine.platform.clone(),
+        profile.machine.architecture.clone(),
+    )
+}
+
+fn seconds_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 struct Server {
@@ -442,6 +469,15 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         .checked_sub(runix_scheduler::CACHE_KEPT)
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
+    let shared_since = seconds_now().saturating_sub(SHARED_KEPT.as_secs());
+    for row in db.shared_cache(shared_since).await? {
+        if let Ok(entry) = serde_json::from_value(row.entry) {
+            inner.shared.insert(
+                (row.repository, row.job, row.platform, row.architecture),
+                entry,
+            );
+        }
+    }
     for row in db.caches(kept_since).await? {
         inner.history.record_cache(
             runix_scheduler::JobKey {
@@ -1517,6 +1553,17 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                             continue;
                         }
                     };
+                    // The shared cache: the last result of this job on a machine like
+                    // this one, when it keeps a cache and is not past its time.
+                    let shared = (planned.cache.is_some() && !mine)
+                        .then(|| {
+                            inner
+                                .shared
+                                .get(&shared_key(pipeline, i, &inner.agents[me].profile))
+                        })
+                        .flatten()
+                        .filter(|e| seconds_now().saturating_sub(e.at) <= SHARED_KEPT.as_secs())
+                        .cloned();
                     let agent = &mut inner.agents[me];
                     let task = Task {
                         pipeline: pipeline.id,
@@ -1610,6 +1657,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         secrets: given,
                         peers,
                         git,
+                        cache: shared,
                     };
                     server.persist(inner).await;
                     return Json(assignment).into_response();
@@ -1733,6 +1781,7 @@ async fn finish(
         result,
         attempt,
         artifacts,
+        cache,
     }): Json<Finish>,
 ) -> Response {
     let task = Task { pipeline, job };
@@ -1762,6 +1811,7 @@ async fn finish(
     // An agent ran the job: only a result of a job that ran is accepted from it. A
     // simulated agent never reports a real success: what it passes is simulated.
     let simulated = is_simulated(&inner.agents[me]);
+    let profile = inner.agents[me].profile.clone();
     if let Some(p) = inner.pipeline(pipeline) {
         let status = match result.status {
             Status::Passed if simulated => Status::Simulated,
@@ -1828,6 +1878,31 @@ async fn finish(
         // A job that keeps a cache, passed or reused: the agent holds its result.
         let cached = p.plan.jobs[job].cache.is_some()
             && matches!(status, Status::Passed | Status::Reused(_));
+        // What its cache recorded, shared with the machines like this one: only from a
+        // job that passed here, of this pipeline, never from a fork, and without
+        // artifacts (another machine would not have their files).
+        let shared = cache.filter(|e| {
+            status == Status::Passed
+                && !simulated
+                && !p.fork
+                && p.plan.jobs[job].cache.is_some()
+                && e.job == p.plan.jobs[job].id
+                && u64::from(e.run) == p.id
+                && match &e.artifacts {
+                    serde_json::Value::Null => true,
+                    serde_json::Value::Array(a) => a.is_empty(),
+                    _ => false,
+                }
+        });
+        let shared_key = shared.as_ref().map(|_| shared_key(p, job, &profile));
+        if let Some((_, _, platform, architecture)) = &shared_key {
+            p.jobs[job].log.push(Line {
+                stream: Stream::Runix,
+                text: format!(
+                    "shared cache: its result is shared with the other {platform} {architecture} machines"
+                ),
+            });
+        }
         p.jobs[job].state = JobState::Done(status);
         let key = job_key(p, job);
         settle(p);
@@ -1842,6 +1917,34 @@ async fn finish(
                 };
                 if let Err(e) = db.save_outcome(&row).await {
                     eprintln!("database: the result of a job is not kept: {e}");
+                }
+            }
+        }
+        if let (Some(entry), Some(key)) = (shared, shared_key) {
+            if let Some(db) = &server.db {
+                let row = runix_db::SharedCacheRow {
+                    repository: key.0.clone(),
+                    job: key.1.clone(),
+                    platform: key.2.clone(),
+                    architecture: key.3.clone(),
+                    entry: serde_json::to_value(&entry).unwrap_or_default(),
+                    recorded_at: entry.at,
+                };
+                if let Err(e) = db.save_shared_cache(&row).await {
+                    eprintln!("database: an entry of the shared cache is not kept: {e}");
+                }
+            }
+            inner.shared.insert(key, entry);
+            // Within its quota: the oldest go first.
+            if inner.shared.len() > SHARED_MAX {
+                let mut ages: Vec<(u64, SharedKey)> = inner
+                    .shared
+                    .iter()
+                    .map(|(k, e)| (e.at, k.clone()))
+                    .collect();
+                ages.sort();
+                for (_, k) in ages.into_iter().take(inner.shared.len() - SHARED_MAX) {
+                    inner.shared.remove(&k);
                 }
             }
         }

@@ -179,7 +179,14 @@ machine that holds its cache: an agent keeps the cache of each repository from o
 to the next (in `cache/` of its work folder, out of the fresh clone of each job), and
 the server remembers, for 30 days, which machine kept the result of a job; the result
 is reused there when the steps and the inputs did not change (`reused from #N`). A
-result that had artifacts is not reused by an agent, as they were in the clone. Then,
+result that had artifacts is not reused by an agent, as they were in the clone. The
+cache is shared, too: when such a job passes on a real agent, without artifacts and out
+of a fork, the agent sends its result to the server, which keeps it in the database for
+30 days (10 000 at most), for each repository, job, system and architecture. Another
+agent of the same system and architecture that never ran the job receives it with the
+job and reuses it, if its steps and inputs are unchanged, without running it (the log
+says `shared cache: the server has the result of run #N of this job, on a machine like
+this one`, then `cache hit`); otherwise it runs it and says what changed. Then,
 a job goes to the machine where it passed the fastest: the server keeps the last 5
 times of each job (repository, pipeline, job) on each machine, in the database, and
 takes their median. It never waits for such a machine while it is busy; a job no
