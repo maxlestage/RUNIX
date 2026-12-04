@@ -18,19 +18,20 @@
 //!   stopped, and the group removed. Without a group (macOS, or a Linux that allows
 //!   none), each command of the job leads a process group of its own: what is left in
 //!   them is stopped (a process that leaves its group escapes this).
-//! - **memory and processes without a group** (macOS, or a Linux that allows none): a
-//!   watcher reads the process groups of the job every [`WATCH`]; when their resident
-//!   memory, together, goes beyond the limit, or they are more processes than allowed,
-//!   they are all stopped, and the log says why. It is after the fact: between two
-//!   readings, a job can go beyond its limits.
+//! - **memory, CPUs and processes without a group** (macOS, or a Linux that allows
+//!   none): a watcher reads the process groups of the job every [`WATCH`]; when their
+//!   resident memory, together, goes beyond the limit, or they are more processes than
+//!   allowed, they are all stopped, and the log says why; when they used more time of
+//!   CPU than their CPUs allow since the last reading, they are paused (`SIGSTOP`) until
+//!   it is made up, then resumed. It is after the fact: between two readings, a job can
+//!   go beyond its limits.
 //!
 //! - **disk**: the workspace of the job is measured every [`DISK_WATCH`] (the blocks its
 //!   files take); beyond the limit, what the job runs is stopped, and its log says why.
 //!   It is after the fact too, and only its workspace counts: what it writes elsewhere
 //!   (`/tmp`, a cache of its own) is not held.
 //!
-//! Where the system does not allow one of them (no cgroup this agent may create, no
-//! namespace, CPUs on macOS), the job still runs, and its log says what is not
+//! Where the system does not allow one of them (no namespace, no Seatbelt), the job still runs, and its log says what is not
 //! enforced, and why.
 
 use std::fmt::Write as _;
@@ -173,27 +174,18 @@ impl Sandbox {
                     .push(format!("{} ({how})", wanted.join(", ")));
                 sandbox.groups = Some(groups);
             }
-            Err(why) if cfg!(unix) => {
-                // Without a group: memory and processes watched, CPUs not held.
-                let mut watched = Vec::new();
-                if let Some(bytes) = limits.memory {
-                    watched.push(format!("memory {}", size(bytes)));
-                }
-                watched.push(format!("{processes} processes"));
+            Err(_) if cfg!(unix) => {
+                // Without a group: its process groups watched, paused beyond their CPUs,
+                // stopped beyond their memory or processes.
                 sandbox.enforced.push(format!(
                     "{} (watched every {} ms: its process groups)",
-                    watched.join(", "),
+                    wanted.join(", "),
                     WATCH.as_millis()
                 ));
-                if let Some(cpu) = limits.cpu {
-                    sandbox.missing.push(format!(
-                        "{cpu} CPU{}: {why}",
-                        if cpu == 1 { "" } else { "s" }
-                    ));
-                }
                 sandbox.watch = Some(Watch::start(
                     sandbox.tracked.clone(),
                     limits.memory,
+                    limits.cpu,
                     processes,
                 ));
             }
@@ -372,7 +364,12 @@ impl Sandbox {
 }
 
 impl Watch {
-    fn start(tracked: Arc<Mutex<Vec<i32>>>, memory: Option<u64>, processes: u64) -> Watch {
+    fn start(
+        tracked: Arc<Mutex<Vec<i32>>>,
+        memory: Option<u64>,
+        cpu: Option<u32>,
+        processes: u64,
+    ) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let memory_kills = Arc::new(AtomicU64::new(0));
         let crowd_kills = Arc::new(AtomicU64::new(0));
@@ -382,13 +379,41 @@ impl Watch {
             std::thread::Builder::new()
                 .name("runix-sandbox-watch".into())
                 .spawn(move || {
+                    // The time of CPU of each process at the last reading, and when.
+                    let mut used_before: std::collections::HashMap<i32, f64> =
+                        std::collections::HashMap::new();
+                    let mut read_at = std::time::Instant::now();
                     while !stop.load(Ordering::SeqCst) {
                         std::thread::sleep(WATCH);
                         let groups = tracked.lock().map(|t| t.clone()).unwrap_or_default();
                         if groups.is_empty() {
+                            read_at = std::time::Instant::now();
                             continue;
                         }
                         let found = members(&groups);
+                        if let Some(cpus) = cpu {
+                            // What they used since the last reading, against what their
+                            // CPUs allow: beyond, they are paused until it is made up.
+                            let used: f64 = found
+                                .iter()
+                                .map(|m| {
+                                    (m.cpu - used_before.get(&m.pid).copied().unwrap_or(0.0))
+                                        .max(0.0)
+                                })
+                                .sum();
+                            used_before = found.iter().map(|m| (m.pid, m.cpu)).collect();
+                            let allowed = f64::from(cpus) * read_at.elapsed().as_secs_f64();
+                            if used > allowed {
+                                let pause = ((used - allowed) / f64::from(cpus)).min(1.0);
+                                let mut alive: Vec<i32> = found.iter().map(|m| m.group).collect();
+                                alive.sort_unstable();
+                                alive.dedup();
+                                signal_groups(&alive, Signal::Pause);
+                                std::thread::sleep(Duration::from_secs_f64(pause));
+                                signal_groups(&alive, Signal::Resume);
+                            }
+                            read_at = std::time::Instant::now();
+                        }
                         // A group with no process left is no longer followed (its number
                         // may be given again to another).
                         if let Ok(mut t) = tracked.lock() {
@@ -540,9 +565,37 @@ impl Drop for Sandbox {
 /// A process of a job.
 #[derive(Clone, Copy, Debug)]
 struct Member {
+    pid: i32,
     group: i32,
     /// Its resident memory, in bytes.
     resident: u64,
+    /// The time of CPU it used so far (user and system), in seconds.
+    cpu: f64,
+}
+
+/// A time of CPU as `ps` writes it: `1:02.35` (macOS), `01:02:03`, `2-01:02:03`.
+fn seconds(text: &str) -> Option<f64> {
+    let (days, rest) = match text.split_once('-') {
+        Some((d, rest)) => (d.parse::<f64>().ok()?, rest),
+        None => (0.0, text),
+    };
+    let mut total = 0.0;
+    for part in rest.split(':') {
+        total = total * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(days * 86_400.0 + total)
+}
+
+/// The time of CPU of a process, from `/proc` (finer than `ps` on Linux).
+#[cfg(target_os = "linux")]
+fn cpu_of(pid: i32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let ticks: f64 = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
+    // SAFETY: sysconf only reads a value of the system.
+    let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hertz > 0).then(|| ticks / hertz as f64)
 }
 
 /// The processes of these process groups, by `ps` (not the zombies: they hold nothing,
@@ -552,7 +605,7 @@ fn members(groups: &[i32]) -> Vec<Member> {
     let me = i32::try_from(std::process::id()).unwrap_or(0);
     let Ok(out) = Command::new("ps")
         .args([
-            "-A", "-o", "pid=", "-o", "pgid=", "-o", "rss=", "-o", "stat=",
+            "-A", "-o", "pid=", "-o", "pgid=", "-o", "rss=", "-o", "time=", "-o", "stat=",
         ])
         .stderr(std::process::Stdio::null())
         .output()
@@ -567,10 +620,18 @@ fn members(groups: &[i32]) -> Vec<Member> {
             let group: i32 = words.next()?.parse().ok()?;
             // Kilobytes, on Linux as on macOS.
             let resident: u64 = words.next()?.parse().ok()?;
+            let cpu = seconds(words.next()?)?;
             let zombie = words.next()?.starts_with('Z');
-            (pid != me && !zombie && groups.contains(&group)).then_some(Member {
+            if pid == me || zombie || !groups.contains(&group) {
+                return None;
+            }
+            #[cfg(target_os = "linux")]
+            let cpu = cpu_of(pid).unwrap_or(cpu);
+            Some(Member {
+                pid,
                 group,
                 resident: resident * 1024,
+                cpu,
             })
         })
         .collect()
@@ -580,6 +641,30 @@ fn members(groups: &[i32]) -> Vec<Member> {
 fn members(_: &[i32]) -> Vec<Member> {
     Vec::new()
 }
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Pause,
+    Resume,
+}
+
+/// Pauses or resumes these process groups.
+#[cfg(unix)]
+fn signal_groups(groups: &[i32], signal: Signal) {
+    let signal = match signal {
+        Signal::Pause => libc::SIGSTOP,
+        Signal::Resume => libc::SIGCONT,
+    };
+    for group in groups {
+        // SAFETY: kill only sends a signal, here to a process group the job led.
+        unsafe {
+            libc::kill(-group, signal);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_groups(_: &[i32], _: Signal) {}
 
 /// Stops what is left in these process groups: how many processes there were.
 #[cfg(unix)]
@@ -622,7 +707,7 @@ pub fn capabilities() -> String {
         Err(why) if cfg!(unix) => {
             let _ = write!(
                 text,
-                "memory, CPUs and processes: memory and processes watched (its process groups), CPUs not enforced ({why})"
+                "memory, CPUs and processes: watched (its process groups: {why})"
             );
         }
         Err(why) => {
@@ -1019,8 +1104,7 @@ mod imp {
 
     use super::{Groups, Isolation, Limits};
 
-    const WHY: &str =
-        "no control group on this system: the CPUs of a job are held on Linux only, for now";
+    const WHY: &str = "no control group on this system";
 
     pub(super) fn probe_groups() -> Result<&'static str, String> {
         Err(WHY.into())
