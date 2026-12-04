@@ -744,3 +744,79 @@ fn a_server_looks_for_the_plugins_of_its_notifications_when_it_starts() {
         .unwrap();
     assert!(first.contains("http://127.0.0.1:"), "{first}");
 }
+
+#[test]
+fn the_infrastructure_as_code_is_checked_and_can_stop_a_pipeline() {
+    let dir = folder("iac");
+    std::fs::write(
+        dir.join("Dockerfile"),
+        "FROM node\nCOPY . /app\nCMD [\"node\", \"/app\"]\n",
+    )
+    .unwrap();
+    // Root and an image that moves: high, so the default threshold fails.
+    let out = runix(&dir, &["iac"]);
+    assert!(!out.status.success());
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("high Dockerfile:1 dockerfile-root (stage 1) the image runs as root"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("medium Dockerfile:1 dockerfile-latest"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("✗ 2 findings in 1 Dockerfile, 0 Kubernetes objects, 0 Compose files"),
+        "{stdout}"
+    );
+    assert!(
+        runix(&dir, &["iac", "--fail-on", "critical"])
+            .status
+            .success()
+    );
+    assert!(
+        !runix(&dir, &["iac", "--fail-on", "nothing"])
+            .status
+            .success()
+    );
+
+    // A privileged pod, read from its manifest.
+    std::fs::create_dir_all(dir.join("deploy")).unwrap();
+    let manifest = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: agent\nspec:\n  containers:\n    - name: agent\n      image: example/agent:1.2\n      securityContext:\n        privileged: true\n";
+    std::fs::write(dir.join("deploy/agent.yaml"), manifest).unwrap();
+    let out = runix(&dir, &["iac", "--fail-on", "critical", "--json"]);
+    assert!(!out.status.success());
+    let found: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(found[0]["rule"], "k8s-privileged");
+    assert_eq!(found[0]["severity"], "critical");
+    assert_eq!(found[0]["file"], "deploy/agent.yaml");
+    assert_eq!(found[0]["place"], "Pod/agent, container agent");
+
+    // In a pipeline, the step stops it.
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  iac:\n    runner: {}\n    steps:\n      - checkout\n      - run: \"'{}' iac --fail-on critical\"\n",
+            std::env::consts::OS,
+            env!("CARGO_BIN_EXE_runix")
+        ),
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run"]);
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stdout).contains("k8s-privileged"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // Allowed in its file, on purpose: the pipeline passes.
+    std::fs::write(
+        dir.join("deploy/agent.yaml"),
+        format!("# runix:allow k8s-privileged (it builds images)\n{manifest}"),
+    )
+    .unwrap();
+    let out = runix(&dir, &["pipeline", "run"]);
+    assert!(out.status.success(), "{}", text(&out.stdout));
+}
