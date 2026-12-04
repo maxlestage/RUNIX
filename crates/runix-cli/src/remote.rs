@@ -2386,6 +2386,198 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
+/// `runix efficiency`: runner cost and efficiency over a period.
+pub fn efficiency(
+    server: &str,
+    token: Option<String>,
+    since: &str,
+    until: Option<&str>,
+    rates: &[String],
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_runner::efficiency::{human, rate, report};
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let since = moment(since, now).map_err(|e| format!("--since: {e}"))?;
+        let until = match until {
+            Some(u) => moment(u, now).map_err(|e| format!("--until: {e}"))?,
+            None => now + 1,
+        };
+        if until <= since {
+            return Err("--until is not after --since".into());
+        }
+        let rates = rates
+            .iter()
+            .map(|r| {
+                let (name, value) = r
+                    .rsplit_once('=')
+                    .ok_or_else(|| format!("--rate `{r}`: RUNNER=COST_PER_MINUTE"))?;
+                let value: f64 = value
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| format!("--rate `{r}`: the cost of a minute is a number"))?;
+                Ok((name.trim().to_owned(), value))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let pipelines = calls
+            .get(protocol::PIPELINES)
+            .and_then(parse::<Vec<PipelineView>>)?;
+        let r = report(&pipelines, since * 1000, until * 1000);
+        let cost = |busy_ms: u64, runner: &str| {
+            rate(&rates, runner).map(|per_minute| busy_ms as f64 / 60_000.0 * per_minute)
+        };
+        let costs: Vec<(String, Option<f64>)> = r
+            .by_runner
+            .iter()
+            .map(|u| (u.name.clone(), cost(u.busy_ms, &u.name)))
+            .collect();
+        let total: f64 = costs.iter().filter_map(|(_, c)| *c).sum();
+        let unpriced: Vec<&str> = costs
+            .iter()
+            .filter(|(_, c)| c.is_none())
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if json {
+            let mut value = serde_json::to_value(&r).map_err(|e| e.to_string())?;
+            if !rates.is_empty() {
+                value["cost"] = serde_json::json!({
+                    "total": total,
+                    "by_runner": costs.iter().map(|(n, c)| serde_json::json!({"name": n, "cost": c})).collect::<Vec<_>>(),
+                    "unpriced": unpriced,
+                });
+            }
+            println!("{value}");
+            return Ok(());
+        }
+        println!(
+            "{} {} → {}",
+            paint.wrap("1", "Efficiency"),
+            paint.dim(&utc(since)),
+            paint.dim(&utc(until.min(now)))
+        );
+        println!(
+            "{} · {} · {} of machine time{}",
+            crate::plural(r.pipelines, "pipeline"),
+            crate::plural(r.jobs, "job"),
+            human(r.busy_ms),
+            if r.simulated > 0 {
+                paint.dim(&format!(
+                    " · {} not counted",
+                    crate::plural(r.simulated, "simulated job")
+                ))
+            } else {
+                String::new()
+            }
+        );
+        let priced = !rates.is_empty();
+        for (title, table) in [("runner", &r.by_runner), ("machine", &r.by_machine)] {
+            if table.is_empty() {
+                continue;
+            }
+            println!();
+            let width = table
+                .iter()
+                .map(|u| u.name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(10);
+            let mut head = format!(
+                "{:<width$}  {:>5}  {:>8}  {:>8}",
+                format!("by {title}"),
+                "jobs",
+                "time",
+                "lost"
+            );
+            if priced && title == "runner" {
+                head.push_str(&format!("  {:>10}", "cost"));
+            }
+            println!("{}", paint.dim(&head));
+            for u in table {
+                let mut line = format!(
+                    "{:<width$}  {:>5}  {:>8}  {:>8}",
+                    u.name,
+                    u.jobs,
+                    human(u.busy_ms),
+                    human(u.lost_ms)
+                );
+                if priced && title == "runner" {
+                    line.push_str(&match cost(u.busy_ms, &u.name) {
+                        Some(c) => format!("  {c:>10.2}"),
+                        None => format!("  {:>10}", "—"),
+                    });
+                }
+                println!("{line}");
+            }
+        }
+        println!();
+        let q = &r.queue;
+        if q.jobs == 0 {
+            println!(
+                "{} {}",
+                paint.wrap("1", "Queue"),
+                paint.dim("no job started")
+            );
+        } else {
+            println!(
+                "{} {} for a machine once ready: median {}, 90% under {}, the longest {}{}",
+                paint.wrap("1", "Queue"),
+                crate::plural(q.jobs, "job"),
+                human(q.median_ms),
+                human(q.p90_ms),
+                human(q.max_ms),
+                q.longest
+                    .as_ref()
+                    .map(|j| format!(" ({j})"))
+                    .unwrap_or_default()
+            );
+        }
+        if q.waiting_now > 0 {
+            let verb = if q.waiting_now == 1 { "waits" } else { "wait" };
+            println!(
+                "  {} {verb} for a machine now",
+                crate::plural(q.waiting_now, "job")
+            );
+        }
+        let l = &r.lost;
+        let lost = l.failed_ms + l.timed_out_ms + l.cancelled_ms;
+        let share = if r.busy_ms > 0 {
+            format!(
+                " ({:.0}% of the machine time)",
+                lost as f64 * 100.0 / r.busy_ms as f64
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "{} {}{share}: {} failed, {} out of time, {} cancelled · {} retried",
+            paint.wrap("1", "Capacity lost"),
+            human(lost),
+            human(l.failed_ms),
+            human(l.timed_out_ms),
+            human(l.cancelled_ms),
+            crate::plural(l.retried_jobs, "job")
+        );
+        if priced {
+            let missing = if unpriced.is_empty() {
+                String::new()
+            } else {
+                paint.dim(&format!(" · no rate for {}", unpriced.join(", ")))
+            };
+            println!("{} {total:.2}{missing}", paint.wrap("1", "Estimated cost"));
+        }
+        Ok(())
+    })();
+    done(result, paint)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

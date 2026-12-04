@@ -268,6 +268,19 @@ pub struct JobView {
     /// Its code coverage, from its reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<runix_tests::coverage::Coverage>,
+    /// Where it runs: `linux`, `macos · mac-native`…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// When it was queued, taken by a machine, and done (milliseconds since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<u64>,
+    /// When it could start: queued, and the jobs it needs done (not for a manual job).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
 }
 
 /// `GET` (a list of [`Release`]) or `POST` (a [`NewRelease`]): the releases.

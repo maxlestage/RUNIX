@@ -327,6 +327,33 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Runner cost and efficiency over a period, from the pipelines of a server: the
+    /// machine time used by runner and by machine, how long the jobs waited for a
+    /// machine once they could start (median, 90th percentile, the longest), and the
+    /// capacity lost on jobs that failed, ran out of time or were cancelled. With
+    /// --rate, the estimated cost: RUNIX knows no price, the rates are yours.
+    Efficiency {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// From this moment on: a date (2026-12-01), a time (2026-12-01T09:00:00Z), or
+        /// how long ago (7d, 12h).
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// Before this moment (the same forms); now by default.
+        #[arg(long)]
+        until: Option<String>,
+        /// The cost of a minute of a runner: `linux=0.008`, `macos=0.08` (a runner is
+        /// matched by its whole name, else by its first word). Repeatable.
+        #[arg(long = "rate")]
+        rates: Vec<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The state of a RUNIX server: every service checked (database, artifact store,
     /// secrets, agents) and the alerts in force. Fails when a service is down or an
     /// alert is critical.
@@ -1372,7 +1399,7 @@ impl Paint {
     }
 }
 
-fn plural(n: usize, word: &str) -> String {
+pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("{n} {word}")
     } else {
@@ -2690,6 +2717,22 @@ fn main() -> ExitCode {
                 action,
                 format: if json { "json".into() } else { format },
             },
+            &paint,
+        ),
+        Command::Efficiency {
+            server,
+            token,
+            since,
+            until,
+            rates,
+            json,
+        } => remote::efficiency(
+            &server,
+            token,
+            &since,
+            until.as_deref(),
+            &rates,
+            json,
             &paint,
         ),
         Command::Tests {

@@ -130,6 +130,8 @@ runix agent install --server https://ci.example.org --capacity 2 --start
 runix agent uninstall
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
 runix status --server http://127.0.0.1:7878
+runix efficiency --server http://127.0.0.1:7878 --since 7d
+runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
 runix audit --server http://127.0.0.1:7878 --limit 20
 runix audit --server http://127.0.0.1:7878 --since 7d --actor token:ci-bot
 runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --format csv
@@ -158,6 +160,17 @@ runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pu
 
 See [operations](operations.md) for what the server keeps and how a cluster of nodes
 fails over.
+
+`runix efficiency` reads the pipelines of the server and reports, over the period
+(`--since`, 7 days by default, and `--until`): the machine time the jobs used, by
+runner and by machine; how long they waited for a machine once they could start
+(queued, and the jobs they need done), with the median, the 90th percentile and the
+job that waited the longest; and the capacity lost on jobs that failed, ran out of
+time or were cancelled, and the jobs retried. Jobs of simulated machines are counted
+apart. A cost is shown only with `--rate RUNNER=COST_PER_MINUTE`, matched to a runner
+by its whole name (`macos · mac-native`) or its first word (`macos`): RUNIX knows no
+price. `--json` gives the whole report. The times of the jobs are kept in the database
+and survive a restart.
 
 ## Pipelines on a server
 

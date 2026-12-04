@@ -69,6 +69,10 @@ pub struct JobRow {
     /// Lines of its log received from the agent of its current attempt (to take a batch
     /// sent again only once).
     pub received: u64,
+    /// When it was queued, taken by a machine, and done (milliseconds since 1970).
+    pub queued_at: Option<u64>,
+    pub started_at: Option<u64>,
+    pub ended_at: Option<u64>,
 }
 
 /// A pipeline with its jobs and their logs.
@@ -952,7 +956,8 @@ impl Db {
                 comments_url: row.try_get("comments_url")?,
             };
             let jobs = sqlx::query(
-                "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage
+                "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,
+                        queued_at, started_at, ended_at
                  FROM jobs WHERE pipeline = $1 ORDER BY index",
             )
             .bind(id)
@@ -981,6 +986,9 @@ impl Db {
                             .map(|v| decode("coverage", v))
                             .transpose()?,
                         received: u64::try_from(job.try_get::<i64, _>("received")?).unwrap_or(0),
+                        queued_at: millis(job.try_get("queued_at")?),
+                        started_at: millis(job.try_get("started_at")?),
+                        ended_at: millis(job.try_get("ended_at")?),
                     },
                     Vec::new(),
                 ));
@@ -1004,6 +1012,11 @@ impl Db {
     }
 }
 
+/// Milliseconds since 1970, as kept.
+fn millis(value: Option<i64>) -> Option<u64> {
+    value.and_then(|v| u64::try_from(v).ok())
+}
+
 async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     executor: E,
     pipeline: u64,
@@ -1012,11 +1025,12 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     job: &JobRow,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = $4, agent_id = $5, agent_name = $6, attempts = $7, waiting = $8,
-           artifacts = $9, tools = $10, tests = $11, received = $12, coverage = $13, updated_at = now()",
+           artifacts = $9, tools = $10, tests = $11, received = $12, coverage = $13,
+           queued_at = $14, started_at = $15, ended_at = $16, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(int32(index))
@@ -1031,6 +1045,9 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(Json(&job.tests))
     .bind(int(job.received))
     .bind(job.coverage.as_ref().map(Json))
+    .bind(job.queued_at.map(int))
+    .bind(job.started_at.map(int))
+    .bind(job.ended_at.map(int))
     .execute(executor)
     .await?;
     Ok(())

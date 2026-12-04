@@ -44,7 +44,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/artifacts/collect` | token | Collect the artifacts now: what expired, the files deleted, the bytes freed |
 | `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs |
 | `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals |
-| `GET` | `/api/v1/pipelines` | token | The pipelines |
+| `GET` | `/api/v1/pipelines` | token | The pipelines; each job with its runner and when it was queued, could start, started and ended (milliseconds since 1970) |
 | `GET` | `/api/v1/pipelines/{pipeline}` | token | A pipeline, its priority, its jobs and where each runs or why it waits |
 | `POST` | `/api/v1/pipelines/{pipeline}/replay` | token | Replay it at the same commit with the same plan |
 | `GET` | `/api/v1/pipelines/{pipeline}/compare` | token | A replay against its original, job by job |

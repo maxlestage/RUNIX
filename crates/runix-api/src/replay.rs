@@ -250,6 +250,11 @@ mod tests {
                 .collect(),
             tests: Vec::new(),
             coverage: None,
+            runner: None,
+            queued_at: None,
+            ready_at: None,
+            started_at: None,
+            ended_at: None,
         }
     }
 
