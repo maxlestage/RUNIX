@@ -1,18 +1,26 @@
-//! The toolchains a job declares (`toolchains: { node: 22, go: "1.23" }`), as Travis CI
-//! installs the version of a language a build asks for, but kept on the machine.
+//! The toolchains a job declares (`toolchains: { node: 22, go: "1.23", rust: stable,
+//! python: "3.13", java: 21 }`), as Travis CI installs the version of a language a build
+//! asks for, but kept on the machine.
 //!
-//! - **Resolved** from the official index of the language: `22` is the latest Node.js
-//!   22.x, `lts` the latest long-term support, `1.23` the latest Go 1.23.x, `latest`
-//!   (or `stable`) the latest stable release; a whole version (`22.12.0`) is itself.
-//! - **Downloaded** from the official site (nodejs.org, go.dev), for the system and the
-//!   processor of the machine, and **checked**: its SHA-256 must be the one the site
-//!   publishes (`SHASUMS256.txt` of Node.js, the index of Go), or nothing is installed.
+//! - **Resolved** from the index of the language: `22` is the latest Node.js 22.x, `lts`
+//!   the latest long-term support (Node.js, Java), `1.23` the latest Go 1.23.x, `1.84`
+//!   the latest Rust 1.84.x, `stable`/`beta`/`nightly` a Rust channel, `3.13` the latest
+//!   CPython 3.13.x, `21` the latest Java 21, `latest` (or `stable`) the latest stable
+//!   release; a whole version (`22.12.0`) is itself.
+//! - **Downloaded** for the system and the processor of the machine: Node.js from
+//!   nodejs.org, Go from go.dev, Rust from static.rust-lang.org (its whole installer,
+//!   run into the cache), Java from Eclipse Temurin (Adoptium), CPython from
+//!   python-build-standalone (the builds `uv` uses; python.org has none for Linux). It
+//!   is **checked**: its SHA-256 must be the one its source publishes, or nothing is
+//!   installed.
 //! - **Kept** in the cache of the machine (`~/.cache/runix/toolchains`, or
 //!   `RUNIX_TOOLCHAINS`), one folder per version: the jobs that follow, of any
 //!   pipeline, find it there. A whole version found there needs no network; a partial one
 //!   is resolved again, and without network the newest one kept that matches is used.
 //!
-//! Its `bin` goes first in the `PATH` of the steps of the job.
+//! Its `bin` goes first in the `PATH` of the steps of the job (and Java's folder is its
+//! `JAVA_HOME`). The downloads trust the authorities of `SSL_CERT_FILE` when it is set,
+//! as curl does, for the machines behind a proxy that inspects TLS.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,7 +30,13 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 /// The languages a job may declare, with where they come from.
-pub const LANGUAGES: [(&str, &str); 2] = [("node", "nodejs.org"), ("go", "go.dev")];
+pub const LANGUAGES: [(&str, &str); 5] = [
+    ("node", "nodejs.org"),
+    ("go", "go.dev"),
+    ("rust", "static.rust-lang.org"),
+    ("python", "python-build-standalone"),
+    ("java", "Eclipse Temurin (api.adoptium.net)"),
+];
 
 /// Whether `language` is one RUNIX installs.
 pub fn known(language: &str) -> bool {
@@ -66,6 +80,8 @@ pub struct Toolchain {
     pub version: String,
     /// What goes first in the `PATH`.
     pub bin: PathBuf,
+    /// What the steps are also given (`JAVA_HOME`).
+    pub env: Vec<(String, String)>,
     pub how: How,
 }
 
@@ -127,12 +143,24 @@ pub fn ensure(home: &Path, language: &str, wanted: &str) -> Result<Toolchain, St
         return Err(format!("toolchain {language}: no version"));
     }
     let dir = home.join(language);
-    let ready = |version: &str, how: How| Toolchain {
-        language: language.to_owned(),
-        wanted: wanted.clone(),
-        version: version.to_owned(),
-        bin: dir.join(version).join("bin"),
-        how,
+    let ready = |version: &str, how: How| {
+        // A JDK for macOS keeps its tools in Contents/Home.
+        let mut root = dir.join(version);
+        if root.join("Contents/Home/bin").is_dir() {
+            root = root.join("Contents/Home");
+        }
+        Toolchain {
+            language: language.to_owned(),
+            wanted: wanted.clone(),
+            version: version.to_owned(),
+            bin: root.join("bin"),
+            env: if language == "java" {
+                vec![("JAVA_HOME".into(), root.display().to_string())]
+            } else {
+                Vec::new()
+            },
+            how,
+        }
     };
     // A whole version already kept: no network.
     if whole(&wanted) && installed(&dir, &wanted) {
@@ -180,6 +208,8 @@ struct Release {
     url: String,
     /// As the site publishes it.
     sha256: String,
+    /// Its archive holds an installer to run (`install.sh` of Rust), not the toolchain.
+    installer: bool,
 }
 
 /// `22.12.0`, not `22` nor `lts`.
@@ -202,6 +232,10 @@ fn numbers(version: &str) -> Vec<u64> {
 /// Whether `version` (`22.12.0`) is one `wanted` (`22`, `22.12`, `22.12.0`) asks for.
 fn matches(version: &str, wanted: &str) -> bool {
     if matches!(wanted, "latest" | "stable" | "lts" | "current") {
+        // Not a beta nor a nightly (`nightly-2026-12-03`).
+        return !version.contains('-');
+    }
+    if version.starts_with(&format!("{wanted}-")) {
         return true;
     }
     let (have, want): (Vec<&str>, Vec<&str>) =
@@ -217,8 +251,26 @@ fn installed(dir: &Path, version: &str) -> bool {
 /// Written last in the folder of a version: it is whole.
 const MARK: &str = ".runix-installed";
 
+/// The certificates of `SSL_CERT_FILE`, when it names a bundle (as curl and OpenSSL
+/// read it): behind a proxy that inspects TLS, its authority is there.
+fn roots() -> Option<ureq::tls::RootCerts> {
+    let path = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty())?;
+    let pem = std::fs::read(path).ok()?;
+    let certs: Vec<_> = ureq::tls::parse_pem(&pem)
+        .filter_map(|item| match item {
+            Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
+            _ => None,
+        })
+        .collect();
+    (!certs.is_empty()).then(|| ureq::tls::RootCerts::new_with_certs(&certs))
+}
+
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let mut config = ureq::Agent::config_builder();
+    if let Some(roots) = roots() {
+        config = config.tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build());
+    }
+    config
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(600)))
         .user_agent(concat!("runix/", env!("CARGO_PKG_VERSION")))
@@ -250,6 +302,7 @@ fn platform(language: &str) -> Result<(&'static str, &'static str), String> {
         ("node", "x86_64") => "x64",
         ("go", "x86_64") => "amd64",
         (_, "aarch64") => "arm64",
+        (_, "x86_64") => "x86_64",
         (_, other) => return Err(format!("no {language} toolchain for the processor {other}")),
     };
     Ok((os, arch))
@@ -258,7 +311,10 @@ fn platform(language: &str) -> Result<(&'static str, &'static str), String> {
 fn resolve(language: &str, wanted: &str) -> Result<Release, String> {
     match language {
         "node" => node(wanted),
-        _ => go(wanted),
+        "go" => go(wanted),
+        "rust" => rust(wanted),
+        "python" => python(wanted),
+        _ => java(wanted),
     }
 }
 
@@ -304,6 +360,7 @@ fn node(wanted: &str) -> Result<Release, String> {
         url: format!("https://nodejs.org/dist/v{found}/{file}"),
         version: found,
         sha256,
+        installer: false,
     })
 }
 
@@ -345,6 +402,177 @@ fn go(wanted: &str) -> Result<Release, String> {
         version: release.version.trim_start_matches("go").to_owned(),
         url: format!("https://go.dev/dl/{}", file.filename),
         sha256: file.sha256.clone(),
+        installer: false,
+    })
+}
+
+/// The target of Rust and of python-build-standalone for this machine.
+fn triple(language: &str) -> Result<String, String> {
+    let (os, arch) = platform(language)?;
+    let arch = if arch == "arm64" { "aarch64" } else { arch };
+    Ok(match os {
+        "linux" => format!("{arch}-unknown-linux-gnu"),
+        _ => format!("{arch}-apple-darwin"),
+    })
+}
+
+/// A value of a TOML line `key = "value"` in the section `[section]` of a manifest.
+fn toml_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let header = format!("[{section}]");
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line == header;
+            continue;
+        }
+        if inside
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            return Some(v.trim().trim_matches('"'));
+        }
+    }
+    None
+}
+
+fn rust(wanted: &str) -> Result<Release, String> {
+    let target = triple("rust")?;
+    let channel = match wanted {
+        "latest" => "stable",
+        other => other,
+    };
+    let url = format!("https://static.rust-lang.org/dist/channel-rust-{channel}.toml");
+    let manifest = get_text(&url).map_err(|e| format!("Rust has no release {wanted} ({e})"))?;
+    let section = format!("pkg.rust.target.{target}");
+    if toml_value(&manifest, &section, "available") != Some("true") {
+        return Err(format!("Rust {wanted} has nothing for {target}"));
+    }
+    let number = toml_value(&manifest, "pkg.rust", "version")
+        .and_then(|v| v.split_whitespace().next())
+        .ok_or_else(|| format!("{url}: no version"))?;
+    // A beta or a nightly changes from day to day: named by its date.
+    let version = match channel {
+        "beta" | "nightly" => format!(
+            "{channel}-{}",
+            manifest
+                .lines()
+                .find_map(|l| l.strip_prefix("date = "))
+                .unwrap_or(number)
+                .trim_matches('"')
+        ),
+        _ => number.to_owned(),
+    };
+    Ok(Release {
+        version,
+        url: toml_value(&manifest, &section, "url")
+            .ok_or_else(|| format!("{url}: no archive for {target}"))?
+            .to_owned(),
+        sha256: toml_value(&manifest, &section, "hash")
+            .ok_or_else(|| format!("{url}: no SHA-256 for {target}"))?
+            .to_owned(),
+        installer: true,
+    })
+}
+
+const PYTHON_LATEST: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
+
+fn python(wanted: &str) -> Result<Release, String> {
+    #[derive(Deserialize)]
+    struct Latest {
+        asset_url_prefix: String,
+    }
+    let suffix = format!("-{}-install_only.tar.gz", triple("python")?);
+    let latest: Latest = serde_json::from_str(&get_text(PYTHON_LATEST)?)
+        .map_err(|e| format!("{PYTHON_LATEST}: {e}"))?;
+    let sums_url = format!("{}/SHA256SUMS", latest.asset_url_prefix);
+    let sums = get_text(&sums_url)?;
+    // `cpython-3.13.18+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz`
+    let mut found: Vec<(String, String, String)> = sums
+        .lines()
+        .filter_map(|l| {
+            let (sum, name) = l.split_once(char::is_whitespace)?;
+            let name = name.trim();
+            let version = name.strip_prefix("cpython-")?.strip_suffix(&suffix)?;
+            let (version, _) = version.split_once('+')?;
+            // Not an alpha, a beta or a release candidate.
+            version
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.')
+                .then(|| (version.to_owned(), name.to_owned(), sum.to_owned()))
+        })
+        .filter(|(version, _, _)| matches(version, wanted))
+        .collect();
+    found.sort_by_key(|(v, _, _)| numbers(v));
+    let (version, name, sha256) = found.pop().ok_or_else(|| {
+        format!("CPython has no build {wanted} in the latest release of python-build-standalone")
+    })?;
+    Ok(Release {
+        version,
+        url: format!("{}/{name}", latest.asset_url_prefix),
+        sha256,
+        installer: false,
+    })
+}
+
+fn java(wanted: &str) -> Result<Release, String> {
+    #[derive(Deserialize)]
+    struct Available {
+        most_recent_lts: u32,
+        most_recent_feature_release: u32,
+    }
+    #[derive(Deserialize)]
+    struct Asset {
+        binary: Binary,
+        release_name: String,
+    }
+    #[derive(Deserialize)]
+    struct Binary {
+        package: Package,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        link: String,
+        checksum: String,
+    }
+    let feature = match wanted {
+        "lts" | "latest" | "stable" => {
+            let url = "https://api.adoptium.net/v3/info/available_releases";
+            let available: Available =
+                serde_json::from_str(&get_text(url)?).map_err(|e| format!("{url}: {e}"))?;
+            if wanted == "lts" {
+                available.most_recent_lts
+            } else {
+                available.most_recent_feature_release
+            }
+        }
+        other => other.parse().map_err(|_| {
+            format!("Java: `{other}` is not a version Temurin gives: a feature version (21), lts or latest")
+        })?,
+    };
+    let (os, arch) = platform("java")?;
+    let (os, arch) = (
+        if os == "darwin" { "mac" } else { os },
+        if arch == "arm64" { "aarch64" } else { "x64" },
+    );
+    let url = format!(
+        "https://api.adoptium.net/v3/assets/latest/{feature}/hotspot?architecture={arch}&image_type=jdk&os={os}&vendor=eclipse"
+    );
+    let assets: Vec<Asset> =
+        serde_json::from_str(&get_text(&url)?).map_err(|e| format!("{url}: {e}"))?;
+    let asset = assets
+        .into_iter()
+        .find(|a| a.binary.package.link.ends_with(".tar.gz"))
+        .ok_or_else(|| format!("Temurin has no Java {feature} for {os}-{arch}"))?;
+    Ok(Release {
+        version: asset
+            .release_name
+            .trim_start_matches("jdk-")
+            .trim_start_matches("jdk")
+            .to_owned(),
+        url: asset.binary.package.link,
+        sha256: asset.binary.package.checksum,
+        installer: false,
     })
 }
 
@@ -395,7 +623,30 @@ fn install(dir: &Path, release: &Release) -> Result<(String, u64), String> {
                 release.url, release.sha256
             ));
         }
-        unpack(&archive, &partial)?;
+        if release.installer {
+            // Its installer, run into the folder of the version.
+            let staging = dir.join(format!("{unique}.staging"));
+            let ran = unpack(&archive, &staging).and_then(|()| {
+                let out = std::process::Command::new("sh")
+                    .arg(staging.join("install.sh"))
+                    .arg(format!("--prefix={}", partial.display()))
+                    .arg("--disable-ldconfig")
+                    .output()
+                    .map_err(|e| format!("install.sh: {e}"))?;
+                if out.status.success() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "install.sh: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ))
+                }
+            });
+            let _ = std::fs::remove_dir_all(&staging);
+            ran?;
+        } else {
+            unpack(&archive, &partial)?;
+        }
         std::fs::write(partial.join(MARK), format!("{}\n{sha256}\n", release.url))
             .map_err(|e| e.to_string())?;
         let target = dir.join(&release.version);
@@ -465,6 +716,9 @@ mod tests {
     #[test]
     fn an_unknown_language_is_refused() {
         let e = ensure(Path::new("/nonexistent"), "cobol", "1").unwrap_err();
-        assert!(e.contains("RUNIX installs node, go"), "{e}");
+        assert!(
+            e.contains("RUNIX installs node, go, rust, python, java"),
+            "{e}"
+        );
     }
 }

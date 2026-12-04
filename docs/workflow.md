@@ -169,13 +169,22 @@ Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 ### Toolchains
 
 `toolchains:` names the version of each language its steps use, as Travis CI's
-`node_js:` or `go:` do: `node` (Node.js) and `go`. Before its first step, the machine
-that runs the job resolves each version from the official index of the language (`22`
-is the latest 22.x, `lts` the latest long-term support of Node.js, `"1.23"` the latest
-Go 1.23.x, `latest` the latest stable release, `22.12.0` itself), downloads it from the
-official site (nodejs.org, go.dev) for its system and processor (Linux or macOS, x86-64
-or ARM64), and checks its SHA-256 against the one the site publishes: a mismatch fails
-the job and installs nothing. It is kept in the cache of the machine
+`node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
+`python` (CPython) and `java`. Before its first step, the machine that runs the job
+resolves each version from the official index of the language, downloads it for its
+system and processor (Linux or macOS, x86-64 or ARM64), and checks its SHA-256 against
+the one its source publishes: a mismatch fails the job and installs nothing.
+
+| Language | Versions | From |
+|---|---|---|
+| `node` | `22` (the latest 22.x), `lts`, `latest`, `22.12.0` | nodejs.org |
+| `go` | `"1.23"` (the latest 1.23.x), `latest`, `1.23.4` | go.dev |
+| `rust` | `stable`, `beta`, `nightly`, `"1.84"` (the latest 1.84.x), `1.84.1` | static.rust-lang.org: its installer, run into the cache (`rustc`, `cargo`, the standard library) |
+| `python` | `"3.13"` (the latest 3.13.x), `latest`, `3.13.1` | python-build-standalone (the builds `uv` uses; python.org has none for Linux) |
+| `java` | `21` (the latest Java 21), `lts`, `latest` | Eclipse Temurin (api.adoptium.net); `JAVA_HOME` is set for the steps |
+
+The downloads honour `SSL_CERT_FILE`, as curl does: behind a proxy that inspects TLS,
+the agent trusts the authorities of that bundle. It is kept in the cache of the machine
 (`~/.cache/runix/toolchains`, or `RUNIX_TOOLCHAINS` for the agent): the jobs that
 follow, of any pipeline, find it there, and a whole version found there needs no
 network (a partial one without network: the newest one kept that matches). Its `bin`

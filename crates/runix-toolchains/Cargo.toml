@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The toolchains of the jobs of RUNIX (Node.js, Go): a version resolved from its official index, downloaded from its official site, its SHA-256 checked, and kept in the cache of the machine for the jobs that follow."
+description = "The toolchains of the jobs of RUNIX (Node.js, Go, Rust, Python, Java): a version resolved from its official index, downloaded from its official site, its SHA-256 checked, and kept in the cache of the machine for the jobs that follow."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]

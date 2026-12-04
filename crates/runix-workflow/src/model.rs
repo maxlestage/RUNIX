@@ -455,7 +455,7 @@ pub struct Matrix {
 pub const MATRIX_WORDS: [&str; 3] = ["exclude", "include", "allow_failures"];
 
 /// The languages whose toolchain a job may declare (`toolchains:`).
-pub const TOOLCHAINS: [&str; 2] = ["node", "go"];
+pub const TOOLCHAINS: [&str; 5] = ["node", "go", "rust", "python", "java"];
 
 impl<'de> Deserialize<'de> for Matrix {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
