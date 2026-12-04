@@ -3,7 +3,7 @@
 //! third-party package, at its exact version, with its package URL, its checksum and
 //! what it depends on, written as CycloneDX 1.6 or SPDX 2.3, in JSON; and the known
 //! vulnerabilities of those packages, from OSV ([`vulns`]), and of the packages installed
-//! in a container image ([`image`]).
+//! in a container image ([`image`]); and their licences ([`licenses`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub mod iac;
 pub mod image;
 pub mod leaks;
+pub mod licenses;
 pub mod vulns;
 
 use base64::Engine;

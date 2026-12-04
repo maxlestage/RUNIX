@@ -39,6 +39,9 @@ runix vulns
 runix vulns --fail-on high --json
 runix vulns --image alpine:3.19.0
 runix vulns --image app.tar --fail-on high
+runix licenses
+runix licenses --deny GPL-3.0-only,AGPL-3.0-only
+runix licenses --allow MIT,Apache-2.0,ISC --json
 runix leaks
 runix leaks --history --json
 runix iac
@@ -67,7 +70,19 @@ of the local Docker, which it saves first), its layers laid one over the other w
 their whiteouts, then the package database of its distribution, Alpine (`apk`), Debian
 or Ubuntu (`dpkg`, and the `status.d` of distroless images); each source package is
 asked of OSV in the advisories of its release (`Alpine:v3.19`, `Debian:13`,
-`Ubuntu:24.04:LTS`), with the versions of that release that fix it. `runix leaks` looks for credentials of
+`Ubuntu:24.04:LTS`), with the versions of that release that fix it.
+`runix licenses` gives the licence of every package of the lockfiles, as an SPDX
+expression (`MIT OR Apache-2.0`, `(MIT OR Apache-2.0) AND Unicode-3.0`; the old
+`MIT/Apache-2.0` of Cargo reads as an `OR`): from `package-lock.json` for npm, and for
+a crate from its `Cargo.toml` as Cargo unpacked it (its registry, or the checkout of its
+Git repository), else from crates.io (`--crates-io` or `RUNIX_CRATES_URL` for another
+address; one request a second, as crates.io asks of programs). A crate whose licence is
+only a file (`license-file`) has no SPDX expression and is listed as such. With
+`--deny` (licences refused) or `--allow` (the only ones accepted, a package without an
+SPDX licence then refused too), a package is refused when no way its expression allows
+avoids the refused licences (one side of an `OR`, every side of an `AND`), and the exit
+code is 1.
+`runix leaks` looks for credentials of
 known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
 private keys) in the files of the project, and with `--history` in every commit of
 every branch, with the commit that added each one; it never shows them whole, ignores a

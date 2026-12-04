@@ -171,6 +171,30 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The licences of the packages of the project (its lockfiles): the SPDX
+    /// expression of each one, from its package-lock.json, from the Cargo.toml of a
+    /// crate as Cargo unpacked it, or from crates.io. With --deny or --allow, a policy:
+    /// a package is refused when no way its expression allows avoids the refused
+    /// licences, and the exit code is then 1.
+    Licenses {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// Licences refused, separated by commas (`GPL-3.0-only,AGPL-3.0-only`).
+        #[arg(long, value_delimiter = ',')]
+        deny: Vec<String>,
+        /// The only licences accepted, separated by commas (`MIT,Apache-2.0`): a package
+        /// without an SPDX licence is then refused too.
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
+        /// The API of crates.io (or RUNIX_CRATES_URL), for the crates Cargo did not
+        /// unpack here.
+        #[arg(long)]
+        crates_io: Option<String>,
+        /// Every package, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Secrets that leaked: credentials of known services (AWS, GitHub, GitLab, Slack,
     /// Stripe, npm, Google, private keys…) in the files of the project, and with
     /// --history in every commit of its Git history. Never shown whole. A line is
@@ -1493,6 +1517,104 @@ fn image_packages(image: &str) -> Result<runix_security::image::Image, String> {
     read
 }
 
+/// `runix licenses`.
+fn licenses(
+    project: &Path,
+    deny: Vec<String>,
+    allow: Vec<String>,
+    crates_io: Option<String>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_security::licenses::{CratesIo, Policy, refused};
+    let policy = Policy { allow, deny };
+    let inventory = match runix_security::inventory(project) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let crates = match crates_io.or_else(|| std::env::var("RUNIX_CRATES_URL").ok()) {
+        // Another registry than crates.io itself is not held to its pace.
+        Some(url) => CratesIo {
+            url,
+            pace: std::time::Duration::ZERO,
+        },
+        None => CratesIo::default(),
+    };
+    let packages = match runix_security::licenses::licenses(project, &inventory.components, &crates)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let verdicts: Vec<Option<String>> = packages.iter().map(|p| refused(&policy, p)).collect();
+    let count = verdicts.iter().flatten().count();
+    if json {
+        let list: Vec<serde_json::Value> = packages
+            .iter()
+            .zip(&verdicts)
+            .map(|(p, refusal)| {
+                serde_json::json!({
+                    "package": p.purl,
+                    "license": p.license,
+                    "from": p.from,
+                    "refused": refusal,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+    } else {
+        // How many packages under each licence, the most common first.
+        let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+        for p in &packages {
+            *by.entry(
+                p.license
+                    .clone()
+                    .unwrap_or_else(|| "(no SPDX licence)".into()),
+            )
+            .or_default() += 1;
+        }
+        let mut by: Vec<(String, usize)> = by.into_iter().collect();
+        by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (license, n) in &by {
+            println!("{n:>5} {license}");
+        }
+        for p in packages.iter().filter(|p| p.license.is_none()) {
+            println!("{} {} {}", paint.dim("?"), p.purl, paint.dim(&p.from));
+        }
+        for (p, refusal) in packages.iter().zip(&verdicts) {
+            if let Some(refusal) = refusal {
+                println!("{} {} {refusal}", paint.err("✗"), p.purl);
+            }
+        }
+        let mark = if count > 0 {
+            paint.err("✗")
+        } else {
+            paint.ok("✓")
+        };
+        println!(
+            "{mark} {} packages, {} licences ({}){}",
+            packages.len(),
+            by.len(),
+            inventory.lockfiles.join(", "),
+            if policy.is_empty() {
+                String::new()
+            } else {
+                format!(", {count} refused")
+            }
+        );
+    }
+    if count > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// `runix vulns`.
 fn vulns(
     project: &Path,
@@ -2328,6 +2450,13 @@ fn main() -> ExitCode {
             osv,
             json,
         } => vulns(&project, image.as_deref(), &fail_on, osv, json, &paint),
+        Command::Licenses {
+            project,
+            deny,
+            allow,
+            crates_io,
+            json,
+        } => licenses(&project, deny, allow, crates_io, json, &paint),
         Command::Leaks {
             project,
             history,
