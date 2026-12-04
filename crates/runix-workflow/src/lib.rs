@@ -193,6 +193,10 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     if let Some(container) = &job.container {
         texts.push(container.image());
     }
+    texts.extend(job.toolchains.values().filter_map(|v| match v {
+        model::Scalar::Text(t) => Some(t.as_str()),
+        _ => None,
+    }));
     for service in job.services.values() {
         texts.push(&service.image);
         texts.extend(service.ready.as_deref());
@@ -322,6 +326,29 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     "container: a container runs Linux, not {os} (a Mac job needs the Mac runner)"
                 ));
             }
+        }
+        for (language, version) in &job.toolchains {
+            if !model::TOOLCHAINS.contains(&language.as_str()) {
+                say(format!(
+                    "toolchains: no `{language}`: RUNIX installs {}",
+                    model::TOOLCHAINS.join(", ")
+                ));
+            }
+            match version {
+                model::Scalar::Text(t) if t.trim().is_empty() => {
+                    say(format!("toolchains: `{language}` has no version"));
+                }
+                model::Scalar::Bool(_) => say(format!(
+                    "toolchains: `{language}` wants a version (`22`, `\"1.23\"`, `lts`, `latest`)"
+                )),
+                _ => {}
+            }
+        }
+        if !job.toolchains.is_empty() && job.container.is_some() {
+            say(
+                "toolchains: a container brings its own tools (use an image that has them)"
+                    .to_owned(),
+            );
         }
         for (name, service) in &job.services {
             let mut say = |m: String| say(format!("service `{name}`: {m}"));

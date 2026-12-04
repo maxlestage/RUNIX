@@ -166,6 +166,39 @@ Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 `test (macos, stable)`, `test (macos, nightly)` and `test (linux, 1.85, true)`; the two
 `nightly` ones may fail.
 
+### Toolchains
+
+`toolchains:` names the version of each language its steps use, as Travis CI's
+`node_js:` or `go:` do: `node` (Node.js) and `go`. Before its first step, the machine
+that runs the job resolves each version from the official index of the language (`22`
+is the latest 22.x, `lts` the latest long-term support of Node.js, `"1.23"` the latest
+Go 1.23.x, `latest` the latest stable release, `22.12.0` itself), downloads it from the
+official site (nodejs.org, go.dev) for its system and processor (Linux or macOS, x86-64
+or ARM64), and checks its SHA-256 against the one the site publishes: a mismatch fails
+the job and installs nothing. It is kept in the cache of the machine
+(`~/.cache/runix/toolchains`, or `RUNIX_TOOLCHAINS` for the agent): the jobs that
+follow, of any pipeline, find it there, and a whole version found there needs no
+network (a partial one without network: the newest one kept that matches). Its `bin`
+goes first in the `PATH` of the steps; the log says what was installed or found.
+
+```yaml
+jobs:
+  test:
+    runner: linux
+    matrix:
+      node: ["20", "22", lts]
+    toolchains:
+      node: ${{ matrix.node }}
+      go: "1.23"
+    steps:
+      - checkout
+      - run: npm ci && npm test
+      - run: go test ./...
+```
+
+Quote a version that ends in 0 (`"1.20"`): YAML reads 1.20 as the number 1.2. A
+container brings its own tools: a job with `container:` cannot also declare toolchains.
+
 ### Services
 
 The services of a job start, on a network of their own, before its first step, and

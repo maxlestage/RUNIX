@@ -1,0 +1,16 @@
+[package]
+name = "runix-toolchains"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The toolchains of the jobs of RUNIX (Node.js, Go): a version resolved from its official index, downloaded from its official site, its SHA-256 checked, and kept in the cache of the machine for the jobs that follow."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+flate2 = "1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = "0.4"
+ureq = { version = "3", features = ["json"] }
