@@ -178,6 +178,33 @@ fn leaks(server: &crate::Server, artifact: &StoredArtifact) -> Vec<String> {
     out
 }
 
+/// Why the signature the server made of an artifact when it received it does not hold
+/// (none, a key changed, or the artifact changed since), if it does not.
+pub(crate) fn unsigned(
+    server: &crate::Server,
+    source: &runix_runner::protocol::Source,
+    pipeline: u64,
+    job: &str,
+    artifact: &StoredArtifact,
+) -> Option<String> {
+    let Some(signature) = &artifact.signature else {
+        return Some(format!("artifact {} of {job} is not signed", artifact.name));
+    };
+    let key = match &server.signing {
+        Ok(key) => key.public(),
+        Err(e) => return Some(format!("its signature cannot be checked: {e}")),
+    };
+    let statement = artifact.statement(&source.repository, &source.revision, pipeline, job);
+    runix_secrets::verify(&key, &statement, signature)
+        .err()
+        .map(|e| {
+            format!(
+                "the signature of artifact {} of {job} does not hold ({e})",
+                artifact.name
+            )
+        })
+}
+
 /// A file of an artifact of a job, checked, as a download.
 pub(crate) async fn download(
     server: &crate::Server,
@@ -186,21 +213,31 @@ pub(crate) async fn download(
     name: &str,
     path: &str,
 ) -> Response {
-    let file = {
+    let found = {
         let inner = server.inner.lock().await;
         inner
             .pipelines
             .iter()
             .find(|p| p.id == pipeline)
-            .and_then(|p| p.jobs.get(job))
-            .and_then(|j| j.artifacts.iter().find(|a| a.name == name))
-            .and_then(|a| a.files.iter().find(|f| f.path == path))
-            .cloned()
+            .and_then(|p| {
+                let artifact = p.jobs.get(job)?.artifacts.iter().find(|a| a.name == name)?;
+                let file = artifact.files.iter().find(|f| f.path == path)?.clone();
+                // Under the policy, only what its signature still covers is served.
+                let refusal = if server.config.policy.require_signed_artifacts {
+                    unsigned(server, &p.source, p.id, &p.plan.jobs.get(job)?.id, artifact)
+                } else {
+                    None
+                };
+                Some((file, refusal))
+            })
     };
     // Only a file recorded for that job and that artifact: nothing else of the store.
-    let Some(file) = file else {
+    let Some((file, refusal)) = found else {
         return refuse(StatusCode::NOT_FOUND, "no such artifact file").into_response();
     };
+    if let Some(refusal) = refusal {
+        return refuse(StatusCode::CONFLICT, format!("policy: {refusal}")).into_response();
+    }
     let store = server.store.clone();
     let sha256 = file.sha256.clone();
     let checked = tokio::task::spawn_blocking(move || store.checked(&sha256)).await;

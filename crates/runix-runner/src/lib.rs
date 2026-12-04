@@ -316,6 +316,7 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
             kept_at: None,
             expires_at: None,
             leaks: Vec::new(),
+            signature: None,
         });
     }
     let all: Vec<String> = paths.keys().cloned().collect();

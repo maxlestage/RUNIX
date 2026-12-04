@@ -419,6 +419,23 @@ level stops it, named in the refusal; when OSV cannot be asked, nothing is publi
 (`--osv` sets the API). With `--block-leaks`, a release whose files hold a credential
 is not published.
 
+## Signed artifacts
+
+```sh
+runix server --require-signed-artifacts
+runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
+```
+
+The server signs every artifact it receives, with the key it signs the releases with
+(Ed25519, `runix release key`): the repository, the commit, the pipeline and the job it
+comes from, its name, when it was received, and each of its files with its SHA-256 and
+its size; what an agent says of a signature is never taken. `runix artifacts verify`
+checks that signature against a key you keep, and that the files given are files of the
+artifact, byte for byte (exit code 1 otherwise). With `--require-signed-artifacts`, an
+artifact is served, and a release that holds it published, only when its signature still
+holds: one kept before signatures, or changed in the database since, is refused (409),
+and the refusal says which.
+
 ## Roles and tokens
 
 The tokens given to `runix server` (`--token`, `RUNIX_TOKEN`) are owner tokens. For

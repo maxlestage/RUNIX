@@ -150,6 +150,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             kept_at: None,
             expires_at: None,
             leaks: Vec::new(),
+            signature: None,
         }],
         ..running
     };

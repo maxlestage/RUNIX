@@ -297,10 +297,14 @@ fn find_sbom(server: &crate::Server, release: &Release) -> Option<runix_runner::
 /// OSV cannot be asked, nothing is published).
 async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> {
     let policy = &server.config.policy;
-    if !policy.require_sbom && policy.block_vulnerabilities.is_none() && !policy.block_leaks {
+    if !policy.require_sbom
+        && policy.block_vulnerabilities.is_none()
+        && !policy.block_leaks
+        && !policy.require_signed_artifacts
+    {
         return Ok(());
     }
-    let (sbom, simulated, pipeline, leaked) = {
+    let (sbom, simulated, pipeline, leaked, unsigned) = {
         let inner = server.inner.lock().await;
         let Some(r) = inner.releases.iter().find(|r| r.version == version) else {
             // Refused afterwards, for what it is.
@@ -308,6 +312,8 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
         };
         // The credentials found in the artifacts whose files the release holds.
         let mut leaked: Vec<String> = Vec::new();
+        // And those whose signature does not hold.
+        let mut unsigned: Vec<String> = Vec::new();
         if let Some(p) = inner
             .pipelines
             .iter()
@@ -324,13 +330,32 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
                     .and_then(|j| j.artifacts.iter().find(|a| a.name == asset.artifact))
                 {
                     leaked.extend(a.leaks.iter().map(|l| format!("{}/{l}", a.name)));
+                    if policy.require_signed_artifacts
+                        && let Some(job) = p.plan.jobs.get(asset.job)
+                        && let Some(why) =
+                            crate::artifacts::unsigned(server, &p.source, p.id, &job.id, a)
+                    {
+                        unsigned.push(why);
+                    }
                 }
             }
         }
-        (r.sbom.clone(), r.simulated, r.provenance.pipeline, leaked)
+        (
+            r.sbom.clone(),
+            r.simulated,
+            r.provenance.pipeline,
+            leaked,
+            unsigned,
+        )
     };
     if simulated {
         return Ok(());
+    }
+    if !unsigned.is_empty() {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!("policy: release {version}: {}", unsigned.join("; ")),
+        ));
     }
     if policy.block_leaks && !leaked.is_empty() {
         return Err(refuse(
