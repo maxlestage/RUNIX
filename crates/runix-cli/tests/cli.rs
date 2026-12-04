@@ -821,10 +821,9 @@ fn the_infrastructure_as_code_is_checked_and_can_stop_a_pipeline() {
     assert!(out.status.success(), "{}", text(&out.stdout));
 }
 
-/// A stand-in for OSV, on a port of its own: busybox of Alpine v3.19 has one flaw. It
-/// keeps the queries it was asked.
-#[cfg(target_os = "linux")]
-fn osv_of_alpine(asked: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> String {
+/// A stand-in HTTP server, on a port of its own: each request (path, body) gets the
+/// status and the JSON that `answer` gives.
+fn stand_in(answer: impl Fn(&str, &[u8]) -> (u16, serde_json::Value) + Send + 'static) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -850,47 +849,57 @@ fn osv_of_alpine(asked: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            let answer = if path == "/v1/querybatch" {
-                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let queries = body["queries"].as_array().unwrap().clone();
-                let results: Vec<serde_json::Value> = queries
-                    .iter()
-                    .map(|q| {
-                        if q["package"]
-                            == serde_json::json!({ "name": "busybox", "ecosystem": "Alpine:v3.19" })
-                            && q["version"] == "1.36.1-r15"
-                        {
-                            serde_json::json!({ "vulns": [{ "id": "ALPINE-CVE-2023-42363" }] })
-                        } else {
-                            serde_json::json!({})
-                        }
-                    })
-                    .collect();
-                asked.lock().unwrap().extend(queries);
-                serde_json::json!({ "results": results })
-            } else {
-                serde_json::json!({
-                    "id": "ALPINE-CVE-2023-42363",
-                    "details": "A use-after-free vulnerability was discovered in xasprintf function in xfuncs_printf.c:344 in BusyBox v.1.36.1.",
-                    "upstream": ["CVE-2023-42363"],
-                    "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H" }],
-                    "affected": [
-                        { "package": { "name": "busybox", "ecosystem": "Alpine:v3.18" },
-                          "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.36.1-r7" }] }] },
-                        { "package": { "name": "busybox", "ecosystem": "Alpine:v3.19" },
-                          "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.36.1-r17" }] }] }
-                    ]
-                })
-            };
-            let text = answer.to_string();
+            let (status, json) = answer(&path, &body);
+            let text = json.to_string();
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
                 text.len()
             );
         }
     });
     address
+}
+
+/// A stand-in for OSV: busybox of Alpine v3.19 has one flaw. It keeps the queries it
+/// was asked.
+#[cfg(target_os = "linux")]
+fn osv_of_alpine(asked: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> String {
+    stand_in(move |path, body| {
+        if path == "/v1/querybatch" {
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let queries = body["queries"].as_array().unwrap().clone();
+            let results: Vec<serde_json::Value> = queries
+                .iter()
+                .map(|q| {
+                    if q["package"]
+                        == serde_json::json!({ "name": "busybox", "ecosystem": "Alpine:v3.19" })
+                        && q["version"] == "1.36.1-r15"
+                    {
+                        serde_json::json!({ "vulns": [{ "id": "ALPINE-CVE-2023-42363" }] })
+                    } else {
+                        serde_json::json!({})
+                    }
+                })
+                .collect();
+            asked.lock().unwrap().extend(queries);
+            (200, serde_json::json!({ "results": results }))
+        } else {
+            let record = serde_json::json!({
+                "id": "ALPINE-CVE-2023-42363",
+                "details": "A use-after-free vulnerability was discovered in xasprintf function in xfuncs_printf.c:344 in BusyBox v.1.36.1.",
+                "upstream": ["CVE-2023-42363"],
+                "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H" }],
+                "affected": [
+                    { "package": { "name": "busybox", "ecosystem": "Alpine:v3.18" },
+                      "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.36.1-r7" }] }] },
+                    { "package": { "name": "busybox", "ecosystem": "Alpine:v3.19" },
+                      "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.36.1-r17" }] }] }
+                ]
+            });
+            (200, record)
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -977,5 +986,85 @@ fn the_vulnerabilities_of_a_container_image() {
         String::from_utf8_lossy(&out.stderr)
             .contains("runix-no-such-image:0: not an archive, nor an image of the local Docker"),
         "{out:?}"
+    );
+}
+
+/// A project with a crate and two npm packages, whose licences come from crates.io (a
+/// stand-in) and from its package-lock.json.
+#[test]
+fn the_licences_of_the_packages_and_a_policy() {
+    let dir = folder("licenses");
+    let source = "registry+https://github.com/rust-lang/crates.io-index";
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"copyleft\", \"gone\"]\n\n[[package]]\nname = \"copyleft\"\nversion = \"1.2.3\"\nsource = \"{source}\"\n\n[[package]]\nname = \"gone\"\nversion = \"0.0.1\"\nsource = \"{source}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{ "lockfileVersion": 3, "packages": {
+            "": { "name": "web" },
+            "node_modules/left-pad": { "version": "1.3.0", "license": "WTFPL" },
+            "node_modules/@scope/ui": { "version": "2.0.0", "license": "MIT OR Apache-2.0" }
+        } }"#,
+    )
+    .unwrap();
+    let crates = stand_in(|path, _| match path {
+        "/api/v1/crates/copyleft/1.2.3" => (
+            200,
+            serde_json::json!({ "version": { "crate": "copyleft", "num": "1.2.3", "license": "GPL-3.0-only OR (MIT AND ISC)" } }),
+        ),
+        _ => (
+            404,
+            serde_json::json!({ "errors": [{ "detail": "Not Found" }] }),
+        ),
+    });
+    // An empty home for Cargo: nothing unpacked here, crates.io is asked.
+    let home = dir.join("cargo-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .arg("licenses")
+            .args(args)
+            .args(["--crates-io", &crates])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("CARGO_HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout),
+        "    1 (no SPDX licence)\n    1 GPL-3.0-only OR (MIT AND ISC)\n    1 MIT OR Apache-2.0\n    1 WTFPL\n? pkg:cargo/gone@0.0.1 not on crates.io\n✓ 4 packages, 4 licences (Cargo.lock, package-lock.json)\n"
+    );
+    // GPL refused: the crate is still accepted under MIT and ISC.
+    let out = run(&["--deny", "GPL-3.0-only"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text(&out.stdout).ends_with(", 0 refused\n"), "{out:?}");
+    // ISC refused too: no way left for it.
+    let out = run(&["--deny", "GPL-3.0-only,ISC"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stdout)
+            .contains("✗ pkg:cargo/copyleft@1.2.3 GPL-3.0-only OR (MIT AND ISC): not allowed\n"),
+        "{out:?}"
+    );
+    assert!(text(&out.stdout).ends_with(", 1 refused\n"), "{out:?}");
+    // Only those allowed: WTFPL and the crate without a licence are refused.
+    let out = run(&["--allow", "MIT,ISC", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        list,
+        serde_json::json!([
+            { "package": "pkg:cargo/copyleft@1.2.3", "license": "GPL-3.0-only OR (MIT AND ISC)", "from": "crates.io", "refused": null },
+            { "package": "pkg:cargo/gone@0.0.1", "license": null, "from": "not on crates.io", "refused": "no SPDX licence (not on crates.io)" },
+            { "package": "pkg:npm/%40scope/ui@2.0.0", "license": "MIT OR Apache-2.0", "from": "package-lock.json", "refused": null },
+            { "package": "pkg:npm/left-pad@1.3.0", "license": "WTFPL", "from": "package-lock.json", "refused": "WTFPL: not allowed" },
+        ])
     );
 }
