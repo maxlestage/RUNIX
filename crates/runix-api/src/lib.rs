@@ -39,6 +39,7 @@ mod retention;
 mod rubygems;
 pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
+mod simulate;
 mod telemetry;
 mod tests;
 mod ui;
@@ -572,6 +573,7 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/agents/jobs/{pipeline}/{job}/finish", post(finish))
         .route(protocol::AGENTS, get(agents))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
+        .route(protocol::SIMULATE, post(simulate::simulate))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/replay", post(replay::replay))
         .route("/api/v1/pipelines/{pipeline}/cancel", post(control::cancel))

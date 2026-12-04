@@ -125,6 +125,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
     let (action, object) = match (method.as_str(), route) {
         ("POST", protocol::REGISTER) => ("agent.register".to_owned(), None),
         ("POST", protocol::PIPELINES) => ("pipeline.create".to_owned(), None),
+        ("POST", protocol::SIMULATE) => ("pipeline.simulate".to_owned(), None),
         ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel") => (
             "job.cancel".to_owned(),
             values

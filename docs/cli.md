@@ -177,6 +177,8 @@ and survive a restart.
 ```sh
 runix pipeline submit --server http://127.0.0.1:7878 --wait
 runix pipeline submit ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --approve all
+runix pipeline simulate --server http://127.0.0.1:7878
+runix pipeline simulate ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --json
 runix pipeline replay 12 --server http://127.0.0.1:7878 --wait
 runix pipeline pause 12 --server http://127.0.0.1:7878
 runix pipeline resume 12 --server http://127.0.0.1:7878
@@ -189,6 +191,15 @@ A paused pipeline hands out none of its jobs until it is resumed (those running 
 A cancelled pipeline (or job) ends what had not ended as cancelled: a job that runs is
 stopped on its machine (its agent learns it within a second, and stops its commands),
 and what depends on a cancelled job does not run.
+
+`pipeline simulate` plays the pipeline on the server as it is now, and runs nothing:
+the plan the server would make of it (its stages, what its conditions skip, the jobs
+that wait for an approval), the machine each job would go to among those registered
+(by the scheduler of the server), how long it usually takes there and how its last
+runs went, and the longest chain of jobs: about how long the whole would take, and its
+machine time. Exit code 1 when something would stop it: a job no machine of the
+server can run, a secret the server would not give to that repository and branch.
+Machines offline and jobs never run on the server are said.
 
 `pipeline replay` runs a pipeline again at the same commit with the same plan and
 compares it with the original, job by job: the result, every artifact by its SHA-256,

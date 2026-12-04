@@ -366,6 +366,8 @@ pub struct SubmitOptions {
     pub event: String,
     pub approve: Vec<String>,
     pub wait: bool,
+    /// Simulated only (as JSON or not): nothing is submitted.
+    pub simulate: Option<bool>,
 }
 
 fn git(args: &[&str]) -> Option<String> {
@@ -454,6 +456,9 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
         event: Some(options.event),
         approve: options.approve,
     };
+    if let Some(json) = options.simulate {
+        return simulate(&server, &token, &request, json, paint);
+    }
     let response = http()
         .post(format!("{server}{}", protocol::PIPELINES))
         .header("Authorization", format!("Bearer {token}"))
@@ -1364,6 +1369,112 @@ fn print_lineage(l: &protocol::Lineage, paint: &Paint) {
     }
     if l.holds {
         println!("{} the lineage holds", paint.ok("✓"));
+    }
+}
+
+/// `runix pipeline simulate`: the pipeline played on the server, nothing run.
+fn simulate(server: &str, token: &str, request: &Submit, json: bool, paint: &Paint) -> ExitCode {
+    use runix_runner::efficiency::human;
+    let response = http()
+        .post(format!("{server}{}", protocol::SIMULATE))
+        .header("Authorization", format!("Bearer {token}"))
+        .send_json(request);
+    let s: protocol::Simulation = match response {
+        Ok(mut r) if r.status() == 200 => match r.body_mut().read_json() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        },
+        Ok(mut r) => {
+            let status = r.status();
+            let text = r.body_mut().read_to_string().unwrap_or_default();
+            eprintln!("{} refused by the server ({status}):", paint.err("✗"));
+            for line in text.lines() {
+                eprintln!("  - {line}");
+            }
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string(&s).unwrap_or_default());
+    } else {
+        println!(
+            "{} {} · {} · {} stages · nothing runs",
+            paint.wrap("35", "◇"),
+            paint.wrap("1", &format!("simulation of {}", s.name)),
+            crate::plural(s.jobs.len(), "job"),
+            s.stages
+        );
+        let width = s
+            .jobs
+            .iter()
+            .map(|j| j.id.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut stage = usize::MAX;
+        for j in &s.jobs {
+            if j.stage != stage {
+                stage = j.stage;
+                println!("{}", paint.dim(&format!("stage {}", stage + 1)));
+            }
+            let pad = " ".repeat(width.saturating_sub(j.id.chars().count()));
+            let mut line = format!("  {}{pad}  {}", j.id, paint.dim(&j.runner));
+            if j.fate != "runs" {
+                line.push_str(&format!(" · {}", j.fate));
+            } else {
+                match &j.placement {
+                    Some(p) if p.starts_with("waits") || p.starts_with("no simulated") => {
+                        line.push_str(&format!(" · {p}"))
+                    }
+                    Some(p) => line.push_str(&format!(" · on {p}")),
+                    None => line.push_str(&format!(" · {}", paint.err("no machine"))),
+                }
+                line.push_str(&match j.estimate_ms {
+                    Some(ms) => format!(" · ~{}", human(ms)),
+                    None => paint.dim(" · time unknown"),
+                });
+            }
+            if let Some(h) = &j.history {
+                line.push_str(&paint.dim(&format!(" · {h}")));
+            }
+            if j.simulated {
+                line.push_str(&paint.wrap("35", " · simulated"));
+            }
+            println!("{line}");
+        }
+        match s.duration_ms {
+            Some(ms) => println!(
+                "{} about {} from start to end, {} of machine time",
+                paint.wrap("1", "Estimate"),
+                human(ms),
+                human(s.machine_ms)
+            ),
+            None => println!(
+                "{} {}",
+                paint.wrap("1", "Estimate"),
+                paint.dim("none: no job of it ever passed on this server")
+            ),
+        }
+        for n in &s.notes {
+            println!("{} {n}", paint.dim("·"));
+        }
+        for p in &s.problems {
+            println!("{} {p}", paint.err("✗"));
+        }
+        if s.problems.is_empty() {
+            println!("{} nothing would stop it", paint.ok("✓"));
+        }
+    }
+    if s.problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

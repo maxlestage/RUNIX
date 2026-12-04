@@ -1328,6 +1328,43 @@ enum PipelineCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// Simulate the pipeline on a RUNIX server before it runs: the plan the server would
+    /// make of it, where each job would go among its machines, how long it usually takes
+    /// there and how it went lately, the secrets it would not be given, and how long the
+    /// whole would take. Nothing is queued, nothing runs. Exit code 1 when something
+    /// would stop it.
+    Simulate {
+        /// The workflow file.
+        #[arg(default_value = DEFAULT_FILE)]
+        file: PathBuf,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// The Git repository (by default, this one).
+        #[arg(long)]
+        repository: Option<String>,
+        /// The commit, branch or tag (by default, the current commit).
+        #[arg(long)]
+        revision: Option<String>,
+        /// The branch the pipeline would run for (by default, the current Git branch).
+        #[arg(long)]
+        branch: Option<String>,
+        /// The tag the pipeline would run for.
+        #[arg(long)]
+        tag: Option<String>,
+        /// What would start it.
+        #[arg(long, default_value = "manual")]
+        event: String,
+        /// Approve a manual job in advance (its name, or `all`). Repeatable.
+        #[arg(long)]
+        approve: Vec<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Replay a pipeline of a RUNIX server at the same commit with the same plan, then
     /// compare it with the original, job by job (result, artifacts by SHA-256, tools).
     /// Exit code with --wait: 0 reproducible, 1 not.
@@ -2943,6 +2980,37 @@ fn main() -> ExitCode {
                 event,
                 approve,
                 wait,
+                simulate: None,
+            },
+            &paint,
+        ),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Simulate {
+                    file,
+                    server,
+                    token,
+                    repository,
+                    revision,
+                    branch,
+                    tag,
+                    event,
+                    approve,
+                    json,
+                },
+        } => remote::submit(
+            remote::SubmitOptions {
+                file,
+                server,
+                token,
+                repository,
+                revision,
+                branch,
+                tag,
+                event,
+                approve,
+                wait: false,
+                simulate: Some(json),
             },
             &paint,
         ),

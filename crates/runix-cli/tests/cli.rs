@@ -1591,3 +1591,130 @@ fn the_lineage_of_a_release() {
         "{out:?}"
     );
 }
+
+/// A pipeline simulated on a server from the command line: where its jobs would go,
+/// what would stop it (exit code 1), and nothing queued.
+#[test]
+fn a_pipeline_simulated_on_a_server() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-simulate-token-0123456789";
+    let dir = folder("simulate");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("simulate-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--name",
+        "builder",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    let other = if os == "macos" { "windows" } else { "macos" };
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    let good = format!(
+        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: 'true'\n  test:\n    runner: {os}\n    needs: [build]\n    steps:\n      - run: 'true'\n"
+    );
+    std::fs::write(dir.join(".runix/pipeline.yml"), &good).unwrap();
+    std::fs::write(
+        dir.join("bundle.yml"),
+        format!("{good}  bundle:\n    runner: {other}\n    steps:\n      - run: 'true'\n"),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    // The agent has registered once its first request is answered.
+    let started = std::time::Instant::now();
+    let shown = loop {
+        let out = run(&["pipeline", "simulate"]);
+        let shown = text(&out.stdout);
+        if shown.contains("on builder") {
+            assert!(out.status.success(), "{out:?}");
+            break shown;
+        }
+        assert!(started.elapsed().as_secs() < 20, "{out:?}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    for line in [
+        "◇ simulation of main · 2 jobs · 2 stages · nothing runs",
+        "stage 1\n  build",
+        "stage 2\n  test",
+        "· on builder · time unknown",
+        "Estimate none: no job of it ever passed on this server",
+        "✓ nothing would stop it",
+    ] {
+        assert!(shown.contains(line), "{line} in\n{shown}");
+    }
+    let out = run(&["pipeline", "simulate", "bundle.yml"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(shown.contains("no machine"), "{shown}");
+    assert!(
+        shown.contains("✗ bundle: no machine of the server can run it"),
+        "{shown}"
+    );
+    let out = run(&["pipeline", "simulate", "bundle.yml", "--json"]);
+    let s: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(s["jobs"][0]["placement"], "builder", "{s}");
+    assert_eq!(s["problems"].as_array().unwrap().len(), 1, "{s}");
+    // Nothing was submitted.
+    let pipelines = Command::new("curl")
+        .args(["-s", "-H"])
+        .arg(format!("Authorization: Bearer {TOKEN}"))
+        .arg(format!("{address}/api/v1/pipelines"))
+        .output()
+        .unwrap();
+    assert_eq!(text(&pipelines.stdout).trim(), "[]");
+}
