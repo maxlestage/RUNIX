@@ -270,6 +270,7 @@ mod tests {
             pull_request: None,
             fork: false,
             priority: Default::default(),
+            branch: None,
         }
     }
 

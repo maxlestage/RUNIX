@@ -833,6 +833,9 @@ pub struct PipelineView {
     pub id: u64,
     pub name: String,
     pub source: Source,
+    /// The branch it runs for, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Once every job is done.
     pub outcome: Option<Outcome>,
     pub jobs: Vec<JobView>,

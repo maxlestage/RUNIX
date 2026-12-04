@@ -2838,6 +2838,212 @@ pub fn efficiency(
     done(result, paint)
 }
 
+/// `runix analytics`: how the pipelines, the jobs and the deliveries did over a
+/// period, for a branch or all of them, compared with another period or branch.
+#[allow(clippy::too_many_arguments)]
+pub fn analytics(
+    server: &str,
+    token: Option<String>,
+    since: &str,
+    until: Option<&str>,
+    branch: Option<&str>,
+    against: Option<&str>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_runner::analytics::{Analytics, report};
+    use runix_runner::efficiency::human;
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let since = moment(since, now).map_err(|e| format!("--since: {e}"))?;
+        let until = match until {
+            Some(u) => moment(u, now).map_err(|e| format!("--until: {e}"))?,
+            None => now + 1,
+        };
+        if until <= since {
+            return Err("--until is not after --since".into());
+        }
+        // What to compare with: the period before, of the same length, or a branch.
+        let against = match against {
+            None => None,
+            Some("previous") => Some((
+                since.saturating_sub(until - since),
+                since,
+                branch.map(str::to_owned),
+                "the period before".to_owned(),
+            )),
+            Some(other) => match other.strip_prefix("branch:") {
+                Some(b) if !b.is_empty() => {
+                    Some((since, until, Some(b.to_owned()), format!("branch {b}")))
+                }
+                _ => {
+                    return Err(format!("--against `{other}`: `previous`, or `branch:NAME`"));
+                }
+            },
+        };
+        let pipelines = calls
+            .get(protocol::PIPELINES)
+            .and_then(parse::<Vec<PipelineView>>)?;
+        let releases = calls
+            .get(protocol::RELEASES)
+            .and_then(parse::<Vec<protocol::Release>>)?;
+        let environments = calls
+            .get(protocol::ENVIRONMENTS)
+            .and_then(parse::<Vec<runix_deploy::Environment>>)?;
+        let mut deployments = Vec::new();
+        for env in &environments {
+            let view: runix_deploy::EnvironmentView = calls
+                .get(&protocol::environment(&env.name))
+                .and_then(parse)?;
+            deployments.extend(view.journal);
+        }
+        let of = |since: u64, until: u64, branch: Option<&str>| {
+            report(
+                &pipelines,
+                &releases,
+                &deployments,
+                since * 1000,
+                until * 1000,
+                branch,
+            )
+        };
+        let r = of(since, until, branch);
+        let other = against
+            .as_ref()
+            .map(|(s, u, b, label)| (of(*s, *u, b.as_deref()), label.clone()));
+        if json {
+            let value = match &other {
+                Some((o, _)) => serde_json::json!({ "current": r, "against": o }),
+                None => serde_json::to_value(&r).map_err(|e| e.to_string())?,
+            };
+            println!("{value}");
+            return Ok(());
+        }
+        let percent = |a: &Analytics| {
+            a.success()
+                .map_or("no pipeline over".into(), |s| format!("{s:.0}% passed"))
+        };
+        println!(
+            "{} {} → {}{}",
+            paint.wrap("1", "Analytics"),
+            paint.dim(&utc(since)),
+            paint.dim(&utc(until.min(now))),
+            branch.map(|b| format!(" · branch {b}")).unwrap_or_default()
+        );
+        let line = |a: &Analytics| {
+            let mut text = format!(
+                "{} · {} · {} passed, {} failed, {} cancelled",
+                crate::plural(a.pipelines, "pipeline"),
+                percent(a),
+                a.passed,
+                a.failed,
+                a.cancelled
+            );
+            if a.durations.count > 0 {
+                text.push_str(&format!(
+                    " · median {}, 90% under {}",
+                    human(a.durations.median_ms),
+                    human(a.durations.p90_ms)
+                ));
+            }
+            text
+        };
+        println!("{}", line(&r));
+        if let Some((o, label)) = &other {
+            let mut change = Vec::new();
+            if let (Some(now), Some(then)) = (r.success(), o.success()) {
+                change.push(format!("{:+.0} pts of success", now - then));
+            }
+            if r.durations.count > 0 && o.durations.count > 0 {
+                let (a, b) = (r.durations.median_ms, o.durations.median_ms);
+                change.push(format!(
+                    "median {}{}",
+                    if a >= b { "+" } else { "-" },
+                    human(a.abs_diff(b))
+                ));
+            }
+            println!(
+                "{} {}: {}{}",
+                paint.dim("against"),
+                label,
+                line(o),
+                if change.is_empty() {
+                    String::new()
+                } else {
+                    paint.dim(&format!(" ({} here)", change.join(", ")))
+                }
+            );
+        }
+        if !r.jobs.is_empty() {
+            println!();
+            let width = r
+                .jobs
+                .iter()
+                .map(|j| j.job.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(3);
+            println!(
+                "{}",
+                paint.dim(&format!(
+                    "{:<width$}  {:>4}  {:>6}  {:>6}  {:>8}  {:>8}",
+                    "job", "runs", "failed", "reused", "median", "90%"
+                ))
+            );
+            for j in &r.jobs {
+                println!(
+                    "{:<width$}  {:>4}  {:>5.0}%  {:>6}  {:>8}  {:>8}",
+                    j.job,
+                    j.runs,
+                    j.failure().unwrap_or(0.0),
+                    j.reused,
+                    human(j.durations.median_ms),
+                    human(j.durations.p90_ms)
+                );
+            }
+        }
+        let d = &r.delivery;
+        println!();
+        println!(
+            "{} {} ({} published) · {} ({} failed) · {}",
+            paint.wrap("1", "Delivery"),
+            crate::plural(d.releases, "release"),
+            d.published,
+            crate::plural(d.deployments, "deployment"),
+            d.failed,
+            crate::plural(d.rollbacks, "rollback")
+        );
+        for e in &d.by_environment {
+            println!(
+                "  {} · {} · {} failed · {}",
+                e.name,
+                crate::plural(e.deployments, "deployment"),
+                e.failed,
+                crate::plural(e.rollbacks, "rollback")
+            );
+        }
+        if let Some((o, label)) = &other {
+            let od = &o.delivery;
+            println!(
+                "{} {label}: {} ({} published) · {} ({} failed) · {}",
+                paint.dim("against"),
+                crate::plural(od.releases, "release"),
+                od.published,
+                crate::plural(od.deployments, "deployment"),
+                od.failed,
+                crate::plural(od.rollbacks, "rollback")
+            );
+        }
+        Ok(())
+    })();
+    done(result, paint)
+}
+
 /// `runix cache`: how the caches of the jobs did over a period.
 pub fn cache(
     server: &str,

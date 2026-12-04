@@ -2343,6 +2343,7 @@ dependencies = [
  "base64 0.23.1",
  "runix-artifacts",
  "runix-cache",
+ "runix-deploy",
  "runix-executor",
  "runix-runner-agent",
  "runix-secrets",

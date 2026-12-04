@@ -1877,3 +1877,211 @@ fn the_caches_of_the_jobs_explained() {
     let out = run(&["cache", "--since", "1h", "--until", "2h"]);
     assert!(!out.status.success());
 }
+
+/// `runix analytics` with a real server and a real agent: pipelines on two branches,
+/// one of which fails; two releases, one published; deployments to two environments,
+/// one of which fails, and a rollback. The report counts them, times them, compares the
+/// branches and the period before.
+#[test]
+fn analytics_of_pipelines_jobs_and_deliveries() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-analytics-token-0123456789";
+    let dir = folder("analytics");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    output.read_line(&mut first).unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("analytics-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - checkout\n      - run: sleep 0.2\n  test:\n    runner: {os}\n    needs: [build]\n    steps:\n      - checkout\n      - run: sleep 0.2 && test ! -f broken\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out
+    };
+    // main: passes (#1), then fails (#2); feature: passes (#3).
+    ok(&["pipeline", "submit", "--branch", "main", "--wait"]);
+    std::fs::write(dir.join("broken"), "").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "broken"]);
+    let out = run(&["pipeline", "submit", "--branch", "main", "--wait"]);
+    assert!(!out.status.success(), "{out:?}");
+    git(&["rm", "--quiet", "broken"]);
+    git(&["commit", "--quiet", "-m", "fixed"]);
+    ok(&["pipeline", "submit", "--branch", "feature", "--wait"]);
+
+    // Two releases, one published; staging gets both then rolls back; prod fails.
+    ok(&["release", "create", "--pipeline", "1", "--version", "1.0.0"]);
+    ok(&["release", "create", "--pipeline", "3", "--version", "1.1.0"]);
+    ok(&["release", "publish", "1.0.0"]);
+    ok(&["env", "set", "staging", "--deploy", "true", "--runner", os]);
+    ok(&["env", "set", "prod", "--deploy", "exit 1", "--runner", os]);
+    ok(&["deploy", "1.0.0", "--to", "staging", "--wait"]);
+    ok(&["deploy", "1.1.0", "--to", "staging", "--wait"]);
+    let out = run(&["deploy", "1.0.0", "--to", "prod", "--wait"]);
+    assert!(!out.status.success(), "{out:?}");
+    ok(&["env", "rollback", "staging"]);
+
+    let report = |extra: &[&str]| -> serde_json::Value {
+        let mut args = vec!["analytics", "--since", "1h", "--json"];
+        args.extend_from_slice(extra);
+        serde_json::from_slice(&ok(&args).stdout).unwrap()
+    };
+    // The rollback runs on its own: until it is over.
+    let started = std::time::Instant::now();
+    let r = loop {
+        let r = report(&[]);
+        if r["delivery"]["rollbacks"] == 1 {
+            break r;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{r}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert_eq!(
+        (
+            r["pipelines"].as_u64(),
+            r["passed"].as_u64(),
+            r["failed"].as_u64()
+        ),
+        (Some(3), Some(2), Some(1)),
+        "{r}"
+    );
+    assert!(r["durations"]["median_ms"].as_u64().unwrap() >= 400, "{r}");
+    let test = &r["jobs"][0];
+    assert_eq!(test["job"], "test", "{r}");
+    assert_eq!(
+        (test["runs"].as_u64(), test["failed"].as_u64()),
+        (Some(3), Some(1)),
+        "{r}"
+    );
+    assert_eq!(r["jobs"][1]["failed"], 0, "{r}");
+    let d = &r["delivery"];
+    assert_eq!(
+        (
+            d["releases"].as_u64(),
+            d["published"].as_u64(),
+            d["deployments"].as_u64(),
+            d["failed"].as_u64(),
+            d["rollbacks"].as_u64()
+        ),
+        (Some(2), Some(1), Some(3), Some(1), Some(1)),
+        "{r}"
+    );
+    assert_eq!(d["by_environment"][0]["name"], "staging", "{r}");
+    assert_eq!(d["by_environment"][0]["deployments"], 2, "{r}");
+    assert_eq!(d["by_environment"][1]["name"], "prod", "{r}");
+    assert_eq!(d["by_environment"][1]["failed"], 1, "{r}");
+
+    // main against feature; the period before had nothing.
+    let r = report(&["--branch", "main", "--against", "branch:feature"]);
+    assert_eq!(r["current"]["pipelines"], 2, "{r}");
+    assert_eq!(r["current"]["failed"], 1, "{r}");
+    assert_eq!(r["against"]["pipelines"], 1, "{r}");
+    assert_eq!(r["against"]["branch"], "feature", "{r}");
+    let r = report(&["--against", "previous"]);
+    assert_eq!(r["against"]["pipelines"], 0, "{r}");
+
+    let shown = text(
+        &ok(&[
+            "analytics",
+            "--since",
+            "1h",
+            "--branch",
+            "main",
+            "--against",
+            "branch:feature",
+        ])
+        .stdout,
+    );
+    assert!(shown.contains(" · branch main"), "{shown}");
+    assert!(
+        shown.contains("2 pipelines · 50% passed · 1 passed, 1 failed, 0 cancelled · median "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("against branch feature: 1 pipeline · 100% passed")
+            && shown.contains("(-50 pts of success, median "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Delivery 2 releases (1 published) · 3 deployments (1 failed) · 1 rollback"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("  staging · 2 deployments · 0 failed · 1 rollback"),
+        "{shown}"
+    );
+    let out = run(&["analytics", "--against", "yesterday"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("`previous`, or `branch:NAME`"),
+        "{out:?}"
+    );
+}

@@ -354,6 +354,36 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// How a period went, from what a server keeps: the pipelines that passed, failed
+    /// or were cancelled and how long they took (median, 90th percentile), the same job
+    /// by job, and the deliveries (releases made and published, deployments, their
+    /// failures, rollbacks), for one branch or all of them; --against compares with the
+    /// period before or with another branch.
+    Analytics {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long)]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// From this moment on: a date (2026-12-01), a time (2026-12-01T09:00:00Z), or
+        /// how long ago (7d, 12h).
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// Before this moment (the same forms); now by default.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only the pipelines of this branch.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Compared with `previous` (the period before, of the same length) or with
+        /// `branch:NAME` (the same period, on that branch).
+        #[arg(long)]
+        against: Option<String>,
+        /// As JSON (with --against: `current` and `against`).
+        #[arg(long)]
+        json: bool,
+    },
     /// How the caches of the jobs did over a period, from the pipelines of a server:
     /// how often each job that keeps a cache was reused (on its machine, or from
     /// another one through the server), the machine time that saved, what made it run
@@ -2814,6 +2844,24 @@ fn main() -> ExitCode {
             &since,
             until.as_deref(),
             &rates,
+            json,
+            &paint,
+        ),
+        Command::Analytics {
+            server,
+            token,
+            since,
+            until,
+            branch,
+            against,
+            json,
+        } => remote::analytics(
+            &server,
+            token,
+            &since,
+            until.as_deref(),
+            branch.as_deref(),
+            against.as_deref(),
             json,
             &paint,
         ),

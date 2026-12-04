@@ -133,6 +133,8 @@ runix status --server http://127.0.0.1:7878
 runix efficiency --server http://127.0.0.1:7878 --since 7d
 runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
 runix cache --server http://127.0.0.1:7878 --since 7d
+runix analytics --server http://127.0.0.1:7878 --since 7d --against previous
+runix analytics --server http://127.0.0.1:7878 --since 30d --branch main --against branch:develop --json
 runix cache --server http://127.0.0.1:7878 --since 2026-11-01 --json
 runix audit --server http://127.0.0.1:7878 --limit 20
 runix audit --server http://127.0.0.1:7878 --since 7d --actor token:ci-bot
@@ -173,6 +175,19 @@ apart. A cost is shown only with `--rate RUNNER=COST_PER_MINUTE`, matched to a r
 by its whole name (`macos · mac-native`) or its first word (`macos`): RUNIX knows no
 price. `--json` gives the whole report. The times of the jobs are kept in the database
 and survive a restart.
+
+`runix analytics` reads the pipelines, the releases and the journals of the
+environments of the server and reports, over the period: the pipelines that ended
+(passed, hybrid ones included; failed; cancelled), the share that passed, and how long
+they took from their first job queued to their last job done (median, 90th percentile);
+job by job, its runs, its failure rate (failed or out of time), the runs reused, and its
+durations; and the deliveries: releases made and published, deployments that ended
+(failed ones apart), rollbacks, by environment. The pipelines of deployments count as
+deliveries, not as pipelines; previews are left out. `--branch` keeps the pipelines of
+one branch; `--against previous` compares with the period before, of the same length,
+and `--against branch:NAME` with another branch over the same period (the change of
+the share that passed, in points, and of the median duration). `--json` gives the
+report, or `current` and `against`.
 
 `runix cache` reads the pipelines of the server and reports, over the period, how the
 cache of each job that keeps one (`cache:` in its workflow) did: its runs, how many
