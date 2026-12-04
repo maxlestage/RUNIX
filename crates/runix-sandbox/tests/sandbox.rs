@@ -212,12 +212,10 @@ fn too_many_processes_without_a_group_are_stopped_and_said() {
     }
     let report = sandbox.report();
     assert_eq!(
-        report[0],
-        "sandbox: 8 processes (watched every 100 ms: its process groups); what it leaves running is stopped (its process groups)",
-    );
-    assert!(
-        report[1].starts_with("sandbox: not enforced: 1 CPU: "),
-        "{report:?}"
+        report,
+        [
+            "sandbox: 1 CPU, 8 processes (watched every 100 ms: its process groups); what it leaves running is stopped (its process groups)"
+        ],
     );
     // Within the limit: fine.
     let out = sh(&sandbox, "sleep 0.3 & sleep 0.3 & wait; echo fine");
@@ -289,6 +287,57 @@ fn a_workspace_beyond_its_disk_is_stopped_and_said() {
     assert_eq!(sandbox.kills(), Vec::<String>::new());
     drop(sandbox);
     std::fs::remove_dir_all(&workspace).unwrap();
+}
+
+#[test]
+fn cpus_without_a_group_are_held_by_pauses() {
+    let sandbox = Sandbox::new(
+        &name("cpu"),
+        &Limits {
+            cpu: Some(1),
+            ..Limits::default()
+        },
+    );
+    if sandbox.groups().is_some() {
+        eprintln!(
+            "skipped: a control group holds them here: {:?}",
+            sandbox.report()
+        );
+        return;
+    }
+    // Three loops that never wait, for 3 seconds: three CPUs where there are, one here.
+    // `times` says the time of CPU of what the shell collected.
+    let busy = "while :; do :; done";
+    let script = format!(
+        "({busy}) & a=$!; ({busy}) & b=$!; ({busy}) & c=$!; sleep 3; kill $a $b $c; wait; times"
+    );
+    let cpu = |sandbox: Option<&Sandbox>| {
+        let started = std::time::Instant::now();
+        let out = match sandbox {
+            Some(sandbox) => sh(sandbox, &script),
+            None => Command::new("sh").args(["-c", &script]).output().unwrap(),
+        };
+        let said = text(&out.stdout);
+        let children = said.lines().nth(1).unwrap_or_default();
+        let used: f64 = children.split_whitespace().map(minutes_seconds).sum();
+        (used / started.elapsed().as_secs_f64(), said)
+    };
+    let (free, said) = cpu(None);
+    eprintln!("free: {said}");
+    let (held, said) = cpu(Some(&sandbox));
+    eprintln!("held: {said}");
+    eprintln!("CPUs used: {free:.2} free, {held:.2} held to 1");
+    assert!(held > 0.3, "{held:.2}: {said}");
+    assert!(held < 1.4, "held to 1 CPU, it used {held:.2}");
+    if free > 2.0 {
+        assert!(held < free / 1.8, "{held:.2} held, {free:.2} free");
+    }
+}
+
+/// `1m2.500s`, as `times` writes it, in seconds.
+fn minutes_seconds(text: &str) -> f64 {
+    let (minutes, seconds) = text.trim_end_matches('s').split_once('m').unwrap();
+    minutes.parse::<f64>().unwrap() * 60.0 + seconds.parse::<f64>().unwrap()
 }
 
 #[test]

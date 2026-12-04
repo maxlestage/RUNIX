@@ -190,11 +190,13 @@ the job are stopped, as on Linux where no cgroup can be made. There too, a watch
 the processes of these groups every 100 ms: beyond the memory of the job (their
 resident memory together) or its processes, they are all stopped, and the log says so
 (`sandbox: killed for lack of memory …`, `sandbox: stopped for too many processes …`);
-it is after the fact, where a cgroup refuses before. A limit of `disk`, on Linux as on a
+beyond the time of CPU their CPUs allow since the last reading, they are paused
+(`SIGSTOP`) until it is made up, then resumed (`SIGCONT`). It is after the fact, where a
+cgroup refuses before. A limit of `disk`, on Linux as on a
 Mac, is the size of the workspace of the job, measured every second (the blocks its
 files take): beyond it, what the job runs is stopped (`sandbox: stopped for lack of
-disk …`); what it writes elsewhere is not counted. The CPUs of a job on a Mac are not
-held yet; the log says so.
+disk …`); what it writes elsewhere is not counted. What the system does not
+allow is said in the log.
 
 Between the compatible machines that have room, a job with `cache` goes first to a
 machine that holds its cache: an agent keeps the cache of each repository from one job
