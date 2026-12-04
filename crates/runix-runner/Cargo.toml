@@ -11,6 +11,7 @@ repository = "https://github.com/maxlestage/RUNIX"
 base64 = "0.23"
 runix-artifacts = { path = "../runix-artifacts" }
 runix-cache = { path = "../runix-cache" }
+runix-deploy = { path = "../runix-deploy" }
 runix-executor = { path = "../runix-executor" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-secrets = { path = "../runix-secrets" }

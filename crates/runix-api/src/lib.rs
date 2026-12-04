@@ -2146,6 +2146,7 @@ fn view(p: &Pipeline) -> PipelineView {
         name: p.plan.name.clone(),
         priority: p.plan.priority,
         source: p.source.clone(),
+        branch: p.branch.clone(),
         outcome: done.map(|jobs| runix_executor::outcome(&jobs)),
         jobs: p
             .jobs
