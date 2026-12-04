@@ -242,6 +242,56 @@ fn too_many_processes_without_a_group_are_stopped_and_said() {
 }
 
 #[test]
+fn a_workspace_beyond_its_disk_is_stopped_and_said() {
+    let workspace = std::env::temp_dir().join(name("disk"));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(workspace.join("deep/er")).unwrap();
+    let mut sandbox = Sandbox::new(
+        &name("disk"),
+        &Limits {
+            disk: Some(10 * 1024 * 1024),
+            workspace: Some(workspace.clone()),
+            ..Limits::default()
+        },
+    );
+    assert!(
+        sandbox.report()[0].contains("disk 10 MB in its workspace (measured every 1 s)"),
+        "{:?}",
+        sandbox.report()
+    );
+    let w = workspace.display();
+    // Within: fine, and measured as written.
+    let out = sh(
+        &sandbox,
+        &format!("head -c 4000000 /dev/zero > {w}/deep/er/small; sleep 1.5; echo within"),
+    );
+    assert_eq!(text(&out.stdout).trim(), "within", "{out:?}");
+    assert_eq!(sandbox.kills(), Vec::<String>::new());
+    let taken = runix_sandbox::taken(&workspace);
+    assert!((4_000_000..5_000_000).contains(&taken), "{taken}");
+    // Beyond, while it runs: stopped.
+    let started = std::time::Instant::now();
+    let out = sh(
+        &sandbox,
+        &format!("head -c 50000000 /dev/zero > {w}/big; sleep 20; echo never"),
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{out:?}"
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(
+        sandbox.kills(),
+        ["sandbox: stopped for lack of disk (the workspace of the job may take 10 MB)"]
+    );
+    // Nothing running: nothing more to stop, nothing more said.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(sandbox.kills(), Vec::<String>::new());
+    drop(sandbox);
+    std::fs::remove_dir_all(&workspace).unwrap();
+}
+
+#[test]
 fn capabilities_in_one_line() {
     let line = runix_sandbox::capabilities();
     assert!(line.starts_with("memory, CPUs and processes: "), "{line}");

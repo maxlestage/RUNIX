@@ -870,7 +870,10 @@ fn look_up(
 }
 
 /// What the sandbox holds a job on its machine to.
-fn sandbox_limits(resources: &runix_workflow::model::Resources) -> runix_sandbox::Limits {
+fn sandbox_limits(
+    resources: &runix_workflow::model::Resources,
+    workdir: &Path,
+) -> runix_sandbox::Limits {
     runix_sandbox::Limits {
         cpu: resources.cpu,
         memory: resources
@@ -882,6 +885,11 @@ fn sandbox_limits(resources: &runix_workflow::model::Resources) -> runix_sandbox
             resources.network,
             Some(runix_workflow::model::Network::None | runix_workflow::model::Network::Restricted)
         ),
+        disk: resources
+            .disk
+            .as_deref()
+            .and_then(|d| runix_workflow::units::parse_size(d).ok()),
+        workspace: Some(workdir.to_path_buf()),
     }
 }
 
@@ -972,16 +980,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         (None, Some(resources)) => {
             let sandbox = runix_sandbox::Sandbox::new(
                 &format!("runix-{}-{unique}", std::process::id()),
-                &sandbox_limits(resources),
+                &sandbox_limits(resources, &workdir),
             );
             for line in sandbox.report() {
                 output.line(Stream::Runix, &line);
-            }
-            if resources.disk.is_some() {
-                output.line(
-                    Stream::Runix,
-                    "sandbox: not enforced: disk: a limit of disk is not held on the machine yet",
-                );
             }
             Some(sandbox)
         }

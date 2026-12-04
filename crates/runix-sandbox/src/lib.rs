@@ -24,6 +24,11 @@
 //!   they are all stopped, and the log says why. It is after the fact: between two
 //!   readings, a job can go beyond its limits.
 //!
+//! - **disk**: the workspace of the job is measured every [`DISK_WATCH`] (the blocks its
+//!   files take); beyond the limit, what the job runs is stopped, and its log says why.
+//!   It is after the fact too, and only its workspace counts: what it writes elsewhere
+//!   (`/tmp`, a cache of its own) is not held.
+//!
 //! Where the system does not allow one of them (no cgroup this agent may create, no
 //! namespace, CPUs on macOS), the job still runs, and its log says what is not
 //! enforced, and why.
@@ -41,6 +46,9 @@ pub const PROCESSES: u64 = 1024;
 /// How often the watcher reads the processes of a job, where no control group holds them.
 pub const WATCH: Duration = Duration::from_millis(100);
 
+/// How often the workspace of a job is measured, when it has a limit of disk.
+pub const DISK_WATCH: Duration = Duration::from_secs(1);
+
 /// What a job may use.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
@@ -52,6 +60,10 @@ pub struct Limits {
     pub processes: Option<u64>,
     /// No network at all.
     pub no_network: bool,
+    /// Bytes its workspace may take.
+    pub disk: Option<u64>,
+    /// The folder of the job, measured when it has a limit of disk.
+    pub workspace: Option<PathBuf>,
 }
 
 /// How the limits are enforced here.
@@ -82,6 +94,10 @@ pub struct Sandbox {
     tracked: Arc<Mutex<Vec<i32>>>,
     /// Where no group holds them: the watcher of its memory and processes.
     watch: Option<Watch>,
+    /// Kills for lack of disk already counted.
+    seen_full: u64,
+    /// Where it has a limit of disk: the watcher of its workspace.
+    disk: Option<Watch>,
 }
 
 /// The watcher of the process groups of a job: its memory and processes, read every
@@ -138,6 +154,8 @@ impl Sandbox {
             seen_crowd: 0,
             tracked: Arc::new(Mutex::new(Vec::new())),
             watch: None,
+            seen_full: 0,
+            disk: None,
         };
         let processes = limits.processes.unwrap_or(PROCESSES);
         let mut wanted = Vec::new();
@@ -182,6 +200,26 @@ impl Sandbox {
             Err(why) => sandbox
                 .missing
                 .push(format!("{}: {why}", wanted.join(", "))),
+        }
+        if let Some(bytes) = limits.disk {
+            match &limits.workspace {
+                Some(dir) => {
+                    sandbox.enforced.push(format!(
+                        "disk {} in its workspace (measured every {} s)",
+                        size(bytes),
+                        DISK_WATCH.as_secs()
+                    ));
+                    sandbox.disk = Some(Watch::disk(
+                        dir.clone(),
+                        bytes,
+                        sandbox.tracked.clone(),
+                        sandbox.groups.clone(),
+                    ));
+                }
+                None => sandbox
+                    .missing
+                    .push(format!("disk {}: no workspace to measure", size(bytes))),
+            }
         }
         if limits.no_network {
             match imp::network() {
@@ -292,12 +330,31 @@ impl Sandbox {
         }
     }
 
+    /// Whether the job was stopped for lack of disk since the last time it was asked:
+    /// what to say in the log, then.
+    pub fn out_of_disk(&mut self) -> Option<String> {
+        let count = self
+            .disk
+            .as_ref()
+            .map_or(0, |w| w.memory.load(Ordering::SeqCst));
+        if count > self.seen_full {
+            self.seen_full = count;
+            let limit = self.limits.disk.map(size).unwrap_or_default();
+            Some(format!(
+                "sandbox: stopped for lack of disk (the workspace of the job may take {limit})"
+            ))
+        } else {
+            None
+        }
+    }
+
     /// What to say in the log after a command: killed for lack of memory, stopped for
-    /// too many processes.
+    /// too many processes, or for lack of disk.
     pub fn kills(&mut self) -> Vec<String> {
         self.out_of_memory()
             .into_iter()
             .chain(self.too_many_processes())
+            .chain(self.out_of_disk())
             .collect()
     }
 
@@ -367,6 +424,99 @@ impl Watch {
     }
 }
 
+impl Watch {
+    /// The watcher of a workspace: beyond `limit` bytes, what the job runs is stopped
+    /// (counted in `memory`, here the kills for lack of disk).
+    fn disk(
+        dir: PathBuf,
+        limit: u64,
+        tracked: Arc<Mutex<Vec<i32>>>,
+        groups: Option<Groups>,
+    ) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let kills = Arc::new(AtomicU64::new(0));
+        let thread = {
+            let (stop, kills) = (stop.clone(), kills.clone());
+            std::thread::Builder::new()
+                .name("runix-sandbox-disk".into())
+                .spawn(move || {
+                    let mut waited = Duration::ZERO;
+                    while !stop.load(Ordering::SeqCst) {
+                        // Stopped soon when the job ends, measured every DISK_WATCH.
+                        std::thread::sleep(Duration::from_millis(50));
+                        waited += Duration::from_millis(50);
+                        if waited < DISK_WATCH {
+                            continue;
+                        }
+                        waited = Duration::ZERO;
+                        if taken(&dir) <= limit {
+                            continue;
+                        }
+                        let running = match &groups {
+                            Some(groups) => imp::running(groups),
+                            None => {
+                                let tracked = tracked.lock().map(|t| t.clone()).unwrap_or_default();
+                                !members(&tracked).is_empty()
+                            }
+                        };
+                        // Only while it runs something: between two commands, nothing to
+                        // stop (the next one is, if the workspace is still too big).
+                        if running {
+                            kills.fetch_add(1, Ordering::SeqCst);
+                            match &groups {
+                                Some(groups) => {
+                                    imp::stop_all(groups);
+                                }
+                                None => {
+                                    let tracked =
+                                        tracked.lock().map(|t| t.clone()).unwrap_or_default();
+                                    stop_process_groups(&tracked);
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok()
+        };
+        Watch {
+            stop,
+            memory: kills,
+            crowd: Arc::new(AtomicU64::new(0)),
+            thread,
+        }
+    }
+}
+
+/// The bytes a folder takes on disk: the blocks of its files (a sparse file counts for
+/// what it holds), without following links.
+pub fn taken(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                folders.push(entry.path());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                total += meta.blocks() * 512;
+            }
+            #[cfg(not(unix))]
+            {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -379,6 +529,7 @@ impl Drop for Watch {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         self.watch.take();
+        self.disk.take();
         self.stop_all();
         if let Some(groups) = &self.groups {
             imp::remove(groups);
@@ -818,6 +969,10 @@ mod imp {
         pids
     }
 
+    pub(super) fn running(groups: &Groups) -> bool {
+        !members(groups).is_empty()
+    }
+
     pub(super) fn stop_all(groups: &Groups) -> usize {
         let found = members(groups).len();
         for _ in 0..50 {
@@ -901,6 +1056,10 @@ mod imp {
         0
     }
 
+    pub(super) fn running(_: &Groups) -> bool {
+        false
+    }
+
     pub(super) fn stop_all(_: &Groups) -> usize {
         0
     }
@@ -927,6 +1086,8 @@ mod tests {
             seen_crowd: 0,
             tracked: Arc::new(Mutex::new(Vec::new())),
             watch: None,
+            seen_full: 0,
+            disk: None,
         };
         assert_eq!(
             sandbox.report(),

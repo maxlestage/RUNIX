@@ -66,9 +66,11 @@ fn a_job_on_the_machine_is_held_to_its_resources() {
         ),
     );
     assert!(
-        said(&lines, "runix: sandbox: not enforced: disk: "),
+        lines.iter().any(|l| l.starts_with("runix: sandbox: ")
+            && l.contains("; disk 1 GB in its workspace (measured every 1 s)")),
         "{lines:#?}"
     );
+    assert!(!said(&lines, "runix: sandbox: not enforced"), "{lines:#?}");
     // Held by a control group, or else watched.
     assert!(
         said(
@@ -133,6 +135,33 @@ fn what_a_job_leaves_running_is_stopped_with_it() {
     assert!(lines.contains(&"done".to_owned()), "{lines:#?}");
     assert!(
         lines.contains(&"runix: sandbox: 1 process left running, stopped".to_owned()),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn a_job_that_writes_beyond_its_disk_is_stopped() {
+    let dir = project("disk");
+    let os = std::env::consts::OS;
+    let started = std::time::Instant::now();
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  writer:\n    runner: {os}\n    resources:\n      disk: 10MB\n    steps:\n      - run: head -c 4000000 /dev/zero > small && echo within\n      - run: head -c 50000000 /dev/zero > big && sleep 20 && echo never\n"
+        ),
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "{lines:#?}"
+    );
+    assert_eq!(report.outcome, Outcome::Failed, "{lines:#?}");
+    assert!(lines.contains(&"within".to_owned()), "{lines:#?}");
+    assert!(!lines.contains(&"never".to_owned()), "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"runix: sandbox: stopped for lack of disk (the workspace of the job may take 10 MB)"
+                .to_owned()
+        ),
         "{lines:#?}"
     );
 }
