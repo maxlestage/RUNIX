@@ -168,7 +168,7 @@ Trois workflows GitHub font le travail. Rien ne demande un ordinateur.
 | Workflow | Quand | Fait |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | à chaque push | formatage, Clippy (serveur et WebAssembly), tests, export statique ; quand tout est vert, **fusionne la branche dans `master`** (sauf les branches nommées `wip/...`), puis lance les deux déploiements |
-| [`pages.yml`](.github/workflows/pages.yml) | après chaque fusion, à chaque push sur `master`, à la main | exporte le site et le publie sur GitHub Pages |
+| [`pages.yml`](.github/workflows/pages.yml) | à la main seulement | exporte le site et le publie sur GitHub Pages |
 | [`heroku.yml`](.github/workflows/heroku.yml) | après chaque fusion, à chaque push sur `master`, à la main | déploie `master` sur Heroku par l'API de la plateforme Heroku |
 
 Deux réglages à faire une fois, dans l'application GitHub ou le site mobile :
