@@ -144,6 +144,11 @@ runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --format csv
 runix token create ci-bot --role developer --expires 90d --server http://127.0.0.1:7878
 runix token create acme-ci --role developer --projects 'acme/*' --server http://127.0.0.1:7878
 runix invite create --role developer --projects 'acme/*' --expires 3d --server http://127.0.0.1:7878
+runix team set backend --role developer --projects 'acme/api' --server http://127.0.0.1:7878
+runix team list --server http://127.0.0.1:7878
+runix team delete backend --server http://127.0.0.1:7878
+runix token create alice --team backend --server http://127.0.0.1:7878
+runix invite create --team backend --server http://127.0.0.1:7878
 runix invite list --server http://127.0.0.1:7878
 runix invite revoke 3f9a0c1d2e4b --server http://127.0.0.1:7878
 runix invite accept "$RUNIX_INVITATION" --name alice --server http://127.0.0.1:7878

@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_auth::{Accept, InvitationInfo, Invited, NewInvitation, TokenInfo};
 
-use crate::access::{caller, issue};
+use crate::access::{caller, grant, issue};
 use crate::{Shared, refuse};
 
 /// An invitation, as the server keeps it.
@@ -45,25 +45,10 @@ pub(crate) async fn create(
         Ok(w) => w,
         Err(r) => return r.into_response(),
     };
-    if !who.role.may_grant(new.role) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            format!(
-                "the token `{}` ({}) may not invite to the role {}",
-                who.name, who.role, new.role
-            ),
-        )
-        .into_response();
-    }
-    if let Some(bad) = new.projects.iter().find(|p| !runix_auth::valid_project(p)) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "`{bad}` is not a project: the path of its repositories, `owner/name`, or `owner/*` for all those of an owner"
-            ),
-        )
-        .into_response();
-    }
+    let role = match grant(&server, &who, new.role, &new.projects, new.team.as_deref()) {
+        Ok(role) => role,
+        Err(r) => return r.into_response(),
+    };
     if new.expires_in == Some(0) {
         return refuse(
             StatusCode::BAD_REQUEST,
@@ -79,8 +64,9 @@ pub(crate) async fn create(
     let at = now();
     let info = InvitationInfo {
         id: hash[..6].iter().map(|b| format!("{b:02x}")).collect(),
-        role: new.role,
+        role,
         projects: new.projects,
+        team: new.team,
         created_at: at,
         created_by: who.name,
         expires_at: at.saturating_add(new.expires_in.unwrap_or(runix_auth::INVITATION_LIFETIME)),
@@ -216,8 +202,22 @@ pub(crate) async fn accept(State(server): State<Shared>, Json(taken): Json<Accep
         expires_at: None,
         revoked_at: None,
         projects: invitation.0.projects.clone(),
+        team: invitation.0.team.clone(),
     };
-    let created = match issue(&server, token).await {
+    let gone = token.team.as_ref().filter(|name| {
+        server
+            .teams
+            .read()
+            .map_or(true, |teams| !teams.iter().any(|t| t.name == **name))
+    });
+    let made = match gone {
+        Some(name) => Err(refuse(
+            StatusCode::CONFLICT,
+            format!("the team {name} of this invitation no longer exists"),
+        )),
+        None => issue(&server, token).await,
+    };
+    let created = match made {
         Ok(c) => c,
         Err(refusal) => {
             if let Ok(mut all) = server.invitations.write()

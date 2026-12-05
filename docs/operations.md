@@ -558,6 +558,15 @@ others). An admin invites to the roles below its own, as it makes tokens; `runix
 list` says which invitations are open, taken (and by which token) or revoked, and `runix
 invite revoke ID` closes one.
 
+A team is a role and its projects that its members take: `runix team set backend --role
+developer --projects 'acme/api'`, then `runix token create alice --team backend` (or
+`runix invite create --team backend`), a token with no role nor projects of its own. When
+the team changes (`runix team set backend --role maintainer --projects 'acme/*'`), all its
+members change at once, and their web sessions end so that none keeps the role it had;
+when it is removed (`runix team delete backend`), their tokens are refused from then on.
+Who changes or removes a team must be able to give the role it had and the one it gets,
+as for a token. `runix team list` says the members of each team.
+
 ### Debugging a job
 
 `runix job debug 12 test --server …` runs the job `test` of pipeline 12 again, as
@@ -580,6 +589,8 @@ runix token create ci-bot --role developer --expires 90d --server http://127.0.0
 runix token create build-machines --role runner-admin --server http://127.0.0.1:7878
 runix token create acme-ci --role developer --projects 'acme/*' --server http://127.0.0.1:7878
 runix invite create --role developer --projects 'acme/*' --expires 3d --server http://127.0.0.1:7878
+runix team set backend --role developer --projects 'acme/api' --server http://127.0.0.1:7878
+runix token create alice --team backend --server http://127.0.0.1:7878
 runix invite accept "$RUNIX_INVITATION" --name alice --server http://127.0.0.1:7878
 runix token list --server http://127.0.0.1:7878
 runix token revoke ci-bot --server http://127.0.0.1:7878

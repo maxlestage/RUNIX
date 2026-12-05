@@ -702,3 +702,200 @@ fn an_invitation_gives_one_token_once() {
     assert_eq!(accept(&brief, "dave").0, 401);
     assert_eq!(accept("rnxi_0000", "erin").0, 401);
 }
+
+#[test]
+fn the_members_of_a_team_take_its_role_and_projects() {
+    let config = runix_api::Config {
+        tokens: vec![OWNER.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("teams"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    let api = Api(serve(runix_api::router(config)));
+    let pipeline = |repository: &str| -> u64 {
+        let (code, body) = api.send(
+            "POST",
+            OWNER,
+            protocol::PIPELINES,
+            &json!({
+                "workflow": "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+                "source": { "repository": repository, "revision": "abc123" },
+            }),
+        );
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["pipeline"]
+            .as_u64()
+            .unwrap()
+    };
+    let api_pipeline = pipeline("https://github.com/acme/api.git");
+    let web_pipeline = pipeline("https://github.com/acme/web.git");
+    let me = |token: &str| -> (u16, Value) {
+        let (code, body) = api.get(token, protocol::WHOAMI);
+        (code, serde_json::from_str(&body).unwrap_or(Value::Null))
+    };
+    let set = |by: &str, name: &str, body: Value| {
+        api.send("PUT", by, &format!("/api/v1/teams/{name}"), &body)
+    };
+
+    let (code, body) = set(
+        OWNER,
+        "backend",
+        json!({ "role": "developer", "projects": ["acme/api"] }),
+    );
+    assert_eq!(code, 201, "{body}");
+
+    // A member: no role nor projects of its own.
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::TOKENS,
+        &json!({ "name": "alice", "team": "backend" }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let alice = serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, who) = me(&alice);
+    assert_eq!(
+        (&who["role"], &who["projects"], &who["team"]),
+        (&json!("developer"), &json!(["acme/api"]), &json!("backend"))
+    );
+    for (body, code) in [
+        (
+            json!({ "name": "x", "team": "backend", "role": "viewer" }),
+            400,
+        ),
+        (
+            json!({ "name": "x", "team": "backend", "projects": ["acme/web"] }),
+            400,
+        ),
+        (json!({ "name": "x", "team": "nobody" }), 404),
+        (json!({ "name": "x" }), 400),
+    ] {
+        assert_eq!(
+            api.send("POST", OWNER, protocol::TOKENS, &body).0,
+            code,
+            "{body}"
+        );
+    }
+    // An invitation to the team.
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::INVITATIONS,
+        &json!({ "team": "backend" }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let invitation = serde_json::from_str::<Value>(&body).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, body) = Api::answer(
+        Api::http()
+            .post(format!("{}{}", api.0, protocol::ACCEPT))
+            .send_json(json!({ "code": invitation, "name": "bob" })),
+    );
+    assert_eq!(code, 201, "{body}");
+    let bob = serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(me(&bob).1["team"], "backend");
+    let (_, teams) = api.get(OWNER, protocol::TEAMS);
+    let teams: Vec<Value> = serde_json::from_str(&teams).unwrap();
+    assert_eq!(teams[0]["members"], json!(["alice", "bob"]));
+
+    // What the team holds, its members hold.
+    assert_eq!(
+        api.get(&alice, &format!("/api/v1/pipelines/{api_pipeline}"))
+            .0,
+        200
+    );
+    assert_eq!(
+        api.get(&alice, &format!("/api/v1/pipelines/{web_pipeline}"))
+            .0,
+        403
+    );
+    let cookie = api.sign_in(&alice);
+    // Changed: all its members at once, and their web sessions end.
+    let (code, body) = set(
+        OWNER,
+        "backend",
+        json!({ "role": "maintainer", "projects": ["acme/*"] }),
+    );
+    assert_eq!(code, 200, "{body}");
+    for token in [&alice, &bob] {
+        let (_, who) = me(token);
+        assert_eq!(
+            (&who["role"], &who["projects"]),
+            (&json!("maintainer"), &json!(["acme/*"]))
+        );
+    }
+    assert_eq!(
+        api.get(&alice, &format!("/api/v1/pipelines/{web_pipeline}"))
+            .0,
+        200
+    );
+    let home = Api::http()
+        .get(format!("{}/", api.0))
+        .header("Cookie", &cookie)
+        .call()
+        .unwrap();
+    assert_eq!(home.headers()["location"], "/login");
+    let (_, tokens) = api.get(OWNER, protocol::TOKENS);
+    let tokens: Vec<Value> = serde_json::from_str(&tokens).unwrap();
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t["name"] == "alice" && t["role"] == "maintainer" && t["team"] == "backend"),
+        "{tokens:?}"
+    );
+
+    // An admin gives the roles below its own, to a team as to a token.
+    let admin = api.token(OWNER, "ops", "admin", None);
+    assert_eq!(set(&admin, "backend", json!({ "role": "owner" })).0, 403);
+    assert_eq!(set(OWNER, "heads", json!({ "role": "owner" })).0, 201);
+    assert_eq!(set(&admin, "heads", json!({ "role": "viewer" })).0, 403);
+    assert_eq!(
+        api.send("DELETE", &admin, "/api/v1/teams/heads", &json!(null))
+            .0,
+        403
+    );
+    // A member does not change its team.
+    assert_eq!(set(&alice, "backend", json!({ "role": "owner" })).0, 403);
+
+    // An invitation to a team removed before it is taken is refused, and stays open.
+    let (_, body) = api.send(
+        "POST",
+        &admin,
+        protocol::INVITATIONS,
+        &json!({ "team": "backend" }),
+    );
+    let late = serde_json::from_str::<Value>(&body).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Removed: its members are refused from then on.
+    let (code, body) = api.send("DELETE", &admin, "/api/v1/teams/backend", &json!(null));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(me(&alice).0, 401);
+    assert_eq!(me(&bob).0, 401);
+    let (code, body) = Api::answer(
+        Api::http()
+            .post(format!("{}{}", api.0, protocol::ACCEPT))
+            .send_json(json!({ "code": late, "name": "carol" })),
+    );
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains("the team backend of this invitation no longer exists"),
+        "{body}"
+    );
+}
