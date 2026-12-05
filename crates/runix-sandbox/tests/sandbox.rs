@@ -579,7 +579,9 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
     );
     assert_eq!(code, Some(0));
     assert!(
-        body.ends_with(" 403") && body.contains("localhost is an address inside (127.0.0.1)"),
+        body.ends_with(" 403")
+            && (body.contains("localhost is an address inside (127.0.0.1)")
+                || body.contains("localhost is an address inside (::1)")),
         "{body}"
     );
     let (code, body, _) = run_fenced(
