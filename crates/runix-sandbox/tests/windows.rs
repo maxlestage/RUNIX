@@ -128,7 +128,10 @@ fn child() {
         "leave" => {
             let child = Command::new("ping")
                 .args(["-n", "60", "127.0.0.1"])
+                // Nothing of the test's pipes: it would wait for them to close.
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .unwrap();
@@ -155,8 +158,9 @@ fn cpu_seconds() -> f64 {
 }
 
 fn result<'a>(text: &'a str, what: &str) -> Vec<&'a str> {
+    // The first one follows `test child ... ` on its line.
     text.lines()
-        .filter_map(|l| l.trim().strip_prefix("RESULT "))
+        .filter_map(|l| l.split_once("RESULT ").map(|(_, r)| r.trim()))
         .filter(|l| l.starts_with(what))
         .collect()
 }
