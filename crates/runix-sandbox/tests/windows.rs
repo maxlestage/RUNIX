@@ -284,8 +284,10 @@ fn what_it_leaves_running_is_stopped() {
     let (code, text) = run_child(Some(&sandbox), "leave");
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(result(&text, "left").len(), 1, "{text}");
-    // The ping it started is still in its Job Object, then stopped.
-    assert_eq!(sandbox.stop_all(), 1);
+    // The ping it started is still in its Job Object (with the console host it shares
+    // with the child, that Windows puts there too), then stopped.
+    let left = sandbox.stop_all();
+    assert!((1..=2).contains(&left), "{left} left running");
     let started = Instant::now();
     while sandbox.stop_all() > 0 {
         assert!(started.elapsed() < Duration::from_secs(5), "still running");
