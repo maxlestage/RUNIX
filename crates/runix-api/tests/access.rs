@@ -458,12 +458,92 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
         protocol::AGENTS,
         protocol::ENVIRONMENTS,
         protocol::RELEASES,
-        protocol::SECRETS,
+        protocol::TESTS,
     ] {
         let (code, body) = api.get(&acme, path);
         assert_eq!(code, 403, "{path}: {body}");
         assert!(body.contains("it reaches only their pipelines"), "{body}");
     }
+
+    // The secrets of its projects, as its role allows: a security administrator limited
+    // to acme/* sets, lists and removes theirs, and no other.
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::TOKENS,
+        &json!({ "name": "acme-security", "role": "security-admin", "projects": ["acme/*"] }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let guard = serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let secret = |repository: &str| json!({ "value": "s3cr3t", "repository": repository });
+    let (code, body) = api.send(
+        "PUT",
+        OWNER,
+        "/api/v1/secrets/OTHER_KEY",
+        &secret("https://github.com/other/app.git"),
+    );
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = api.send(
+        "PUT",
+        &guard,
+        "/api/v1/secrets/DEPLOY_KEY",
+        &secret("https://github.com/acme/app.git"),
+    );
+    assert_eq!(code, 201, "{body}");
+    let (code, body) = api.send(
+        "PUT",
+        &guard,
+        "/api/v1/secrets/DEPLOY_KEY",
+        &secret("https://github.com/other/app.git"),
+    );
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("other/app is not one of them"), "{body}");
+    // A developer limited to acme/* may not set one, even of its projects.
+    assert_eq!(
+        api.send(
+            "PUT",
+            &acme,
+            "/api/v1/secrets/DEPLOY_KEY",
+            &secret("https://github.com/acme/app.git"),
+        )
+        .0,
+        403
+    );
+    let names = |token: &str| -> Vec<String> {
+        let (code, body) = api.get(token, protocol::SECRETS);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Vec<Value>>(&body)
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names(&guard), ["DEPLOY_KEY"]);
+    assert_eq!(names(OWNER).len(), 2);
+    assert_eq!(
+        api.send(
+            "DELETE",
+            &guard,
+            "/api/v1/secrets/OTHER_KEY?repository=https://github.com/other/app.git",
+            &json!(null),
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        api.send(
+            "DELETE",
+            &guard,
+            "/api/v1/secrets/DEPLOY_KEY?repository=https://github.com/acme/app.git",
+            &json!(null),
+        )
+        .0,
+        204
+    );
+    assert_eq!(names(OWNER), ["OTHER_KEY"]);
     let (code, _) = api.send(
         "POST",
         &acme,
@@ -490,7 +570,8 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
     assert!(
         home.contains(&format!("/pipelines/{ours}\""))
             && home.contains(&format!("/pipelines/{mine}\""))
-            && !home.contains(&format!("/pipelines/{theirs}\"")),
+            && !home.contains(&format!("/pipelines/{theirs}\""))
+            && !home.contains("<h2>Agents</h2>"),
         "{home}"
     );
     assert_eq!(page(&format!("/pipelines/{ours}")).0, 200);

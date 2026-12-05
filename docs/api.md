@@ -29,7 +29,8 @@ changing its dist-tags, uploading a Python distribution, pushing a gem, deployin
 A token limited to projects (`projects`) holds its role only for the pipelines whose
 repository is one of them: `GET /api/v1/pipelines` lists theirs alone, a pipeline of
 another project is refused (403), `POST /api/v1/pipelines` takes a source of its
-projects only, and every route that belongs to all projects is refused to it.
+projects only, `/api/v1/secrets` lists, sets and removes the secrets of its projects only
+(as its role allows), and every route that belongs to all projects is refused to it.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail

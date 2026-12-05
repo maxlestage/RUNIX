@@ -541,9 +541,11 @@ their pipelines name them (`https://github.com/acme/app.git` and
 `git@github.com:acme/app` are `acme/app`): `--projects acme/app,acme/*` (`owner/*` for
 every repository of an owner). Its role then holds only for the pipelines of these
 projects: it lists them alone, reads, cancels, replays or debugs them as its role allows,
-submits pipelines of these projects only, and in the web interface sees theirs only.
-What belongs to every project (agents, environments, releases, registries, secrets,
-tokens, the audit trail…) is refused to it whatever its role (403, naming its projects).
+submits pipelines of these projects only, and in the web interface sees theirs only. Of
+the secrets, it lists those of its projects, and sets or removes them if its role allows
+(`security-admin --projects 'acme/*'` keeps the secrets of acme alone). What belongs to
+every project (agents, environments, releases, registries, tokens, the audit trail…) is
+refused to it whatever its role (403, naming its projects).
 
 ### Debugging a job
 
