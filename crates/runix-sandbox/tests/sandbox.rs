@@ -95,7 +95,8 @@ fn processes_cpus_and_what_is_left_behind() {
         },
     );
     let Some(groups) = sandbox.groups().cloned() else {
-        skip(&format!("{:?}", sandbox.report()));
+        // Control groups are not what RUNIX_REQUIRE_ISOLATION asks for: the network is.
+        eprintln!("skipped: {:?}", sandbox.report());
         return;
     };
     assert!(

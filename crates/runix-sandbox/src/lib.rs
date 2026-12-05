@@ -938,7 +938,24 @@ mod imp {
                 let _ = fs::remove_dir(&dir);
                 return Err(format!("cgroup v2: {e}"));
             }
-            return Ok((Groups::V2(dir), "cgroup v2"));
+            // A process must be able to join it: where the system refuses (the group of
+            // the agent has processes of its own, is not a domain…), every command of
+            // the job would fail to start; the job is watched instead.
+            let groups = Groups::V2(dir.clone());
+            let mut probe = Command::new("true");
+            probe
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            apply(&mut probe, Some(&groups), None, None);
+            if let Err(e) = probe.status() {
+                let _ = fs::remove_dir(&dir);
+                return Err(format!(
+                    "cgroup v2: a process cannot join a group made under {} ({e})",
+                    parent.display()
+                ));
+            }
+            return Ok((groups, "cgroup v2"));
         }
         // cgroup v1: one folder in each controller.
         let mut made = Vec::new();
