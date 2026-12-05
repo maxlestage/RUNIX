@@ -201,6 +201,25 @@ pub struct Options {
     pub commit: Option<String>,
     /// The other RUNIX a `federate` step may run a pipeline on (`--peers`).
     pub peers: Vec<federation::Peer>,
+    /// The addresses and networks inside a job with `network: restricted` may reach
+    /// ([`internal_networks`] of this machine, by default).
+    pub internal: Vec<String>,
+}
+
+/// The variable of the agent's environment that names the addresses and networks inside
+/// (`10.1.2.0/24, 10.0.0.7`) its jobs with `network: restricted` may reach.
+pub const INTERNAL_NETWORKS: &str = "RUNIX_INTERNAL_NETWORKS";
+
+/// The addresses and networks inside the jobs of this machine may reach (none, unless
+/// [`INTERNAL_NETWORKS`] names some).
+pub fn internal_networks() -> Vec<String> {
+    std::env::var(INTERNAL_NETWORKS)
+        .unwrap_or_default()
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 impl Options {
@@ -219,6 +238,7 @@ impl Options {
             secrets: Vec::new(),
             commit: None,
             peers: Vec::new(),
+            internal: internal_networks(),
         }
     }
 
@@ -317,6 +337,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         },
         // Nobody types in a local run.
         input: None,
+        internal: options.internal.clone(),
     });
 
     loop {
@@ -654,6 +675,8 @@ pub struct Single {
     /// What the person who debugs it types, line by line, for a job run to be debugged
     /// (`debug`): its shell reads it.
     pub input: Option<Arc<process::Input>>,
+    /// The addresses and networks inside it may reach, with `network: restricted`.
+    pub internal: Vec<String>,
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -675,6 +698,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         source: single.source.clone(),
         peers: single.peers.clone(),
         input: single.input.clone(),
+        internal: single.internal.clone(),
     };
     let result = run_job(job, &context);
     (context.emit)(&Event::Finished(Box::new(result.clone())));
@@ -699,6 +723,8 @@ struct RunContext {
     peers: Vec<federation::PeerAccess>,
     /// What the shell of a job run to be debugged reads.
     input: Option<Arc<process::Input>>,
+    /// The addresses and networks inside its jobs may reach (`network: restricted`).
+    internal: Vec<String>,
 }
 
 impl RunContext {
@@ -975,6 +1001,7 @@ fn look_up(
 fn sandbox_limits(
     resources: &runix_workflow::model::Resources,
     workdir: &Path,
+    internal: &[String],
 ) -> runix_sandbox::Limits {
     runix_sandbox::Limits {
         cpu: resources.cpu,
@@ -997,6 +1024,7 @@ fn sandbox_limits(
             .map(|h| runix_sandbox::egress::Hosts {
                 allow: h.allow.clone(),
                 deny: h.deny.clone(),
+                internal: internal.to_vec(),
             }),
         disk: resources
             .disk
@@ -1074,7 +1102,13 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 context.run,
                 slug(&job.id)
             );
-            match docker::Container::start(image, &name, job.resources.as_ref(), output) {
+            match docker::Container::start(
+                image,
+                &name,
+                job.resources.as_ref(),
+                &context.internal,
+                output,
+            ) {
                 Ok(container) => Some(container),
                 Err(e) => {
                     output.line(Stream::Runix, &e);
@@ -1093,7 +1127,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         (None, Some(resources)) => {
             let sandbox = runix_sandbox::Sandbox::new(
                 &format!("runix-{}-{unique}", std::process::id()),
-                &sandbox_limits(resources, &workdir),
+                &sandbox_limits(resources, &workdir, &context.internal),
             );
             for line in sandbox.report() {
                 output.line(Stream::Runix, &line);

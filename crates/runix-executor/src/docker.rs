@@ -257,6 +257,7 @@ impl Container {
         image: &str,
         name: &str,
         resources: Option<&Resources>,
+        internal: &[String],
         output: &Output,
     ) -> Result<Container, String> {
         pull(image, output)?;
@@ -309,6 +310,7 @@ impl Container {
             .map(|h| runix_sandbox::egress::Hosts {
                 allow: h.allow.clone(),
                 deny: h.deny.clone(),
+                internal: internal.to_vec(),
             });
         let egress = hosts.and_then(|hosts| {
             let described = hosts.describe();

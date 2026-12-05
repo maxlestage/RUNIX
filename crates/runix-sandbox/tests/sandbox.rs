@@ -484,8 +484,15 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
         &Limits {
             no_network: true,
             hosts: Some(runix_sandbox::egress::Hosts {
-                allow: vec![address.clone(), "github.com".into()],
+                allow: vec![
+                    address.clone(),
+                    "github.com".into(),
+                    "localhost".into(),
+                    "169.254.169.254".into(),
+                ],
                 deny: vec!["gist.github.com".into()],
+                // Inside, the agent lets its jobs reach only this server.
+                internal: vec![address.clone()],
             }),
             ..Limits::default()
         },
@@ -501,7 +508,7 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
     }
     assert!(
         report.contains(&format!(
-            "network only through its proxy, to {address}, github.com (not gist.github.com) ({})",
+            "network only through its proxy, to {address}, github.com, localhost, 169.254.169.254 (not gist.github.com); inside, only {address} ({})",
             FENCE.1
         )),
         "{report}"
@@ -551,6 +558,28 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
     let (code, _, err) = run_fenced(&sandbox, "curl -sS --max-time 20 https://gist.github.com/");
     assert_ne!(code, Some(0));
     assert!(err.contains("403"), "{err}");
+    // Inside, what the agent does not allow is refused, even when the job allows it: a
+    // name that resolves there, the metadata of a cloud.
+    let (code, body, _) = run_fenced(
+        &sandbox,
+        &format!(
+            "curl -s --max-time 20 -w ' %{{http_code}}' --noproxy '' http://localhost:{port}/"
+        ),
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        body.ends_with(" 403") && body.contains("localhost is an address inside (127.0.0.1)"),
+        "{body}"
+    );
+    let (code, body, _) = run_fenced(
+        &sandbox,
+        "curl -s --max-time 20 -w ' %{http_code}' http://169.254.169.254/latest/meta-data/",
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        body.ends_with(" 403") && body.contains("169.254.169.254 is an address inside"),
+        "{body}"
+    );
     // Each refusal said once.
     let said = sandbox.kills();
     assert_eq!(
@@ -559,6 +588,8 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
             "sandbox: network: example.com refused (not in its allow-list)",
             "sandbox: network: example.org refused (not in its allow-list)",
             "sandbox: network: gist.github.com refused (in its deny-list)",
+            "sandbox: network: localhost refused (an address inside, 127.0.0.1)",
+            "sandbox: network: 169.254.169.254 refused (an address inside, 169.254.169.254)",
         ],
         "{said:?}"
     );
@@ -577,7 +608,7 @@ fn a_host_of_the_internet_it_may_reach() {
             no_network: true,
             hosts: Some(runix_sandbox::egress::Hosts {
                 allow: vec!["github.com".into()],
-                deny: Vec::new(),
+                ..Default::default()
             }),
             ..Limits::default()
         },

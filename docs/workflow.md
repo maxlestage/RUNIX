@@ -271,8 +271,17 @@ The way out is a proxy of the job, that listens on its loopback, given to its st
 `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` (and in lowercase), with `NO_PROXY` for the
 loopback. It takes HTTPS and any tunnel (`CONNECT host:port`), and plain HTTP. It
 resolves the names itself: the job has no DNS, and a host it may not reach is not even
-resolved. A host refused answers `403`, and the log of the job says it once
-(`sandbox: network: example.com refused (not in its allow-list)`). A program that does
+resolved. Nor does it reach the inside, whatever `allow` says: an address of a private
+network, of the loopback of the agent, link-local (the metadata of a cloud,
+`169.254.169.254`), shared, multicast or reserved is refused, even when an allowed name
+resolves to it, unless the agent lets its jobs reach that network
+(`RUNIX_INTERNAL_NETWORKS` in its environment: `10.1.2.0/24, 10.0.0.7`; see
+[operations](operations.md#agents)). It connects to the very addresses it checked: a
+name that resolves elsewhere a moment later does not get round it. Through the agent's
+own proxy, which resolves the names again, a name that resolves here only inside is
+refused, and one that does not resolve here is left to that proxy. A host refused answers `403`, and the log of the job says it once
+(`sandbox: network: example.com refused (not in its allow-list)`,
+`sandbox: network: 169.254.169.254 refused (an address inside, 169.254.169.254)`). A program that does
 not use the proxy reaches nothing. When the agent itself goes through a proxy
 (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` in its environment), what the job may reach goes
 through it too.
