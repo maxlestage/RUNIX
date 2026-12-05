@@ -689,3 +689,324 @@ mod tests {
         assert!(text.contains("<key>KeepAlive</key>\n  <true/>"));
     }
 }
+
+/// A command line of a unit, as [`unit`] wrote it: each word quoted.
+fn systemd_line(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => word.extend(chars.next()),
+                '%' | '$' if chars.peek() == Some(&c) => {
+                    chars.next();
+                    word.push(c);
+                }
+                c => word.push(c),
+            }
+        }
+        words.push(word);
+    }
+    words
+}
+
+/// The variables of an environment file, as [`write`] wrote it.
+fn environment_file(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(name, value)| {
+            let quoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+            let mut out = String::new();
+            let mut chars = quoted.unwrap_or(value).chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    out.extend(chars.next());
+                } else {
+                    out.push(c);
+                }
+            }
+            (name.to_owned(), out)
+        })
+        .collect()
+}
+
+fn unxml(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+/// The command line and the environment of a LaunchAgent, as [`plist`] wrote it.
+fn plist_parts(text: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let strings = |part: &str| -> Vec<String> {
+        part.split("<string>")
+            .skip(1)
+            .filter_map(|s| s.split_once("</string>"))
+            .map(|(s, _)| unxml(s))
+            .collect()
+    };
+    let between = |from: &str, to: &str| {
+        text.split_once(from)
+            .and_then(|(_, rest)| rest.split_once(to))
+            .map_or("", |(inside, _)| inside)
+    };
+    let arguments = strings(between("<key>ProgramArguments</key>", "</array>"));
+    let variables = between("<key>EnvironmentVariables</key>", "</dict>");
+    let environment = variables
+        .split("<key>")
+        .skip(1)
+        .filter_map(|s| {
+            let (key, rest) = s.split_once("</key>")?;
+            let value = strings(rest).into_iter().next()?;
+            Some((unxml(key), value))
+        })
+        .collect();
+    (arguments, environment)
+}
+
+/// A service installed: its files, its command line, its environment.
+type Installed = (Files, Vec<String>, Vec<(String, String)>);
+
+/// The service installed here; none when it is not installed.
+fn installed(kind: Kind, system: bool) -> Result<Option<Installed>, String> {
+    let files = files(kind, system)?;
+    let Ok(definition) = std::fs::read_to_string(&files.definition) else {
+        return Ok(None);
+    };
+    let (arguments, environment) = match &files.environment {
+        Some(file) => {
+            let arguments = definition
+                .lines()
+                .find_map(|l| l.strip_prefix("ExecStart="))
+                .map(systemd_line)
+                .unwrap_or_default();
+            let environment = std::fs::read_to_string(file)
+                .map(|t| environment_file(&t))
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            (arguments, environment)
+        }
+        None => plist_parts(&definition),
+    };
+    Ok(Some((files, arguments, environment)))
+}
+
+/// Where a server listening on `listen` is reached from this machine.
+fn local_url(listen: &str) -> String {
+    let reached = match listen.rsplit_once(':') {
+        Some(("0.0.0.0", port)) => format!("127.0.0.1:{port}"),
+        Some(("[::]", port)) => format!("[::1]:{port}"),
+        _ => listen.to_owned(),
+    };
+    format!("http://{reached}")
+}
+
+/// The address the server of `arguments` listens on.
+fn listen_of(arguments: &[String]) -> String {
+    arguments
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| {
+            a.strip_prefix("--listen=")
+                .map(str::to_owned)
+                .or_else(|| (a == "--listen").then(|| arguments.get(i + 1).cloned())?)
+        })
+        .unwrap_or_else(|| "127.0.0.1:7878".to_owned())
+}
+
+/// The state its manager gives the service: `active`, `inactive`, `failed`…, or why
+/// none could be had.
+fn state(kind: Kind, system: bool) -> String {
+    let out = if cfg!(target_os = "macos") {
+        match domain() {
+            Ok(d) => std::process::Command::new("launchctl")
+                .args(["print", &format!("{d}/{}", kind.label())])
+                .output(),
+            Err(e) => return format!("unknown ({e})"),
+        }
+    } else {
+        let mut command = std::process::Command::new("systemctl");
+        if !system {
+            command.arg("--user");
+        }
+        command.args(["is-active", &kind.unit()]).output()
+    };
+    match out {
+        Err(e) => format!("unknown ({e})"),
+        Ok(out) if cfg!(target_os = "macos") => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() {
+                "not loaded".to_owned()
+            } else {
+                text.lines()
+                    .find_map(|l| l.trim().strip_prefix("state = "))
+                    .unwrap_or("loaded")
+                    .to_owned()
+            }
+        }
+        // `is-active` says the state, and fails when it is not active.
+        Ok(out) => {
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if said.is_empty() {
+                format!("unknown ({})", String::from_utf8_lossy(&out.stderr).trim())
+            } else {
+                said
+            }
+        }
+    }
+}
+
+/// `runix server start`: starts the service installed here.
+pub fn start(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
+    let fail = |why: String| {
+        eprintln!("{} {why}", paint.err("✗"));
+        ExitCode::FAILURE
+    };
+    let word = kind.word();
+    let (files, arguments, _) = match installed(kind, system) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return fail(format!("no {word} is installed here: runix {word} install"));
+        }
+        Err(e) => return fail(e),
+    };
+    let started = if cfg!(target_os = "macos") {
+        domain().and_then(|d| {
+            let target = format!("{d}/{}", kind.label());
+            // Loaded already: started again.
+            run(
+                "launchctl",
+                &["bootstrap", &d, &files.definition.display().to_string()],
+            )
+            .or_else(|_| run("launchctl", &["kickstart", &target]))
+        })
+    } else {
+        systemctl(system, &["start", &kind.unit()])
+    };
+    if let Err(e) = started {
+        return fail(e);
+    }
+    print!("{} the {word} is started", paint.ok("✓"));
+    if kind == Kind::Server {
+        print!(": {}", local_url(&listen_of(&arguments)));
+    }
+    println!();
+    ExitCode::SUCCESS
+}
+
+/// `runix server status`: the service installed here, its state, and the health of the
+/// server it runs, asked with its own token.
+pub fn status(system: bool, paint: &Paint) -> ExitCode {
+    let (files, arguments, environment) = match installed(Kind::Server, system) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            eprintln!(
+                "{} no server is installed here: runix server install",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let url = local_url(&listen_of(&arguments));
+    let state = state(Kind::Server, system);
+    let mark = if state == "active" || state == "running" {
+        paint.ok("✓")
+    } else {
+        paint.err("✗")
+    };
+    println!(
+        "{} {:<15} {}",
+        paint.ok("✓"),
+        "installed",
+        paint.dim(&files.definition.display().to_string())
+    );
+    println!("{mark} {:<15} {}", "service", paint.dim(&state));
+    println!("{} {:<15} {}", paint.ok("✓"), "address", paint.dim(&url));
+    let token = environment
+        .into_iter()
+        .find_map(|(name, value)| (name == "RUNIX_TOKEN").then_some(value));
+    crate::remote::status(&url, token, false, paint)
+}
+
+#[cfg(test)]
+mod reading {
+    use super::*;
+
+    #[test]
+    fn a_unit_is_read_back_as_it_was_written() {
+        let words = [
+            "/usr/bin/runix",
+            "server",
+            "--listen",
+            "0.0.0.0:7878",
+            "a \"quoted\" \\ word",
+            "50%",
+            "$HOME",
+        ]
+        .map(str::to_owned);
+        let text = unit(
+            Kind::Server,
+            &words,
+            Path::new("/etc/runix/server.env"),
+            true,
+        );
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .unwrap();
+        assert_eq!(systemd_line(line), words);
+        assert_eq!(listen_of(&words), "0.0.0.0:7878");
+        assert_eq!(local_url(&listen_of(&words)), "http://127.0.0.1:7878");
+        assert_eq!(local_url("[::]:80"), "http://[::1]:80");
+        assert_eq!(listen_of(&[]), "127.0.0.1:7878");
+        assert_eq!(
+            listen_of(&["--listen=10.0.0.1:9000".to_owned()]),
+            "10.0.0.1:9000"
+        );
+    }
+
+    #[test]
+    fn an_environment_and_a_launch_agent_are_read_back() {
+        let file = format!(
+            "# a comment\nRUNIX_TOKEN={}\nPATH={}\n",
+            systemd_value("tok\"en\\x"),
+            systemd_value("/bin:/usr/bin")
+        );
+        assert_eq!(
+            environment_file(&file),
+            [
+                ("RUNIX_TOKEN".to_owned(), "tok\"en\\x".to_owned()),
+                ("PATH".to_owned(), "/bin:/usr/bin".to_owned())
+            ]
+        );
+        let arguments = ["/opt/runix".to_owned(), "a <b> & \"c\"".to_owned()];
+        let text = plist(
+            Kind::Server,
+            &arguments,
+            &[
+                ("RUNIX_TOKEN", "t&<>".to_owned()),
+                ("PATH", "/bin".to_owned()),
+            ],
+            Path::new("/tmp/log"),
+        );
+        let (args, env) = plist_parts(&text);
+        assert_eq!(args, arguments);
+        assert_eq!(
+            env,
+            [
+                ("RUNIX_TOKEN".to_owned(), "t&<>".to_owned()),
+                ("PATH".to_owned(), "/bin".to_owned())
+            ]
+        );
+    }
+}

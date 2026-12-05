@@ -108,6 +108,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
 
 ```sh
 RUNIX_TOKEN=… RUNIX_DATABASE_URL=postgres://runix@db/runix runix server install --listen 0.0.0.0:7878 --start -- --artifact-retention 7d
+runix server start
+runix server status
 runix server uninstall
 ```
 
@@ -123,8 +125,14 @@ secrets are never on its command line: `RUNIX_TOKEN` and, when they are set wher
 installed, `RUNIX_DATABASE_URL`, `RUNIX_WEBHOOK_SECRET`, `RUNIX_FORGE_TOKEN`,
 `RUNIX_SECRETS_KEY`, `RUNIX_SIGNING_KEY` and `RUNIX_ASSISTANT_KEY` go in `~/.config/runix/server.env` (Linux)
 or in the property list (macOS), readable by its owner only; `--database`, `--token`
-and the like are refused after `--`. `runix server uninstall` stops it and removes the
-service; its folder and its database stay.
+and the like are refused after `--`. `runix server start` starts the service installed
+(`systemctl start`, or `launchctl bootstrap`). `runix server status` says it is
+installed, the state its manager gives it (`active`, `inactive`, `failed`; on a Mac,
+`running` or not loaded), the address it is reached at, then asks the server itself,
+with the token of the service, for its health and its alerts, as `runix status` does;
+it fails when no server is installed, the server cannot be reached or a service is
+down. `runix server uninstall` stops it and removes the service; its folder and its
+database stay.
 
 ### In a container
 

@@ -443,7 +443,7 @@ fn an_installed_server_serves() {
             "{env:?}"
         );
     }
-    let _server = Child(
+    let server = Child(
         Command::new(&args[0])
             .args(&args[1..])
             .env_clear()
@@ -484,9 +484,101 @@ fn an_installed_server_serves() {
         assert!(plan.pending.is_empty(), "{plan:?}");
     }
 
+    // `runix server status` and `start`, the manager of the services stood in for by
+    // a program that notes what it is asked, and says the service runs.
+    let managers = home.join("managers");
+    std::fs::create_dir_all(&managers).unwrap();
+    for name in ["systemctl", "launchctl"] {
+        let script = managers.join(name);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"{name} $*\" >> \"{}\"\ncase \"$*\" in\n  *is-active*) echo active ;;\n  print*) echo \"  state = running\" ;;\nesac\nexit 0\n",
+                home.join("managed.log").display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let managed = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("RUNIX_TOKEN")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    managers.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let (ok, said) = managed(&["server", "status"]);
+    assert!(ok, "{said}");
+    let state = if cfg!(target_os = "macos") {
+        "running"
+    } else {
+        "active"
+    };
+    for wanted in [
+        "✓ installed".to_owned(),
+        format!("✓ service         {state}"),
+        format!("✓ address         http://{listen}"),
+        "✓ api ".to_owned(),
+        "✓ artifact store".to_owned(),
+        "✓ no alert".to_owned(),
+    ] {
+        assert!(said.contains(&wanted), "{wanted}: {said}");
+    }
+    let (ok, said) = managed(&["server", "start"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!("the server is started: http://{listen}")),
+        "{said}"
+    );
+    let log = std::fs::read_to_string(home.join("managed.log")).unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(log.contains("launchctl print gui/"), "{log}");
+        assert!(log.contains("launchctl bootstrap gui/"), "{log}");
+    } else {
+        assert!(
+            log.contains("systemctl --user is-active runix-server.service"),
+            "{log}"
+        );
+        assert!(
+            log.contains("systemctl --user start runix-server.service"),
+            "{log}"
+        );
+    }
+    // The server down: said, and a failure.
+    drop(server);
+    let (ok, said) = managed(&["server", "status"]);
+    assert!(!ok && said.contains("cannot reach"), "{said}");
+
     let (ok, said) = runix(&home, None, &["server", "uninstall"]);
     assert!(
         ok && said.contains("its folder and its database are kept"),
+        "{said}"
+    );
+    let (ok, said) = managed(&["server", "status"]);
+    assert!(
+        !ok && said.contains("no server is installed here: runix server install"),
+        "{said}"
+    );
+    let (ok, said) = managed(&["server", "start"]);
+    assert!(
+        !ok && said.contains("no server is installed here: runix server install"),
         "{said}"
     );
     assert!(
