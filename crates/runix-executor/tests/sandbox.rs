@@ -42,6 +42,16 @@ fn go(dir: &PathBuf, workflow: &str) -> (Report, Vec<String>) {
     (report, lines)
 }
 
+/// A test the system here does not allow says so and stops; unless
+/// `RUNIX_REQUIRE_ISOLATION` is set (in CI, as root), where it must run, and fails.
+fn skip(why: &str) {
+    assert!(
+        std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+        "RUNIX_REQUIRE_ISOLATION: it must run here, but: {why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 fn said(lines: &[String], start: &str) -> bool {
     lines.iter().any(|l| l.starts_with(start))
 }
@@ -111,7 +121,9 @@ fn a_job_without_network_and_what_it_leaves_running() {
     );
     assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
     if said(&lines, "runix: sandbox: not enforced: no network") {
-        eprintln!("skipped: the network is not cut on this machine: {lines:#?}");
+        skip(&format!(
+            "the network is not cut on this machine: {lines:#?}"
+        ));
     } else {
         assert!(lines.contains(&"interfaces lo ".to_owned()), "{lines:#?}");
     }
@@ -194,7 +206,9 @@ fn a_restricted_job_reaches_only_its_hosts() {
     );
     assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
     if said(&lines, "runix: sandbox: not enforced: its allow-list") {
-        eprintln!("skipped: no way to its allow-list on this machine: {lines:#?}");
+        skip(&format!(
+            "no way to its allow-list on this machine: {lines:#?}"
+        ));
         return;
     }
     let how = if cfg!(target_os = "linux") {

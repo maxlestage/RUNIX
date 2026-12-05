@@ -29,6 +29,16 @@ fn sh(sandbox: &Sandbox, script: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+/// A test the system here does not allow says so and stops; unless
+/// `RUNIX_REQUIRE_ISOLATION` is set (in CI, as root), where it must run, and fails.
+fn skip(why: &str) {
+    assert!(
+        std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+        "RUNIX_REQUIRE_ISOLATION: it must run here, but: {why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -85,7 +95,7 @@ fn processes_cpus_and_what_is_left_behind() {
         },
     );
     let Some(groups) = sandbox.groups().cloned() else {
-        eprintln!("skipped: {:?}", sandbox.report());
+        skip(&format!("{:?}", sandbox.report()));
         return;
     };
     assert!(
@@ -171,7 +181,7 @@ fn no_network_but_a_loopback() {
     let report = sandbox.report().join("\n");
     if sandbox.network().is_none() {
         assert!(report.contains("not enforced: no network: "), "{report}");
-        eprintln!("skipped: {report}");
+        skip(&report);
         return;
     }
     assert!(report.contains("no network (a "), "{report}");
@@ -503,7 +513,7 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
             report.contains("not enforced: its allow-list: "),
             "{report}"
         );
-        eprintln!("skipped: {report}");
+        skip(&report);
         return;
     }
     assert!(
@@ -614,7 +624,7 @@ fn a_host_of_the_internet_it_may_reach() {
         },
     );
     if sandbox.network() != Some(FENCE.0) {
-        eprintln!("skipped: {:?}", sandbox.report());
+        skip(&format!("{:?}", sandbox.report()));
         return;
     }
     let (code, out, err) = run_fenced(

@@ -167,13 +167,15 @@ cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 cargo test
 ```
 
+Là où la machine ne laisse pas les tests couper le réseau d'un job par un namespace à lui (hors root), les tests d'isolation le disent et s'arrêtent ; la CI les relance en root avec `RUNIX_REQUIRE_ISOLATION=1`, où un test qui s'arrêterait échoue.
+
 ## Tout depuis un téléphone
 
 Trois workflows GitHub font le travail. Rien ne demande un ordinateur.
 
 | Workflow | Quand | Fait |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | à chaque push | formatage, Clippy (serveur et WebAssembly), tests, export statique ; quand tout est vert, **fusionne la branche dans `master`** (sauf les branches nommées `wip/...`), puis lance les deux déploiements |
+| [`ci.yml`](.github/workflows/ci.yml) | à chaque push | formatage, Clippy (serveur et WebAssembly), tests (ceux d'isolation à nouveau en root), export statique ; quand tout est vert, **fusionne la branche dans `master`** (sauf les branches nommées `wip/...`), puis lance les deux déploiements |
 | [`pages.yml`](.github/workflows/pages.yml) | à la main seulement | exporte le site et le publie sur GitHub Pages |
 | [`heroku.yml`](.github/workflows/heroku.yml) | après chaque fusion, à chaque push sur `master`, à la main | déploie `master` sur Heroku par l'API de la plateforme Heroku |
 

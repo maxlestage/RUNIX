@@ -11,11 +11,21 @@ use runix_workflow::{Context, parse, plan};
 
 const IMAGE: &str = "alpine:3";
 
+/// A test the system here does not allow says so and stops; unless
+/// `RUNIX_REQUIRE_ISOLATION` is set (in CI, as root), where it must run, and fails.
+fn skip(why: &str) {
+    assert!(
+        std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+        "RUNIX_REQUIRE_ISOLATION: it must run here, but: {why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 fn docker_runs() -> bool {
     match docker::available() {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("Docker tests skipped: {e}");
+            skip(&format!("Docker: {e}"));
             false
         }
     }
@@ -303,7 +313,9 @@ fn a_restricted_container_reaches_only_its_hosts() {
         .iter()
         .any(|l| l.starts_with("runix: note: network: restricted: no way to its allow-list"))
     {
-        eprintln!("skipped: the agent cannot reach the network of a container: {lines:#?}");
+        skip(&format!(
+            "the agent cannot reach the network of a container: {lines:#?}"
+        ));
         return;
     }
     for line in [
