@@ -301,5 +301,38 @@ fn a_result_cached_on_one_machine_is_reused_on_another() {
     };
     assert_eq!(machine, "fifth");
     assert_eq!(state, JobState::Done(Status::Reused(4)));
+
+    // What the cache did, in the metrics and the health of the server: three results
+    // reused from another machine, two runs that missed.
+    let metrics = get(&format!("{server}{}", protocol::METRICS));
+    let sample = |series: &str| -> Option<f64> {
+        metrics
+            .lines()
+            .find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+    };
+    assert_eq!(
+        sample("runix_cache_jobs{result=\"shared\"}"),
+        Some(3.0),
+        "{metrics}"
+    );
+    assert_eq!(sample("runix_cache_jobs{result=\"reused\"}"), Some(0.0));
+    assert_eq!(sample("runix_cache_jobs{result=\"missed\"}"), Some(2.0));
+    assert!(
+        sample("runix_cache_saved_seconds").unwrap() >= 0.6,
+        "{metrics}"
+    );
+    assert!(
+        sample("runix_cache_shared_entries").unwrap() >= 1.0,
+        "{metrics}"
+    );
+    let health: protocol::Health =
+        serde_json::from_str(&get(&format!("{server}{}", protocol::HEALTH))).unwrap();
+    let cache = health.checks.iter().find(|c| c.service == "cache").unwrap();
+    assert!(
+        cache
+            .detail
+            .starts_with("3 job(s) reused a result (3 from another machine"),
+        "{cache:?}"
+    );
     drop(second);
 }

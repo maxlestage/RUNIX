@@ -4,9 +4,16 @@
 //! - `GET /metrics` (with a token): the Prometheus text format. HTTP requests by route,
 //!   method and status, with a histogram of their durations; agents, jobs and
 //!   pipelines by state; scheduler placements and the time jobs waited in the queue
-//!   (a histogram); artifact uploads; deployments; faults of the lab.
+//!   (a histogram), the jobs ready and the oldest wait; artifact uploads; deployments;
+//!   faults of the lab; the cache (jobs that reused a result, of their machine or of
+//!   another, or ran again, the time saved, the results shared); what each registry
+//!   holds; the deliveries of the forges; the jobs running and the quota of each
+//!   organisation; the agents paused.
 //! - `GET /api/v1/health`: every service checked for real: the database (a query),
-//!   the artifact store (a file written and read back), the secrets vault, the agents.
+//!   the artifact store (a file written and read back), the secrets vault, the agents,
+//!   the queue (refused when jobs are ready and no machine takes any), the scheduler
+//!   (every ready job placed again, timed), the cache, the registries, the webhooks
+//!   (refused when the last delivery could not be handled).
 //! - `GET /api/v1/alerts`: what needs attention now, from built-in rules.
 
 use std::collections::BTreeMap;
@@ -82,6 +89,82 @@ pub(crate) struct Metrics {
     pub(crate) queue_wait: Histogram,
     pub(crate) uploads: BTreeMap<&'static str, u64>,
     pub(crate) traces: BTreeMap<&'static str, u64>,
+    /// The deliveries of the forges, by forge and answer.
+    webhooks: BTreeMap<(&'static str, u16), u64>,
+    /// The last one: when, from which forge, and its answer.
+    last_webhook: Option<(Instant, &'static str, u16)>,
+}
+
+impl Metrics {
+    /// A delivery of `forge`, answered `status`.
+    pub(crate) fn webhook(&mut self, forge: &'static str, status: u16) {
+        *self.webhooks.entry((forge, status)).or_default() += 1;
+        self.last_webhook = Some((Instant::now(), forge, status));
+    }
+}
+
+/// What the jobs kept say of their cache.
+#[derive(Default)]
+struct CacheCount {
+    /// Jobs that reused a result instead of running.
+    reused: u64,
+    /// Of them, a result made on another machine (the shared cache).
+    shared: u64,
+    /// Jobs that ran again, their cache invalidated.
+    missed: u64,
+    /// The time the reuses saved.
+    saved_ms: u64,
+}
+
+fn cache_count(inner: &crate::Inner) -> CacheCount {
+    let mut c = CacheCount::default();
+    for p in &inner.pipelines {
+        for j in &p.jobs {
+            let Some(note) = &j.cache else { continue };
+            if note.reused.is_some() {
+                c.reused += 1;
+                c.saved_ms += note.saved_ms;
+                if note.shared {
+                    c.shared += 1;
+                }
+            } else if note.miss.is_some() {
+                c.missed += 1;
+            }
+        }
+    }
+    c
+}
+
+/// The packages, images and files of each registry.
+fn registries(inner: &crate::Inner) -> [(&'static str, usize); 7] {
+    [
+        ("cargo", inner.crates.len()),
+        ("maven", inner.maven.len()),
+        ("npm", inner.npm.len()),
+        ("oci", inner.images.len()),
+        ("pypi", inner.pypi.len()),
+        ("rubygems", inner.gems.len()),
+        ("generic", inner.generic.len()),
+    ]
+}
+
+/// The real jobs ready to run, and how long the oldest has waited.
+fn ready_jobs(inner: &crate::Inner) -> (usize, Duration) {
+    let mut ready = 0;
+    let mut oldest = Duration::ZERO;
+    for p in inner.pipelines.iter().filter(|p| !p.done && !p.paused) {
+        for (i, j) in p.jobs.iter().enumerate() {
+            if crate::ready(p, i)
+                && p.plan.jobs[i].execution != runix_workflow::Execution::Simulated
+            {
+                ready += 1;
+                if let Some(at) = j.queued_at {
+                    oldest = oldest.max(at.elapsed());
+                }
+            }
+        }
+    }
+    (ready, oldest)
 }
 
 /// A label value, escaped as the format wants.
@@ -263,6 +346,122 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
             "Faults of the lab in force.",
         );
         let _ = writeln!(out, "runix_lab_faults {}", inner.faults().len());
+        metric(
+            &mut out,
+            "runix_agents_paused",
+            "gauge",
+            "Agents paused: they take no new job.",
+        );
+        let _ = writeln!(
+            out,
+            "runix_agents_paused {}",
+            inner.agents.iter().filter(|a| a.paused).count()
+        );
+        let (ready, oldest) = ready_jobs(&inner);
+        metric(
+            &mut out,
+            "runix_queue_ready_jobs",
+            "gauge",
+            "Real jobs ready to run, waiting for a machine.",
+        );
+        let _ = writeln!(out, "runix_queue_ready_jobs {ready}");
+        metric(
+            &mut out,
+            "runix_queue_oldest_wait_seconds",
+            "gauge",
+            "How long the oldest ready job has waited.",
+        );
+        let _ = writeln!(
+            out,
+            "runix_queue_oldest_wait_seconds {}",
+            oldest.as_secs_f64()
+        );
+        let cache = cache_count(&inner);
+        metric(
+            &mut out,
+            "runix_cache_jobs",
+            "gauge",
+            "Jobs kept, by what their cache did: reused a result (of this machine or of another, shared), or ran again (missed).",
+        );
+        let _ = writeln!(
+            out,
+            "runix_cache_jobs{{result=\"reused\"}} {}",
+            cache.reused - cache.shared
+        );
+        let _ = writeln!(
+            out,
+            "runix_cache_jobs{{result=\"shared\"}} {}",
+            cache.shared
+        );
+        let _ = writeln!(
+            out,
+            "runix_cache_jobs{{result=\"missed\"}} {}",
+            cache.missed
+        );
+        metric(
+            &mut out,
+            "runix_cache_saved_seconds",
+            "gauge",
+            "The time the jobs kept saved by reusing a result.",
+        );
+        let _ = writeln!(
+            out,
+            "runix_cache_saved_seconds {}",
+            cache.saved_ms as f64 / 1000.0
+        );
+        metric(
+            &mut out,
+            "runix_cache_shared_entries",
+            "gauge",
+            "Results the server keeps to share between machines.",
+        );
+        let _ = writeln!(out, "runix_cache_shared_entries {}", inner.shared.len());
+        metric(
+            &mut out,
+            "runix_registry_entries",
+            "gauge",
+            "What each registry holds: crates, Maven files, npm packages, images, Python files, gems, generic files.",
+        );
+        for (registry, n) in registries(&inner) {
+            let _ = writeln!(out, "runix_registry_entries{{registry=\"{registry}\"}} {n}");
+        }
+        let running = crate::running_by_organisation(&inner.pipelines);
+        let mut organisations: std::collections::BTreeSet<&str> =
+            running.keys().map(String::as_str).collect();
+        organisations.extend(
+            inner
+                .quotas
+                .iter()
+                .filter(|q| q.organisation != "*")
+                .map(|q| q.organisation.as_str()),
+        );
+        metric(
+            &mut out,
+            "runix_organisation_running_jobs",
+            "gauge",
+            "Jobs running now, by organisation (the owner of the projects).",
+        );
+        metric(
+            &mut out,
+            "runix_organisation_quota",
+            "gauge",
+            "The most jobs of an organisation that run at once, where it has a quota.",
+        );
+        for o in organisations {
+            let name = label(o);
+            let _ = writeln!(
+                out,
+                "runix_organisation_running_jobs{{organisation=\"{name}\"}} {}",
+                running.get(o).copied().unwrap_or(0)
+            );
+            if let Some(q) = crate::quota_of(&inner.quotas, o) {
+                let _ = writeln!(
+                    out,
+                    "runix_organisation_quota{{organisation=\"{name}\"}} {}",
+                    q.jobs
+                );
+            }
+        }
     }
     if let Ok(m) = server.metrics.lock() {
         metric(
@@ -299,6 +498,18 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
         );
         for (result, n) in &m.traces {
             let _ = writeln!(out, "runix_traces_total{{result=\"{result}\"}} {n}");
+        }
+        metric(
+            &mut out,
+            "runix_webhook_deliveries_total",
+            "counter",
+            "Deliveries of the forges, by forge and the status the server answered.",
+        );
+        for ((forge, status), n) in &m.webhooks {
+            let _ = writeln!(
+                out,
+                "runix_webhook_deliveries_total{{forge=\"{forge}\",status=\"{status}\"}} {n}"
+            );
         }
         metric(
             &mut out,
@@ -410,10 +621,96 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     let online = inner.agents.iter().filter(|a| a.online).count();
+    let taking = inner
+        .agents
+        .iter()
+        .filter(|a| a.online && !a.paused && a.profile.machine.execution != "simulated")
+        .count();
+    let paused = inner.agents.iter().filter(|a| a.paused).count();
     checks.push(Check {
         service: "agents".into(),
         ok: true,
-        detail: format!("{online} online of {}", inner.agents.len()),
+        detail: format!(
+            "{online} online of {}{}",
+            inner.agents.len(),
+            if paused > 0 {
+                format!(", {paused} paused")
+            } else {
+                String::new()
+            }
+        ),
+    });
+    // The queue: the jobs ready, and whether a machine takes jobs at all.
+    let (ready, oldest) = ready_jobs(&inner);
+    checks.push(Check {
+        service: "queue".into(),
+        ok: ready == 0 || taking > 0,
+        detail: match ready {
+            0 => "no job waiting".into(),
+            n => format!(
+                "{n} job{} ready, the oldest waiting {} s{}",
+                if n == 1 { "" } else { "s" },
+                oldest.as_secs(),
+                if taking == 0 {
+                    ": no machine takes jobs"
+                } else {
+                    ""
+                }
+            ),
+        },
+    });
+    // The scheduler: every ready job placed again, timed.
+    let started = Instant::now();
+    inner.explain();
+    checks.push(Check {
+        service: "scheduler".into(),
+        ok: true,
+        detail: format!(
+            "the ready jobs placed in {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        ),
+    });
+    let cache = cache_count(&inner);
+    checks.push(Check {
+        service: "cache".into(),
+        ok: true,
+        detail: format!(
+            "{} job(s) reused a result ({} from another machine, {} s saved), {} ran again; {} result(s) shared between machines",
+            cache.reused,
+            cache.shared,
+            cache.saved_ms / 1000,
+            cache.missed,
+            inner.shared.len()
+        ),
+    });
+    let held: Vec<String> = registries(&inner)
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(r, n)| format!("{r} {n}"))
+        .collect();
+    checks.push(Check {
+        service: "registry".into(),
+        ok: true,
+        detail: if held.is_empty() {
+            "empty".into()
+        } else {
+            format!("its files in the artifact store: {}", held.join(", "))
+        },
+    });
+    drop(inner);
+    let last = server.metrics.lock().ok().and_then(|m| m.last_webhook);
+    checks.push(Check {
+        service: "webhooks".into(),
+        // A delivery the server could not handle.
+        ok: last.is_none_or(|(_, _, status)| status < 500),
+        detail: match (server.config.webhook_secret.is_some(), last) {
+            (false, _) => "not enabled (no --webhook-secret)".into(),
+            (true, None) => "enabled; no delivery yet".into(),
+            (true, Some((at, forge, status))) => format!(
+                "enabled; the last delivery, from {forge}, {} s ago: answered {status}",
+                at.elapsed().as_secs()
+            ),
+        },
     });
     checks
 }
@@ -470,6 +767,8 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
         .filter(|a| a.online && a.profile.machine.execution != "simulated")
         .count();
     if queued > 0 && online_real == 0 {
+        // Said once: the queue is unhealthy for that very reason.
+        alerts.retain(|a| a.name != "queue-unhealthy");
         alerts.push(Alert {
             name: "no-agent-online".into(),
             severity: "critical".into(),

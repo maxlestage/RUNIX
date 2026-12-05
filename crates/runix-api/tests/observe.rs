@@ -113,10 +113,41 @@ fn metrics_health_and_alerts_follow_what_happens() {
     let services: Vec<&str> = health.checks.iter().map(|c| c.service.as_str()).collect();
     assert_eq!(
         services,
-        ["api", "database", "artifact store", "secrets", "agents"]
+        [
+            "api",
+            "database",
+            "artifact store",
+            "secrets",
+            "agents",
+            "queue",
+            "scheduler",
+            "cache",
+            "registry",
+            "webhooks"
+        ]
     );
     assert!(health.checks.iter().all(|c| c.ok), "{health:?}");
+    let detail = |h: &Health, service: &str| {
+        h.checks
+            .iter()
+            .find(|c| c.service == service)
+            .map(|c| (c.ok, c.detail.clone()))
+            .unwrap()
+    };
+    assert_eq!(detail(&health, "queue"), (true, "no job waiting".into()));
+    assert_eq!(
+        detail(&health, "webhooks"),
+        (true, "not enabled (no --webhook-secret)".into())
+    );
     assert!(alerts(&server).is_empty());
+
+    // A delivery of a forge, counted: refused here, webhooks not being enabled.
+    let refused = http()
+        .post(format!("{server}/api/v1/hooks/git"))
+        .header("X-GitHub-Event", "ping")
+        .send("{}")
+        .unwrap();
+    assert_eq!(refused.status(), 404);
 
     let repo = temp("repo");
     let git = |args: &[&str]| {
@@ -142,8 +173,19 @@ fn metrics_health_and_alerts_follow_what_happens() {
         "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p out && echo built > out/app\n      - artifact: {{ upload: out, name: dist }}\n"
     );
 
-    // A job waits and no agent is online: a critical alert.
+    // A job waits and no agent is online: a critical alert, and the queue is unhealthy.
     let first = submit(&server, &workflow, &source);
+    let (code, body) = get(&server, protocol::HEALTH);
+    assert_eq!(code, 503, "{body}");
+    let health: Health = serde_json::from_str(&body).unwrap();
+    assert_eq!(health.status, "degraded");
+    let (ok, why) = detail(&health, "queue");
+    assert!(!ok, "{why}");
+    assert!(
+        why.starts_with("1 job ready, the oldest waiting ")
+            && why.ends_with(": no machine takes jobs"),
+        "{why}"
+    );
     let a = alerts(&server);
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(
@@ -221,6 +263,27 @@ fn metrics_health_and_alerts_follow_what_happens() {
         Some(1.0)
     );
     assert!(sample(&metrics, "runix_artifact_uploads_total{result=\"stored\"}").unwrap() >= 1.0);
+    // The job no machine runs is ready; nothing of the cache nor of the registries.
+    assert_eq!(sample(&metrics, "runix_queue_ready_jobs"), Some(1.0));
+    assert_eq!(sample(&metrics, "runix_agents_paused"), Some(0.0));
+    assert_eq!(
+        sample(&metrics, "runix_cache_jobs{result=\"missed\"}"),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample(&metrics, "runix_registry_entries{registry=\"cargo\"}"),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample(
+            &metrics,
+            "runix_webhook_deliveries_total{forge=\"github\",status=\"404\"}"
+        ),
+        Some(1.0)
+    );
+    // The queue is healthy again: a machine takes jobs, even if none can run that one.
+    let (code, body) = get(&server, protocol::HEALTH);
+    assert_eq!(code, 200, "{body}");
     // Requests counted by the route they matched, not by their path.
     assert!(
         sample(
