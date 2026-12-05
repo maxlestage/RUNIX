@@ -742,7 +742,15 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist(&mut inner).await;
-    let views: Vec<PipelineView> = inner.pipelines.iter().rev().map(view).collect();
+    // A session of a token limited to some projects sees their pipelines only.
+    let who = session(&mut inner, &headers);
+    let views: Vec<PipelineView> = inner
+        .pipelines
+        .iter()
+        .rev()
+        .filter(|p| who.as_ref().is_none_or(|w| w.covers(&p.source.repository)))
+        .map(view)
+        .collect();
     let mut body = String::from("<h1>Pipelines</h1>");
     let agents = inner.agents.len();
     let _ = write!(

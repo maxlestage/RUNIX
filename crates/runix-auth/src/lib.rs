@@ -165,6 +165,9 @@ pub struct Identity {
     /// The name of its token (`server` for the tokens the server started with).
     pub name: String,
     pub role: Role,
+    /// The projects its role holds for (see [`valid_project`]); every project when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 impl Identity {
@@ -173,8 +176,70 @@ impl Identity {
         Identity {
             name: SERVER.to_owned(),
             role: Role::Owner,
+            projects: Vec::new(),
         }
     }
+
+    /// Whether it reaches the pipelines of `repository` (as their source names it).
+    pub fn covers(&self, repository: &str) -> bool {
+        covers(&self.projects, repository)
+    }
+}
+
+/// A project a token can be limited to: the path of its repositories, `owner/name`
+/// (`group/subgroup/name` too), or every repository of an owner, `owner/*`. Letters,
+/// digits, `-`, `_` and `.` in each part.
+pub fn valid_project(pattern: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let last = parts.len() - 1;
+    parts.len() >= 2
+        && parts.iter().enumerate().all(|(i, part)| {
+            (i == last && *part == "*")
+                || (!part.is_empty()
+                    && *part != "."
+                    && *part != ".."
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        })
+}
+
+/// The project of a repository as `git clone` takes it: its path, without the scheme,
+/// the host, the user, nor `.git` (`https://github.com/acme/app.git` and
+/// `git@github.com:acme/app` are `acme/app`); a local path is its path.
+pub fn project_of(repository: &str) -> String {
+    let mut rest = repository.trim();
+    if let Some((_, after)) = rest.split_once("://") {
+        // The host (and the user, the port), then the path.
+        rest = after.split_once('/').map_or("", |(_, path)| path);
+    } else if let Some((before, after)) = rest.split_once(':')
+        && !before.contains('/')
+        && before.len() > 1
+    {
+        // `git@host:owner/name`, as scp writes it (not `C:\…`).
+        rest = after;
+    }
+    let rest = rest.trim_matches('/');
+    rest.strip_suffix(".git")
+        .unwrap_or(rest)
+        .to_ascii_lowercase()
+}
+
+/// Whether `projects` reach `repository`: all when empty.
+pub fn covers(projects: &[String], repository: &str) -> bool {
+    if projects.is_empty() {
+        return true;
+    }
+    let project = project_of(repository);
+    projects.iter().any(|pattern| {
+        let pattern = pattern.to_ascii_lowercase();
+        match pattern.strip_suffix("/*") {
+            Some(owner) => project
+                .strip_prefix(owner)
+                .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/')),
+            None => project == pattern,
+        }
+    })
 }
 
 /// The name of the tokens the server started with: no named token takes it.
@@ -196,6 +261,9 @@ pub struct TokenInfo {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub revoked_at: Option<u64>,
+    /// The projects its role holds for; every project when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 impl TokenInfo {
@@ -213,6 +281,9 @@ pub struct NewToken {
     /// How long it lasts, in seconds; forever when absent.
     #[serde(default)]
     pub expires_in: Option<u64>,
+    /// The projects its role holds for (see [`valid_project`]); every project when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 /// A token just made: its value is shown this once.
@@ -228,6 +299,8 @@ pub struct WhoAmI {
     pub name: String,
     pub role: Role,
     pub permissions: Vec<Permission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 /// A name a token can have: lowercase letters, digits, `-`, `_` and `.`, 64 at most.
@@ -316,6 +389,7 @@ mod tests {
             created_by: "server".into(),
             expires_at: Some(100),
             revoked_at: None,
+            projects: Vec::new(),
         };
         assert!(info.active(99));
         assert!(!info.active(100));
@@ -323,5 +397,58 @@ mod tests {
         assert!(info.active(u64::MAX));
         info.revoked_at = Some(50);
         assert!(!info.active(20));
+    }
+
+    #[test]
+    fn a_project_is_the_path_of_its_repositories() {
+        for (repository, project) in [
+            ("https://github.com/Acme/App.git", "acme/app"),
+            (
+                "https://user:secret@git.example.org:8443/acme/app/",
+                "acme/app",
+            ),
+            ("ssh://git@gitlab.com/group/sub/app.git", "group/sub/app"),
+            ("git@github.com:acme/app.git", "acme/app"),
+            ("/srv/git/app", "srv/git/app"),
+            ("file:///srv/git/app.git", "srv/git/app"),
+        ] {
+            assert_eq!(project_of(repository), project, "{repository}");
+        }
+        for good in [
+            "acme/app",
+            "acme/*",
+            "group/sub/app",
+            "group/sub/*",
+            "a.b/c_d-e",
+        ] {
+            assert!(valid_project(good), "{good}");
+        }
+        for bad in [
+            "acme",
+            "*",
+            "*/app",
+            "acme/a*",
+            "acme//app",
+            "acme/../x",
+            "acme/app/",
+            "/acme/app",
+            "ac me/app",
+        ] {
+            assert!(!valid_project(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_token_reaches_only_its_projects() {
+        let only = |p: &[&str]| p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(covers(&[], "https://anywhere.example/x/y.git"));
+        let acme = only(&["acme/*", "other/lib"]);
+        assert!(covers(&acme, "https://github.com/acme/app.git"));
+        assert!(covers(&acme, "https://github.com/ACME/deep/app.git"));
+        assert!(covers(&acme, "git@github.com:other/lib.git"));
+        assert!(!covers(&acme, "https://github.com/other/app.git"));
+        assert!(!covers(&acme, "https://github.com/acme-evil/app.git"));
+        assert!(!covers(&acme, "https://github.com/acme"));
+        assert!(!covers(&acme, "https://github.com/other/lib-fork.git"));
     }
 }

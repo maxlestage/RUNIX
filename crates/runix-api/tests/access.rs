@@ -337,3 +337,163 @@ fn each_role_does_what_it_may_and_no_more() {
     std::thread::sleep(Duration::from_millis(2100));
     assert_eq!(api.get(&brief, protocol::PIPELINES).0, 401);
 }
+
+#[test]
+fn a_token_limited_to_projects_reaches_only_their_pipelines() {
+    let config = runix_api::Config {
+        tokens: vec![OWNER.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("projects"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    let api = Api(serve(runix_api::router(config)));
+    let submit = |token: &str, repository: &str| {
+        api.send(
+            "POST",
+            token,
+            protocol::PIPELINES,
+            &json!({
+                "workflow": "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+                "source": { "repository": repository, "revision": "abc123" },
+            }),
+        )
+    };
+    let id = |(code, body): (u16, String)| -> u64 {
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["pipeline"]
+            .as_u64()
+            .unwrap()
+    };
+    let ours = id(submit(OWNER, "https://github.com/acme/app.git"));
+    let theirs = id(submit(OWNER, "git@github.com:other/app.git"));
+
+    // A pattern that is not a project is refused.
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::TOKENS,
+        &json!({ "name": "bad", "role": "developer", "projects": ["acme"] }),
+    );
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("`acme` is not a project"), "{body}");
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::TOKENS,
+        &json!({ "name": "acme-ci", "role": "developer", "projects": ["acme/*"] }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["info"]["projects"], json!(["acme/*"]));
+    let acme = created["token"].as_str().unwrap().to_owned();
+    let (code, me) = api.get(&acme, protocol::WHOAMI);
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&me).unwrap()["projects"],
+        json!(["acme/*"])
+    );
+
+    // The list: their pipelines only.
+    let (code, body) = api.get(&acme, protocol::PIPELINES);
+    assert_eq!(code, 200);
+    let seen: Vec<u64> = serde_json::from_str::<Vec<Value>>(&body)
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seen, [ours]);
+    let (_, all) = api.get(OWNER, protocol::PIPELINES);
+    assert_eq!(serde_json::from_str::<Vec<Value>>(&all).unwrap().len(), 2);
+
+    // A pipeline of its projects, its jobs, its log; not another's.
+    assert_eq!(api.get(&acme, &format!("/api/v1/pipelines/{ours}")).0, 200);
+    let (code, body) = api.get(&acme, &format!("/api/v1/pipelines/{theirs}"));
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("limited to the projects acme/*: pipeline")
+            && body.contains("is of other/app"),
+        "{body}"
+    );
+    assert_eq!(
+        api.get(&acme, &format!("/api/v1/pipelines/{theirs}/jobs/0/log"))
+            .0,
+        403
+    );
+    assert_eq!(
+        api.send(
+            "POST",
+            &acme,
+            &format!("/api/v1/pipelines/{theirs}/cancel"),
+            &json!(null)
+        )
+        .0,
+        403
+    );
+    assert_ne!(
+        api.send(
+            "POST",
+            &acme,
+            &format!("/api/v1/pipelines/{ours}/cancel"),
+            &json!(null)
+        )
+        .0,
+        403
+    );
+
+    // A new pipeline: of its projects only.
+    let mine = id(submit(&acme, "https://gitlab.example.org/acme/lib.git"));
+    let (code, body) = submit(&acme, "https://github.com/acme-evil/app.git");
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("acme-evil/app is not one of them"), "{body}");
+
+    // Nothing that belongs to every project, whatever its role.
+    for path in [
+        protocol::AGENTS,
+        protocol::ENVIRONMENTS,
+        protocol::RELEASES,
+        protocol::SECRETS,
+    ] {
+        let (code, body) = api.get(&acme, path);
+        assert_eq!(code, 403, "{path}: {body}");
+        assert!(body.contains("it reaches only their pipelines"), "{body}");
+    }
+    let (code, _) = api.send(
+        "POST",
+        &acme,
+        protocol::TOKENS,
+        &json!({ "name": "more", "role": "viewer" }),
+    );
+    assert_eq!(code, 403);
+
+    // The web interface: the same.
+    let cookie = api.sign_in(&acme);
+    let page = |path: &str| {
+        let mut r = Api::http()
+            .get(format!("{}{path}", api.0))
+            .header("Cookie", &cookie)
+            .call()
+            .unwrap();
+        (
+            r.status().as_u16(),
+            r.body_mut().read_to_string().unwrap_or_default(),
+        )
+    };
+    let (code, home) = page("/");
+    assert_eq!(code, 200);
+    assert!(
+        home.contains(&format!("/pipelines/{ours}\""))
+            && home.contains(&format!("/pipelines/{mine}\""))
+            && !home.contains(&format!("/pipelines/{theirs}\"")),
+        "{home}"
+    );
+    assert_eq!(page(&format!("/pipelines/{ours}")).0, 200);
+    assert_eq!(page(&format!("/pipelines/{theirs}")).0, 403);
+    assert_eq!(page("/releases").0, 403);
+}
