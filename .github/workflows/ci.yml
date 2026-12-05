@@ -123,7 +123,10 @@ jobs:
             [ "$agents" = 2 ] && break; sleep 2
           done
           test "$agents" = 2
-          target/debug/runix pipeline submit --server http://127.0.0.1:7878 --wait tests/kubernetes/pipeline.yml
+          # The pods clone it from GitHub, at this commit.
+          target/debug/runix pipeline submit --server http://127.0.0.1:7878 --wait \
+            --repository "https://github.com/${{ github.repository }}" --revision "${{ github.sha }}" \
+            tests/kubernetes/pipeline.yml
           target/debug/runix status --server http://127.0.0.1:7878
       - name: What the pods said
         if: failure()
