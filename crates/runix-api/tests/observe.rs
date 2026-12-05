@@ -391,6 +391,50 @@ fn metrics_health_and_alerts_follow_what_happens() {
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 
+    // The audit trail keeps what the agent did: the job it took, its end, the
+    // artifact it published; not its heartbeats nor its lines.
+    let (code, body) = get(
+        &server,
+        &format!("{}?actor=agent:machine-a", protocol::AUDIT),
+    );
+    assert_eq!(code, 200, "{body}");
+    let trail: Vec<protocol::AuditEntry> = serde_json::from_str(&body).unwrap();
+    let mut done: Vec<(String, String)> = trail
+        .iter()
+        .map(|e| (e.action.clone(), e.object.clone().unwrap_or_default()))
+        .collect();
+    done.sort();
+    assert_eq!(
+        done,
+        [
+            (
+                "artifact.publish".to_owned(),
+                format!("artifact dist of job build of pipeline {first}: 1 file(s), 6 bytes")
+            ),
+            (
+                "job.finish".to_owned(),
+                format!("job build of pipeline {first}: passed")
+            ),
+            (
+                "job.start".to_owned(),
+                format!("job build of pipeline {first} (attempt 1)")
+            ),
+        ],
+        "{trail:?}"
+    );
+    assert!(
+        trail.iter().all(|e| e.status < 300 && e.ip != "-"),
+        "{trail:?}"
+    );
+    let (_, body) = get(&server, &format!("{}?action=job.finish", protocol::AUDIT));
+    let finished: Vec<protocol::AuditEntry> = serde_json::from_str(&body).unwrap();
+    assert_eq!(finished.len(), 1, "{finished:?}");
+    assert_eq!(finished[0].actor, "agent:machine-a");
+    assert_eq!(
+        finished[0].route,
+        "/api/v1/agents/jobs/{pipeline}/{job}/finish"
+    );
+
     // What the machine of the agent uses, as it measured it: shown by the server.
     let memory = sample(
         &metrics,

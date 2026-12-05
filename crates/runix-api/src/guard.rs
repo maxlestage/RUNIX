@@ -110,6 +110,15 @@ impl Addresses {
 #[derive(Clone)]
 pub(crate) struct Object(pub(crate) String);
 
+/// What an agent did that the audit trail keeps, said by the handler of its request:
+/// the agent, and each action (`job.start`, `job.finish`, `artifact.publish`) on its
+/// object. The rest of the traffic of the agents (heartbeats, lines) is not kept.
+#[derive(Clone)]
+pub(crate) struct AgentActions {
+    pub(crate) agent: String,
+    pub(crate) actions: Vec<(&'static str, String)>,
+}
+
 /// What an action was, and on what, from its method, its route and its path.
 pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Option<String>) {
     // The values of the parameters of the route, in order.
@@ -432,7 +441,8 @@ async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> Stri
     "anonymous".into()
 }
 
-/// The routes of the agents about their jobs: not actions of a person.
+/// The routes of the agents about their jobs: kept only for what their handler says
+/// the agent did ([`AgentActions`]).
 fn agent_traffic(route: &str) -> bool {
     route.starts_with("/api/v1/agents/") && route != protocol::REGISTER
 }
@@ -451,15 +461,38 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_owned())
         .unwrap_or_default();
-    if agent_traffic(&route) {
-        return next.run(request).await;
-    }
     let ip = server
         .config
         .retention
         .audit_addresses
         .keep(&address(&request));
     let path = request.uri().path().to_owned();
+    if agent_traffic(&route) {
+        let response = next.run(request).await;
+        if let Some(done) = response.extensions().get::<AgentActions>() {
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for (action, object) in &done.actions {
+                keep(
+                    &server,
+                    AuditEntry {
+                        at,
+                        actor: format!("agent:{}", done.agent),
+                        ip: ip.clone(),
+                        method: method.to_string(),
+                        route: route.clone(),
+                        path: path.clone(),
+                        status: response.status().as_u16(),
+                        action: (*action).to_owned(),
+                        object: Some(object.clone()),
+                    },
+                )
+                .await;
+            }
+        }
+        return response;
+    }
     let who = actor(&server, request.headers(), &route).await;
     let response = next.run(request).await;
     let (action, mut object) = describe(&method, &route, &path);
@@ -480,6 +513,13 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
         action,
         object,
     };
+    keep(&server, entry).await;
+    response
+}
+
+/// An action, into the audit trail: PostgreSQL when there is one, the memory of the
+/// server otherwise.
+async fn keep(server: &crate::Server, entry: AuditEntry) {
     match &server.db {
         Some(db) => {
             if let Err(e) = db.audit(&entry).await {
@@ -495,7 +535,6 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
             }
         }
     }
-    response
 }
 
 #[derive(Deserialize)]

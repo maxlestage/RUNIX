@@ -249,7 +249,7 @@ fn metric(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
-fn state_name(state: &JobState) -> &'static str {
+pub(crate) fn state_name(state: &JobState) -> &'static str {
     match state {
         JobState::Queued => "queued",
         JobState::Running => "running",

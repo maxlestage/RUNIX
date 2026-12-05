@@ -887,7 +887,10 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   `web` or `web:NAME`, `webhook` or `anonymous`), from which address, the route, the path,
   what it was and on what (`secret.set` on `secret DEPLOY_KEY`, `token.revoke` on
   `token ci-bot`, `pipeline.cancel` on `pipeline 12`…) and the answer; in PostgreSQL when
-  there is one.
+  there is one. Of the traffic of the agents, what they did is kept too, by
+  `agent:NAME`: `job.start` (the job it took, and which attempt), `job.finish` (its
+  result) and `artifact.publish` (each artifact kept: its files and bytes); their
+  heartbeats and the lines of their logs are not.
 - The addresses are kept as they are (`--audit-addresses full`), by their network only
   (`masked`: `203.0.113.0/24`, `2001:db8:1::/48`) or not at all (`none`).
 - The actions are kept forever, or as long as `--audit-retention` says (`365d`): older
