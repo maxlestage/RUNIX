@@ -165,3 +165,56 @@ fn a_job_that_writes_beyond_its_disk_is_stopped() {
         "{lines:#?}"
     );
 }
+
+/// `network: restricted` with its `hosts`: each step reaches the hosts allowed through
+/// the proxy of the job, and no other; what is refused is said in its log.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_restricted_job_reaches_only_its_hosts() {
+    let dir = project("restricted");
+    let runner = std::env::consts::OS;
+    let page = "https://github.com/maxlestage/RUNIX";
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  fenced:
+    runner: {runner}
+    resources:
+      network: restricted
+      hosts:
+        allow: [github.com]
+    steps:
+      - run: curl -sS --max-time 30 -o /dev/null -w 'github.com %{{http_code}}\n' {page}
+      - run: |
+          curl -s --max-time 20 -o /dev/null -w 'example.com %{{http_code}}\n' http://example.com/
+          if curl -s --max-time 10 --noproxy '*' -o /dev/null {page}; then echo direct; else echo "no way of its own"; fi
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    if said(&lines, "runix: sandbox: not enforced: its allow-list") {
+        eprintln!("skipped: no way to its allow-list on this machine: {lines:#?}");
+        return;
+    }
+    let how = if cfg!(target_os = "linux") {
+        "a namespace of its own"
+    } else {
+        "a Seatbelt profile"
+    };
+    assert!(
+        lines.iter().any(|l| l.starts_with("runix: sandbox: ")
+            && l.contains(&format!(
+                "network only through its proxy, to github.com ({how})"
+            ))),
+        "{lines:#?}"
+    );
+    for line in [
+        "github.com 200",
+        "example.com 403",
+        "no way of its own",
+        "runix: sandbox: network: example.com refused (not in its allow-list)",
+    ] {
+        assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
+    }
+}

@@ -427,3 +427,182 @@ fn no_network_on_a_mac_but_the_loopback() {
         eprintln!("this Mac has no network: only the refusal was checked");
     }
 }
+
+/// A server of plain HTTP on `address`, that answers `body` to every request.
+#[cfg(target_os = "linux")]
+fn serve(address: &str, body: &'static str) -> u16 {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind((address, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+/// What a sandbox with `network: restricted` should cut its network with here.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const FENCE: (runix_sandbox::Isolation, &str) = if cfg!(target_os = "linux") {
+    (runix_sandbox::Isolation::Joined, "a namespace of its own")
+} else {
+    (runix_sandbox::Isolation::Seatbelt, "a Seatbelt profile")
+};
+
+/// Runs `script` in `sandbox`, with its environment: its exit code, stdout and stderr.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_fenced(sandbox: &Sandbox, script: &str) -> (Option<i32>, String, String) {
+    let mut command = sandbox.command("sh", &["-c", script]);
+    command
+        .envs(sandbox.env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().unwrap();
+    sandbox.track(child.id());
+    let out = child.wait_with_output().unwrap();
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
+/// `network: restricted`: no network but its loopback, where its proxy listens, the only
+/// way to the hosts it may reach; the others are refused, and said. (On Linux: a server
+/// of this machine on an address of the loopback of the agent, not the job's.)
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_hosts_it_may_reach_through_its_proxy() {
+    let address = "127.0.0.2".to_owned();
+    let port = serve(&address, "hello from outside");
+    let mut sandbox = Sandbox::new(
+        &name("egress"),
+        &Limits {
+            no_network: true,
+            hosts: Some(runix_sandbox::egress::Hosts {
+                allow: vec![address.clone(), "github.com".into()],
+                deny: vec!["gist.github.com".into()],
+            }),
+            ..Limits::default()
+        },
+    );
+    let report = sandbox.report().join("\n");
+    if sandbox.network() != Some(FENCE.0) {
+        assert!(
+            report.contains("not enforced: its allow-list: "),
+            "{report}"
+        );
+        eprintln!("skipped: {report}");
+        return;
+    }
+    assert!(
+        report.contains(&format!(
+            "network only through its proxy, to {address}, github.com (not gist.github.com) ({})",
+            FENCE.1
+        )),
+        "{report}"
+    );
+    // Its interfaces: only its loopback, the same for each of its commands.
+    let (_, interfaces, _) = run_fenced(
+        &sandbox,
+        "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '",
+    );
+    assert_eq!(interfaces.trim(), "lo");
+    // The allowed host, through its proxy: plain HTTP, and in a tunnel.
+    let url = format!("http://{address}:{port}/");
+    let (code, body, err) = run_fenced(&sandbox, &format!("curl -sS --max-time 20 {url}"));
+    assert_eq!(
+        (code, body.as_str()),
+        (Some(0), "hello from outside"),
+        "{err}"
+    );
+    let (code, body, err) = run_fenced(
+        &sandbox,
+        &format!("curl -sS --max-time 20 --proxytunnel {url}"),
+    );
+    assert_eq!(
+        (code, body.as_str()),
+        (Some(0), "hello from outside"),
+        "{err}"
+    );
+    // Not without it: the job has no way there of its own.
+    let (code, _, _) = run_fenced(
+        &sandbox,
+        &format!("curl -sS --max-time 5 --noproxy '*' {url}"),
+    );
+    assert_ne!(code, Some(0));
+    // Another host is refused, in plain HTTP and in a tunnel; a denied one too.
+    let (code, body, _) = run_fenced(
+        &sandbox,
+        "curl -s --max-time 20 -w ' %{http_code}' http://example.com/",
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        body.ends_with(" 403") && body.contains("example.com is not in the allow-list"),
+        "{body}"
+    );
+    let (code, _, err) = run_fenced(&sandbox, "curl -sS --max-time 20 https://example.org/");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("403"), "{err}");
+    let (code, _, err) = run_fenced(&sandbox, "curl -sS --max-time 20 https://gist.github.com/");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("403"), "{err}");
+    // Each refusal said once.
+    let said = sandbox.kills();
+    assert_eq!(
+        said,
+        [
+            "sandbox: network: example.com refused (not in its allow-list)",
+            "sandbox: network: example.org refused (not in its allow-list)",
+            "sandbox: network: gist.github.com refused (in its deny-list)",
+        ],
+        "{said:?}"
+    );
+    assert!(sandbox.kills().is_empty());
+}
+
+/// The same, to a host of the Internet, on Linux and macOS: HTTPS, its name resolved by
+/// the proxy (on Linux, the job has no DNS), through the proxy of the agent when it has
+/// one; not reached without it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_host_of_the_internet_it_may_reach() {
+    let sandbox = Sandbox::new(
+        &name("egress-internet"),
+        &Limits {
+            no_network: true,
+            hosts: Some(runix_sandbox::egress::Hosts {
+                allow: vec!["github.com".into()],
+                deny: Vec::new(),
+            }),
+            ..Limits::default()
+        },
+    );
+    if sandbox.network() != Some(FENCE.0) {
+        eprintln!("skipped: {:?}", sandbox.report());
+        return;
+    }
+    let (code, out, err) = run_fenced(
+        &sandbox,
+        "curl -sS --max-time 30 -o /dev/null -w '%{http_code}' https://github.com/maxlestage/RUNIX",
+    );
+    assert_eq!((code, out.as_str()), (Some(0), "200"), "{err}");
+    // Not without its proxy.
+    let (code, _, _) = run_fenced(
+        &sandbox,
+        "curl -sS --max-time 10 --noproxy '*' -o /dev/null https://github.com/maxlestage/RUNIX",
+    );
+    assert_ne!(code, Some(0), "reached without its proxy");
+    // Nor another host.
+    let (code, _, err) = run_fenced(&sandbox, "curl -sS --max-time 20 https://example.com/");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("403"), "{err}");
+    if cfg!(target_os = "linux") {
+        let (code, _, _) = run_fenced(&sandbox, "getent hosts github.com");
+        assert_ne!(code, Some(0), "the job resolved a name");
+    }
+}

@@ -617,6 +617,16 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             {
                 say(format!("resources: timeout: {e}"));
             }
+            if let Some(hosts) = &r.hosts {
+                if r.network != Some(model::Network::Restricted) {
+                    say("resources: hosts: only with `network: restricted`".to_owned());
+                }
+                for pattern in hosts.allow.iter().chain(&hosts.deny) {
+                    if let Err(e) = model::Hosts::valid(pattern) {
+                        say(format!("resources: hosts: {e}"));
+                    }
+                }
+            }
         }
         if let Some(retry) = &job.retry
             && !(1..=10).contains(&retry.max)
