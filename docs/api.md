@@ -93,7 +93,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/lab/faults` | token | RUNIX LAB: the faults in force (only with `--lab`) |
 | `POST` | `/api/v1/lab/faults` | token | Inject a fault |
 | `DELETE` | `/api/v1/lab/faults` | token | Clear every fault |
-| `GET` | `/api/v1/health` | token | Every service checked: database, artifact store, secrets, agents (503 when one is down) |
+| `GET` | `/api/v1/health` | token | Every service checked: database, artifact store, secrets, agents, queue, scheduler, cache, registry, webhooks (503 when one is down) |
 | `GET` | `/api/v1/alerts` | token | The built-in alerts in force |
 | `GET` | `/api/v1/audit` | token | The audit trail, the newest first: `?limit=N`, `since`, `until` (seconds since 1970), `actor`, `action`; `format=csv` or `jsonl`: an export, the oldest first |
 | `GET` | `/api/v1/whoami` | token | The name, role and permissions of the token |

@@ -363,10 +363,22 @@ runix status --server http://127.0.0.1:7878
   route, method and status with a histogram of their durations; the agents online and
   offline, real and simulated, their running jobs and capacity; the jobs by state, the
   pipelines by outcome; the placements of the scheduler and the time the jobs waited in
-  the queue; the uploads of artifacts by result; the deployments; the faults of the lab.
+  the queue; the uploads of artifacts by result; the deployments; the faults of the lab;
+  the jobs ready and how long the oldest has waited (`runix_queue_ready_jobs`,
+  `runix_queue_oldest_wait_seconds`); the cache (`runix_cache_jobs` by result: reused
+  on its machine, reused from another machine through the shared cache, or missed;
+  `runix_cache_saved_seconds`, `runix_cache_shared_entries`); what each registry holds
+  (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, generic); the
+  deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); the
+  jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
+  `runix_organisation_quota`); the agents paused.
 - `GET /api/v1/health` checks every service for real: PostgreSQL answers a query, the
-  artifact store writes a file and reads it back, the key of the secrets opens, and the
-  agents online; 503 when a service is down.
+  artifact store writes a file and reads it back, the key of the secrets opens, the
+  agents online (and paused); the queue (down when jobs are ready and no machine takes
+  any: none online, or all paused), the scheduler (every ready job placed again, timed),
+  the cache (what it reused and missed, the results shared), the registries (what each
+  holds), the webhooks (enabled or not, the last delivery and its answer; down when the
+  server could not handle it); 503 when a service is down.
 - `GET /api/v1/alerts`: a service down, jobs waiting with no agent online, jobs no
   online machine can run, most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is

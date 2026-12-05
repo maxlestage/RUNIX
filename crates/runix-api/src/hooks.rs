@@ -131,7 +131,27 @@ fn answer(code: StatusCode, value: serde_json::Value) -> Response {
     (code, Json(value)).into_response()
 }
 
+/// `POST /api/v1/hooks/git`: a delivery of a forge, counted by forge and answer for the
+/// metrics and the health of the server.
 pub(crate) async fn git(State(server): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let forge = if headers.contains_key("x-gitlab-event") {
+        "gitlab"
+    } else if headers.contains_key("x-event-key") {
+        "bitbucket"
+    } else if headers.contains_key("x-gitea-event") {
+        "gitea"
+    } else {
+        "github"
+    };
+    let response = deliver(&server, headers, body).await;
+    if let Ok(mut m) = server.metrics.lock() {
+        m.webhook(forge, response.status().as_u16());
+    }
+    response
+}
+
+async fn deliver(server: &Shared, headers: HeaderMap, body: Bytes) -> Response {
+    let server = server.clone();
     let Some(secret) = server.config.webhook_secret.as_deref() else {
         return refuse(
             StatusCode::NOT_FOUND,
