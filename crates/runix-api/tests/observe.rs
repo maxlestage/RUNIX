@@ -178,7 +178,7 @@ fn metrics_health_and_alerts_follow_what_happens() {
     };
     let os = std::env::consts::OS;
     let workflow = format!(
-        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir -p out && echo built > out/app\n      - artifact: {{ upload: out, name: dist }}\n"
+        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: sleep 1 && mkdir -p out && echo built > out/app\n      - artifact: {{ upload: out, name: dist }}\n"
     );
 
     // A job waits and no agent is online: a critical alert, and the queue is unhealthy.
@@ -258,6 +258,39 @@ fn metrics_health_and_alerts_follow_what_happens() {
         sample(&metrics, "runix_pipelines{outcome=\"passed\"}"),
         Some(1.0)
     );
+    // How long the job ran (a second at least: it sleeps one), and the pipeline took,
+    // from the queueing of its job (before any agent came) to its end.
+    assert!(metrics.contains("# TYPE runix_job_duration_seconds histogram"));
+    let job = |series: &str| {
+        sample(
+            &metrics,
+            &format!("runix_job_duration_seconds{series}{{result=\"passed\",execution=\"real\"}}"),
+        )
+    };
+    assert_eq!(job("_count"), Some(1.0));
+    let ran = job("_sum").unwrap();
+    assert!((1.0..60.0).contains(&ran), "{ran}");
+    let bucket = |le: &str| {
+        sample(
+            &metrics,
+            &format!(
+                "runix_job_duration_seconds_bucket{{result=\"passed\",execution=\"real\",le=\"{le}\"}}"
+            ),
+        )
+    };
+    assert_eq!(bucket("1"), Some(0.0));
+    assert_eq!(bucket("3600"), Some(1.0));
+    assert_eq!(bucket("+Inf"), Some(1.0));
+    let pipeline = |series: &str| {
+        sample(
+            &metrics,
+            &format!("runix_pipeline_duration_seconds{series}{{outcome=\"passed\"}}"),
+        )
+    };
+    assert_eq!(pipeline("_count"), Some(1.0));
+    assert!(pipeline("_sum").unwrap() >= ran);
+    // The job still in the queue is in neither.
+    assert!(!metrics.contains("runix_job_duration_seconds_count{result=\"queued\""));
     assert_eq!(
         sample(&metrics, "runix_scheduler_placements_total"),
         Some(1.0)
