@@ -674,6 +674,21 @@ pub const WHOAMI: &str = "/api/v1/whoami";
 /// The organisations: the owners of the projects of the pipelines.
 pub const ORGANISATIONS: &str = "/api/v1/organisations";
 
+/// The quota of an organisation, set while the server runs (`PUT
+/// /api/v1/organisations/{name}/quota`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetQuota {
+    /// The most of its jobs that run at once; none for no quota of its own.
+    pub jobs: Option<usize>,
+}
+
+/// The quota an organisation has once set: its own, or that of every organisation (`*`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaView {
+    pub organisation: String,
+    pub jobs: Option<usize>,
+}
+
 /// An organisation, as the server sees it: the owner of the projects of its pipelines.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrganisationView {

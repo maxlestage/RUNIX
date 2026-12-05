@@ -2369,10 +2369,43 @@ fn scope(projects: &[String], team: Option<&String>) -> String {
 
 /// `runix org …`.
 pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
-    let crate::OrgCommand::List { server, token } = command;
+    let (server, token) = match &command {
+        crate::OrgCommand::List { server, token }
+        | crate::OrgCommand::Quota { server, token, .. } => (server.clone(), token.clone()),
+    };
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
     };
+    if let crate::OrgCommand::Quota {
+        organisation, jobs, ..
+    } = command
+    {
+        if let Err(e) = runix_api::Quota::parse(&format!("{organisation}={}", jobs.unwrap_or(1))) {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+        let result = api
+            .put(
+                &format!("{}/{organisation}/quota", protocol::ORGANISATIONS),
+                &protocol::SetQuota { jobs },
+            )
+            .and_then(parse::<protocol::QuotaView>)
+            .map(|q| match (jobs, q.jobs) {
+                (Some(n), _) => println!(
+                    "{} {} · {n} job{} at once",
+                    paint.ok("✓"),
+                    q.organisation,
+                    if n == 1 { "" } else { "s" }
+                ),
+                (None, Some(n)) => println!(
+                    "{} {} · no quota of its own: that of every organisation, {n} at once",
+                    paint.ok("✓"),
+                    q.organisation
+                ),
+                (None, None) => println!("{} {} · no quota", paint.ok("✓"), q.organisation),
+            });
+        return done(result, paint);
+    }
     let result = api
         .get(protocol::ORGANISATIONS)
         .and_then(parse::<Vec<protocol::OrganisationView>>)

@@ -98,6 +98,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in, projects }` (seconds; `projects`: `owner/name` or `owner/*`, every project when absent), or `{ name, team, expires_in }` for a member of a team; its value is in the answer, only there |
 | `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on, and its web sessions end |
 | `GET` | `/api/v1/organisations` | token | The organisations (the owners of the projects of the pipelines): their projects, pipelines, jobs running, jobs held by their quota, and quota (`runix server --quota`) |
+| `PUT` | `/api/v1/organisations/{name}/quota` | token (admin) | `{"jobs": 6}`: the most of its jobs that run at once (`*` for every organisation without one of its own), `{"jobs": null}` for none of its own; kept over a restart, ahead of `--quota`. Answers `{"organisation", "jobs"}`, the quota it has then (that of `*` when none of its own) |
 | `GET` | `/api/v1/teams` | token | The teams: name, role, projects, maker, and the tokens of their members that still work |
 | `PUT` | `/api/v1/teams/{name}` | token | Make or change one: `{ role, projects }`; its members take them at once, and their web sessions end |
 | `DELETE` | `/api/v1/teams/{name}` | token | Remove one: the tokens of its members are refused from then on |

@@ -629,6 +629,14 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         }
     }
     let teams = db.teams().await?;
+    // The quotas changed while it ran win over those it starts with.
+    for (organisation, jobs) in db.quotas().await? {
+        with_quota(
+            &mut inner.quotas,
+            &organisation,
+            jobs.map(|j| usize::try_from(j).unwrap_or(usize::MAX)),
+        );
+    }
     let mut invited = Vec::new();
     for (info, stored) in db.invitations().await? {
         if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
@@ -859,6 +867,10 @@ fn routes(server: Server) -> Router {
         .route(protocol::TOKENS, get(access::list).post(access::create))
         .route(protocol::TEAMS, get(teams::list))
         .route(protocol::ORGANISATIONS, get(organisations))
+        .route(
+            "/api/v1/organisations/{name}/quota",
+            axum::routing::put(set_quota),
+        )
         .route(
             "/api/v1/teams/{name}",
             axum::routing::put(teams::set).delete(teams::remove),
@@ -2520,6 +2532,60 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
         })
         .collect();
     Json(views).into_response()
+}
+
+/// The quotas once `organisation` has `jobs` at once, or none.
+fn with_quota(quotas: &mut Vec<Quota>, organisation: &str, jobs: Option<usize>) {
+    quotas.retain(|q| q.organisation != organisation);
+    if let Some(jobs) = jobs {
+        quotas.push(Quota {
+            organisation: organisation.to_owned(),
+            jobs,
+        });
+    }
+    quotas.sort_by(|a, b| a.organisation.cmp(&b.organisation));
+}
+
+/// `PUT /api/v1/organisations/{name}/quota`: the most of its jobs that run at once (`*`
+/// for every organisation without one of its own), changed while the server runs and
+/// kept over a restart; `{"jobs": null}` removes it. The jobs waiting for it are placed
+/// at once if it rises.
+async fn set_quota(
+    State(server): State<Shared>,
+    Path(name): Path<String>,
+    Json(set): Json<protocol::SetQuota>,
+) -> Response {
+    let text = format!("{name}={}", set.jobs.unwrap_or(1));
+    let organisation = match Quota::parse(&text) {
+        Ok(q) => q.organisation,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    if set.jobs == Some(0) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "at least one job at once: no number for no quota",
+        )
+        .into_response();
+    }
+    if let Some(db) = &server.db
+        && let Err(e) = db
+            .save_quota(
+                &organisation,
+                set.jobs.map(|j| u32::try_from(j).unwrap_or(u32::MAX)),
+            )
+            .await
+    {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    let mut inner = server.inner.lock().await;
+    with_quota(&mut inner.quotas, &organisation, set.jobs);
+    inner.explain();
+    server.persist(&mut inner).await;
+    Json(protocol::QuotaView {
+        jobs: quota_of(&inner.quotas, &organisation).map(|q| q.jobs),
+        organisation,
+    })
+    .into_response()
 }
 
 async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response {
