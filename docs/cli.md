@@ -168,6 +168,8 @@ runix server --isolate-forks
 runix server --fork-network restricted --fork-hosts github.com,*.crates.io
 runix server --quota acme=4 --quota '*=8'
 runix org list --server http://127.0.0.1:7878
+runix policy list --server http://127.0.0.1:7878
+runix policy set --require-sbom on --block-vulnerabilities high --server http://127.0.0.1:7878
 runix org quota acme 6 --server http://127.0.0.1:7878
 runix org quota acme --none --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org

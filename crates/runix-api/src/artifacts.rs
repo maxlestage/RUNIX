@@ -223,7 +223,7 @@ pub(crate) async fn download(
                 let artifact = p.jobs.get(job)?.artifacts.iter().find(|a| a.name == name)?;
                 let file = artifact.files.iter().find(|f| f.path == path)?.clone();
                 // Under the policy, only what its signature still covers is served.
-                let refusal = if server.config.policy.require_signed_artifacts {
+                let refusal = if server.rules().require_signed_artifacts {
                     unsigned(server, &p.source, p.id, &p.plan.jobs.get(job)?.id, artifact)
                 } else {
                     None

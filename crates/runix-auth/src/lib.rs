@@ -47,10 +47,12 @@ pub enum Permission {
     /// Run a job again to debug it, and type in its shell: on its machine, with its
     /// secrets (`runix job debug`).
     Debug,
+    /// Change the security policies of the server (`runix policy set`).
+    Policies,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 10] = [
+    pub const ALL: [Permission; 11] = [
         Permission::Read,
         Permission::Run,
         Permission::Approve,
@@ -61,6 +63,7 @@ impl Permission {
         Permission::Audit,
         Permission::Admin,
         Permission::Debug,
+        Permission::Policies,
     ];
 
     pub fn name(self) -> &'static str {
@@ -75,6 +78,7 @@ impl Permission {
             Permission::Audit => "audit",
             Permission::Admin => "admin",
             Permission::Debug => "debug",
+            Permission::Policies => "policies",
         }
     }
 }
@@ -134,7 +138,7 @@ impl Role {
             Role::Developer => &[Read, Run],
             Role::Viewer => &[Read],
             Role::RunnerAdmin => &[Read, Runners],
-            Role::SecurityAdmin => &[Read, Audit, Secrets],
+            Role::SecurityAdmin => &[Read, Audit, Secrets, Policies],
         }
     }
 
@@ -467,7 +471,11 @@ mod tests {
             ["read", "run", "approve", "deploy", "release", "debug"]
         );
         assert_eq!(can(Role::RunnerAdmin), ["read", "runners"]);
-        assert_eq!(can(Role::SecurityAdmin), ["read", "secrets", "audit"]);
+        assert_eq!(
+            can(Role::SecurityAdmin),
+            ["read", "secrets", "audit", "policies"]
+        );
+        assert!(!Role::Maintainer.can(Policies));
         assert!(Role::Admin.can(Admin) && Role::Owner.can(Admin));
         assert!(!Role::Maintainer.can(Secrets));
         // A shell where a job runs sees its secrets: not for a developer.

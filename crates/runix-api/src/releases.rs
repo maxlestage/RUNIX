@@ -297,7 +297,8 @@ fn find_sbom(server: &crate::Server, release: &Release) -> Option<runix_runner::
 /// vulnerability at or above the level that blocks (checked against OSV now; when
 /// OSV cannot be asked, nothing is published).
 async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> {
-    let policy = &server.config.policy;
+    let policy = server.rules();
+    let osv = &server.config.policy.osv;
     if !policy.require_sbom
         && policy.block_vulnerabilities.is_none()
         && !policy.block_leaks
@@ -394,7 +395,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
                 format!("the SBOM {} cannot be read", sbom.file),
             )
         })?;
-    let osv = policy.osv.clone();
+    let osv = osv.clone();
     let findings = tokio::task::spawn_blocking(move || {
         runix_security::vulns::scan(&osv, &packages)
     })

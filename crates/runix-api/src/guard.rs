@@ -171,6 +171,21 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("PUT", "/api/v1/secrets/{name}") => ("secret.set".to_owned(), on("secret")),
         ("DELETE", "/api/v1/secrets/{name}") => ("secret.delete".to_owned(), on("secret")),
         ("POST", protocol::TOKENS) => ("token.create".to_owned(), None),
+        ("PUT", protocol::POLICIES) => ("policy.set".to_owned(), None),
+        ("POST", "/api/v1/agents/{agent}/pause" | "/api/v1/agents/{agent}/resume") => {
+            (format!("agent.{last}"), on("agent"))
+        }
+        ("DELETE", "/api/v1/agents/{agent}") => ("agent.revoke".to_owned(), on("agent")),
+        ("PUT", "/api/v1/teams/{name}") => ("team.set".to_owned(), on("team")),
+        ("DELETE", "/api/v1/teams/{name}") => ("team.delete".to_owned(), on("team")),
+        ("POST", protocol::INVITATIONS) => ("invitation.create".to_owned(), None),
+        ("DELETE", "/api/v1/invitations/{id}") => {
+            ("invitation.revoke".to_owned(), on("invitation"))
+        }
+        ("POST", protocol::ACCEPT) => ("invitation.accept".to_owned(), None),
+        ("PUT", "/api/v1/organisations/{name}/quota") => {
+            ("organisation.quota".to_owned(), on("organisation"))
+        }
         ("DELETE", "/api/v1/tokens/{name}") => ("token.revoke".to_owned(), on("token")),
         ("POST", protocol::FAULTS) => ("lab.fault.inject".to_owned(), None),
         ("DELETE", protocol::FAULTS) => ("lab.fault.clear".to_owned(), None),
@@ -659,6 +674,42 @@ mod audit_tests {
     #[test]
     fn each_action_is_named_with_its_object() {
         let d = |m: Method, route: &str, path: &str| describe(&m, route, path);
+        // Governance: the runners, the permissions, the quotas, the policies.
+        assert_eq!(
+            d(
+                Method::DELETE,
+                "/api/v1/agents/{agent}",
+                "/api/v1/agents/agent-3"
+            ),
+            ("agent.revoke".into(), Some("agent agent-3".into()))
+        );
+        assert_eq!(
+            d(
+                Method::POST,
+                "/api/v1/agents/{agent}/pause",
+                "/api/v1/agents/mac-mini/pause"
+            ),
+            ("agent.pause".into(), Some("agent mac-mini".into()))
+        );
+        assert_eq!(
+            d(Method::PUT, "/api/v1/teams/{name}", "/api/v1/teams/backend"),
+            ("team.set".into(), Some("team backend".into()))
+        );
+        assert_eq!(
+            d(
+                Method::PUT,
+                "/api/v1/organisations/{name}/quota",
+                "/api/v1/organisations/acme/quota"
+            ),
+            (
+                "organisation.quota".into(),
+                Some("organisation acme".into())
+            )
+        );
+        assert_eq!(
+            d(Method::PUT, protocol::POLICIES, protocol::POLICIES),
+            ("policy.set".into(), None)
+        );
         assert_eq!(
             d(
                 Method::DELETE,

@@ -86,6 +86,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/api/v1/releases/{version}/unpublish"
         | "/releases/{version}/{action}" => Release,
         "/api/v1/secrets/{name}" => Secrets,
+        protocol::POLICIES => Policies,
         // Publishing a crate (or yanking one) is releasing it.
         "/registry/cargo/api/v1/crates/new"
         | "/registry/cargo/api/v1/crates/{name}/{version}/yank"
@@ -228,6 +229,7 @@ fn describe(p: Permission) -> &'static str {
         Permission::Audit => "read the audit trail",
         Permission::Admin => "do this",
         Permission::Debug => "debug jobs",
+        Permission::Policies => "change the security policies",
     }
 }
 
