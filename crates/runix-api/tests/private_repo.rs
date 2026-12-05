@@ -325,6 +325,7 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
             poll: Duration::from_millis(50),
             // What the clone leaves on the machine is looked at below.
             keep: true,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

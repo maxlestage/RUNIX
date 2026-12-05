@@ -45,6 +45,8 @@ pub struct Install {
     pub capacity: usize,
     pub work: Option<PathBuf>,
     pub keep: bool,
+    /// The organisations it is reserved to; none: shared.
+    pub organisations: Vec<String>,
     /// A unit of the system (Linux, as root) rather than of the user.
     pub system: bool,
     /// Started now (and at every start of the machine, or session).
@@ -156,6 +158,9 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     }
     if install.keep {
         out.push("--keep".into());
+    }
+    if !install.organisations.is_empty() {
+        out.extend(["--organisations".into(), install.organisations.join(",")]);
     }
     out
 }
@@ -628,6 +633,7 @@ mod tests {
             capacity: 2,
             work: Some(PathBuf::from("/var/runix 100%")),
             keep: true,
+            organisations: vec!["acme".into(), "other".into()],
             system: false,
             start: false,
         }
@@ -644,7 +650,8 @@ mod tests {
         );
         assert!(text.contains(
             "ExecStart=\"/usr/local/bin/runix\" \"agent\" \"run\" \"--server\" \"https://ci.example.org\" \
-             \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\"\n"
+             \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\" \
+             \"--organisations\" \"acme,other\"\n"
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));

@@ -170,6 +170,7 @@ fn a_plugin_of_the_server_gets_the_notifications_it_asked_for() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

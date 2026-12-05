@@ -88,6 +88,7 @@ impl Lab {
                 work: work.clone(),
                 poll: Duration::from_millis(50),
                 keep: false,
+                organisations: Vec::new(),
             };
             let profile = runix_runner_agent::detect(&work);
             let stop = stop.clone();
@@ -327,6 +328,7 @@ fn a_file_just_received_is_never_deleted() {
             token: TOKEN.into(),
             name: "uploader".into(),
             capacity: 1,
+            organisations: Vec::new(),
             profile: runix_runner_agent::detect(&temp("grace-probe")),
         })
         .unwrap();

@@ -137,6 +137,7 @@ fn a_pipeline_is_simulated_on_the_server_before_it_runs() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

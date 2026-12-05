@@ -200,6 +200,7 @@ fn a_release_is_published_only_as_the_policies_say() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

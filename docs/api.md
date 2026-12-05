@@ -41,7 +41,7 @@ everything but `/api/v1/nodes`.
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run); it gets its id and secret |
+| `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations it is reserved to if any (`organisations`); it gets its id and secret |
 | `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs; the answer names those of them cancelled, which it stops |
 | `POST` | `/api/v1/agents/jobs/next` | agent | The next job this machine can run, if any (204 otherwise) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/lines` | agent | Lines of a job's log; `?attempt=A&from=N` numbers them, and a batch sent again is kept once |
@@ -50,7 +50,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
 | `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256 |
 | `POST` | `/api/v1/artifacts/collect` | token | Collect the artifacts now: what expired, the files deleted, the bytes freed |
-| `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs |
+| `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs, and the organisations each is reserved to (`organisations`, empty when shared) |
 | `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals |
 | `GET` | `/api/v1/pipelines` | token | The pipelines; each job with its runner and when it was queued, could start, started and ended (milliseconds since 1970) |
 | `POST` | `/api/v1/pipelines/simulate` | token | Simulate a pipeline before it runs (the body of a submission): its plan, where each job would go, its usual times, what would stop it; nothing is queued |

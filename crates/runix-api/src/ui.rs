@@ -826,14 +826,20 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             } else {
                 a.profile.pools.join(", ")
             };
+            let reserved = if a.organisations.is_empty() {
+                String::new()
+            } else {
+                format!(" · reserved to {}", a.organisations.join(", "))
+            };
             let _ = write!(
                 body,
-                "</div><p class=\"meta\">{} {} · {} · {}/{} running · seen {}s ago</p></li>",
+                "</div><p class=\"meta\">{} {} · {} · {}/{} running{} · seen {}s ago</p></li>",
                 esc(&a.profile.machine.platform),
                 esc(&a.profile.machine.architecture),
                 esc(&pools),
                 a.running.len(),
                 a.capacity,
+                esc(&reserved),
                 now.duration_since(a.last_seen).as_secs()
             );
         }

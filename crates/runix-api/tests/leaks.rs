@@ -111,6 +111,7 @@ fn a_credential_printed_by_a_job_is_redacted_and_raised() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

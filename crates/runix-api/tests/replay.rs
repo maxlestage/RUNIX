@@ -147,6 +147,7 @@ fn a_replay_runs_the_same_commit_and_says_what_differs() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

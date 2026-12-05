@@ -188,6 +188,7 @@ fn a_standby_node_takes_over_when_the_leader_dies() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

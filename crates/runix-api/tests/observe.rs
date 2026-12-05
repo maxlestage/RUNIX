@@ -163,6 +163,7 @@ fn metrics_health_and_alerts_follow_what_happens() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

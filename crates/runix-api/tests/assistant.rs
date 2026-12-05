@@ -137,6 +137,7 @@ fn failed_pipeline(server: &str) -> u64 {
             token: TOKEN.into(),
             name: "builder".into(),
             capacity: 1,
+            organisations: Vec::new(),
             profile: profile(),
         })
         .unwrap();

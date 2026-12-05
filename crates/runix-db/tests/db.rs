@@ -70,6 +70,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         secret: [7; 32],
         profile: profile(),
         capacity: 2,
+        organisations: vec!["acme".into()],
     };
     db.save_agent(&agent).await.unwrap();
     assert_eq!(db.agents().await.unwrap(), vec![agent.clone()]);
@@ -195,6 +196,7 @@ async fn the_database_refuses_what_makes_no_sense() {
         secret: [1; 32],
         profile: profile(),
         capacity: 1,
+        organisations: Vec::new(),
     };
     db.save_agent(&agent).await.unwrap();
     // The same secret for another agent.
