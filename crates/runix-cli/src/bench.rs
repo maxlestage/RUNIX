@@ -248,7 +248,7 @@ fn machines(size: &Size) -> Report {
     let (clients, mut latencies, mut failures) = register(&url, token, size.machines);
     for client in &clients {
         let t = Instant::now();
-        if client.heartbeat(Vec::new()).is_err() {
+        if client.heartbeat(Vec::new(), None).is_err() {
             failures += 1;
         }
         latencies.push(t.elapsed());

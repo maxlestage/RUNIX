@@ -301,6 +301,64 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
                 a.capacity
             );
         }
+        // What the machines use, as their agents measured it at their last heartbeat.
+        let measured: Vec<_> = inner
+            .agents
+            .iter()
+            .filter_map(|a| Some((label(&a.name), a.machine.as_ref()?)))
+            .collect();
+        if !measured.is_empty() {
+            metric(
+                &mut out,
+                "runix_agent_memory_bytes",
+                "gauge",
+                "Memory of the machine of each agent: all of it, and what new work can still have.",
+            );
+            for (name, m) in &measured {
+                let _ = writeln!(
+                    out,
+                    "runix_agent_memory_bytes{{agent=\"{name}\",kind=\"total\"}} {}",
+                    m.memory_total
+                );
+                let _ = writeln!(
+                    out,
+                    "runix_agent_memory_bytes{{agent=\"{name}\",kind=\"available\"}} {}",
+                    m.memory_available
+                );
+            }
+            metric(
+                &mut out,
+                "runix_agent_disk_bytes",
+                "gauge",
+                "The disk each agent works on: its size, and what can still be written.",
+            );
+            for (name, m) in &measured {
+                let _ = writeln!(
+                    out,
+                    "runix_agent_disk_bytes{{agent=\"{name}\",kind=\"total\"}} {}",
+                    m.disk_total
+                );
+                let _ = writeln!(
+                    out,
+                    "runix_agent_disk_bytes{{agent=\"{name}\",kind=\"available\"}} {}",
+                    m.disk_available
+                );
+            }
+            metric(
+                &mut out,
+                "runix_agent_load",
+                "gauge",
+                "Load average of the machine of each agent, over 1, 5 and 15 minutes.",
+            );
+            for (name, load) in measured.iter().filter_map(|(n, m)| Some((n, m.load?))) {
+                for (period, l) in ["1m", "5m", "15m"].iter().zip(load) {
+                    let _ = writeln!(
+                        out,
+                        "runix_agent_load{{agent=\"{name}\",period=\"{period}\"}} {l}"
+                    );
+                }
+            }
+        }
         let mut jobs: BTreeMap<&str, u64> = BTreeMap::new();
         let mut outcomes: BTreeMap<&str, u64> = BTreeMap::new();
         for p in &inner.pipelines {
@@ -1030,6 +1088,31 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+        });
+    }
+    // The machines of agents online whose disk is nearly full: their next jobs may fail
+    // to write.
+    let full: Vec<String> = inner
+        .agents
+        .iter()
+        .filter(|a| a.online)
+        .filter_map(|a| {
+            let m = a.machine.as_ref()?;
+            (m.disk_total > 0 && !disk_ok(m.disk_total, m.disk_available)).then(|| {
+                format!(
+                    "{} ({} free of {})",
+                    a.name,
+                    size(m.disk_available),
+                    size(m.disk_total)
+                )
+            })
+        })
+        .collect();
+    if !full.is_empty() {
+        alerts.push(Alert {
+            name: "agent-disk-full".into(),
+            severity: "warning".into(),
+            summary: format!("the disk of agents is nearly full: {}", full.join(", ")),
         });
     }
     let failed = finished.iter().filter(|o| **o == Outcome::Failed).count();

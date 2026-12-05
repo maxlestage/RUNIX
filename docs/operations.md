@@ -241,7 +241,9 @@ which are reserved (`acme-box: reserved to acme`). `GET /api/v1/agents` and the 
 interface say what each agent is reserved to.
 
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
-`runix agent list` says each agent, online or not, paused, reserved, its jobs;
+`runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
+its machine uses (memory, load, the disk it works on: measured by the agent and sent
+with each heartbeat);
 `runix agent pause mac-mini` (by its name, or its id `agent-3`) takes no new job for it
 and lets it finish those it runs, the jobs waiting saying so (`mac-mini: paused`), until
 `runix agent resume mac-mini`; `runix agent revoke agent-3` refuses it from then on (it
@@ -377,7 +379,9 @@ runix status --server http://127.0.0.1:7878
   `process_open_fds`, `process_threads`) and its machine (`runix_system_cpus`,
   `runix_system_memory_bytes` total and available, `runix_system_load` over 1, 5 and
   15 minutes outside Windows, `runix_data_disk_bytes`: the disk of `--data`, its size
-  and what can still be written).
+  and what can still be written); what the machine of each agent uses, measured by the
+  agent on its machine and sent with each heartbeat (`runix_agent_memory_bytes`,
+  `runix_agent_disk_bytes` of the disk it works on, `runix_agent_load`).
 - `GET /api/v1/health` checks every service for real: PostgreSQL answers a query, the
   artifact store writes a file and reads it back, the disk of `--data` has room (down
   below 1 % or 100 MB free, whichever is larger), the key of the secrets opens, the
@@ -387,7 +391,8 @@ runix status --server http://127.0.0.1:7878
   holds), the webhooks (enabled or not, the last delivery and its answer; down when the
   server could not handle it); 503 when a service is down.
 - `GET /api/v1/alerts`: a service down, jobs waiting with no agent online, jobs no
-  online machine can run, most of the last pipelines failed, faults in force.
+  online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
+  below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
   critical.
 - **Traces**: with `--otlp-endpoint http://collector:4318` (or the standard

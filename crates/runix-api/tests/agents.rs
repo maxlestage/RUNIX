@@ -272,6 +272,23 @@ pipeline:
     assert!(build.contains("job build of remote"), "{build}");
     assert!(log(&server, id, 2).contains("exit code 3"));
 
+    // The agent said what its machine uses, measured on it.
+    let agents: Vec<protocol::AgentView> = serde_json::from_str(
+        &http()
+            .get(format!("{server}{}", protocol::AGENTS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .into_body()
+            .read_to_string()
+            .unwrap(),
+    )
+    .unwrap();
+    let machine = agents[0].machine.clone().expect("measured by the agent");
+    assert!(machine.memory_total > 0 && machine.memory_available <= machine.memory_total);
+    assert!(machine.disk_total > 0 && machine.disk_available <= machine.disk_total);
+    assert_eq!(machine.load.is_some(), cfg!(unix));
+
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
     // The sources and working directories are gone.

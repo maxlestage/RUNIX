@@ -131,10 +131,14 @@ impl Client {
         Ok(registered)
     }
 
-    /// Says the agent is alive, with the jobs it runs; the server answers with those of
-    /// them that were cancelled.
-    pub fn heartbeat(&self, running: Vec<Task>) -> Result<Vec<Task>, Error> {
-        self.post::<_, protocol::Beat>(protocol::HEARTBEAT, &Heartbeat { running })
+    /// Says the agent is alive, with the jobs it runs and what its machine uses; the
+    /// server answers with those of the jobs that were cancelled.
+    pub fn heartbeat(
+        &self,
+        running: Vec<Task>,
+        machine: Option<protocol::MachineLoad>,
+    ) -> Result<Vec<Task>, Error> {
+        self.post::<_, protocol::Beat>(protocol::HEARTBEAT, &Heartbeat { running, machine })
             .map(|beat| beat.map(|b| b.cancel).unwrap_or_default())
     }
 
@@ -502,7 +506,8 @@ pub fn serve_with(
     ));
     // A heartbeat well within the time after which the server counts the agent as lost.
     let beat = Duration::from_secs(registered.offline_after.max(3) / 3);
-    let mut last_beat = Instant::now();
+    // The first right away, so that the server knows what the machine uses.
+    let mut last_beat: Option<Instant> = None;
     let mut running: HashMap<Task, Running> = HashMap::new();
     let mut ended: Vec<Ended> = Vec::new();
     let mut failures = 0u32;
@@ -633,8 +638,9 @@ pub fn serve_with(
             } else {
                 beat.min(Duration::from_secs(1))
             };
-            if last_beat.elapsed() >= every {
-                for task in client.heartbeat(running.keys().copied().collect())? {
+            if last_beat.is_none_or(|t| t.elapsed() >= every) {
+                let machine = protocol::MachineLoad::measure(&config.work);
+                for task in client.heartbeat(running.keys().copied().collect(), Some(machine))? {
                     if let Some(job) = running.get(&task)
                         && !job.cancel.swap(true, Ordering::Relaxed)
                     {
@@ -644,14 +650,14 @@ pub fn serve_with(
                         ));
                     }
                 }
-                last_beat = Instant::now();
+                last_beat = Some(Instant::now());
             }
             let mut took = false;
             while !stopping && running.len() < config.capacity.max(1) {
                 let Some(assignment) = client.next()? else {
                     break;
                 };
-                last_beat = Instant::now();
+                last_beat = Some(Instant::now());
                 took = true;
                 say(&format!(
                     "{} · {} (attempt {})",
