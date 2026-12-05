@@ -5,12 +5,13 @@
 //! notarization tool. It never opens a keychain on its own: signing is reported as not
 //! checked until a project configures it explicitly.
 
+pub mod system;
 pub mod tools;
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sysinfo::{Disks, System};
+use sysinfo::System;
 
 /// What the machine is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,16 +104,7 @@ pub fn detect(workdir: &Path) -> Profile {
         .or_else(|_| System::os_version())
         .unwrap_or_else(|_| platform.clone());
     // The disk whose mount point holds the working directory (the longest match).
-    let workdir = workdir
-        .canonicalize()
-        .unwrap_or_else(|_| workdir.to_path_buf());
-    let disk_free = Disks::new_with_refreshed_list().map_or(0, |disks| {
-        disks
-            .iter()
-            .filter(|d| workdir.starts_with(d.mount_point()))
-            .max_by_key(|d| d.mount_point().as_os_str().len())
-            .map_or(0, |d| d.available_space())
-    });
+    let disk_free = system::disk(workdir).map_or(0, |d| d.available);
     let machine = Machine {
         name: System::host_name().unwrap_or_else(|_| "unknown".to_owned()),
         platform: platform.clone(),
