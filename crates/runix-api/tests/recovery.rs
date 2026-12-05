@@ -160,6 +160,7 @@ fn reports_sent_again_are_received_once() {
             token: TOKEN.into(),
             name: "builder".into(),
             capacity: 1,
+            organisations: Vec::new(),
             profile: Profile {
                 machine: Machine {
                     name: "builder".into(),
@@ -277,6 +278,7 @@ fn a_job_survives_its_server_stopping_and_coming_back() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

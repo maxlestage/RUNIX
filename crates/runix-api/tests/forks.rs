@@ -212,6 +212,7 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -347,6 +348,7 @@ fn a_fork_gets_the_network_of_the_policy_whatever_it_asks() {
                 work: work.clone(),
                 poll: Duration::from_millis(50),
                 keep: false,
+                organisations: Vec::new(),
             };
             let profile = runix_runner_agent::detect(&work);
             let stop = stop.clone();

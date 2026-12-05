@@ -233,6 +233,12 @@ runix agent run --server http://ci.example.org:7878 --capacity 2
 An agent detects what its machine is (system, architecture, CPUs, memory, disk, tools
 such as Git, Docker, Xcode, Swift, the simulators of a Mac) and sends it when it
 registers: the scheduler only gives it the jobs it can run, and says why a job waits.
+`--organisations acme,other` reserves it to those organisations (the owners of the
+projects, `acme` for `acme/api`): it takes their jobs only, and keeps that over a restart
+of the server. The other agents are shared: they take every job, and the jobs of other
+organisations are placed among them alone; one no shared machine can take waits and says
+which are reserved (`acme-box: reserved to acme`). `GET /api/v1/agents` and the web
+interface say what each agent is reserved to.
 A job that runs on the machine itself (not in a container) and declares `resources` is
 held to them by the sandbox, on Linux: a cgroup of its own, made under the cgroup of
 the agent (cgroup v2, where the agent's group hands down the controllers `memory`,

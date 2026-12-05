@@ -196,6 +196,7 @@ fn only_artifacts_whose_signature_holds_are_served_and_released() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

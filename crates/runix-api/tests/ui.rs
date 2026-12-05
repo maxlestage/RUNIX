@@ -135,6 +135,7 @@ fn signing_in_then_following_a_pipeline_down_to_its_log() {
             token: TOKEN.into(),
             name: "box".into(),
             capacity: 1,
+            organisations: Vec::new(),
             profile: profile(),
         })
         .unwrap();

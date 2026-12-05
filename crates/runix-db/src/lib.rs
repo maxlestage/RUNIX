@@ -26,6 +26,8 @@ pub struct AgentRow {
     pub secret: [u8; 32],
     pub profile: Profile,
     pub capacity: usize,
+    /// The organisations it is reserved to; none when it is shared.
+    pub organisations: Vec<String>,
 }
 
 /// A pipeline, as it is kept.
@@ -223,9 +225,10 @@ impl Db {
 
     pub async fn save_agent(&self, agent: &AgentRow) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO agents (id, seq, name, secret_sha256, profile, capacity)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (id) DO UPDATE SET name = $3, profile = $5, capacity = $6",
+            "INSERT INTO agents (id, seq, name, secret_sha256, profile, capacity, organisations)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (id) DO UPDATE SET name = $3, profile = $5, capacity = $6,
+                 organisations = $7",
         )
         .bind(&agent.id)
         .bind(int(agent.seq))
@@ -233,6 +236,7 @@ impl Db {
         .bind(agent.secret.as_slice())
         .bind(Json(&agent.profile))
         .bind(int32(agent.capacity))
+        .bind(Json(&agent.organisations))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -241,7 +245,8 @@ impl Db {
     /// Every agent, in the order they registered.
     pub async fn agents(&self) -> Result<Vec<AgentRow>, Error> {
         let rows = sqlx::query(
-            "SELECT id, seq, name, secret_sha256, profile, capacity FROM agents ORDER BY seq",
+            "SELECT id, seq, name, secret_sha256, profile, capacity, organisations FROM agents
+             ORDER BY seq",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -257,6 +262,7 @@ impl Db {
                         .map_err(|_| Error::Decode("secret_sha256: not 32 bytes".into()))?,
                     profile: decode("profile", row.try_get("profile")?)?,
                     capacity: usize::try_from(row.try_get::<i32, _>("capacity")?).unwrap_or(1),
+                    organisations: decode("organisations", row.try_get("organisations")?)?,
                 })
             })
             .collect()

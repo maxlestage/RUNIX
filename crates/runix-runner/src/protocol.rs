@@ -226,6 +226,10 @@ pub struct Register {
     pub capacity: usize,
     /// What the machine is, detected on the machine.
     pub profile: Profile,
+    /// The organisations it is reserved to (the owners of the projects, `acme` for
+    /// `acme/api`): it takes their jobs only. None: it is shared, and takes every job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub organisations: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -952,4 +956,7 @@ pub struct AgentView {
     pub online: bool,
     /// Seconds since its last request.
     pub last_seen: u64,
+    /// The organisations it is reserved to; none when it is shared.
+    #[serde(default)]
+    pub organisations: Vec<String>,
 }

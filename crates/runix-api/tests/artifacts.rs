@@ -160,6 +160,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -271,6 +272,7 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
             token: TOKEN.into(),
             name: "a".into(),
             capacity: 1,
+            organisations: Vec::new(),
             profile,
         })
         .unwrap();

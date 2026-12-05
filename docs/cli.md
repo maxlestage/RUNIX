@@ -128,6 +128,7 @@ runix server --database postgres://runix@db/runix --node a --advertise http://10
 runix agent run --server http://ci.example.org:7878 --capacity 2
 runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mini
 runix agent install --server https://ci.example.org --capacity 2 --start
+runix agent run --server http://ci.example.org:7878 --organisations acme
 runix agent uninstall
 runix kubernetes manifests --image runix:0.1.0 --agents 2 | kubectl apply -f -
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7

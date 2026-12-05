@@ -42,6 +42,8 @@ pub struct Config {
     pub poll: Duration,
     /// Keep the sources and working directories after the jobs.
     pub keep: bool,
+    /// The organisations it is reserved to: it takes their jobs only. None: shared.
+    pub organisations: Vec<String>,
 }
 
 /// A connection to the server, as one agent.
@@ -465,6 +467,7 @@ pub fn serve_with(
         name: config.name.clone(),
         capacity: config.capacity.max(1),
         profile: profile.clone(),
+        organisations: config.organisations.clone(),
     };
     // With several nodes, the one that answers (the others stand by). Its only server
     // not answering yet (started after it, or coming back): again, less and less often.

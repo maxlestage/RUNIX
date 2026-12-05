@@ -1426,6 +1426,10 @@ enum AgentCommand {
         /// Keep the sources and working directories after the jobs.
         #[arg(long)]
         keep: bool,
+        /// Reserve it to these organisations (the owners of the projects, `acme` for
+        /// `acme/api`): it takes their jobs only. By default, it is shared.
+        #[arg(long, value_delimiter = ',')]
+        organisations: Vec<String>,
     },
     /// Install the agent as a service of this machine, started with it and again when it
     /// stops: a unit of systemd on Linux (of the user; of the system with --system), a
@@ -1450,6 +1454,10 @@ enum AgentCommand {
         /// Keep the sources and working directories after the jobs.
         #[arg(long)]
         keep: bool,
+        /// Reserve it to these organisations (the owners of the projects, `acme` for
+        /// `acme/api`): it takes their jobs only. By default, it is shared.
+        #[arg(long, value_delimiter = ',')]
+        organisations: Vec<String>,
         /// A service of the system (Linux, as root) rather than of the user.
         #[arg(long)]
         system: bool,
@@ -2870,6 +2878,7 @@ fn main() -> ExitCode {
                     capacity,
                     work,
                     keep,
+                    organisations,
                     system,
                     start,
                 },
@@ -2881,6 +2890,7 @@ fn main() -> ExitCode {
                 capacity,
                 work,
                 keep,
+                organisations,
                 system,
                 start,
             },
@@ -2898,6 +2908,7 @@ fn main() -> ExitCode {
                     capacity,
                     work,
                     keep,
+                    organisations,
                 },
         } => remote::agent_run(
             remote::AgentRun {
@@ -2907,6 +2918,7 @@ fn main() -> ExitCode {
                 capacity,
                 work,
                 keep,
+                organisations,
             },
             &paint,
         ),

@@ -37,6 +37,7 @@ fn an_agent_waits_for_a_server_that_starts_after_it() {
         work,
         poll: Duration::from_millis(50),
         keep: false,
+        organisations: Vec::new(),
     };
     let said = Arc::new(Mutex::new(Vec::<String>::new()));
     let stop = Arc::new(AtomicBool::new(false));

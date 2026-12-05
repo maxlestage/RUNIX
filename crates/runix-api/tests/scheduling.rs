@@ -124,6 +124,7 @@ fn agent(server: &str, name: &str) -> (Client, String) {
             token: TOKEN.into(),
             name: name.into(),
             capacity: 1,
+            organisations: Vec::new(),
             profile: profile(name),
         })
         .unwrap();

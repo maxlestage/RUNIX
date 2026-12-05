@@ -228,6 +228,7 @@ fn register(
             token: token.to_owned(),
             name: format!("bench-{i:04}"),
             capacity: 4,
+            organisations: Vec::new(),
             profile: machine(i),
         });
         latencies.push(t.elapsed());

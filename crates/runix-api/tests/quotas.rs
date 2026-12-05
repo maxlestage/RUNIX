@@ -138,6 +138,7 @@ fn agent(server: &str) -> Client {
             token: TOKEN.into(),
             name: "builder".into(),
             capacity: 4,
+            organisations: Vec::new(),
             profile: Profile {
                 machine: Machine {
                     name: "builder".into(),

@@ -129,6 +129,7 @@ fn simulated(
         work: temp("sim-work"),
         poll: Duration::from_millis(50),
         keep: false,
+        organisations: Vec::new(),
     };
     let stop = stop.clone();
     std::thread::spawn(move || {
@@ -237,6 +238,7 @@ jobs:
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

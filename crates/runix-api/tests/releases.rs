@@ -157,6 +157,7 @@ fn a_release_carries_its_checksums_and_provenance_and_is_published_with_care() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

@@ -332,6 +332,8 @@ pub struct AgentRun {
     pub capacity: usize,
     pub work: Option<PathBuf>,
     pub keep: bool,
+    /// The organisations it is reserved to; none: shared.
+    pub organisations: Vec<String>,
 }
 
 pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
@@ -354,15 +356,21 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         work,
         poll: Duration::from_secs(1),
         keep: options.keep,
+        organisations: options.organisations,
     };
     println!(
-        "{} agent {} · {} {} · pools [{}] · {} at a time",
+        "{} agent {} · {} {} · pools [{}] · {} at a time · {}",
         paint.ok("●"),
         config.name,
         profile.machine.platform,
         profile.machine.architecture,
         profile.pools.join(", "),
-        config.capacity
+        config.capacity,
+        if config.organisations.is_empty() {
+            "shared".to_owned()
+        } else {
+            format!("reserved to {}", config.organisations.join(", "))
+        }
     );
     let stop = AtomicBool::new(false);
     let say = |text: &str| {
@@ -878,6 +886,7 @@ pub fn simulator(command: crate::SimulatorCommand, paint: &Paint) -> ExitCode {
         work: std::env::temp_dir().join("runix-simulator"),
         poll: Duration::from_secs(1),
         keep: false,
+        organisations: Vec::new(),
     };
     println!(
         "{} simulated machine {} · {} {} · pools [{}] · only jobs marked simulated",

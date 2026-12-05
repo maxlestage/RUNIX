@@ -176,6 +176,7 @@ fn a_server_moves_to_another_database_and_carries_on() {
             work: work.clone(),
             poll: Duration::from_millis(50),
             keep: false,
+            organisations: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let flag = stop.clone();
