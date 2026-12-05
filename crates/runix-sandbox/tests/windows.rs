@@ -1,0 +1,290 @@
+//! The sandbox of Windows, for real: a Job Object of its own for each job. Memory beyond
+//! its limit is refused, a process beyond its limit is not created, its CPUs are a hard
+//! cap, and what it leaves running is stopped; each refusal is said.
+//!
+//! The commands of these tests are this test program itself, run again as a child
+//! (`child` below, which does something only when `RUNIX_SANDBOX_CHILD` says what):
+//! it waits to be told to go, once it is in the Job Object.
+
+#![cfg(windows)]
+
+use std::io::Write as _;
+use std::os::windows::process::CommandExt as _;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use runix_sandbox::{Limits, Sandbox};
+
+/// No console of their own (no `conhost.exe` beside them, in their Job Object).
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn name(test: &str) -> String {
+    format!("runix-test-{test}-{}", std::process::id())
+}
+
+/// Runs this program as a child doing `what`, in `sandbox` when there is one: its exit
+/// code and its output.
+fn run_child(sandbox: Option<&Sandbox>, what: &str) -> (Option<i32>, String) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["child", "--exact", "--nocapture", "--test-threads=1"])
+        .env("RUNIX_SANDBOX_CHILD", what)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(sandbox) = sandbox {
+        sandbox.track(child.id());
+    }
+    writeln!(child.stdin.take().unwrap(), "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text)
+}
+
+/// What the sandbox says after a command, once Windows has posted it.
+fn said(sandbox: &mut Sandbox, what: &str) -> Vec<String> {
+    let started = Instant::now();
+    let mut lines = Vec::new();
+    while started.elapsed() < Duration::from_secs(5) {
+        lines.extend(sandbox.kills());
+        if lines.iter().any(|l| l.contains(what)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    lines
+}
+
+/// The child: does what `RUNIX_SANDBOX_CHILD` says, once told to go.
+#[test]
+fn child() {
+    let Ok(what) = std::env::var("RUNIX_SANDBOX_CHILD") else {
+        return;
+    };
+    let mut go = String::new();
+    std::io::stdin().read_line(&mut go).unwrap();
+    let (verb, value) = what.split_once(':').unwrap_or((&what, ""));
+    match verb {
+        // Memory, in MB: each block asked for, given or refused.
+        "memory" => {
+            for mb in value.split(',') {
+                let bytes = mb.parse::<usize>().unwrap() << 20;
+                let mut block: Vec<u8> = Vec::new();
+                match block.try_reserve_exact(bytes) {
+                    Ok(()) => {
+                        // Written, so that it is really used.
+                        block.resize(bytes, 1);
+                        println!("RESULT given {mb} MB");
+                    }
+                    Err(_) => println!("RESULT refused {mb} MB"),
+                }
+            }
+        }
+        // Processes: how many of those asked for could start.
+        "processes" => {
+            let mut started = Vec::new();
+            for _ in 0..value.parse::<usize>().unwrap() {
+                if let Ok(child) = Command::new("ping")
+                    .args(["-n", "30", "127.0.0.1"])
+                    .stdout(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                {
+                    started.push(child);
+                }
+            }
+            println!("RESULT started {}", started.len());
+            for mut child in started {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        // The CPUs: busy threads for a while, then the time of CPU used.
+        "cpu" => {
+            let threads = value.parse::<usize>().unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let mut n = 0u64;
+                        while Instant::now() < until {
+                            n = std::hint::black_box(n.wrapping_add(1));
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            println!("RESULT cpu {:.2}", cpu_seconds());
+        }
+        // A process left running when it ends.
+        "leave" => {
+            let child = Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            println!("RESULT left {}", child.id());
+            std::mem::forget(child);
+        }
+        other => panic!("no {other}"),
+    }
+}
+
+/// The time of CPU this process used so far (user and kernel), in seconds.
+fn cpu_seconds() -> f64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut times = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+    assert_ne!(ok, 0);
+    let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) as f64 / 10_000_000.0
+}
+
+fn result<'a>(text: &'a str, what: &str) -> Vec<&'a str> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("RESULT "))
+        .filter(|l| l.starts_with(what))
+        .collect()
+}
+
+#[test]
+fn the_sandbox_of_windows_is_a_job_object_and_says_what_it_does_not_hold() {
+    let sandbox = Sandbox::new(
+        &name("report"),
+        &Limits {
+            memory: Some(64 << 20),
+            cpu: Some(1),
+            processes: Some(4),
+            no_network: true,
+            ..Limits::default()
+        },
+    );
+    let report = sandbox.report();
+    assert_eq!(
+        report[0], "sandbox: memory 64 MB, 1 CPU, 4 processes (a Job Object)",
+        "{report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|l| l.starts_with("sandbox: not enforced: no network:")),
+        "{report:?}"
+    );
+    let capabilities = runix_sandbox::capabilities();
+    assert!(
+        capabilities.starts_with("memory, CPUs and processes: a Job Object"),
+        "{capabilities}"
+    );
+}
+
+#[test]
+fn memory_beyond_the_limit_is_refused_and_said() {
+    let mut sandbox = Sandbox::new(
+        &name("memory"),
+        &Limits {
+            memory: Some(64 << 20),
+            ..Limits::default()
+        },
+    );
+    let (code, text) = run_child(Some(&sandbox), "memory:256,16");
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        result(&text, ""),
+        ["refused 256 MB", "given 16 MB"],
+        "{text}"
+    );
+    let lines = said(&mut sandbox, "memory refused");
+    assert!(
+        lines.contains(
+            &"sandbox: memory refused beyond its limit (the job may use 64 MB)".to_owned()
+        ),
+        "{lines:?}"
+    );
+    // Without a sandbox, the same memory is given.
+    let (_, free) = run_child(None, "memory:256");
+    assert_eq!(result(&free, ""), ["given 256 MB"], "{free}");
+}
+
+#[test]
+fn a_process_beyond_the_limit_is_not_created_and_said() {
+    let mut sandbox = Sandbox::new(
+        &name("processes"),
+        &Limits {
+            processes: Some(4),
+            ..Limits::default()
+        },
+    );
+    // The child is one of the four: three more start, the other three are refused.
+    let (code, text) = run_child(Some(&sandbox), "processes:6");
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(result(&text, "started"), ["started 3"], "{text}");
+    let lines = said(&mut sandbox, "a process refused");
+    assert!(
+        lines.contains(
+            &"sandbox: a process refused beyond its limit (the job may run 4 at once)".to_owned()
+        ),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn its_cpus_are_a_hard_cap() {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cpus < 2 {
+        eprintln!("one CPU here: nothing to hold the job to");
+        return;
+    }
+    let threads = cpus.min(4);
+    let seconds = |text: &str| -> f64 {
+        result(text, "cpu")[0]
+            .strip_prefix("cpu ")
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    // Free, its busy threads use their CPUs for the 2 seconds...
+    let (_, free) = run_child(None, &format!("cpu:{threads}"));
+    let free = seconds(&free);
+    assert!(free > 1.5 * threads as f64 * 0.75, "{free} s of CPU free");
+    // ...held to one CPU, about 2 seconds of CPU in all.
+    let sandbox = Sandbox::new(
+        &name("cpu"),
+        &Limits {
+            cpu: Some(1),
+            ..Limits::default()
+        },
+    );
+    let (code, text) = run_child(Some(&sandbox), &format!("cpu:{threads}"));
+    assert_eq!(code, Some(0), "{text}");
+    let held = seconds(&text);
+    assert!(held < 3.0, "{held} s of CPU held to 1 CPU ({free} s free)");
+}
+
+#[test]
+fn what_it_leaves_running_is_stopped() {
+    let sandbox = Sandbox::new(&name("leave"), &Limits::default());
+    let (code, text) = run_child(Some(&sandbox), "leave");
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(result(&text, "left").len(), 1, "{text}");
+    // The ping it started is still in its Job Object, then stopped.
+    assert_eq!(sandbox.stop_all(), 1);
+    let started = Instant::now();
+    while sandbox.stop_all() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(5), "still running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

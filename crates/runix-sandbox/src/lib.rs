@@ -31,6 +31,11 @@
 //!   It is after the fact too, and only its workspace counts: what it writes elsewhere
 //!   (`/tmp`, a cache of its own) is not held.
 //!
+//! - **on Windows**: a Job Object of its own, that every command of the job joins as
+//!   soon as it starts (and what it starts after): memory beyond its limit is refused,
+//!   a process beyond its limit is not created, its CPUs are a hard cap, and what it
+//!   leaves running is stopped, even if the agent dies. Its network is not cut.
+//!
 //! Where the system does not allow one of them (no namespace, no Seatbelt), the job still runs, and its log says what is not
 //! enforced, and why.
 
@@ -74,6 +79,9 @@ pub enum Groups {
     V2(PathBuf),
     /// cgroup v1: a folder in each controller used (memory, cpu, pids).
     V1(Vec<PathBuf>),
+    /// A Job Object of Windows.
+    #[cfg(windows)]
+    Job(Arc<imp::JobObject>),
 }
 
 /// The sandbox of one attempt of a job.
@@ -281,6 +289,9 @@ impl Sandbox {
 
     /// A command of the job started: its process group is followed to the end.
     pub fn track(&self, pid: u32) {
+        if let Some(groups) = &self.groups {
+            imp::join(groups, pid);
+        }
         if let (Ok(pid), Ok(mut tracked)) = (i32::try_from(pid), self.tracked.lock()) {
             tracked.push(pid);
         }
@@ -296,9 +307,11 @@ impl Sandbox {
         if count > self.seen_oom {
             self.seen_oom = count;
             let limit = self.limits.memory.map(size).unwrap_or_default();
-            Some(format!(
-                "sandbox: killed for lack of memory (the job may use {limit})"
-            ))
+            Some(if cfg!(windows) {
+                format!("sandbox: memory refused beyond its limit (the job may use {limit})")
+            } else {
+                format!("sandbox: killed for lack of memory (the job may use {limit})")
+            })
         } else {
             None
         }
@@ -307,16 +320,21 @@ impl Sandbox {
     /// Whether the watcher stopped the job for too many processes since the last time it
     /// was asked: what to say in the log, then.
     pub fn too_many_processes(&mut self) -> Option<String> {
-        let count = self
-            .watch
-            .as_ref()
-            .map_or(0, |w| w.crowd.load(Ordering::SeqCst));
+        let count = match (&self.watch, &self.groups) {
+            (Some(watch), _) => watch.crowd.load(Ordering::SeqCst),
+            (None, Some(groups)) => imp::refused_processes(groups),
+            (None, None) => 0,
+        };
         if count > self.seen_crowd {
             self.seen_crowd = count;
             let limit = self.limits.processes.unwrap_or(PROCESSES);
-            Some(format!(
-                "sandbox: stopped for too many processes (the job may run {limit} at once)"
-            ))
+            Some(if cfg!(windows) {
+                format!(
+                    "sandbox: a process refused beyond its limit (the job may run {limit} at once)"
+                )
+            } else {
+                format!("sandbox: stopped for too many processes (the job may run {limit} at once)")
+            })
         } else {
             None
         }
@@ -1083,6 +1101,13 @@ mod imp {
         found
     }
 
+    /// Every command joins its group before it starts (see `apply`).
+    pub(super) fn join(_: &Groups, _: u32) {}
+
+    pub(super) fn refused_processes(_: &Groups) -> u64 {
+        0
+    }
+
     pub(super) fn remove(groups: &Groups) {
         let dirs = match groups {
             Groups::V2(dir) => vec![dir.clone()],
@@ -1099,7 +1124,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     use std::process::Command;
 
@@ -1147,6 +1172,270 @@ mod imp {
 
     pub(super) fn stop_all(_: &Groups) -> usize {
         0
+    }
+
+    pub(super) fn remove(_: &Groups) {}
+
+    pub(super) fn join(_: &Groups, _: u32) {}
+
+    pub(super) fn refused_processes(_: &Groups) -> u64 {
+        0
+    }
+}
+
+/// On Windows, a Job Object of its own: its memory (all its processes together), its
+/// processes at once and its share of the CPUs are limits of Windows itself, and every
+/// process it holds is stopped with it, even if the agent dies (`KILL_ON_JOB_CLOSE`).
+///
+/// A command of the job joins it as soon as it starts, and what it starts after is
+/// in it too. Windows refuses what goes beyond: memory beyond the limit is not given
+/// (the program that asks for it fails), a process beyond the limit is not created;
+/// each refusal reaches the agent through a completion port, and the log says it.
+#[cfg(windows)]
+mod imp {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::IO::{
+        CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+        JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+        JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    use super::{Groups, Isolation, Limits};
+
+    /// What Windows posts when a process of the job is refused for the processes at once.
+    const MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
+    /// ... and when memory is refused beyond the limit of the job.
+    const MSG_JOB_MEMORY_LIMIT: u32 = 10;
+
+    /// A Job Object and its completion port, closed when dropped (and what it holds
+    /// stopped then).
+    pub struct JobObject {
+        job: HANDLE,
+        port: HANDLE,
+        memory: AtomicU64,
+        processes: AtomicU64,
+    }
+
+    // The handles are only used through the calls of Windows, from any thread.
+    unsafe impl Send for JobObject {}
+    unsafe impl Sync for JobObject {}
+
+    impl std::fmt::Debug for JobObject {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "JobObject({:p})", self.job)
+        }
+    }
+
+    impl PartialEq for JobObject {
+        fn eq(&self, other: &Self) -> bool {
+            self.job == other.job
+        }
+    }
+
+    impl Eq for JobObject {}
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.job);
+                CloseHandle(self.port);
+            }
+        }
+    }
+
+    impl JobObject {
+        fn new() -> Result<JobObject, String> {
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return Err(format!(
+                    "no Job Object: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let port =
+                unsafe { CreateIoCompletionPort(-1isize as HANDLE, std::ptr::null_mut(), 0, 1) };
+            let made = JobObject {
+                job,
+                port,
+                memory: AtomicU64::new(0),
+                processes: AtomicU64::new(0),
+            };
+            if port.is_null() {
+                return Err(format!(
+                    "no completion port: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let associate = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: std::ptr::null_mut(),
+                CompletionPort: port,
+            };
+            made.set(JobObjectAssociateCompletionPortInformation, &associate)?;
+            Ok(made)
+        }
+
+        fn set<T>(&self, class: i32, value: &T) -> Result<(), String> {
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.job,
+                    class,
+                    (value as *const T).cast(),
+                    size_of::<T>() as u32,
+                )
+            };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error().to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        /// How many of its processes are running.
+        fn active(&self) -> u32 {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job,
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 { 0 } else { info.ActiveProcesses }
+        }
+
+        /// Counts what Windows posted since the last time: refusals of memory and of
+        /// processes.
+        fn read_port(&self) {
+            loop {
+                let mut message = 0u32;
+                let mut key = 0usize;
+                let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
+                let got = unsafe {
+                    GetQueuedCompletionStatus(self.port, &mut message, &mut key, &mut overlapped, 0)
+                };
+                if got == 0 {
+                    return;
+                }
+                match message {
+                    MSG_JOB_MEMORY_LIMIT => {
+                        self.memory.fetch_add(1, Ordering::SeqCst);
+                    }
+                    MSG_ACTIVE_PROCESS_LIMIT => {
+                        self.processes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn job(groups: &Groups) -> Option<&JobObject> {
+        match groups {
+            Groups::Job(job) => Some(job),
+            _ => None,
+        }
+    }
+
+    pub(super) fn probe_groups() -> Result<&'static str, String> {
+        JobObject::new().map(|_| "a Job Object")
+    }
+
+    pub(super) fn groups(
+        _: &str,
+        limits: &Limits,
+        processes: u64,
+    ) -> Result<(Groups, &'static str), String> {
+        let made = JobObject::new()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit =
+            u32::try_from(processes).unwrap_or(u32::MAX);
+        if let Some(bytes) = limits.memory {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.JobMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
+        }
+        made.set(JobObjectExtendedLimitInformation, &info)
+            .map_err(|e| format!("its limits: {e}"))?;
+        if let Some(cpu) = limits.cpu {
+            // A share of all the CPUs of the machine, in hundredths of a percent.
+            let all = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+            if u64::from(cpu) < all {
+                let rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+                    ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                        | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                    Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+                        CpuRate: (u64::from(cpu.max(1)) * 10_000 / all).max(1) as u32,
+                    },
+                };
+                made.set(JobObjectCpuRateControlInformation, &rate)
+                    .map_err(|e| format!("its CPUs: {e}"))?;
+            }
+        }
+        Ok((Groups::Job(Arc::new(made)), "a Job Object"))
+    }
+
+    pub(super) fn apply(_: &mut Command, _: Option<&Groups>, _: Option<Isolation>) {}
+
+    pub(super) fn network() -> Result<Isolation, String> {
+        Err("the network of a job on its machine is cut on Linux and macOS only".into())
+    }
+
+    /// A command of the job started: into its Job Object.
+    pub(super) fn join(groups: &Groups, pid: u32) {
+        let Some(job) = job(groups) else { return };
+        unsafe {
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if !process.is_null() {
+                AssignProcessToJobObject(job.job, process);
+                CloseHandle(process);
+            }
+        }
+    }
+
+    pub(super) fn oom_kills(groups: &Groups) -> u64 {
+        job(groups).map_or(0, |job| {
+            job.read_port();
+            job.memory.load(Ordering::SeqCst)
+        })
+    }
+
+    pub(super) fn refused_processes(groups: &Groups) -> u64 {
+        job(groups).map_or(0, |job| {
+            job.read_port();
+            job.processes.load(Ordering::SeqCst)
+        })
+    }
+
+    pub(super) fn running(groups: &Groups) -> bool {
+        job(groups).is_some_and(|job| job.active() > 0)
+    }
+
+    pub(super) fn stop_all(groups: &Groups) -> usize {
+        let Some(job) = job(groups) else { return 0 };
+        let active = job.active();
+        if active > 0 {
+            unsafe { TerminateJobObject(job.job, 1) };
+        }
+        active as usize
     }
 
     pub(super) fn remove(_: &Groups) {}

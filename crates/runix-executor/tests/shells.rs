@@ -175,3 +175,33 @@ fn out_of_time_the_whole_tree_of_a_step_is_stopped() {
         started.elapsed()
     );
 }
+
+/// On Windows, a job with resources gets a Job Object of its own: its log says what
+/// holds, and what it leaves running is stopped with it.
+#[cfg(windows)]
+#[test]
+fn a_windows_job_is_held_in_a_job_object_and_what_it_leaves_is_stopped() {
+    let (status, lines) = job(
+        "jobobject",
+        r#"jobs:
+  a:
+    runner: windows
+    resources:
+      memory: 1GB
+      cpu: 1
+    steps:
+      - run: |
+          Start-Process -FilePath ping -ArgumentList '-n', '60', '127.0.0.1' -WindowStyle Hidden
+          Write-Output "started"
+"#,
+    );
+    assert_eq!(status, Status::Passed, "{lines:?}");
+    assert!(
+        says(
+            &lines,
+            "sandbox: memory 1 GB, 1 CPU, 1024 processes (a Job Object)"
+        ),
+        "{lines:?}"
+    );
+    assert!(says(&lines, "left running, stopped"), "{lines:?}");
+}
