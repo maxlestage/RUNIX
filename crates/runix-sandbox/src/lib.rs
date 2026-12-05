@@ -875,6 +875,81 @@ mod imp {
         }
     }
 
+    /// The controllers a group of a job needs.
+    fn needed(limits: &Limits) -> Vec<&'static str> {
+        [
+            limits.memory.map(|_| "memory"),
+            limits.cpu.map(|_| "cpu"),
+            Some("pids"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Group `parent` hands down to its groups the controllers the job needs.
+    fn hand_down(parent: &Path, limits: &Limits) -> Result<(), String> {
+        let given = fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
+        for c in needed(limits) {
+            if !given.split_whitespace().any(|g| g == c) {
+                write(parent, "cgroup.subtree_control", &format!("+{c}")).map_err(|e| {
+                    format!(
+                        "under {}: the controller {c} is not handed down ({e})",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The group `name` of a job under `parent`, with its limits, once a process has
+    /// joined it: where the system refuses, every command of the job would fail to start.
+    fn v2_group(
+        parent: &Path,
+        name: &str,
+        limits: &Limits,
+        processes: u64,
+    ) -> Result<Groups, String> {
+        hand_down(parent, limits)?;
+        let dir = parent.join(name);
+        make(&dir).map_err(|e| format!("under {}: {e}", parent.display()))?;
+        let set = || -> Result<(), String> {
+            if let Some(bytes) = limits.memory {
+                write(&dir, "memory.max", &bytes.to_string())?;
+                // No swap beyond the limit, where swap is counted.
+                if dir.join("memory.swap.max").is_file() {
+                    write(&dir, "memory.swap.max", "0")?;
+                }
+            }
+            if let Some(cpu) = limits.cpu {
+                write(
+                    &dir,
+                    "cpu.max",
+                    &format!("{} 100000", u64::from(cpu) * 100_000),
+                )?;
+            }
+            write(&dir, "pids.max", &processes.to_string())?;
+            let mut probe = Command::new("true");
+            probe
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            apply(&mut probe, Some(&Groups::V2(dir.clone())), None, None);
+            probe
+                .status()
+                .map_err(|e| format!("a process cannot join it ({e})"))?;
+            Ok(())
+        };
+        match set() {
+            Ok(()) => Ok(Groups::V2(dir)),
+            Err(e) => {
+                let _ = fs::remove_dir(&dir);
+                Err(format!("under {}: {e}", parent.display()))
+            }
+        }
+    }
+
     pub(super) fn probe_groups() -> Result<&'static str, String> {
         let name = format!("runix-probe-{}", std::process::id());
         let limits = Limits::default();
@@ -895,67 +970,28 @@ mod imp {
                 .map(|(_, p)| p)
                 .unwrap_or_default();
             let parent = Path::new(ROOT).join(path.trim_start_matches('/'));
-            let needed: Vec<&str> = [
-                limits.memory.map(|_| "memory"),
-                limits.cpu.map(|_| "cpu"),
-                Some("pids"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            // Its group needs the controllers handed down by the group of the agent.
-            let given =
-                fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
-            for c in &needed {
-                if !given.split_whitespace().any(|g| g == *c) {
-                    write(&parent, "cgroup.subtree_control", &format!("+{c}")).map_err(|e| {
-                        format!(
-                            "cgroup v2: the controller {c} is not handed down to the groups of the agent ({e})"
-                        )
-                    })?;
+            // Under the group of the agent first (a service with `Delegate=yes`). Where
+            // its commands cannot join a group made there (the group of the agent holds
+            // processes of its own: a group with processes hands down no controller),
+            // under a group of RUNIX at the root, which holds none, where the agent may
+            // make one (as root).
+            let mut why = Vec::new();
+            match v2_group(&parent, name, limits, processes) {
+                Ok(groups) => return Ok((groups, "cgroup v2")),
+                Err(e) => why.push(e),
+            }
+            let ours = Path::new(ROOT).join("runix");
+            if parent != ours && parent != Path::new(ROOT) {
+                let made = make(&ours)
+                    .map_err(|e| format!("under {}: {e}", ours.display()))
+                    .and_then(|()| hand_down(Path::new(ROOT), limits))
+                    .and_then(|()| v2_group(&ours, name, limits, processes));
+                match made {
+                    Ok(groups) => return Ok((groups, "cgroup v2")),
+                    Err(e) => why.push(e),
                 }
             }
-            let dir = parent.join(name);
-            make(&dir).map_err(|e| format!("cgroup v2: {e}"))?;
-            let set = || -> Result<(), String> {
-                if let Some(bytes) = limits.memory {
-                    write(&dir, "memory.max", &bytes.to_string())?;
-                    // No swap beyond the limit, where swap is counted.
-                    if dir.join("memory.swap.max").is_file() {
-                        write(&dir, "memory.swap.max", "0")?;
-                    }
-                }
-                if let Some(cpu) = limits.cpu {
-                    write(
-                        &dir,
-                        "cpu.max",
-                        &format!("{} 100000", u64::from(cpu) * 100_000),
-                    )?;
-                }
-                write(&dir, "pids.max", &processes.to_string())
-            };
-            if let Err(e) = set() {
-                let _ = fs::remove_dir(&dir);
-                return Err(format!("cgroup v2: {e}"));
-            }
-            // A process must be able to join it: where the system refuses (the group of
-            // the agent has processes of its own, is not a domain…), every command of
-            // the job would fail to start; the job is watched instead.
-            let groups = Groups::V2(dir.clone());
-            let mut probe = Command::new("true");
-            probe
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply(&mut probe, Some(&groups), None, None);
-            if let Err(e) = probe.status() {
-                let _ = fs::remove_dir(&dir);
-                return Err(format!(
-                    "cgroup v2: a process cannot join a group made under {} ({e})",
-                    parent.display()
-                ));
-            }
-            return Ok((groups, "cgroup v2"));
+            return Err(format!("cgroup v2: {}", why.join("; ")));
         }
         // cgroup v1: one folder in each controller.
         let mut made = Vec::new();
