@@ -13,6 +13,13 @@
 //! hosts under it (`*.crates.io`: `static.crates.io`, not `crates.io`). A host in the
 //! deny-list is refused even when the allow-list names it. Each host refused is said, once.
 //!
+//! Nor does it reach the inside: an address of a private network, of the loopback of the
+//! agent, link-local (the metadata of a cloud, `169.254.169.254`), and the like, even when
+//! an allowed name resolves to it, unless the agent lets its jobs reach that network
+//! (`internal`, from `RUNIX_INTERNAL_NETWORKS` on the agent, never from the workflow). It
+//! connects to the very addresses it checked: a name that resolves anew elsewhere does
+//! not get round it.
+//!
 //! When the agent itself goes through a proxy (`HTTPS_PROXY`, `HTTP_PROXY` in its
 //! environment, `NO_PROXY` heeded), what is allowed goes through it too.
 
@@ -27,6 +34,9 @@ use std::time::Duration;
 pub struct Hosts {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// The addresses and networks inside (`10.1.2.0/24`) the agent lets its jobs reach;
+    /// the others inside are refused.
+    pub internal: Vec<String>,
 }
 
 /// Why a host is refused.
@@ -36,6 +46,49 @@ pub enum Refusal {
     NotAllowed,
     /// The deny-list names it.
     Denied,
+    /// It is inside (this address), and the agent does not let its jobs reach it.
+    Internal(std::net::IpAddr),
+}
+
+/// Whether `ip` is inside: unspecified, loopback, private, shared (CGNAT), link-local
+/// (cloud metadata), multicast, reserved, a unique local address of IPv6, or an address of
+/// IPv4 inside written in IPv6.
+pub fn inside(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_unspecified()
+                || a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_broadcast()
+                || a.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        }
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return inside(IpAddr::V4(v4));
+            }
+            let s = a.segments();
+            // NAT64: an address of IPv4 in its last 32 bits.
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+                let [.., hi, lo] = s;
+                return inside(IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(hi) << 16) | u32::from(lo),
+                )));
+            }
+            a.is_unspecified()
+                || a.is_loopback()
+                || a.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 fn normal(host: &str) -> String {
@@ -69,6 +122,19 @@ impl Hosts {
         }
     }
 
+    /// Whether the job may reach the address `ip`: outside, or inside a network the agent
+    /// lets its jobs reach.
+    pub fn reaches(&self, ip: std::net::IpAddr) -> bool {
+        !inside(ip)
+            || self
+                .internal
+                .iter()
+                .any(|entry| match entry.trim().split_once('/') {
+                    Some((network, bits)) => in_network(ip, network, bits),
+                    None => normal(entry).parse::<std::net::IpAddr>() == Ok(ip),
+                })
+    }
+
     /// What it allows, for the log: `github.com, *.crates.io (not gist.github.com)`.
     pub fn describe(&self) -> String {
         let mut text = if self.allow.is_empty() {
@@ -78,6 +144,9 @@ impl Hosts {
         };
         if !self.deny.is_empty() {
             text.push_str(&format!(" (not {})", self.deny.join(", ")));
+        }
+        if !self.internal.is_empty() {
+            text.push_str(&format!("; inside, only {}", self.internal.join(", ")));
         }
         text
     }
@@ -179,6 +248,9 @@ impl Proxy {
                     format!("sandbox: network: {host} refused (not in its allow-list)")
                 }
                 Refusal::Denied => format!("sandbox: network: {host} refused (in its deny-list)"),
+                Refusal::Internal(ip) => {
+                    format!("sandbox: network: {host} refused (an address inside, {ip})")
+                }
             })
             .collect();
         self.said = refused.len();
@@ -396,9 +468,14 @@ fn answer(stream: &mut TcpStream, status: &str, text: &str) -> io::Result<()> {
 
 fn connect(address: &str, port: u16) -> io::Result<TcpStream> {
     let addresses: Vec<SocketAddr> = (address, port).to_socket_addrs()?.collect();
+    connect_any(&addresses)
+}
+
+/// A connection to the first of `addresses` that answers.
+fn connect_any(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
     for a in addresses {
-        match TcpStream::connect_timeout(&a, WAIT) {
+        match TcpStream::connect_timeout(a, WAIT) {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -412,10 +489,16 @@ fn connect_to(via: &str) -> io::Result<TcpStream> {
     connect(&host, port)
 }
 
-/// A tunnel to `host:port`, through the agent's proxy when it has one.
-fn tunnel(host: &str, port: u16, upstream: &Upstream) -> io::Result<TcpStream> {
+/// A tunnel to `host:port` (at `addresses`, checked), through the agent's proxy when it
+/// has one.
+fn tunnel(
+    host: &str,
+    port: u16,
+    addresses: &[SocketAddr],
+    upstream: &Upstream,
+) -> io::Result<TcpStream> {
     let Some(via) = upstream.for_tunnel(host) else {
-        return connect(host, port);
+        return connect_any(addresses);
     };
     let mut stream = connect_to(&via.address)?;
     let target = if host.contains(':') {
@@ -459,6 +542,33 @@ fn splice(a: TcpStream, b: TcpStream) {
     let _ = forward.join();
 }
 
+/// Refuses `host` to the client, and keeps it to be said (once).
+fn refuse(
+    client: &mut TcpStream,
+    refused: &Mutex<Vec<(String, Refusal)>>,
+    host: &str,
+    why: Refusal,
+) -> io::Result<()> {
+    let host = normal(host);
+    if let Ok(mut r) = refused.lock()
+        && !r.iter().any(|(h, _)| *h == host)
+    {
+        r.push((host.clone(), why));
+    }
+    let text = match why {
+        Refusal::NotAllowed => {
+            format!("RUNIX: {host} is not in the allow-list of this job (network: restricted)\n")
+        }
+        Refusal::Denied => {
+            format!("RUNIX: {host} is in the deny-list of this job (network: restricted)\n")
+        }
+        Refusal::Internal(ip) => format!(
+            "RUNIX: {host} is an address inside ({ip}): a job reaches only the networks inside its agent allows (RUNIX_INTERNAL_NETWORKS)\n"
+        ),
+    };
+    answer(client, "403 Forbidden", &text)
+}
+
 fn serve_one(
     mut client: TcpStream,
     hosts: &Hosts,
@@ -497,24 +607,42 @@ fn serve_one(
         );
     };
     if let Err(why) = hosts.check(&host) {
-        let host = normal(&host);
-        if let Ok(mut r) = refused.lock()
-            && !r.iter().any(|(h, _)| *h == host)
-        {
-            r.push((host.clone(), why));
-        }
-        let text = match why {
-            Refusal::NotAllowed => format!(
-                "RUNIX: {host} is not in the allow-list of this job (network: restricted)\n"
-            ),
-            Refusal::Denied => {
-                format!("RUNIX: {host} is in the deny-list of this job (network: restricted)\n")
-            }
-        };
-        return answer(&mut client, "403 Forbidden", &text);
+        return refuse(&mut client, refused, &host, why);
     }
+    let direct = if connect_method {
+        upstream.for_tunnel(&host).is_none()
+    } else {
+        upstream.for_http(&host).is_none()
+    };
+    // Its addresses, those inside refused: it connects to those it checked. Through the
+    // agent's proxy, which resolves it again, a name that resolves here only inside is
+    // refused, and one that does not resolve here goes on.
+    let addresses = match (host.as_str(), port).to_socket_addrs() {
+        Ok(found) => {
+            let found: Vec<SocketAddr> = found.collect();
+            let open: Vec<SocketAddr> = found
+                .iter()
+                .copied()
+                .filter(|a| hosts.reaches(a.ip()))
+                .collect();
+            if open.is_empty()
+                && let Some(first) = found.first()
+            {
+                return refuse(&mut client, refused, &host, Refusal::Internal(first.ip()));
+            }
+            open
+        }
+        Err(e) if direct => {
+            return answer(
+                &mut client,
+                "502 Bad Gateway",
+                &format!("RUNIX: cannot resolve {host}: {e}\n"),
+            );
+        }
+        Err(_) => Vec::new(),
+    };
     if connect_method {
-        let mut server = match tunnel(&host, port, upstream) {
+        let mut server = match tunnel(&host, port, &addresses, upstream) {
             Ok(s) => s,
             Err(e) => {
                 return answer(
@@ -533,7 +661,7 @@ fn serve_one(
     let via = upstream.for_http(&host);
     let server = match via {
         Some(via) => connect_to(&via.address),
-        None => connect(&host, port),
+        None => connect_any(&addresses),
     };
     let mut server = match server {
         Ok(s) => s,
@@ -691,7 +819,50 @@ mod tests {
         Hosts {
             allow: allow.iter().map(|s| (*s).to_owned()).collect(),
             deny: deny.iter().map(|s| (*s).to_owned()).collect(),
+            internal: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_inside_is_refused_but_what_the_agent_allows() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        for inner in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+        ] {
+            assert!(inside(ip(inner)), "{inner}");
+        }
+        for outer in [
+            "140.82.112.3",
+            "1.1.1.1",
+            "2606:4700::1111",
+            "64:ff9b::101:101",
+        ] {
+            assert!(!inside(ip(outer)), "{outer}");
+        }
+        let mut h = hosts(&["*.corp.example"], &[]);
+        assert!(!h.reaches(ip("10.1.2.3")));
+        assert!(h.reaches(ip("140.82.112.3")));
+        h.internal = vec!["10.1.2.0/24".into(), "fd00::5".into()];
+        assert!(h.reaches(ip("10.1.2.3")));
+        assert!(!h.reaches(ip("10.1.3.3")));
+        assert!(h.reaches(ip("fd00::5")));
+        assert!(!h.reaches(ip("169.254.169.254")));
+        assert_eq!(
+            h.describe(),
+            "*.corp.example; inside, only 10.1.2.0/24, fd00::5"
+        );
     }
 
     #[test]

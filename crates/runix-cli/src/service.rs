@@ -347,6 +347,10 @@ fn write(
     if let Ok(plugins) = std::env::var(runix_plugin::PATH_VARIABLE) {
         environment.push((runix_plugin::PATH_VARIABLE, plugins));
     }
+    // And the networks inside its jobs may reach (`network: restricted`).
+    if let Ok(internal) = std::env::var(runix_executor::INTERNAL_NETWORKS) {
+        environment.push((runix_executor::INTERNAL_NETWORKS, internal));
+    }
     if let Some((name, _)) = environment.iter().find(|(_, v)| v.contains('\n')) {
         return fail(format!("{name} has a line break: it cannot be kept"));
     }
@@ -377,7 +381,14 @@ fn write(
     let secrets: Vec<&str> = environment
         .iter()
         .map(|(n, _)| *n)
-        .filter(|n| *n != "PATH" && *n != runix_plugin::PATH_VARIABLE)
+        .filter(|n| {
+            ![
+                "PATH",
+                runix_plugin::PATH_VARIABLE,
+                runix_executor::INTERNAL_NETWORKS,
+            ]
+            .contains(n)
+        })
         .collect();
     match &files.environment {
         Some(file) => println!(

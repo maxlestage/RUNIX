@@ -864,6 +864,8 @@ fn execute(
         )),
         peers: assignment.peers.clone(),
         input,
+        // What the agent lets its jobs reach inside, from its environment.
+        internal: runix_executor::internal_networks(),
     };
     // The folder is removed by the agent, once the artifacts are sent; the cache stays.
     runix_executor::run_one(&assignment.job, &single)

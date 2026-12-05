@@ -29,9 +29,12 @@ fn project(name: &str) -> PathBuf {
 }
 
 fn go(dir: &PathBuf, workflow: &str) -> (Report, Vec<String>) {
+    go_with(workflow, Options::new(dir))
+}
+
+fn go_with(workflow: &str, mut options: Options) -> (Report, Vec<String>) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = lines.clone();
-    let mut options = Options::new(dir);
     options.on_event = Arc::new(move |event| {
         if let Event::Line { stream, text, .. } = event {
             let mark = if *stream == Stream::Runix {
@@ -271,8 +274,10 @@ fn a_restricted_container_reaches_only_its_hosts() {
     }
     let port = serve("127.0.0.2", "allowed");
     let dir = project("restricted");
-    let (report, lines) = go(
-        &dir,
+    // Inside, the agent lets its jobs reach only this server.
+    let mut options = Options::new(&dir);
+    options.internal = vec!["127.0.0.2".into()];
+    let (report, lines) = go_with(
         &format!(
             r#"jobs:
   fenced:
@@ -281,15 +286,17 @@ fn a_restricted_container_reaches_only_its_hosts() {
     resources:
       network: restricted
       hosts:
-        allow: [127.0.0.2]
+        allow: [127.0.0.2, 169.254.169.254]
         deny: [example.org]
     steps:
       - run: echo "got $(wget -q -T 20 -O - http://127.0.0.2:{port}/)"
       - run: |
           if wget -q -T 20 -O /dev/null http://example.com/; then echo reached; else echo refused; fi
           if wget -q -T 5 -Y off -O /dev/null http://127.0.0.2:{port}/; then echo direct; else echo "no way of its own"; fi
+          if wget -q -T 20 -O /dev/null http://169.254.169.254/latest/meta-data/; then echo metadata; else echo "no metadata"; fi
 "#
         ),
+        options,
     );
     assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
     if lines
@@ -300,11 +307,13 @@ fn a_restricted_container_reaches_only_its_hosts() {
         return;
     }
     for line in [
-        "runix: network only through its proxy, to 127.0.0.2 (not example.org)",
+        "runix: network only through its proxy, to 127.0.0.2, 169.254.169.254 (not example.org); inside, only 127.0.0.2",
         "got allowed",
         "refused",
         "no way of its own",
+        "no metadata",
         "runix: sandbox: network: example.com refused (not in its allow-list)",
+        "runix: sandbox: network: 169.254.169.254 refused (an address inside, 169.254.169.254)",
     ] {
         assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
     }

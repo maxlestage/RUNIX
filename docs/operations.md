@@ -273,6 +273,13 @@ Each job gets a fresh clone of its source, with the plugins of the project in it
 [workflows](workflow.md#plugins)). While the server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back.
 
+A job with `network: restricted` reaches only the hosts it names, and nothing inside:
+an address of a private network, of the loopback, link-local (the metadata of a cloud,
+`169.254.169.254`) is refused, even when a name it allows resolves to it. The agent, not
+the workflow, decides which networks inside its jobs may reach: `RUNIX_INTERNAL_NETWORKS`
+in its environment, addresses and networks separated by commas (`10.1.2.0/24,
+10.0.0.7`), for an internal registry or mirror (see [workflows](workflow.md#network)).
+
 ```sh
 RUNIX_TOKEN=… runix agent install --server https://ci.example.org --capacity 2 --start
 runix agent uninstall
@@ -285,8 +292,8 @@ system in `/etc/systemd/system`), on a Mac a LaunchAgent of launchd
 (`~/Library/LaunchAgents/org.runix.agent.plist`, its output in
 `~/Library/Logs/runix-agent.log`), in the session of the user, where Xcode and the
 simulators are. The service runs this `runix` with the options given, and the `PATH` of
-the shell it was installed from (and its `RUNIX_PLUGIN_PATH`), so it finds the same
-tools and plugins. The token is never on its
+the shell it was installed from (and its `RUNIX_PLUGIN_PATH` and
+`RUNIX_INTERNAL_NETWORKS`), so it finds the same tools and plugins. The token is never on its
 command line: in `~/.config/runix/agent.env` (Linux) or in the property list (macOS),
 readable by its owner only. Without `--start`, it says how to start it (`systemctl
 --user enable --now runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
