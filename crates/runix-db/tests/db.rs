@@ -325,6 +325,7 @@ async fn named_tokens_are_kept_by_their_hash_only() {
         created_by: "server".into(),
         expires_at: Some(200),
         revoked_at: None,
+        projects: vec!["acme/*".into()],
     };
     let hash = [7u8; 32];
     db.save_token(&info, &hash).await.unwrap();

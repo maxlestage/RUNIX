@@ -536,6 +536,15 @@ may do. An owner makes tokens of any role, an admin of the roles below admin. A 
 shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
 restart), and refused once revoked or expired; revoking it ends its web sessions.
 
+A token can be limited to projects, the paths of their repositories as the sources of
+their pipelines name them (`https://github.com/acme/app.git` and
+`git@github.com:acme/app` are `acme/app`): `--projects acme/app,acme/*` (`owner/*` for
+every repository of an owner). Its role then holds only for the pipelines of these
+projects: it lists them alone, reads, cancels, replays or debugs them as its role allows,
+submits pipelines of these projects only, and in the web interface sees theirs only.
+What belongs to every project (agents, environments, releases, registries, secrets,
+tokens, the audit trail…) is refused to it whatever its role (403, naming its projects).
+
 ### Debugging a job
 
 `runix job debug 12 test --server …` runs the job `test` of pipeline 12 again, as
@@ -556,6 +565,7 @@ branch.
 ```sh
 runix token create ci-bot --role developer --expires 90d --server http://127.0.0.1:7878
 runix token create build-machines --role runner-admin --server http://127.0.0.1:7878
+runix token create acme-ci --role developer --projects 'acme/*' --server http://127.0.0.1:7878
 runix token list --server http://127.0.0.1:7878
 runix token revoke ci-bot --server http://127.0.0.1:7878
 ```

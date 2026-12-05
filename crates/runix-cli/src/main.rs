@@ -1184,6 +1184,10 @@ pub(crate) enum TokenCommand {
         /// It is refused after this long (90d, 12h…); never otherwise.
         #[arg(long)]
         expires: Option<String>,
+        /// Its role holds only for the pipelines of these projects, the paths of their
+        /// repositories (`acme/app,acme/*`); for every project otherwise.
+        #[arg(long, value_delimiter = ',', value_name = "PROJECTS")]
+        projects: Vec<String>,
         #[arg(long)]
         server: String,
         /// The token that makes it: an owner's or an admin's (better: RUNIX_TOKEN).

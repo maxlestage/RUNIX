@@ -26,6 +26,11 @@ that changes something (the tokens, the faults of the lab, collecting artifacts)
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
 changing its dist-tags, uploading a Python distribution, pushing a gem, deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
 
+A token limited to projects (`projects`) holds its role only for the pipelines whose
+repository is one of them: `GET /api/v1/pipelines` lists theirs alone, a pipeline of
+another project is refused (403), `POST /api/v1/pipelines` takes a source of its
+projects only, and every route that belongs to all projects is refused to it.
+
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
 (see [operations](operations.md)). In a cluster, a node on standby answers 503 to
@@ -89,7 +94,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/audit` | token | The audit trail, the newest first: `?limit=N`, `since`, `until` (seconds since 1970), `actor`, `action`; `format=csv` or `jsonl`: an export, the oldest first |
 | `GET` | `/api/v1/whoami` | token | The name, role and permissions of the token |
 | `GET` | `/api/v1/tokens` | token | The named tokens: name, role, maker, creation, expiry, revocation (never their values) |
-| `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in }` (seconds); its value is in the answer, only there |
+| `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in, projects }` (seconds; `projects`: `owner/name` or `owner/*`, every project when absent); its value is in the answer, only there |
 | `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on, and its web sessions end |
 | `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node) |
 | `GET` | `/metrics` | token | The metrics, in the Prometheus text format |

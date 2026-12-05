@@ -7,7 +7,7 @@
 //! and revoke them; the server keeps only their SHA-256.
 
 use axum::Json;
-use axum::extract::{MatchedPath, Path, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, Path, RawPathParams, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -146,8 +146,59 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
                 refuse(StatusCode::FORBIDDEN, why).into_response()
             }
         }
+        Some(who) if !who.projects.is_empty() => {
+            let (mut parts, body) = request.into_parts();
+            let pipeline = match RawPathParams::from_request_parts(&mut parts, &server).await {
+                Ok(params) => params
+                    .iter()
+                    .find(|(k, _)| *k == "pipeline")
+                    .and_then(|(_, v)| v.parse::<u64>().ok()),
+                Err(_) => None,
+            };
+            if let Some(why) = beyond(&server, &who, parts.method.clone(), &route, pipeline).await {
+                return refuse(StatusCode::FORBIDDEN, why).into_response();
+            }
+            next.run(Request::from_parts(parts, body)).await
+        }
         _ => next.run(request).await,
     }
+}
+
+/// Why a token limited to some projects may not make this request, if it may not: it
+/// reaches the pipelines of its projects (their jobs, logs, artifacts…), the list of
+/// pipelines (theirs only), a new pipeline of one of them, and who it is; nothing that
+/// belongs to every project (agents, environments, releases, registries, secrets…).
+async fn beyond(
+    server: &Shared,
+    who: &Identity,
+    method: Method,
+    route: &str,
+    pipeline: Option<u64>,
+) -> Option<String> {
+    let limited = format!(
+        "the token `{}` is limited to the projects {}",
+        who.name,
+        who.projects.join(", ")
+    );
+    if route.contains("{pipeline}") {
+        let id = pipeline?;
+        let repository = server
+            .inner
+            .lock()
+            .await
+            .pipeline(id)
+            .map(|p| p.source.repository.clone())?;
+        return (!who.covers(&repository)).then(|| {
+            format!(
+                "{limited}: pipeline {id} is of {}",
+                runix_auth::project_of(&repository)
+            )
+        });
+    }
+    // The list and a new pipeline are checked where they are handled.
+    let reached = matches!(route, protocol::PIPELINES | protocol::WHOAMI | "/")
+        && (method == Method::GET || method == Method::HEAD || route == protocol::PIPELINES);
+    (!reached).then(|| format!("{limited}: it reaches only their pipelines"))
 }
 
 fn describe(p: Permission) -> &'static str {
@@ -179,6 +230,7 @@ pub(crate) async fn whoami(State(server): State<Shared>, headers: HeaderMap) -> 
             permissions: who.role.permissions().to_vec(),
             name: who.name,
             role: who.role,
+            projects: who.projects,
         })
         .into_response(),
         Err(r) => r.into_response(),
@@ -225,6 +277,15 @@ pub(crate) async fn create(
         )
         .into_response();
     }
+    if let Some(bad) = new.projects.iter().find(|p| !runix_auth::valid_project(p)) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{bad}` is not a project: the path of its repositories, `owner/name`, or `owner/*` for all those of an owner"
+            ),
+        )
+        .into_response();
+    }
     if new.expires_in == Some(0) {
         return refuse(
             StatusCode::BAD_REQUEST,
@@ -244,6 +305,7 @@ pub(crate) async fn create(
         created_by: who.name,
         expires_at: new.expires_in.map(|s| at.saturating_add(s)),
         revoked_at: None,
+        projects: new.projects.clone(),
     };
     let hash = crate::hash(&token);
     {

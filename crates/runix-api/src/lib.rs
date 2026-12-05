@@ -992,6 +992,7 @@ impl Server {
             .map(|info| runix_auth::Identity {
                 name: info.name.clone(),
                 role: info.role,
+                projects: info.projects.clone(),
             })
     }
 
@@ -2061,8 +2062,20 @@ async fn submit(
     headers: HeaderMap,
     Json(request): Json<Submit>,
 ) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
+    let Some(who) = bearer(&headers).and_then(|t| server.identity(&t)) else {
+        return refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed").into_response();
+    };
+    if !who.covers(&request.source.repository) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` is limited to the projects {}: {} is not one of them",
+                who.name,
+                who.projects.join(", "),
+                runix_auth::project_of(&request.source.repository)
+            ),
+        )
+        .into_response();
     }
     let workflow = match runix_workflow::parse(&request.workflow) {
         Ok(w) => w,
@@ -2296,14 +2309,23 @@ fn view(p: &Pipeline) -> PipelineView {
 }
 
 async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
+    let Some(who) = bearer(&headers).and_then(|t| server.identity(&t)) else {
+        return refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed").into_response();
+    };
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist(&mut inner).await;
-    Json(inner.pipelines.iter().map(view).collect::<Vec<_>>()).into_response()
+    // A token limited to some projects sees their pipelines only.
+    Json(
+        inner
+            .pipelines
+            .iter()
+            .filter(|p| who.covers(&p.source.repository))
+            .map(view)
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
 }
 
 async fn pipeline(

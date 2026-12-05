@@ -2087,8 +2087,16 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
             name,
             role,
             expires,
+            projects,
             ..
         } => {
+            if let Some(bad) = projects.iter().find(|p| !runix_auth::valid_project(p)) {
+                eprintln!(
+                    "{} --projects: `{bad}` is not a project: `owner/name`, or `owner/*`",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
             let Some(role) = runix_auth::Role::parse(&role) else {
                 eprintln!(
                     "{} --role: {}",
@@ -2114,15 +2122,17 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                     name,
                     role,
                     expires_in,
+                    projects,
                 },
             )
             .and_then(parse::<runix_auth::Created>)
             .map(|c| {
                 eprintln!(
-                    "{} token {} · {}{} · shown this once, keep it now:",
+                    "{} token {} · {}{}{} · shown this once, keep it now:",
                     paint.ok("✓"),
                     c.info.name,
                     c.info.role,
+                    only(&c.info.projects),
                     c.info
                         .expires_at
                         .map(|at| format!(" · expires {}", when(at)))
@@ -2151,9 +2161,10 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                         (None, None) => paint.ok("active"),
                     };
                     println!(
-                        "{} · {} · made by {} {} · {state}",
+                        "{} · {}{} · made by {} {} · {state}",
                         t.name,
                         t.role,
+                        only(&t.projects),
                         t.created_by,
                         crate::ago(t.created_at)
                     );
@@ -2167,9 +2178,10 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
             .and_then(parse::<runix_auth::WhoAmI>)
             .map(|w| {
                 println!(
-                    "{} · {} · may {}",
+                    "{} · {}{} · may {}",
                     w.name,
                     w.role,
+                    only(&w.projects),
                     w.permissions
                         .iter()
                         .map(|p| p.name())
@@ -2179,6 +2191,15 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
             }),
     };
     done(result, paint)
+}
+
+/// ` for acme/app, acme/*` when a token is limited to some projects.
+fn only(projects: &[String]) -> String {
+    if projects.is_empty() {
+        String::new()
+    } else {
+        format!(" for {}", projects.join(", "))
+    }
 }
 
 /// `runix artifacts verify`.
