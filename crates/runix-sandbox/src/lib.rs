@@ -9,11 +9,15 @@
 //!   starts, so that nothing it starts escapes it. Memory has no swap beyond the limit;
 //!   the CPUs are a quota of time; the processes are at most 1024 unless the job says
 //!   less. A command killed for lack of memory is said so.
-//! - **no network** (`network: none`, and `restricted` until allow-lists exist): on
-//!   Linux, a network namespace of its own, with only a loopback (a user namespace
-//!   first, where the agent is not root and the system allows one); on macOS, a
-//!   Seatbelt profile (`sandbox-exec`) that denies the network but the loopback and
-//!   the local sockets.
+//! - **no network** (`network: none`): on Linux, a network namespace of its own, with
+//!   only a loopback (a user namespace first, where the agent is not root and the
+//!   system allows one); on macOS, a Seatbelt profile (`sandbox-exec`) that denies the
+//!   network but the loopback and the local sockets.
+//! - **only the hosts it names** (`network: restricted`, with `hosts`): its network is
+//!   cut the same way, and a proxy of its own ([`egress`]), on its loopback, is the only
+//!   way out, to those hosts and no other. On Linux, the agent makes one network
+//!   namespace for the whole job (it must be root), where its proxy listens and each of
+//!   its commands goes; on macOS, the proxy listens on the loopback Seatbelt leaves.
 //! - **what it leaves behind**: when the job ends, every process still in its group is
 //!   stopped, and the group removed. Without a group (macOS, or a Linux that allows
 //!   none), each command of the job leads a process group of its own: what is left in
@@ -38,6 +42,8 @@
 //!
 //! Where the system does not allow one of them (no namespace, no Seatbelt), the job still runs, and its log says what is not
 //! enforced, and why.
+
+pub mod egress;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -66,6 +72,9 @@ pub struct Limits {
     pub processes: Option<u64>,
     /// No network at all.
     pub no_network: bool,
+    /// With `no_network`: the hosts it may reach all the same, through a proxy of its
+    /// own (`network: restricted`).
+    pub hosts: Option<egress::Hosts>,
     /// Bytes its workspace may take.
     pub disk: Option<u64>,
     /// The folder of the job, measured when it has a limit of disk.
@@ -91,6 +100,10 @@ pub struct Sandbox {
     groups: Option<Groups>,
     /// The network of its commands is cut, by this means.
     network: Option<Isolation>,
+    /// Its own network namespace, that each of its commands joins (`Isolation::Joined`).
+    namespace: Option<std::fs::File>,
+    /// Its way out to the hosts it may reach.
+    egress: Option<egress::Proxy>,
     /// What holds, for the log.
     enforced: Vec<String>,
     /// What does not, and why.
@@ -130,6 +143,9 @@ pub enum Isolation {
     UserNamespace,
     /// A Seatbelt profile of macOS, by `sandbox-exec`.
     Seatbelt,
+    /// One network namespace for the whole job, made by the agent, where its proxy
+    /// listens: each of its commands joins it.
+    Joined,
 }
 
 /// The Seatbelt profile of a command without network: everything else as usual, the
@@ -157,6 +173,8 @@ impl Sandbox {
             limits: limits.clone(),
             groups: None,
             network: None,
+            namespace: None,
+            egress: None,
             enforced: Vec::new(),
             missing: Vec::new(),
             seen_oom: 0,
@@ -221,7 +239,35 @@ impl Sandbox {
                     .push(format!("disk {}: no workspace to measure", size(bytes))),
             }
         }
-        if limits.no_network {
+        let hosts = limits.hosts.as_ref().filter(|_| limits.no_network);
+        if let Some(hosts) = hosts {
+            match imp::egress() {
+                Ok((isolation, namespace, listener)) => {
+                    match egress::Proxy::serve(listener, hosts.clone()) {
+                        Ok(proxy) => {
+                            sandbox.network = Some(isolation);
+                            sandbox.namespace = namespace;
+                            sandbox.enforced.push(format!(
+                                "network only through its proxy, to {} ({})",
+                                hosts.describe(),
+                                match isolation {
+                                    Isolation::Seatbelt => "a Seatbelt profile",
+                                    _ => "a namespace of its own",
+                                }
+                            ));
+                            sandbox.egress = Some(proxy);
+                        }
+                        Err(e) => sandbox
+                            .missing
+                            .push(format!("its allow-list: no proxy ({e}): no network")),
+                    }
+                }
+                Err(why) => sandbox
+                    .missing
+                    .push(format!("its allow-list: {why}: no network")),
+            }
+        }
+        if limits.no_network && sandbox.egress.is_none() {
             match imp::network() {
                 Ok(isolation) => {
                     sandbox.network = Some(isolation);
@@ -231,6 +277,7 @@ impl Sandbox {
                             "no network (a user and network namespace of its own)".into()
                         }
                         Isolation::Seatbelt => "no network (a Seatbelt profile)".into(),
+                        Isolation::Joined => "no network (a namespace of its own)".into(),
                     });
                 }
                 Err(why) => sandbox.missing.push(format!("no network: {why}")),
@@ -278,7 +325,12 @@ impl Sandbox {
             c.args(args);
             c
         };
-        imp::apply(&mut command, self.groups.as_ref(), self.network);
+        imp::apply(
+            &mut command,
+            self.groups.as_ref(),
+            self.network,
+            self.namespace.as_ref(),
+        );
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -365,7 +417,22 @@ impl Sandbox {
             .into_iter()
             .chain(self.too_many_processes())
             .chain(self.out_of_disk())
+            .chain(
+                self.egress
+                    .as_mut()
+                    .map(egress::Proxy::refused)
+                    .unwrap_or_default(),
+            )
             .collect()
+    }
+
+    /// What the commands of the job are given in their environment: the address of its
+    /// proxy, when it has one (`network: restricted`).
+    pub fn env(&self) -> Vec<(String, String)> {
+        self.egress
+            .as_ref()
+            .map(egress::Proxy::env)
+            .unwrap_or_default()
     }
 
     /// Stops every process still in its group, or else in the process groups of its
@@ -734,9 +801,15 @@ pub fn capabilities() -> String {
         }
     }
     match imp::network() {
-        Ok(Isolation::Namespace) => text.push_str("; no network: a namespace"),
-        Ok(Isolation::UserNamespace) => text.push_str("; no network: a user namespace"),
-        Ok(Isolation::Seatbelt) => text.push_str("; no network: a Seatbelt profile"),
+        Ok(Isolation::Namespace | Isolation::Joined) => {
+            text.push_str("; no network: a namespace; only some hosts: a namespace and a proxy");
+        }
+        Ok(Isolation::UserNamespace) => text.push_str(
+            "; no network: a user namespace; only some hosts: not enforced (the agent is not root)",
+        ),
+        Ok(Isolation::Seatbelt) => {
+            text.push_str("; no network: a Seatbelt profile; only some hosts: a proxy");
+        }
         Err(why) => {
             let _ = write!(text, "; no network: not enforced ({why})");
         }
@@ -924,6 +997,8 @@ mod imp {
     struct Prepared {
         procs: Vec<CString>,
         network: Option<Isolation>,
+        /// The namespace of the job, for `Isolation::Joined` (-1 without).
+        namespace: libc::c_int,
         setgroups: CString,
         uid_map: (CString, Vec<u8>),
         gid_map: (CString, Vec<u8>),
@@ -952,7 +1027,12 @@ mod imp {
         Ok(())
     }
 
-    fn prepare(groups: Option<&Groups>, network: Option<Isolation>) -> Prepared {
+    fn prepare(
+        groups: Option<&Groups>,
+        network: Option<Isolation>,
+        namespace: Option<&std::fs::File>,
+    ) -> Prepared {
+        use std::os::fd::AsRawFd;
         // SAFETY: getuid and getgid cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         Prepared {
@@ -963,6 +1043,7 @@ mod imp {
                 .map(|p| cstring(p))
                 .collect(),
             network,
+            namespace: namespace.map_or(-1, AsRawFd::as_raw_fd),
             setgroups: cstring(Path::new("/proc/self/setgroups")),
             uid_map: (
                 cstring(Path::new("/proc/self/uid_map")),
@@ -982,6 +1063,13 @@ mod imp {
         }
         match p.network {
             None | Some(Isolation::Seatbelt) => {}
+            Some(Isolation::Joined) => {
+                // SAFETY: setns only changes the namespace of this process, to that of
+                // the job, a file kept open by its sandbox.
+                if unsafe { libc::setns(p.namespace, libc::CLONE_NEWNET) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             Some(Isolation::Namespace) => {
                 // SAFETY: unshare only changes the namespaces of this process.
                 if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
@@ -1006,13 +1094,14 @@ mod imp {
         command: &mut Command,
         groups: Option<&Groups>,
         network: Option<Isolation>,
+        namespace: Option<&std::fs::File>,
     ) {
         if groups.is_none() && network.is_none() {
             return;
         }
-        let prepared = prepare(groups, network);
+        let prepared = prepare(groups, network, namespace);
         // SAFETY: the closure only makes async-signal-safe calls (open, write, close,
-        // unshare) on data prepared before the fork.
+        // unshare, setns) on data prepared before the fork.
         unsafe {
             command.pre_exec(move || enter(&prepared));
         }
@@ -1024,7 +1113,7 @@ mod imp {
         for isolation in [Isolation::Namespace, Isolation::UserNamespace] {
             let mut command = Command::new("true");
             command.stdout(Stdio::null()).stderr(Stdio::null());
-            apply(&mut command, None, Some(isolation));
+            apply(&mut command, None, Some(isolation), None);
             match command.status() {
                 Ok(s) if s.success() => return Ok(isolation),
                 Ok(s) => last = format!("{s}"),
@@ -1032,6 +1121,14 @@ mod imp {
             }
         }
         Err(format!("this agent may make no network namespace ({last})"))
+    }
+
+    /// The network of a job that may reach some hosts: one namespace for the job, and a
+    /// listener on its loopback, for its proxy.
+    pub(super) fn egress()
+    -> Result<(Isolation, Option<std::fs::File>, std::net::TcpListener), String> {
+        let (namespace, listener) = super::egress::new_namespace()?;
+        Ok((Isolation::Joined, Some(namespace), listener))
     }
 
     pub(super) fn oom_kills(groups: &Groups) -> u64 {
@@ -1140,7 +1237,13 @@ mod imp {
         Err(WHY.into())
     }
 
-    pub(super) fn apply(_: &mut Command, _: Option<&Groups>, _: Option<Isolation>) {}
+    pub(super) fn apply(
+        _: &mut Command,
+        _: Option<&Groups>,
+        _: Option<Isolation>,
+        _: Option<&std::fs::File>,
+    ) {
+    }
 
     /// On macOS, a Seatbelt profile, tried on `true`.
     #[cfg(target_os = "macos")]
@@ -1160,6 +1263,16 @@ mod imp {
     #[cfg(not(target_os = "macos"))]
     pub(super) fn network() -> Result<Isolation, String> {
         Err("the network of a job on its machine is cut on Linux and macOS only".into())
+    }
+
+    /// The network of a job that may reach some hosts: cut by Seatbelt but for the
+    /// loopback, where its proxy listens.
+    pub(super) fn egress()
+    -> Result<(Isolation, Option<std::fs::File>, std::net::TcpListener), String> {
+        let isolation = network()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("cannot listen on the loopback: {e}"))?;
+        Ok((isolation, None, listener))
     }
 
     pub(super) fn oom_kills(_: &Groups) -> u64 {
@@ -1393,9 +1506,20 @@ mod imp {
         Ok((Groups::Job(Arc::new(made)), "a Job Object"))
     }
 
-    pub(super) fn apply(_: &mut Command, _: Option<&Groups>, _: Option<Isolation>) {}
+    pub(super) fn apply(
+        _: &mut Command,
+        _: Option<&Groups>,
+        _: Option<Isolation>,
+        _: Option<&std::fs::File>,
+    ) {
+    }
 
     pub(super) fn network() -> Result<Isolation, String> {
+        Err("the network of a job on its machine is cut on Linux and macOS only".into())
+    }
+
+    pub(super) fn egress()
+    -> Result<(Isolation, Option<std::fs::File>, std::net::TcpListener), String> {
         Err("the network of a job on its machine is cut on Linux and macOS only".into())
     }
 
@@ -1454,6 +1578,8 @@ mod tests {
             limits: Limits::default(),
             groups: None,
             network: None,
+            namespace: None,
+            egress: None,
             enforced: vec!["memory 64 MB, 1024 processes (cgroup v1)".into()],
             missing: vec!["no network: this agent may make no network namespace".into()],
             seen_oom: 0,

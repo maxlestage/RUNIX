@@ -987,6 +987,17 @@ fn sandbox_limits(
             resources.network,
             Some(runix_workflow::model::Network::None | runix_workflow::model::Network::Restricted)
         ),
+        hosts: resources
+            .hosts
+            .as_ref()
+            .filter(|h| {
+                resources.network == Some(runix_workflow::model::Network::Restricted)
+                    && !h.allow.is_empty()
+            })
+            .map(|h| runix_sandbox::egress::Hosts {
+                allow: h.allow.clone(),
+                deny: h.deny.clone(),
+            }),
         disk: resources
             .disk
             .as_deref()
@@ -1113,6 +1124,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
     ];
+    // Its way out to the hosts it may reach (`network: restricted`).
+    if let Some(sandbox) = &sandbox {
+        env.extend(sandbox.env());
+    }
     // Where its services are.
     if let Some(s) = &running_services {
         env.extend(s.env.iter().cloned());

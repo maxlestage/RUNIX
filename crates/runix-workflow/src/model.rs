@@ -407,6 +407,49 @@ pub struct Resources {
     pub timeout: Option<String>,
     #[serde(default)]
     pub network: Option<Network>,
+    /// With `network: restricted`: the hosts it may reach, and those it may not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Hosts>,
+}
+
+/// The hosts a job whose network is `restricted` may reach (`allow`), and those it may
+/// not even so (`deny`): each a host (`github.com`), an address, or `*.` and a domain
+/// (`*.crates.io`, the hosts under it).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hosts {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+}
+
+impl Hosts {
+    /// Whether `pattern` is what a list may hold: a host, an address, or `*.` and a
+    /// domain.
+    pub fn valid(pattern: &str) -> Result<(), String> {
+        let host = pattern.strip_prefix("*.").unwrap_or(pattern);
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return if host.len() == pattern.len() {
+                Ok(())
+            } else {
+                Err(format!("`{pattern}`: an address has no hosts under it"))
+            };
+        }
+        let label = |l: &str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        };
+        if host.is_empty() || host.len() > 253 || !host.split('.').all(label) {
+            return Err(format!(
+                "`{pattern}` is not a host (`github.com`), an address, nor `*.` and a domain (`*.crates.io`)"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The network a job may reach.

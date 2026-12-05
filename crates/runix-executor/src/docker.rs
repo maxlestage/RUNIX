@@ -9,8 +9,8 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use runix_workflow::model::{Network, Resources};
@@ -81,10 +81,11 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
     match resources.network {
         Some(Network::None) => args.extend(["--network".to_owned(), "none".to_owned()]),
         Some(Network::Restricted) => {
+            // Cut; the hosts it may reach go through its proxy, once it runs.
             args.extend(["--network".to_owned(), "none".to_owned()]);
-            notes.push(
-                "network: restricted is enforced as no network, until allow-lists exist".to_owned(),
-            );
+            if resources.hosts.as_ref().is_none_or(|h| h.allow.is_empty()) {
+                notes.push("network: restricted, and no host allowed (`hosts`): no network".into());
+            }
         }
         Some(Network::Full) | None => {}
     }
@@ -119,6 +120,45 @@ pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
 pub(crate) struct Container {
     pub(crate) name: String,
     disk: Option<DiskWatch>,
+    /// With `network: restricted`: its way out to the hosts it may reach.
+    egress: Mutex<Option<runix_sandbox::egress::Proxy>>,
+}
+
+/// The entrypoint of a container of a job: it waits for the steps.
+const WAIT_FOR_STEPS: &str = "trap 'exit 0' TERM; while :; do sleep 3600; done";
+
+/// A proxy of its own, listening in the network of container `name` (on its loopback),
+/// to the hosts it may reach: the agent goes there from a thread, so it must run as root
+/// on the machine of Docker, and see its processes.
+fn egress(
+    name: &str,
+    hosts: runix_sandbox::egress::Hosts,
+) -> Result<runix_sandbox::egress::Proxy, String> {
+    let out = docker()
+        .args(["inspect", "--format", "{{.State.Pid}}", name])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| format!("no process of the container ({})", reason(&out)))?;
+    // Its process, seen from here: not another one of the same number elsewhere.
+    let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    if !String::from_utf8_lossy(&command).contains(WAIT_FOR_STEPS) {
+        return Err("the processes of Docker are not seen from this agent".into());
+    }
+    let listener = listen_in(pid)?;
+    runix_sandbox::egress::Proxy::serve(listener, hosts).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn listen_in(pid: u32) -> Result<std::net::TcpListener, String> {
+    runix_sandbox::egress::listen_in_namespace_of(pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listen_in(_: u32) -> Result<std::net::TcpListener, String> {
+    Err("the agent reaches the network of a container on Linux only".into())
 }
 
 /// The watcher of what a container writes: beyond `limit` bytes, while a step runs, it
@@ -229,7 +269,7 @@ impl Container {
             .args(["--workdir", WORKSPACE])
             .args(&args)
             .args(["--entrypoint", "sh", image, "-c"])
-            .arg("trap 'exit 0' TERM; while :; do sleep 3600; done");
+            .arg(WAIT_FOR_STEPS);
         let started = run.output().map_err(|e| e.to_string())?;
         if !started.status.success() {
             return Err(format!(
@@ -262,9 +302,39 @@ impl Container {
                 );
                 DiskWatch::start(name, limit)
             });
+        let hosts = resources
+            .filter(|r| r.network == Some(Network::Restricted))
+            .and_then(|r| r.hosts.as_ref())
+            .filter(|h| !h.allow.is_empty())
+            .map(|h| runix_sandbox::egress::Hosts {
+                allow: h.allow.clone(),
+                deny: h.deny.clone(),
+            });
+        let egress = hosts.and_then(|hosts| {
+            let described = hosts.describe();
+            match egress(name, hosts) {
+                Ok(proxy) => {
+                    output.line(
+                        Stream::Runix,
+                        &format!("network only through its proxy, to {described}"),
+                    );
+                    Some(proxy)
+                }
+                Err(e) => {
+                    output.line(
+                        Stream::Runix,
+                        &format!(
+                            "note: network: restricted: no way to its allow-list ({e}): no network"
+                        ),
+                    );
+                    None
+                }
+            }
+        });
         Ok(Container {
             name: name.to_owned(),
             disk,
+            egress: Mutex::new(egress),
         })
     }
 
@@ -308,7 +378,13 @@ impl Container {
         }
         // The names only: the values go through the environment of the docker
         // command, never its arguments (which any user of the machine can list).
-        for (key, value) in env {
+        let proxy = self
+            .egress
+            .lock()
+            .ok()
+            .and_then(|p| p.as_ref().map(runix_sandbox::egress::Proxy::env))
+            .unwrap_or_default();
+        for (key, value) in env.iter().chain(&proxy) {
             exec.arg("--env").arg(key);
             exec.env(key, value);
         }
@@ -320,6 +396,13 @@ impl Container {
             Some(input) => process::run_command_fed(exec, deadline, output, input),
             None => process::run_command(exec, deadline, output),
         };
+        if let Ok(mut proxy) = self.egress.lock()
+            && let Some(proxy) = proxy.as_mut()
+        {
+            for line in proxy.refused() {
+                output.line(Stream::Runix, &line);
+            }
+        }
         if let Some(disk) = &self.disk {
             disk.running.store(false, Ordering::SeqCst);
             let kills = disk.kills.load(Ordering::SeqCst);
@@ -402,6 +485,7 @@ mod tests {
             disk: Some("20GB".into()),
             timeout: None,
             network: Some(Network::Restricted),
+            hosts: None,
         };
         let (args, notes) = limits(Some(&resources));
         let text = args.join(" ");
@@ -412,8 +496,19 @@ mod tests {
         );
         assert!(text.contains("--network none"), "{text}");
         assert!(text.starts_with("--pids-limit 1024 --security-opt no-new-privileges"));
-        // Restricted network is cut (the disk is measured once the container runs).
+        // Restricted network is cut, and without hosts said to be no network (the disk
+        // is measured once the container runs).
         assert_eq!(notes.len(), 1, "{notes:?}");
+        let resources = Resources {
+            hosts: Some(runix_workflow::model::Hosts {
+                allow: vec!["github.com".into()],
+                deny: Vec::new(),
+            }),
+            ..resources
+        };
+        let (args, notes) = limits(Some(&resources));
+        assert!(args.join(" ").contains("--network none"));
+        assert!(notes.is_empty(), "{notes:?}");
         let (args, notes) = limits(None);
         assert_eq!(args.len(), 4);
         assert!(notes.is_empty());

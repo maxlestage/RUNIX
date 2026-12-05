@@ -242,3 +242,71 @@ fn an_image_that_does_not_exist_fails_the_job_clearly() {
         "{lines:#?}"
     );
 }
+
+/// A server of plain HTTP on `address`, that answers `body` to every request.
+fn serve(address: &str, body: &'static str) -> u16 {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind((address, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+/// `network: restricted` in a container: its network is cut, and a proxy of its own, on
+/// its loopback, reaches the hosts it may reach, and no other.
+#[test]
+fn a_restricted_container_reaches_only_its_hosts() {
+    if !docker_runs() {
+        return;
+    }
+    let port = serve("127.0.0.2", "allowed");
+    let dir = project("restricted");
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  fenced:
+    runner: linux
+    container: {IMAGE}
+    resources:
+      network: restricted
+      hosts:
+        allow: [127.0.0.2]
+        deny: [example.org]
+    steps:
+      - run: echo "got $(wget -q -T 20 -O - http://127.0.0.2:{port}/)"
+      - run: |
+          if wget -q -T 20 -O /dev/null http://example.com/; then echo reached; else echo refused; fi
+          if wget -q -T 5 -Y off -O /dev/null http://127.0.0.2:{port}/; then echo direct; else echo "no way of its own"; fi
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    if lines
+        .iter()
+        .any(|l| l.starts_with("runix: note: network: restricted: no way to its allow-list"))
+    {
+        eprintln!("skipped: the agent cannot reach the network of a container: {lines:#?}");
+        return;
+    }
+    for line in [
+        "runix: network only through its proxy, to 127.0.0.2 (not example.org)",
+        "got allowed",
+        "refused",
+        "no way of its own",
+        "runix: sandbox: network: example.com refused (not in its allow-list)",
+    ] {
+        assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
+    }
+    assert_eq!(leftover_containers("fenced"), "");
+}

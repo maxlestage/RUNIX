@@ -90,7 +90,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
-| `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, measured every second), beyond which the running step is stopped; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none` (and `restricted`), and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and its network is not cut; on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
+| `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, measured every second), beyond which the running step is stopped; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and its network is not cut; on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d` |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture |
@@ -110,6 +110,8 @@ pipeline:
         cpu: 4
         memory: 8GB
         network: restricted
+        hosts:
+          allow: [static.rust-lang.org, "*.crates.io"]
       timeout: 30m
       retry:
         max: 2
@@ -241,6 +243,50 @@ jobs:
 them. A container runs `sh` or `bash`. Out of time or cancelled, a step on Windows is
 stopped with every process it started (its whole tree), as on Linux and macOS (its
 process group).
+
+### Network
+
+`network: none` cuts the network of a job but its loopback. `network: restricted` cuts
+it the same way, and gives the job a way out to the hosts its `hosts` allow, and to no
+other:
+
+```yaml
+jobs:
+  fetch:
+    runner: linux
+    resources:
+      network: restricted
+      hosts:
+        allow: [github.com, "*.crates.io", 10.0.0.7]
+        deny: [gist.github.com]
+    steps:
+      - run: cargo fetch
+```
+
+An entry is a host, an address, or `*.` and a domain for the hosts under it
+(`*.crates.io` names `static.crates.io`, not `crates.io`). A host in `deny` is refused
+even when `allow` names it. Without `allow`, `restricted` is no network at all.
+
+The way out is a proxy of the job, that listens on its loopback, given to its steps in
+`HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` (and in lowercase), with `NO_PROXY` for the
+loopback. It takes HTTPS and any tunnel (`CONNECT host:port`), and plain HTTP. It
+resolves the names itself: the job has no DNS, and a host it may not reach is not even
+resolved. A host refused answers `403`, and the log of the job says it once
+(`sandbox: network: example.com refused (not in its allow-list)`). A program that does
+not use the proxy reaches nothing. When the agent itself goes through a proxy
+(`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` in its environment), what the job may reach goes
+through it too.
+
+- In a container, the network is cut by Docker (`--network none`), and the agent opens
+  the proxy in the network of the container: it must run as root on the machine of
+  Docker. Otherwise the log says so, and the job has no network.
+- On a Linux machine, the agent makes one network namespace for the whole job, its
+  loopback up, where the proxy listens and each step goes (a server a step starts on
+  the loopback is there for the next one). The agent must run as root; otherwise the
+  log says so, and each step has no network.
+- On a Mac, the steps run under the Seatbelt profile of `none`, which leaves them the
+  loopback, where the proxy listens.
+- On Windows, the network of a job on its machine is not cut: the log says so.
 
 ### Services
 

@@ -711,3 +711,39 @@ fn a_job_names_its_shell_and_it_must_fit_its_machine() {
     }
     assert_eq!(found.len(), 3, "{found:?}");
 }
+
+#[test]
+fn a_restricted_network_names_the_hosts_it_may_reach() {
+    let workflow = parse(
+        "jobs:\n  fetch:\n    runner: linux\n    resources:\n      network: restricted\n      hosts:\n        allow: [github.com, \"*.crates.io\", 10.0.0.7]\n        deny: [gist.github.com]\n    steps:\n      - run: cargo fetch\n",
+    )
+    .unwrap();
+    let hosts = workflow.jobs["fetch"]
+        .resources
+        .as_ref()
+        .unwrap()
+        .hosts
+        .clone()
+        .unwrap();
+    assert_eq!(hosts.allow, ["github.com", "*.crates.io", "10.0.0.7"]);
+    assert_eq!(hosts.deny, ["gist.github.com"]);
+
+    let found = problems(
+        "jobs:\n  a:\n    runner: linux\n    resources:\n      network: full\n      hosts:\n        allow: [\"https://github.com\", \"github.com:443\", \"*.10.0.0.7\"]\n    steps:\n      - run: \"true\"\n",
+    );
+    for text in [
+        "job `a`: resources: hosts: only with `network: restricted`",
+        "job `a`: resources: hosts: `https://github.com` is not a host",
+        "job `a`: resources: hosts: `github.com:443` is not a host",
+        "job `a`: resources: hosts: `*.10.0.0.7`: an address has no hosts under it",
+    ] {
+        assert!(
+            found.iter().any(|p| p.contains(text)),
+            "missing {text:?} in {found:#?}"
+        );
+    }
+    let found = problems(
+        "jobs:\n  a:\n    runner: linux\n    resources:\n      network: restricted\n      hosts:\n        allowed: [github.com]\n    steps:\n      - run: \"true\"\n",
+    );
+    assert!(found.iter().any(|p| p.contains("allowed")), "{found:#?}");
+}
