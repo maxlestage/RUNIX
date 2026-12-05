@@ -959,4 +959,7 @@ pub struct AgentView {
     /// The organisations it is reserved to; none when it is shared.
     #[serde(default)]
     pub organisations: Vec<String>,
+    /// It takes no new job (`runix agent pause`); it finishes those it runs.
+    #[serde(default)]
+    pub paused: bool,
 }

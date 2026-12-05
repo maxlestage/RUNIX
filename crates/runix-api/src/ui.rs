@@ -818,6 +818,9 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
                     ("off", "offline")
                 },
             );
+            if a.paused {
+                badge(&mut body, ("off", "paused"));
+            }
             if a.profile.machine.execution == "simulated" {
                 badge(&mut body, ("sim", "simulated"));
             }

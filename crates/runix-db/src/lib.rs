@@ -28,6 +28,10 @@ pub struct AgentRow {
     pub capacity: usize,
     /// The organisations it is reserved to; none when it is shared.
     pub organisations: Vec<String>,
+    /// It takes no new job.
+    pub paused: bool,
+    /// When it was revoked (seconds since the epoch): it is refused.
+    pub revoked_at: Option<u64>,
 }
 
 /// A pipeline, as it is kept.
@@ -225,10 +229,12 @@ impl Db {
 
     pub async fn save_agent(&self, agent: &AgentRow) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO agents (id, seq, name, secret_sha256, profile, capacity, organisations)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "INSERT INTO agents
+                 (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
+                  revoked_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (id) DO UPDATE SET name = $3, profile = $5, capacity = $6,
-                 organisations = $7",
+                 organisations = $7, paused = $8, revoked_at = $9",
         )
         .bind(&agent.id)
         .bind(int(agent.seq))
@@ -237,6 +243,8 @@ impl Db {
         .bind(Json(&agent.profile))
         .bind(int32(agent.capacity))
         .bind(Json(&agent.organisations))
+        .bind(agent.paused)
+        .bind(agent.revoked_at.map(int))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -245,8 +253,9 @@ impl Db {
     /// Every agent, in the order they registered.
     pub async fn agents(&self) -> Result<Vec<AgentRow>, Error> {
         let rows = sqlx::query(
-            "SELECT id, seq, name, secret_sha256, profile, capacity, organisations FROM agents
-             ORDER BY seq",
+            "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
+                    revoked_at
+             FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -263,6 +272,10 @@ impl Db {
                     profile: decode("profile", row.try_get("profile")?)?,
                     capacity: usize::try_from(row.try_get::<i32, _>("capacity")?).unwrap_or(1),
                     organisations: decode("organisations", row.try_get("organisations")?)?,
+                    paused: row.try_get("paused")?,
+                    revoked_at: row
+                        .try_get::<Option<i64>, _>("revoked_at")?
+                        .and_then(|t| u64::try_from(t).ok()),
                 })
             })
             .collect()

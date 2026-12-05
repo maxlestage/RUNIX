@@ -40,6 +40,7 @@ mod releases;
 mod replay;
 mod retention;
 mod rubygems;
+mod runners;
 mod teams;
 pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
@@ -257,23 +258,59 @@ struct Agent {
     stored: bool,
     /// The organisations it is reserved to: it takes their jobs only. None: shared.
     organisations: Vec<String>,
+    /// Its order of registration.
+    seq: u64,
+    /// It takes no new job; it finishes those it runs.
+    paused: bool,
+}
+
+/// An agent revoked: refused, and told so.
+struct Revoked {
+    name: String,
+    /// SHA-256 of its secret.
+    secret: [u8; 32],
 }
 
 impl Agent {
-    /// It may run the jobs of `organisation`.
-    fn serves(&self, organisation: &str) -> bool {
-        self.organisations.is_empty() || self.organisations.iter().any(|o| o == organisation)
+    /// Why it may not take the jobs of `organisation`, if it may not: it is paused, or
+    /// reserved to others.
+    fn refusal(&self, organisation: &str) -> Option<String> {
+        if self.paused {
+            Some(format!("{}: paused", self.name))
+        } else if !self.organisations.is_empty()
+            && !self.organisations.iter().any(|o| o == organisation)
+        {
+            Some(format!(
+                "{}: reserved to {}",
+                self.name,
+                self.organisations.join(", ")
+            ))
+        } else {
+            None
+        }
     }
 
-    fn row(&self, seq: u64) -> AgentRow {
+    /// It may take the jobs of `organisation`.
+    fn serves(&self, organisation: &str) -> bool {
+        self.refusal(organisation).is_none()
+    }
+
+    /// Some jobs are not for it.
+    fn restricted(&self) -> bool {
+        self.paused || !self.organisations.is_empty()
+    }
+
+    fn row(&self) -> AgentRow {
         AgentRow {
             id: self.id.clone(),
-            seq,
+            seq: self.seq,
             name: self.name.clone(),
             secret: self.secret,
             profile: self.profile.clone(),
             capacity: self.capacity,
             organisations: self.organisations.clone(),
+            paused: self.paused,
+            revoked_at: None,
         }
     }
 }
@@ -428,6 +465,8 @@ impl Pipeline {
 #[derive(Default)]
 struct Inner {
     agents: Vec<Agent>,
+    /// The agents revoked.
+    revoked: Vec<Revoked>,
     pipelines: Vec<Pipeline>,
     registered: u64,
     /// The sessions of the web interface.
@@ -556,6 +595,13 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     let now = Instant::now();
     for row in db.agents().await? {
         inner.registered = inner.registered.max(row.seq);
+        if row.revoked_at.is_some() {
+            inner.revoked.push(Revoked {
+                name: row.name,
+                secret: row.secret,
+            });
+            continue;
+        }
         inner.agents.push(Agent {
             id: row.id,
             name: row.name,
@@ -568,6 +614,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             online: true,
             stored: true,
             organisations: row.organisations,
+            seq: row.seq,
+            paused: row.paused,
         });
     }
     inner.secrets = db.secrets().await?;
@@ -767,6 +815,12 @@ fn routes(server: Server) -> Router {
             post(debug::take),
         )
         .route(protocol::AGENTS, get(agents))
+        .route(
+            "/api/v1/agents/{agent}",
+            axum::routing::delete(runners::revoke),
+        )
+        .route("/api/v1/agents/{agent}/pause", post(runners::pause))
+        .route("/api/v1/agents/{agent}/resume", post(runners::resume))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route(protocol::SIMULATE, post(simulate::simulate))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
@@ -1238,9 +1292,9 @@ impl Server {
         notify::notify(self, inner);
         let Some(db) = &self.db else { return };
         let mut failed = None;
-        for (i, agent) in inner.agents.iter_mut().enumerate() {
+        for agent in &mut inner.agents {
             if !agent.stored {
-                match db.save_agent(&agent.row(i as u64 + 1)).await {
+                match db.save_agent(&agent.row()).await {
                     Ok(()) => agent.stored = true,
                     Err(e) => failed = Some(e),
                 }
@@ -1316,7 +1370,14 @@ impl Inner {
                 }
                 Ok(i)
             }
-            None => Err(refuse(StatusCode::UNAUTHORIZED, "unknown agent")),
+            // Revoked: told so, and it stops (it does not register again).
+            None => match secret.and_then(|s| self.revoked.iter().find(|r| same(&r.secret, &s))) {
+                Some(r) => Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    format!("the agent {} is revoked", r.name),
+                )),
+                None => Err(refuse(StatusCode::UNAUTHORIZED, "unknown agent")),
+            },
         }
     }
 
@@ -1405,7 +1466,7 @@ impl Inner {
         };
         let (real, simulated) = (slots(false), slots(true));
         // With a machine reserved to some organisations, a need is placed once for each.
-        let reserved = self.agents.iter().any(|a| !a.organisations.is_empty());
+        let reserved = self.agents.iter().any(Agent::restricted);
         let mut placed: Vec<(bool, Need, String, (Placement, bool))> = Vec::new();
         let running = running_by_organisation(&self.pipelines);
         for pipeline in self.pipelines.iter_mut().skip(first) {
@@ -1482,8 +1543,8 @@ impl Inner {
 }
 
 /// [`runix_scheduler::place`] among the machines that may run the jobs of
-/// `organisation` (the slots of `agents`, one each): those reserved to other
-/// organisations are left out, and named among the reasons a job cannot be placed;
+/// `organisation` (the slots of `agents`, one each): those paused, or reserved to other
+/// organisations, are left out, and named among the reasons a job cannot be placed;
 /// whether one was.
 fn place_for(
     need: &Need,
@@ -1514,14 +1575,9 @@ fn among<'a>(
     let mut kept = Vec::new();
     let mut others = Vec::new();
     for (slot, agent) in slots.iter().zip(agents) {
-        if agent.serves(organisation) {
-            kept.push(slot.clone());
-        } else {
-            others.push(format!(
-                "{}: reserved to {}",
-                agent.name,
-                agent.organisations.join(", ")
-            ));
+        match agent.refusal(organisation) {
+            None => kept.push(slot.clone()),
+            Some(why) => others.push(why),
         }
     }
     (kept, others)
@@ -1529,7 +1585,7 @@ fn among<'a>(
 
 /// The reasons a job is placed nowhere, with the machines reserved to other organisations.
 fn with_reserved(mut reasons: Vec<String>, kept: &[Slot], others: Vec<String>) -> Vec<String> {
-    // "No machine is registered" is not so: they are reserved.
+    // "No machine is registered" is not so: they are paused, or reserved.
     if kept.is_empty() {
         reasons.clear();
     }
@@ -1718,7 +1774,8 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
     };
     let mut inner = server.inner.lock().await;
     inner.registered += 1;
-    let id = format!("agent-{}", inner.registered);
+    let seq = inner.registered;
+    let id = format!("agent-{seq}");
     inner.agents.push(Agent {
         id: id.clone(),
         name: request.name,
@@ -1730,6 +1787,8 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         online: true,
         stored: false,
         organisations,
+        seq,
+        paused: false,
     });
     server.persist(&mut inner).await;
     Json(Registered {
@@ -1777,7 +1836,10 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         Ok(i) => i,
         Err(refusal) => return refusal.into_response(),
     };
-    if inner.agents[me].running.len() >= inner.agents[me].capacity || inner.sidelined(me) {
+    if inner.agents[me].running.len() >= inner.agents[me].capacity
+        || inner.sidelined(me)
+        || inner.agents[me].paused
+    {
         return StatusCode::NO_CONTENT.into_response();
     }
     let faults = inner.faults().to_vec();
@@ -1806,7 +1868,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         .map(|&i| inner.agents[i].name.as_str())
         .collect();
     let agents: Vec<&Agent> = order.iter().map(|&i| &inner.agents[i]).collect();
-    let reserved = agents.iter().any(|a| !a.organisations.is_empty());
+    let reserved = agents.iter().any(|a| a.restricted());
     // A need already placed in this request is placed once, with the same knowledge (for
     // each organisation, with a machine reserved to some).
     let mut placed: Vec<(Need, runix_scheduler::Known, String, Placement)> = Vec::new();
@@ -2792,20 +2854,26 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
         inner
             .agents
             .iter()
-            .map(|a| AgentView {
-                id: a.id.clone(),
-                name: a.name.clone(),
-                execution: a.profile.machine.execution.clone(),
-                platform: a.profile.machine.platform.clone(),
-                architecture: a.profile.machine.architecture.clone(),
-                pools: a.profile.pools.clone(),
-                capacity: a.capacity,
-                running: a.running.len(),
-                online: a.online,
-                last_seen: now.duration_since(a.last_seen).as_secs(),
-                organisations: a.organisations.clone(),
-            })
+            .map(|a| agent_view(a, now))
             .collect::<Vec<_>>(),
     )
     .into_response()
+}
+
+/// An agent, as the API shows it.
+fn agent_view(a: &Agent, now: Instant) -> AgentView {
+    AgentView {
+        id: a.id.clone(),
+        name: a.name.clone(),
+        execution: a.profile.machine.execution.clone(),
+        platform: a.profile.machine.platform.clone(),
+        architecture: a.profile.machine.architecture.clone(),
+        pools: a.profile.pools.clone(),
+        capacity: a.capacity,
+        running: a.running.len(),
+        online: a.online,
+        last_seen: now.duration_since(a.last_seen).as_secs(),
+        organisations: a.organisations.clone(),
+        paused: a.paused,
+    }
 }

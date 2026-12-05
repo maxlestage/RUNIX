@@ -239,6 +239,15 @@ of the server. The other agents are shared: they take every job, and the jobs of
 organisations are placed among them alone; one no shared machine can take waits and says
 which are reserved (`acme-box: reserved to acme`). `GET /api/v1/agents` and the web
 interface say what each agent is reserved to.
+
+A token with the `runners` permission (owner, admin, runner-admin) manages them:
+`runix agent list` says each agent, online or not, paused, reserved, its jobs;
+`runix agent pause mac-mini` (by its name, or its id `agent-3`) takes no new job for it
+and lets it finish those it runs, the jobs waiting saying so (`mac-mini: paused`), until
+`runix agent resume mac-mini`; `runix agent revoke agent-3` refuses it from then on (it
+is told `the agent … is revoked`, and stops, instead of registering again), and the jobs
+it ran go back to the queue, whatever their retry. Paused and revoked stay so over a
+restart of the server, and the audit trail keeps each of these actions.
 A job that runs on the machine itself (not in a container) and declares `resources` is
 held to them by the sandbox, on Linux: a cgroup of its own, made under the cgroup of
 the agent (cgroup v2, where the agent's group hands down the controllers `memory`,

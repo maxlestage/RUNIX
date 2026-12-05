@@ -1397,7 +1397,7 @@ pub(crate) enum SecretCommand {
 }
 
 #[derive(Subcommand)]
-enum AgentCommand {
+pub(crate) enum AgentCommand {
     /// What this machine is and what it can run, detected on the machine itself: the
     /// profile the agent sends to the scheduler.
     Status {
@@ -1470,6 +1470,41 @@ enum AgentCommand {
         /// The service of the system (Linux, as root).
         #[arg(long)]
         system: bool,
+    },
+    /// The agents of a server: online or not, paused, reserved, their jobs.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Pause an agent of a server: it takes no new job, and finishes those it runs.
+    Pause {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Resume an agent paused: it takes jobs again.
+    Resume {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Revoke an agent of a server: refused from now on (it stops), the jobs it ran go
+    /// back to the queue.
+    Revoke {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -2869,6 +2904,13 @@ fn main() -> ExitCode {
         Command::Agent {
             command: AgentCommand::Status { json },
         } => agent_status(json, &paint),
+        Command::Agent {
+            command:
+                command @ (AgentCommand::List { .. }
+                | AgentCommand::Pause { .. }
+                | AgentCommand::Resume { .. }
+                | AgentCommand::Revoke { .. }),
+        } => remote::agents(command, &paint),
         Command::Agent {
             command:
                 AgentCommand::Install {

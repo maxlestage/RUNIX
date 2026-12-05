@@ -50,6 +50,9 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
 | `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256 |
 | `POST` | `/api/v1/artifacts/collect` | token | Collect the artifacts now: what expired, the files deleted, the bytes freed |
+| `POST` | `/api/v1/agents/{agent}/pause` | token (runners) | The agent (its id or its name) takes no new job, and finishes those it runs |
+| `POST` | `/api/v1/agents/{agent}/resume` | token (runners) | It takes jobs again |
+| `DELETE` | `/api/v1/agents/{agent}` | token (runners) | Revoked: its secret is refused from then on (403, `the agent … is revoked`), and the jobs it ran go back to the queue |
 | `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs, and the organisations each is reserved to (`organisations`, empty when shared) |
 | `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals |
 | `GET` | `/api/v1/pipelines` | token | The pipelines; each job with its runner and when it was queued, could start, started and ended (milliseconds since 1970) |
