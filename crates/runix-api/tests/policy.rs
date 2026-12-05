@@ -141,6 +141,7 @@ fn a_release_is_published_only_as_the_policies_say() {
             assistant: None,
             peers: Vec::new(),
             git_credentials: Vec::new(),
+            ..runix_api::Policy::default()
         },
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),

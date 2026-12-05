@@ -48,6 +48,10 @@ pub struct ServerOptions {
     pub block_leaks: bool,
     pub require_signed_artifacts: bool,
     pub isolate_forks: bool,
+    /// `--fork-network`: `none` or `restricted`.
+    pub fork_network: Option<String>,
+    /// `--fork-hosts`.
+    pub fork_hosts: Vec<String>,
     pub public_badges: bool,
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
@@ -82,6 +86,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         block_leaks,
         require_signed_artifacts,
         isolate_forks,
+        fork_network,
+        fork_hosts,
         public_badges,
         forge_token,
         public_url,
@@ -144,6 +150,14 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             }
         },
     };
+    let (fork_network, fork_hosts) = match fork_network_policy(fork_network.as_deref(), fork_hosts)
+    {
+        Ok(policy) => policy,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let policy = runix_api::Policy {
         require_sbom,
         block_vulnerabilities: block,
@@ -151,6 +165,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         block_leaks,
         require_signed_artifacts,
         isolate_forks,
+        fork_network,
+        fork_hosts,
         public_badges,
         assistant,
         peers,
@@ -3322,5 +3338,78 @@ mod tests {
         assert_eq!(super::utc(0), "1970-01-01 00:00:00Z");
         assert_eq!(super::utc(951_782_400), "2000-02-29 00:00:00Z");
         assert_eq!(super::utc(1_796_169_599), "2026-12-01 23:59:59Z");
+    }
+}
+
+/// `--fork-network` and `--fork-hosts`, checked: the network of the jobs of a fork.
+pub(crate) fn fork_network_policy(
+    network: Option<&str>,
+    hosts: Vec<String>,
+) -> Result<(Option<runix_workflow::model::Network>, Vec<String>), String> {
+    use runix_workflow::model::{Hosts, Network};
+    let network = match network {
+        None => None,
+        Some("none") => Some(Network::None),
+        Some("restricted") => Some(Network::Restricted),
+        Some(other) => {
+            return Err(format!(
+                "--fork-network: `{other}`: none or restricted (a fork never gets more)"
+            ));
+        }
+    };
+    let hosts: Vec<String> = hosts
+        .into_iter()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if !hosts.is_empty() && network != Some(Network::Restricted) {
+        return Err("--fork-hosts: only with --fork-network restricted".into());
+    }
+    for host in &hosts {
+        Hosts::valid(host).map_err(|e| format!("--fork-hosts: {e}"))?;
+    }
+    Ok((network, hosts))
+}
+
+#[cfg(test)]
+mod fork_network_tests {
+    use super::fork_network_policy;
+    use runix_workflow::model::Network;
+
+    #[test]
+    fn the_network_of_forks_is_none_or_restricted_to_valid_hosts() {
+        assert_eq!(
+            fork_network_policy(None, Vec::new()),
+            Ok((None, Vec::new()))
+        );
+        assert_eq!(
+            fork_network_policy(Some("none"), Vec::new()),
+            Ok((Some(Network::None), Vec::new()))
+        );
+        assert_eq!(
+            fork_network_policy(
+                Some("restricted"),
+                vec!["github.com".into(), " *.crates.io".into()]
+            ),
+            Ok((
+                Some(Network::Restricted),
+                vec!["github.com".into(), "*.crates.io".into()]
+            ))
+        );
+        assert!(
+            fork_network_policy(Some("full"), Vec::new())
+                .unwrap_err()
+                .contains("none or restricted")
+        );
+        assert!(
+            fork_network_policy(Some("none"), vec!["github.com".into()])
+                .unwrap_err()
+                .contains("only with")
+        );
+        assert!(
+            fork_network_policy(Some("restricted"), vec!["https://x".into()])
+                .unwrap_err()
+                .contains("not a host")
+        );
     }
 }

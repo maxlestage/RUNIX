@@ -35,8 +35,13 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   repository when its trigger accepts it, and so does a pull request opened or updated
   (`pull_request:`), at its head commit, from the repository it comes from. A pull
   request from a fork is code from outside: no secret is ever given to its jobs (a job
-  that asks for one does not run), and with `--isolate-forks` its jobs run only in a
-  container (`container:`), the others not at all. GitLab sends the secret itself
+  that asks for one does not run), with `--isolate-forks` its jobs run only in a
+  container (`container:`), the others not at all, and with `--fork-network none` its
+  jobs have no network, whatever their workflow says, or with `--fork-network
+  restricted --fork-hosts github.com,*.crates.io` they reach only those hosts (through
+  the proxy of the job, see [workflows](workflow.md#network)), not those their workflow
+  names: a fork writes its workflow as it likes. Their log says so (`policy: network:
+  none, for a pull request from a fork (the policy of this server)`). GitLab sends the secret itself
   (its *secret token*, `X-Gitlab-Token`) rather than a signature: its push, tag push
   and merge request events are taken the same way, a merge request when it is opened,
   reopened or updated with new commits (an edit of its title runs nothing), from

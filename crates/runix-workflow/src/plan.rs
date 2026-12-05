@@ -141,6 +141,9 @@ pub struct PlannedJob {
     /// in `$RUNIX_STEPS`). Its `timeout` is how long the shell may stay open.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub debug: bool,
+    /// What the server changed in it by its policy, said at the start of its log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy: Vec<String>,
 }
 
 /// A service of a job, as the executor starts it.
@@ -428,6 +431,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             mine.push(jobs.len());
             jobs.push(PlannedJob {
                 debug: false,
+                policy: Vec::new(),
                 id,
                 job: name.clone(),
                 steps: job.steps.iter().map(|s| step_text(s, &values)).collect(),

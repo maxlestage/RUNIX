@@ -118,6 +118,12 @@ pub struct Policy {
     pub require_signed_artifacts: bool,
     /// The jobs of a pull request from a fork run only in a container.
     pub isolate_forks: bool,
+    /// The network of the jobs of a pull request from a fork, whatever their workflow
+    /// says (`--fork-network`): none, or only the hosts of `fork_hosts`.
+    pub fork_network: Option<runix_workflow::model::Network>,
+    /// With `fork_network` restricted: the only hosts the jobs of a fork may reach,
+    /// instead of those their workflow names (`--fork-hosts`).
+    pub fork_hosts: Vec<String>,
     /// The badges of the branches (`/badge.svg`) are served to everybody, without a
     /// token: for a public repository.
     pub public_badges: bool,
@@ -141,6 +147,8 @@ impl Default for Policy {
             block_leaks: false,
             require_signed_artifacts: false,
             isolate_forks: false,
+            fork_network: None,
+            fork_hosts: Vec::new(),
             public_badges: false,
             assistant: None,
             peers: Vec::new(),
@@ -295,6 +303,9 @@ pub(crate) struct Origin {
     pub(crate) fork: bool,
     /// Its jobs run only in a container (a fork, under `--isolate-forks`).
     pub(crate) isolated: bool,
+    /// The network its jobs get, and the only hosts they may reach (a fork, under
+    /// `--fork-network`).
+    pub(crate) network: Option<(runix_workflow::model::Network, Vec<String>)>,
     /// Where its status is reported, at the Git forge.
     pub(crate) status_url: Option<String>,
     /// Where the comment of its pull request goes.
@@ -2154,6 +2165,12 @@ impl Inner {
             status_url: origin.status_url.clone(),
             comments_url: origin.comments_url.clone(),
         };
+        // A fork's network is that of the policy, whatever its workflow says.
+        if let Some((network, hosts)) = &origin.network {
+            for planned in &mut pipeline.plan.jobs {
+                cap_network(planned, *network, hosts);
+            }
+        }
         // A fork's code runs only where it is isolated: in a container.
         if origin.isolated {
             for (job, planned) in pipeline.jobs.iter_mut().zip(&pipeline.plan.jobs) {
@@ -2170,6 +2187,44 @@ impl Inner {
         self.explain_from(self.pipelines.len() - 1);
         deploys::progress(self);
         (id, count)
+    }
+}
+
+/// Holds the network of `job` to `network` (`none` or `restricted`, to `hosts` only), and
+/// says so in its log: a job may not get more than the policy allows, nor its own hosts.
+fn cap_network(
+    job: &mut runix_workflow::PlannedJob,
+    network: runix_workflow::model::Network,
+    hosts: &[String],
+) {
+    use runix_workflow::model::{Hosts, Network};
+    let resources = job.resources.get_or_insert_with(Default::default);
+    let asked = resources.network;
+    match network {
+        Network::Restricted if asked != Some(Network::None) => {
+            resources.network = Some(Network::Restricted);
+            let deny = resources.hosts.take().map(|h| h.deny).unwrap_or_default();
+            resources.hosts = Some(Hosts {
+                allow: hosts.to_vec(),
+                deny,
+            });
+            job.policy.push(format!(
+                "network: restricted to {}, for a pull request from a fork (the policy of this server)",
+                if hosts.is_empty() {
+                    "no host".to_owned()
+                } else {
+                    hosts.join(", ")
+                }
+            ));
+        }
+        Network::Restricted => {}
+        _ => {
+            resources.network = Some(Network::None);
+            resources.hosts = None;
+            job.policy.push(
+                "network: none, for a pull request from a fork (the policy of this server)".into(),
+            );
+        }
     }
 }
 

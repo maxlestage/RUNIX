@@ -150,6 +150,7 @@ runix server --audit-retention 365d --audit-addresses masked
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --require-signed-artifacts
 runix server --isolate-forks
+runix server --fork-network restricted --fork-hosts github.com,*.crates.io
 runix server --public-url https://ci.example.org
 runix server --notify notify.yml
 runix server --peers /etc/runix/peers.yml
