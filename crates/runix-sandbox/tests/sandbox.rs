@@ -95,8 +95,18 @@ fn processes_cpus_and_what_is_left_behind() {
         },
     );
     let Some(groups) = sandbox.groups().cloned() else {
-        // Control groups are not what RUNIX_REQUIRE_ISOLATION asks for: the network is.
-        eprintln!("skipped: {:?}", sandbox.report());
+        // As root, where cgroup v2 has its controllers (a host with systemd), a group of
+        // its own is what RUNIX_REQUIRE_ISOLATION asks for too.
+        let controllers =
+            std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
+        // SAFETY: geteuid has no precondition.
+        let root = unsafe { libc::geteuid() } == 0;
+        let why = format!("{:?}", sandbox.report());
+        if root && controllers.split_whitespace().any(|c| c == "pids") {
+            skip(&why);
+        } else {
+            eprintln!("skipped: {why}");
+        }
         return;
     };
     assert!(

@@ -224,7 +224,11 @@ A job that runs on the machine itself (not in a container) and declares `resourc
 held to them by the sandbox, on Linux: a cgroup of its own, made under the cgroup of
 the agent (cgroup v2, where the agent's group hands down the controllers `memory`,
 `cpu` and `pids`, as a systemd service with `Delegate=yes` does; or cgroup v1),
-which every command of the job joins before it starts; a network namespace of its own
+which every command of the job joins before it starts. In cgroup v2, a group with
+processes of its own hands down no controller: where a process cannot join the group
+made under the agent's, an agent run as root makes it under `/sys/fs/cgroup/runix`
+instead (a group that holds no process, as Docker does with its own); the sandbox
+checks that a process joins the group before the job starts; a network namespace of its own
 for `network: none` (a user namespace first, where the agent is not root and the system
 allows one); and every process it leaves running stopped at its end. What the system
 does not allow is said in the log of the job (`sandbox: not enforced: …`), and the job
