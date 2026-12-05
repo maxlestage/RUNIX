@@ -149,7 +149,7 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
             body,
         } => {
             if let Err(e) = deliver_comment(agent, &url, &token, &marker, &body) {
-                eprintln!("comment not written to {url}: {e}");
+                tracing::warn!("comment not written to {url}: {e}");
             }
             return;
         }
@@ -195,12 +195,12 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
         .send_json(&body)
     {
         Ok(r) if r.status().is_success() => {}
-        Ok(mut r) => eprintln!(
+        Ok(mut r) => tracing::warn!(
             "status not reported to {url}: {} {}",
             r.status(),
             r.body_mut().read_to_string().unwrap_or_default()
         ),
-        Err(e) => eprintln!("status not reported to {url}: {e}"),
+        Err(e) => tracing::warn!("status not reported to {url}: {e}"),
     }
 }
 

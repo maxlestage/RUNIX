@@ -216,7 +216,7 @@ pub(crate) async fn push(
             let _ = tokio::fs::remove_file(&path).await;
             error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         } else {
-            eprintln!("registry: gem {} pushed by {}", gem.full_name(), gem.by);
+            tracing::info!("registry: gem {} pushed by {}", gem.full_name(), gem.by);
             let message = format!(
                 "Successfully registered gem: {} ({})\n",
                 gem.name, gem.version

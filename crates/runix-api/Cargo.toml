@@ -8,6 +8,7 @@ description = "The RUNIX server: its HTTP API (Axum), the queue of the pipelines
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+tracing = "0.1.44"
 runix-auth = { path = "../runix-auth" }
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.23"

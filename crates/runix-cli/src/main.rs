@@ -694,6 +694,15 @@ enum Command {
         /// names. The server reads their workflows with them, their jobs clone with them.
         #[arg(long)]
         git_credentials: Option<PathBuf>,
+        /// How the server writes its log on the standard error: `text`, or `json` (one
+        /// object a line: its time, level, target, message and fields).
+        #[arg(long, default_value = "text")]
+        log_format: String,
+        /// What the log keeps: `error`, `warn`, `info`, `debug` (with the traffic of the
+        /// agents and of the monitoring), `trace`, or directives (`info,runix::http=warn`);
+        /// or RUNIX_LOG.
+        #[arg(long)]
+        log_level: Option<String>,
     },
 }
 
@@ -3376,6 +3385,8 @@ fn main() -> ExitCode {
             assistant_full_logs,
             peers,
             git_credentials,
+            log_format,
+            log_level,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -3423,6 +3434,10 @@ fn main() -> ExitCode {
                 }),
                 peers,
                 git_credentials,
+                log_format,
+                log_level: log_level
+                    .or_else(|| std::env::var("RUNIX_LOG").ok().filter(|l| !l.is_empty()))
+                    .unwrap_or_else(|| "info".to_owned()),
             },
             &paint,
         ),

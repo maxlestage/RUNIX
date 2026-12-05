@@ -28,7 +28,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use runix_executor::{Outcome, Status};
-use runix_runner::protocol::{Alert, Check, Health, JobState};
+use runix_runner::protocol::{self, Alert, Check, Health, JobState};
 
 use crate::{Shared, view};
 
@@ -177,7 +177,10 @@ fn label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// Counts every request of a route: its method, its status, its duration.
+/// Counts every request of a route (its method, its status, its duration) and logs it:
+/// by its route, never its path, which may hold a code or a name not to be written down.
+/// The traffic of the agents about their jobs and the scrapes of the monitoring are
+/// logged at `debug`, the others at `info`, those the server failed at `error`.
 pub(crate) async fn measure(
     State(server): State<Shared>,
     request: Request,
@@ -192,9 +195,28 @@ pub(crate) async fn measure(
     let started = Instant::now();
     let response = next.run(request).await;
     let elapsed = started.elapsed();
+    let status = response.status().as_u16();
+    // Milliseconds, to the microsecond.
+    let millis = (elapsed.as_secs_f64() * 1e6).round() / 1000.0;
+    if status >= 500 {
+        tracing::error!(target: "runix::http", %method, %route, status, millis, "request");
+    } else if route.starts_with("/api/v1/agents/jobs/")
+        || route.starts_with("/api/v1/agents/blobs/")
+        || [
+            protocol::HEARTBEAT,
+            protocol::BLOBS_MISSING,
+            protocol::METRICS,
+            protocol::HEALTH,
+        ]
+        .contains(&route.as_str())
+    {
+        tracing::debug!(target: "runix::http", %method, %route, status, millis, "request");
+    } else {
+        tracing::info!(target: "runix::http", %method, %route, status, millis, "request");
+    }
     if let Ok(mut m) = server.metrics.lock() {
         *m.requests
-            .entry((route.clone(), method, response.status().as_u16()))
+            .entry((route.clone(), method, status))
             .or_default() += 1;
         m.durations.entry(route).or_default().observe(elapsed);
     }

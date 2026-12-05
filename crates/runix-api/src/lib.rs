@@ -1281,7 +1281,7 @@ impl Server {
             std::thread::spawn(move || {
                 let result = telemetry::export(&url, &trace);
                 if let Err(e) = &result {
-                    eprintln!("trace of pipeline #{id} not sent to {url}: {e}");
+                    tracing::warn!("trace of pipeline #{id} not sent to {url}: {e}");
                 }
                 if let Some(metrics) = server.upgrade()
                     && let Ok(mut m) = metrics.lock()
@@ -1371,7 +1371,7 @@ impl Server {
             inner.deploys_changed = !ok;
         }
         if let Some(e) = failed {
-            eprintln!("runix server: database write failed, retried at the next request: {e}");
+            tracing::error!("database write failed, retried at the next request: {e}");
         }
     }
 }
@@ -2369,7 +2369,7 @@ async fn finish(
                     passed,
                 };
                 if let Err(e) = db.save_outcome(&row).await {
-                    eprintln!("database: the result of a job is not kept: {e}");
+                    tracing::error!("database: the result of a job is not kept: {e}");
                 }
             }
         }
@@ -2384,7 +2384,7 @@ async fn finish(
                     recorded_at: entry.at,
                 };
                 if let Err(e) = db.save_shared_cache(&row).await {
-                    eprintln!("database: an entry of the shared cache is not kept: {e}");
+                    tracing::error!("database: an entry of the shared cache is not kept: {e}");
                 }
             }
             inner.shared.insert(key, entry);
@@ -2414,7 +2414,7 @@ async fn finish(
                     kept_at: now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
                 };
                 if let Err(e) = db.save_cache(&row).await {
-                    eprintln!("database: the cache of a job is not kept: {e}");
+                    tracing::error!("database: the cache of a job is not kept: {e}");
                 }
             }
         }
@@ -2430,7 +2430,7 @@ async fn finish(
                     millis: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
                 };
                 if let Err(e) = db.save_duration(&run).await {
-                    eprintln!("database: the duration of a job is not kept: {e}");
+                    tracing::error!("database: the duration of a job is not kept: {e}");
                 }
             }
         }

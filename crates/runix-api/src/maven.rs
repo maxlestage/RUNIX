@@ -261,7 +261,7 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
         version,
     } = kind
     {
-        eprintln!("registry: maven {group}:{artifact}:{version} {path} deployed by {by}");
+        tracing::info!("registry: maven {group}:{artifact}:{version} {path} deployed by {by}");
     }
     inner.maven.insert(path.to_owned(), stored);
     (StatusCode::CREATED, "").into_response()

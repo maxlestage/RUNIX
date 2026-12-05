@@ -363,6 +363,6 @@ async fn attach(
             format!("database: {e}"),
         ));
     }
-    eprintln!("release {version}: {ATTACHED}/{file} ({size} bytes) attached by {by}");
+    tracing::info!("release {version}: {ATTACHED}/{file} ({size} bytes) attached by {by}");
     Ok((StatusCode::CREATED, axum::Json(changed)).into_response())
 }
