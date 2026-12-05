@@ -891,6 +891,13 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   `agent:NAME`: `job.start` (the job it took, and which attempt), `job.finish` (its
   result) and `artifact.publish` (each artifact kept: its files and bytes); their
   heartbeats and the lines of their logs are not.
+- A change of the workflow of a repository is kept as `workflow.change`, by whoever
+  submitted it or as `webhook`: the server keeps the SHA-256 of the text of the workflow
+  each pipeline was made of (submitted, or read from its commit), and when it is not the
+  one of the last pipeline of the same workflow name and repository, the entry says so,
+  with both digests (`workflow main of https://…/app.git: changed since pipeline 41
+  (3f2a… → 9c01…), in pipeline 42`). A replay, a debugged job or a deployment is not a
+  change.
 - The addresses are kept as they are (`--audit-addresses full`), by their network only
   (`masked`: `203.0.113.0/24`, `2001:db8:1::/48`) or not at all (`none`).
 - The actions are kept forever, or as long as `--audit-retention` says (`365d`): older

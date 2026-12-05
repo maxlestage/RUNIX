@@ -57,6 +57,9 @@ pub struct PipelineRow {
     pub status_url: Option<String>,
     /// Where the comment of its pull request goes.
     pub comments_url: Option<String>,
+    /// The SHA-256 of the text of its workflow; none for a replay, a debug run or a
+    /// deployment, which no workflow of the repository made.
+    pub workflow: Option<String>,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -285,8 +288,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -302,6 +305,7 @@ impl Db {
         .bind(&pipeline.status_url)
         .bind(&pipeline.comments_url)
         .bind(&pipeline.tag)
+        .bind(&pipeline.workflow)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -1129,7 +1133,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1156,6 +1160,7 @@ impl Db {
                 fork: row.try_get("fork")?,
                 status_url: row.try_get("status_url")?,
                 comments_url: row.try_get("comments_url")?,
+                workflow: row.try_get("workflow")?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,

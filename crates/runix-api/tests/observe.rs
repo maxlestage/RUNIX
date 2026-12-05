@@ -517,3 +517,64 @@ fn metrics_health_and_alerts_follow_what_happens() {
     let a = alerts(&server);
     assert!(a.iter().all(|a| a.name != "agent-disk-full"), "{a:?}");
 }
+
+#[test]
+fn a_change_of_the_workflow_of_a_repository_goes_into_the_audit_trail() {
+    let server = start("workflow-change");
+    let source = |repository: &str| Source {
+        repository: repository.into(),
+        revision: "0123456789abcdef0123456789abcdef01234567".into(),
+    };
+    let before = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo one\n";
+    let after = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo two\n";
+    let changes = |server: &str| -> Vec<protocol::AuditEntry> {
+        let (code, body) = get(
+            server,
+            &format!("{}?action=workflow.change", protocol::AUDIT),
+        );
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+
+    // The same workflow again: nothing changed.
+    submit(&server, before, &source("https://example.com/a.git"));
+    let second = submit(&server, before, &source("https://example.com/a.git"));
+    assert!(changes(&server).is_empty());
+    // Another workflow in another repository: not a change of the first one.
+    submit(&server, after, &source("https://example.com/b.git"));
+    assert!(changes(&server).is_empty());
+
+    // Another workflow in the same repository: a change, said once, by who made it.
+    let third = submit(&server, after, &source("https://example.com/a.git"));
+    submit(&server, after, &source("https://example.com/a.git"));
+    let trail = changes(&server);
+    assert_eq!(trail.len(), 1, "{trail:?}");
+    let entry = &trail[0];
+    let sha = |text: &str| runix_artifacts::sha256_of_bytes(text.as_bytes());
+    assert_eq!(
+        entry.object.as_deref(),
+        Some(
+            format!(
+                "workflow {} of https://example.com/a.git: changed since pipeline {second} ({} → {}), in pipeline {third}",
+                entry.object.as_deref().unwrap().split(' ').nth(1).unwrap(),
+                &sha(before)[..12],
+                &sha(after)[..12]
+            )
+            .as_str()
+        ),
+        "{entry:?}"
+    );
+    assert_eq!(entry.method, "POST");
+    assert_eq!(entry.route, protocol::PIPELINES);
+    assert!(entry.status < 300, "{entry:?}");
+    // The request itself is kept too, as always.
+    let (_, body) = get(&server, protocol::AUDIT);
+    let all: Vec<protocol::AuditEntry> = serde_json::from_str(&body).unwrap();
+    let submitted = all
+        .iter()
+        .filter(|e| {
+            e.route == protocol::PIPELINES && e.method == "POST" && e.action != "workflow.change"
+        })
+        .count();
+    assert_eq!(submitted, 5, "{all:?}");
+}
