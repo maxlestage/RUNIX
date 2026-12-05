@@ -1,0 +1,16 @@
+# Run by the agents of RUNIX on Kubernetes, in the CI (the job "Kubernetes" of
+# .github/workflows/ci.yml): each job on an agent pod, from a clone of the repository.
+version: 1
+name: kubernetes
+jobs:
+  source:
+    runner: linux
+    steps:
+      - checkout
+      - run: test -f Cargo.toml && echo "the source, on $(cat /etc/hostname)"
+  pod:
+    runner: linux
+    steps:
+      # /var/tmp is writable by anybody, but not on a read-only root.
+      - run: echo "a pod as $(id -u), its root read-only" && ! touch /var/tmp/runix 2>/dev/null
+      - run: echo "its work is writable" > note.txt && cat note.txt

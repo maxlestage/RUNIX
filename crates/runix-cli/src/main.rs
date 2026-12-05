@@ -34,6 +34,7 @@ mod bench;
 #[cfg(test)]
 mod docs;
 mod doctor;
+mod kubernetes;
 mod remote;
 mod service;
 
@@ -408,6 +409,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// RUNIX on Kubernetes: the manifests of a server and its agents.
+    Kubernetes {
+        #[command(subcommand)]
+        command: KubernetesCommand,
+    },
     /// The state of a RUNIX server: every service checked (database, artifact store,
     /// secrets, agents) and the alerts in force. Fails when a service is down or an
     /// alert is critical.
@@ -650,6 +656,46 @@ enum Command {
         /// names. The server reads their workflows with them, their jobs clone with them.
         #[arg(long)]
         git_credentials: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum KubernetesCommand {
+    /// The manifests of a server and its agents, for `kubectl apply -f -`: the server
+    /// (one replica, its files on a volume of its own, behind the service `runix`), the
+    /// agents (named after their pods, joining it through the service), each container
+    /// as the user of the image, without privileges, on a read-only root filesystem,
+    /// within limits. The token is a secret made apart: `kubectl create secret generic
+    /// runix --namespace runix --from-literal=token=...`.
+    Manifests {
+        /// The namespace of RUNIX.
+        #[arg(long, default_value = "runix")]
+        namespace: String,
+        /// The image of RUNIX with its tag (built from its Dockerfile).
+        #[arg(long, default_value = concat!("runix:", env!("CARGO_PKG_VERSION")))]
+        image: String,
+        /// The secret whose key `token` is the token of the server.
+        #[arg(long, default_value = "runix")]
+        secret: String,
+        /// The secret whose key `url` is the address of a PostgreSQL database, that
+        /// keeps the state of the server across restarts.
+        #[arg(long)]
+        database_secret: Option<String>,
+        /// The size of the volume of the server (its artifacts).
+        #[arg(long, default_value = "10Gi")]
+        storage: String,
+        /// How many agents.
+        #[arg(long, default_value_t = 2)]
+        agents: u32,
+        /// The jobs each agent runs at once.
+        #[arg(long, default_value_t = 1)]
+        capacity: u32,
+        /// The CPUs each agent may use.
+        #[arg(long, default_value = "2")]
+        agent_cpu: String,
+        /// The memory each agent may use.
+        #[arg(long, default_value = "4Gi")]
+        agent_memory: String,
     },
 }
 
@@ -2764,6 +2810,39 @@ fn main() -> ExitCode {
             token,
             json,
         } => remote::status(&server, token, json, &paint),
+        Command::Kubernetes {
+            command:
+                KubernetesCommand::Manifests {
+                    namespace,
+                    image,
+                    secret,
+                    database_secret,
+                    storage,
+                    agents,
+                    capacity,
+                    agent_cpu,
+                    agent_memory,
+                },
+        } => match kubernetes::manifests(&kubernetes::Options {
+            namespace,
+            image,
+            secret,
+            database_secret,
+            storage,
+            agents,
+            capacity,
+            agent_cpu,
+            agent_memory,
+        }) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        },
         Command::Artifacts {
             command: ArtifactsCommand::Collect { server, token },
         } => remote::collect(&server, token, &paint),

@@ -74,11 +74,14 @@ fn command_lines() -> Vec<(String, Vec<String>)> {
     for (name, page) in pages() {
         for block in blocks(&page, "sh") {
             for line in block.lines() {
-                // What a pipe feeds `runix` with is not part of its command line.
-                let line = line.rsplit(" | ").next().unwrap_or(line).trim();
-                let words = words(line);
-                if words.first().is_some_and(|w| w == "runix") {
-                    out.push((name.clone(), words));
+                // What a pipe feeds `runix` with, or takes from it, and where its output
+                // goes are not part of its command line.
+                for part in line.split(" | ") {
+                    let part = part.split(" > ").next().unwrap_or(part).trim();
+                    let words = words(part);
+                    if words.first().is_some_and(|w| w == "runix") {
+                        out.push((name.clone(), words));
+                    }
                 }
             }
         }
