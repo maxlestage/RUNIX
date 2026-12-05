@@ -226,7 +226,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
             };
             let done = collect(&server).await;
             if !done.expired.is_empty() || done.deleted_files > 0 {
-                eprintln!(
+                tracing::info!(
                     "artifacts: {} expired, {} files deleted ({} bytes)",
                     done.expired.len(),
                     done.deleted_files,

@@ -208,9 +208,10 @@ async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response
         let _ = tokio::fs::remove_file(&path).await;
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    eprintln!(
+    tracing::info!(
         "registry: npm {}@{} published by {by}",
-        accepted.name, accepted.version
+        accepted.name,
+        accepted.version
     );
     (StatusCode::CREATED, axum::Json(json!({ "ok": true }))).into_response()
 }

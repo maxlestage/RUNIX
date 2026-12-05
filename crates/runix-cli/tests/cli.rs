@@ -2089,3 +2089,117 @@ fn analytics_of_pipelines_jobs_and_deliveries() {
         "{out:?}"
     );
 }
+
+/// The server started with `--log-format json` and the level asked; the requests made
+/// to it; what it wrote on its standard error, one JSON object a line.
+fn json_log_of_a_server(name: &str, level: &str) -> Vec<serde_json::Value> {
+    use std::io::BufRead;
+    let dir = folder(name);
+    let errors = dir.join("server.log");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--log-format", "json"])
+            .args(["--data", dir.join("data").to_str().unwrap()])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "log-test-token-0123456789abcdef")
+            .env("RUNIX_LOG", level)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(&errors).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let call = |path: &str, token: bool| {
+        let mut request = http.get(format!("{address}{path}"));
+        if token {
+            request = request.header("Authorization", "Bearer log-test-token-0123456789abcdef");
+        }
+        request.call().unwrap().status().as_u16()
+    };
+    assert_eq!(call("/api/v1/pipelines", true), 200);
+    assert_eq!(call("/api/v1/pipelines", false), 401);
+    assert_eq!(call("/api/v1/pipelines/999", true), 404);
+    assert_eq!(call("/api/v1/health", true), 200);
+    drop(server);
+    std::fs::read_to_string(&errors)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}")))
+        .collect()
+}
+
+#[test]
+fn the_server_logs_its_requests_as_json_at_the_level_asked() {
+    let requests = |log: &[serde_json::Value]| -> Vec<(String, String, u64, String)> {
+        log.iter()
+            .filter(|e| e["target"] == "runix::http")
+            .map(|e| {
+                assert_eq!(e["message"], "request");
+                assert!(e["millis"].as_f64().unwrap() >= 0.0, "{e}");
+                // An RFC 3339 time, in UTC.
+                let time = e["timestamp"].as_str().unwrap();
+                assert!(time.len() > 20 && time.ends_with('Z'), "{e}");
+                (
+                    e["level"].as_str().unwrap().to_owned(),
+                    e["method"].as_str().unwrap().to_owned(),
+                    e["status"].as_u64().unwrap(),
+                    e["route"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    // At `info`: each request by its route, never its path; the health check, which
+    // the monitoring calls all the time, is left to `debug`.
+    let log = json_log_of_a_server("log-info", "info");
+    assert_eq!(
+        requests(&log),
+        [
+            ("INFO".into(), "GET".into(), 200, "/api/v1/pipelines".into()),
+            ("INFO".into(), "GET".into(), 401, "/api/v1/pipelines".into()),
+            (
+                "INFO".into(),
+                "GET".into(),
+                404,
+                "/api/v1/pipelines/{pipeline}".into()
+            ),
+        ]
+    );
+    // At `debug`, the health check too.
+    let log = json_log_of_a_server("log-debug", "warn,runix::http=debug");
+    let debug = requests(&log);
+    assert_eq!(debug.len(), 4, "{debug:?}");
+    assert_eq!(
+        debug[3],
+        ("DEBUG".into(), "GET".into(), 200, "/api/v1/health".into())
+    );
+    // At `warn`: none of them.
+    let log = json_log_of_a_server("log-warn", "warn");
+    assert!(requests(&log).is_empty(), "{log:?}");
+
+    // A format or a level it does not know: refused, and said.
+    let dir = folder("log-refused");
+    let out = runix(&dir, &["server", "--log-format", "xml"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("--log-format xml: text or json"));
+    let out = runix(&dir, &["server", "--log-level", "runix=loud"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("--log-level runix=loud"),
+        "{}",
+        text(&out.stderr)
+    );
+}

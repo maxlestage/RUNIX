@@ -63,6 +63,29 @@ pub struct ServerOptions {
     pub peers: Option<std::path::PathBuf>,
     /// The file of the credentials of the private repositories (`--git-credentials`).
     pub git_credentials: Option<std::path::PathBuf>,
+    /// `--log-format`: `text` or `json`.
+    pub log_format: String,
+    /// `--log-level`, or RUNIX_LOG: a level or directives.
+    pub log_level: String,
+}
+
+/// The log of the server, on the standard error: as text, or one JSON object a line.
+fn log(format: &str, level: &str) -> Result<(), String> {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::builder()
+        .parse(level)
+        .map_err(|e| format!("--log-level {level}: {e}"))?;
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
+    let set = match format {
+        "text" => builder
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .try_init(),
+        "json" => builder.json().flatten_event(true).try_init(),
+        other => return Err(format!("--log-format {other}: text or json")),
+    };
+    set.map_err(|e| e.to_string())
 }
 
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
@@ -98,7 +121,13 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         assistant,
         peers,
         git_credentials,
+        log_format,
+        log_level,
     } = options;
+    if let Err(e) = log(&log_format, &log_level) {
+        eprintln!("{} {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
     let peers = match peers.as_deref().map(crate::read_peers).transpose() {
         Ok(peers) => peers.unwrap_or_default(),
         Err(e) => {

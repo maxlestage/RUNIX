@@ -198,9 +198,11 @@ pub(crate) async fn publish(
         inner.crates.push(published.clone());
         published
     };
-    eprintln!(
+    tracing::info!(
         "registry: {}@{} published by {}",
-        published.entry.name, published.entry.vers, published.by
+        published.entry.name,
+        published.entry.vers,
+        published.by
     );
     Json(json!({
         "warnings": { "invalid_categories": [], "invalid_badges": [], "other": [] }

@@ -294,7 +294,7 @@ pub(crate) async fn expire(server: &crate::Server, keep: Option<Duration>) -> u6
         .map_or(0, |d| d.as_secs());
     match &server.db {
         Some(db) => db.expire_audit(before).await.unwrap_or_else(|e| {
-            eprintln!("audit trail: not expired: {e}");
+            tracing::error!("audit trail: not expired: {e}");
             0
         }),
         None => server.guard.lock().map_or(0, |mut g| {
@@ -483,7 +483,7 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
     match &server.db {
         Some(db) => {
             if let Err(e) = db.audit(&entry).await {
-                eprintln!("audit trail: {e}");
+                tracing::error!("audit trail: {e}");
             }
         }
         None => {

@@ -364,7 +364,7 @@ async fn put_manifest(
         }
     }
     drop(inner);
-    eprintln!("registry: {name}:{reference} pushed by {by} ({digest})");
+    tracing::info!("registry: {name}:{reference} pushed by {by} ({digest})");
     (
         StatusCode::CREATED,
         [

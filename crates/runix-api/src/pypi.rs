@@ -243,9 +243,12 @@ async fn publish(server: &Shared, stored: Stored, bytes: &[u8]) -> Response {
         let _ = tokio::fs::remove_file(&path).await;
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    eprintln!(
+    tracing::info!(
         "registry: pypi {} {} ({}) uploaded by {}",
-        stored.name, stored.version, stored.filename, stored.by
+        stored.name,
+        stored.version,
+        stored.filename,
+        stored.by
     );
     inner.pypi.push(stored);
     (StatusCode::OK, "OK\n").into_response()

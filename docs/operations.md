@@ -395,6 +395,17 @@ runix status --server http://127.0.0.1:7878
   below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
   critical.
+- **Logs**: the server writes its log on the standard error, as text or, with
+  `--log-format json`, one JSON object a line (`timestamp` in UTC, `level`, `target`,
+  `message` and the fields), for a collector to read. Every request is in it by its
+  route, never its path (which may hold a code or a name): `method`, `route`, `status`,
+  `millis`, at `info`; the traffic of the agents about their jobs and the calls of the
+  monitoring (`/metrics`, `/api/v1/health`) at `debug`; a request the server failed at
+  `error`. The publications of the registries and releases, the cluster changing
+  leader and the expiry of artifacts are at `info`, what could not be sent (a status
+  to a forge, a trace) at `warn`, what could not be written to the database at
+  `error`. `--log-level` (or `RUNIX_LOG`) says what is kept: a level, or directives
+  (`info,runix::http=warn`).
 - **Traces**: with `--otlp-endpoint http://collector:4318` (or the standard
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`), each pipeline
   that ends is sent to an OpenTelemetry collector over OTLP/HTTP (JSON): one trace, its

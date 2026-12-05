@@ -299,9 +299,10 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
         .as_deref()
         .and_then(runix_workflow::trigger::skipped_by)
     {
-        eprintln!(
-            "runix server: no pipeline for {} at {}: {why}",
-            push.reference, push.after
+        tracing::info!(
+            "no pipeline for {} at {}: {why}",
+            push.reference,
+            push.after
         );
         return answer(
             StatusCode::OK,

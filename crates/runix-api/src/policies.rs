@@ -153,7 +153,7 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
 pub(crate) fn kept(rules: &mut Rules, kept: Vec<(String, Value)>) {
     for (name, value) in kept {
         if let Err(e) = rules.apply(&name, &value) {
-            eprintln!("policy {name} kept as {value}: {e} (ignored)");
+            tracing::warn!("policy {name} kept as {value}: {e} (ignored)");
         }
     }
 }

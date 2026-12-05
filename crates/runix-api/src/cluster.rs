@@ -82,7 +82,7 @@ async fn elect(cluster: Arc<Cluster>) {
                     // Perhaps no longer the leader: stop serving now.
                     set(&cluster, None);
                     leadership = None;
-                    eprintln!("node {}: lost the lead, standing by", cluster.node.name);
+                    tracing::warn!("node {}: lost the lead, standing by", cluster.node.name);
                 }
             }
             None => {
@@ -95,10 +95,13 @@ async fn elect(cluster: Arc<Cluster>) {
                         Ok(router) => {
                             set(&cluster, Some(router));
                             leadership = Some(taken);
-                            eprintln!("node {}: leads", cluster.node.name);
+                            tracing::info!("node {}: leads", cluster.node.name);
                         }
                         Err(e) => {
-                            eprintln!("node {}: cannot load the state: {e}", cluster.node.name)
+                            tracing::error!(
+                                "node {}: cannot load the state: {e}",
+                                cluster.node.name
+                            )
                         }
                     }
                 }

@@ -301,9 +301,12 @@ async fn upload(
         let _ = tokio::fs::remove_file(&path).await;
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    eprintln!(
+    tracing::info!(
         "registry: generic {} {} {} ({} bytes) put by {by}",
-        stored.package, stored.version, stored.file, stored.size
+        stored.package,
+        stored.version,
+        stored.file,
+        stored.size
     );
     inner.generic.push(stored.clone());
     (StatusCode::CREATED, axum::Json(stored)).into_response()
