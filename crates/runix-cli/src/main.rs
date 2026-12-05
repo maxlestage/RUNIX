@@ -1253,6 +1253,23 @@ pub(crate) enum OrgCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Change the quota of an organisation while the server runs, kept over a restart:
+    /// the most of its jobs that run at once (`*` for every organisation without one of
+    /// its own); those waiting for it go at once if it rises.
+    Quota {
+        /// The organisation: the owner of its projects (`acme` for `acme/api`), or `*`.
+        organisation: String,
+        /// The most of its jobs that run at once.
+        #[arg(required_unless_present = "none", conflicts_with = "none")]
+        jobs: Option<usize>,
+        /// No quota of its own (that of `*`, if there is one).
+        #[arg(long)]
+        none: bool,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]

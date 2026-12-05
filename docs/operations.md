@@ -38,6 +38,11 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   as soon as one of its jobs ends; the jobs of the other organisations are not held by
   it. `runix org list` (`GET /api/v1/organisations`) says each organisation, its
   projects, its pipelines, its jobs running, those held by its quota, and its quota.
+  `runix org quota acme 6` (`PUT /api/v1/organisations/acme/quota`, admin) changes it
+  while the server runs, `runix org quota '*' 8` that of every other organisation, and
+  `runix org quota acme --none` removes it (acme then has that of `*`, if any): the jobs
+  it held go at once if it rises. A quota changed so is kept in PostgreSQL and wins over
+  the `--quota` flags when the server starts again, a quota removed included.
 - **Git webhooks** (`--webhook-secret`, or `RUNIX_WEBHOOK_SECRET`): point the forge at
   `/api/v1/hooks/git`; a push signed with that secret starts the pipeline of the
   repository when its trigger accepts it, and so does a pull request opened or updated

@@ -336,6 +336,25 @@ async fn teams_are_kept_changed_and_removed() {
 }
 
 #[tokio::test]
+async fn quotas_are_kept_changed_and_removed() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    assert!(db.quotas().await.unwrap().is_empty());
+    db.save_quota("acme", Some(4)).await.unwrap();
+    db.save_quota("*", Some(8)).await.unwrap();
+    db.save_quota("acme", Some(6)).await.unwrap();
+    db.save_quota("other", None).await.unwrap();
+    assert_eq!(
+        db.quotas().await.unwrap(),
+        vec![
+            ("*".to_owned(), Some(8)),
+            ("acme".to_owned(), Some(6)),
+            ("other".to_owned(), None),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn invitations_are_kept_by_their_hash_only() {
     let Some(postgres) = database() else { return };
     let db = Db::connect(&postgres.url).await.unwrap();

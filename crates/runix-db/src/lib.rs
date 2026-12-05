@@ -1000,6 +1000,36 @@ impl Db {
             .collect()
     }
 
+    /// Sets the quota of an organisation (`*` for every other one): the most of its jobs
+    /// that run at once, or none.
+    pub async fn save_quota(&self, organisation: &str, jobs: Option<u32>) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO quotas (organisation, jobs) VALUES ($1, $2)
+             ON CONFLICT (organisation) DO UPDATE SET jobs = $2, updated_at = now()",
+        )
+        .bind(organisation)
+        .bind(jobs.map(|j| i32::try_from(j).unwrap_or(i32::MAX)))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The quotas changed while the server ran, by organisation: none for no quota.
+    pub async fn quotas(&self) -> Result<Vec<(String, Option<u32>)>, Error> {
+        let rows = sqlx::query("SELECT organisation, jobs FROM quotas ORDER BY organisation")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let jobs: Option<i32> = row.try_get("jobs")?;
+                Ok((
+                    row.try_get("organisation")?,
+                    jobs.and_then(|j| u32::try_from(j).ok()),
+                ))
+            })
+            .collect()
+    }
+
     /// Creates or changes a team.
     pub async fn save_team(&self, team: &runix_auth::Team) -> Result<(), Error> {
         sqlx::query(
