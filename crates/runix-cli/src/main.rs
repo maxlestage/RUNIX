@@ -615,6 +615,15 @@ enum Command {
         /// (`container:`); the others are not run. (A fork is never given a secret.)
         #[arg(long)]
         isolate_forks: bool,
+        /// Policy: the network of the jobs of a pull request from a fork, whatever
+        /// their workflow says: `none`, or `restricted` to the hosts of --fork-hosts
+        /// only (their own `hosts` are not used).
+        #[arg(long, value_name = "none|restricted")]
+        fork_network: Option<String>,
+        /// With --fork-network restricted: the only hosts the jobs of a fork may reach
+        /// (`github.com,*.crates.io`).
+        #[arg(long, value_delimiter = ',', value_name = "HOSTS")]
+        fork_hosts: Vec<String>,
         /// The badges of the branches (`/badge.svg?branch=main`) are served to
         /// everybody, without a token: for a public repository.
         #[arg(long)]
@@ -3100,6 +3109,8 @@ fn main() -> ExitCode {
             block_leaks,
             require_signed_artifacts,
             isolate_forks,
+            fork_network,
+            fork_hosts,
             public_badges,
             forge_token,
             public_url,
@@ -3137,6 +3148,8 @@ fn main() -> ExitCode {
                 block_leaks,
                 require_signed_artifacts,
                 isolate_forks,
+                fork_network,
+                fork_hosts,
                 public_badges,
                 forge_token,
                 public_url,

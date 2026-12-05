@@ -1064,6 +1064,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
             code: None,
         };
     }
+    // What the server changed in it, by its policy.
+    for note in &job.policy {
+        output.line(Stream::Runix, &format!("policy: {note}"));
+    }
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
     // Its services, ready, before its steps; removed when the attempt ends.
     let running_services = if job.services.is_empty() {

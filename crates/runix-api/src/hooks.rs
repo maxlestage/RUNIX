@@ -520,6 +520,12 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
         pull_request: Some(pr.number),
         fork: pr.fork,
         isolated: pr.fork && server.config.policy.isolate_forks,
+        network: server
+            .config
+            .policy
+            .fork_network
+            .filter(|_| pr.fork)
+            .map(|network| (network, server.config.policy.fork_hosts.clone())),
         status_url: pr.status_url,
         comments_url: pr.comments_url,
     };

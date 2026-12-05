@@ -1,5 +1,6 @@
 //! Pull requests: from the repository itself, its jobs get their secrets; from a fork,
-//! never; and under `--isolate-forks`, a fork's jobs run only in a container.
+//! never; under `--isolate-forks`, a fork's jobs run only in a container; and under
+//! `--fork-network`, a fork's jobs get the network of the server, whatever they ask.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +24,16 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn start(name: &str, isolate: bool) -> String {
+    start_with(
+        name,
+        runix_api::Policy {
+            isolate_forks: isolate,
+            ..runix_api::Policy::default()
+        },
+    )
+}
+
+fn start_with(name: &str, policy: runix_api::Policy) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -35,10 +46,7 @@ fn start(name: &str, isolate: bool) -> String {
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
         otlp: None,
-        policy: runix_api::Policy {
-            isolate_forks: isolate,
-            ..runix_api::Policy::default()
-        },
+        policy,
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
     };
@@ -286,4 +294,148 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
     let (_, answer) = pull_request(&server, "opened", 1, (&base, "acme/app", &inside), &base);
     let v = view(&server, answer["pipeline"].as_u64().unwrap());
     assert!(!matches!(v.jobs[1].state, JobState::Done(_)), "{v:?}");
+}
+
+/// Under `--fork-network`: the jobs of a fork get the network the server allows, not the
+/// one their workflow asks for (which a fork may write as it likes); the repository's own
+/// pull requests keep theirs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_gets_the_network_of_the_policy_whatever_it_asks() {
+    // The base repository, and a fork whose workflow asks for more: example.com.
+    let base = temp("net-base");
+    std::fs::create_dir_all(base.join(".runix")).unwrap();
+    std::fs::write(
+        base.join(".runix/pipeline.yml"),
+        "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    reach:\n      runner: linux\n      resources:\n        network: restricted\n        hosts:\n          allow: [example.com]\n      steps:\n        - run: |\n            echo \"interfaces $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\\n' ' ')\"\n            curl -s --max-time 20 -o /dev/null -w 'example.com %{http_code}\\n' http://example.com/ || echo 'example.com unreachable'\n",
+    )
+    .unwrap();
+    git(&base, &["init", "--quiet", "--initial-branch=main"]);
+    git(&base, &["add", "."]);
+    git(&base, &["commit", "--quiet", "-m", "app"]);
+    let inside = git(&base, &["rev-parse", "HEAD"]);
+    let fork = temp("net-fork");
+    let out = Command::new("git")
+        .args(["clone", "--quiet"])
+        .arg(&base)
+        .arg(&fork)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let outside = git(&fork, &["rev-parse", "HEAD"]);
+
+    let run = |policy: runix_api::Policy, name: &str, from_fork: bool| -> String {
+        let server = start_with(name, policy);
+        let work = temp(&format!("{name}-work"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let agent = {
+            let config = runix_runner::Config {
+                server: server.clone(),
+                token: TOKEN.into(),
+                name: "machine-n".into(),
+                capacity: 1,
+                work: work.clone(),
+                poll: Duration::from_millis(50),
+                keep: false,
+            };
+            let profile = runix_runner_agent::detect(&work);
+            let stop = stop.clone();
+            std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+        };
+        let (code, answer) = if from_fork {
+            pull_request(
+                &server,
+                "opened",
+                7,
+                (&fork, "stranger/app", &outside),
+                &base,
+            )
+        } else {
+            pull_request(&server, "opened", 8, (&base, "acme/app", &inside), &base)
+        };
+        assert_eq!(code, 201, "{answer}");
+        assert_eq!(answer["fork"], from_fork);
+        let id = answer["pipeline"].as_u64().unwrap();
+        let started = Instant::now();
+        loop {
+            let v = view(&server, id);
+            if matches!(v.jobs[0].state, JobState::Done(_)) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let log = http()
+            .get(format!(
+                "{server}{}",
+                protocol::log(Task {
+                    pipeline: id,
+                    job: 0
+                })
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        agent.join().unwrap().unwrap();
+        log
+    };
+
+    // --fork-network restricted --fork-hosts github.com: the fork's own example.com is
+    // not used; it is refused.
+    let restricted = runix_api::Policy {
+        fork_network: Some(runix_workflow::model::Network::Restricted),
+        fork_hosts: vec!["github.com".into()],
+        ..runix_api::Policy::default()
+    };
+    let log = run(restricted.clone(), "net-restricted", true);
+    assert!(
+        log.contains("policy: network: restricted to github.com, for a pull request from a fork (the policy of this server)"),
+        "{log}"
+    );
+    if !log.contains("not enforced: its allow-list") {
+        assert!(
+            log.contains("network only through its proxy, to github.com ("),
+            "{log}"
+        );
+        assert!(log.contains("example.com 403"), "{log}");
+        assert!(
+            log.contains("sandbox: network: example.com refused (not in its allow-list)"),
+            "{log}"
+        );
+    }
+
+    // --fork-network none: no network at all.
+    let none = runix_api::Policy {
+        fork_network: Some(runix_workflow::model::Network::None),
+        ..runix_api::Policy::default()
+    };
+    let log = run(none, "net-none", true);
+    assert!(
+        log.contains(
+            "policy: network: none, for a pull request from a fork (the policy of this server)"
+        ),
+        "{log}"
+    );
+    if !log.contains("not enforced: no network") {
+        assert!(log.contains("no network (a "), "{log}");
+        assert!(log.contains("interfaces lo "), "{log}");
+        assert!(
+            log.contains("example.com unreachable") || log.contains("example.com 000"),
+            "{log}"
+        );
+    }
+
+    // The repository's own pull request keeps what its workflow asks.
+    let log = run(restricted, "net-own", false);
+    assert!(!log.contains("policy:"), "{log}");
+    if !log.contains("not enforced: its allow-list") {
+        assert!(
+            log.contains("network only through its proxy, to example.com ("),
+            "{log}"
+        );
+    }
 }
