@@ -417,7 +417,12 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
     Ok(stored)
 }
 
-/// Registers, then works until `stop` is set; the jobs that are running then are
+/// The longest an agent waits before it tries again to reach a server that does not
+/// answer.
+pub const REGISTER_WAIT: Duration = Duration::from_secs(30);
+
+/// Registers (waiting for its server while it does not answer), then works until `stop`
+/// is set; the jobs that are running then are
 /// finished and reported before it returns. `say` receives what the agent does.
 pub fn serve(
     config: &Config,
@@ -461,18 +466,27 @@ pub fn serve_with(
         capacity: config.capacity.max(1),
         profile: profile.clone(),
     };
-    // With several nodes, the one that answers (the others stand by).
+    // With several nodes, the one that answers (the others stand by). Its only server
+    // not answering yet (started after it, or coming back): again, less and less often.
     let mut tries = 0usize;
+    let mut wait = Duration::from_secs(1);
     let registered = loop {
         match client.register(&register) {
             Ok(r) => break r,
-            Err(e @ Error::Unreachable(_))
-                if !stop.load(Ordering::Relaxed) && client.next_server() =>
-            {
-                say(&format!("{e}: trying {}", client.server()));
-                tries += 1;
-                if tries.is_multiple_of(config.server.split(',').count()) {
-                    std::thread::sleep(config.poll.max(Duration::from_millis(200)));
+            Err(e @ Error::Unreachable(_)) if !stop.load(Ordering::Relaxed) => {
+                if client.next_server() {
+                    say(&format!("{e}: trying {}", client.server()));
+                    tries += 1;
+                    if tries.is_multiple_of(config.server.split(',').count()) {
+                        std::thread::sleep(config.poll.max(Duration::from_millis(200)));
+                    }
+                } else {
+                    say(&format!("{e}: trying again in {} s", wait.as_secs()));
+                    let until = std::time::Instant::now() + wait;
+                    while std::time::Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    wait = (wait * 2).min(REGISTER_WAIT);
                 }
             }
             Err(e) => return Err(e),

@@ -140,13 +140,15 @@ tag: an image without one, or `latest`, is refused):
 
 - the server: one replica, replaced by stopping it first (never two on one data
   folder), its folder on a `PersistentVolumeClaim` of `--storage` (10Gi), ready and
-  alive while `/api/v1/health` answers, behind the service `runix` on port 7878. With
+  alive while `/health` answers, behind the service `runix` on port 7878. With
   `--database-secret NAME`, its state is in the PostgreSQL database whose address is the
   key `url` of that secret;
 - the agents: `--agents` replicas (2), each named after its pod, joining the server at
   `http://runix.NAMESPACE.svc:7878`, running `--capacity` jobs at once (1) within
   `--agent-cpu` (2) and `--agent-memory` (4Gi), their work in a volume of the pod.
-  They run the jobs of a Linux machine without Docker (no `container:` nor `services:`);
+  They run the jobs of a Linux machine without Docker (no `container:` nor `services:`).
+  An agent that starts before the server waits for it (as any agent whose only server
+  does not answer: it tries again, less and less often, every 30 s at most);
 - the token: the key `token` of the secret `runix` (`--secret`), made apart, never
   written in the manifests.
 

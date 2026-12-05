@@ -2,7 +2,7 @@
 //!
 //! - the **server**: one replica (`Recreate`: never two on one data folder), its files
 //!   on a volume of its own (a `PersistentVolumeClaim`), ready and alive when
-//!   `/api/v1/health` answers, behind a `Service` named `runix`; its state in PostgreSQL
+//!   `/health` answers, behind a `Service` named `runix`; its state in PostgreSQL
 //!   when a secret gives its address;
 //! - the **agents**: as many replicas as asked, each one an agent named after its pod,
 //!   that joins the server through the service and runs the jobs that a Linux machine
@@ -195,12 +195,12 @@ spec:
               containerPort: {PORT}
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /health
               port: http
             periodSeconds: 5
           livenessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /health
               port: http
             initialDelaySeconds: 10
             periodSeconds: 20
@@ -362,6 +362,9 @@ mod tests {
         let (server, agent) = (&objects[2], &objects[4]);
         assert_eq!(server["spec"]["replicas"], 1);
         assert_eq!(server["spec"]["strategy"]["type"], "Recreate");
+        // Probed where no token is asked for.
+        let probe = &server["spec"]["template"]["spec"]["containers"][0]["readinessProbe"];
+        assert_eq!(probe["httpGet"]["path"], "/health");
         assert_eq!(agent["spec"]["replicas"], 2);
         let args = &agent["spec"]["template"]["spec"]["containers"][0]["args"];
         assert_eq!(args[3], "http://runix.runix.svc:7878");
