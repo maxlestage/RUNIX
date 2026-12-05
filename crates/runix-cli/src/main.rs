@@ -487,6 +487,12 @@ enum Command {
         #[command(subcommand)]
         command: TeamCommand,
     },
+    /// The organisations of a server: the owners of the projects of its pipelines, their
+    /// jobs running and those waiting for their quota (`runix server --quota`).
+    Org {
+        #[command(subcommand)]
+        command: OrgCommand,
+    },
     /// The environments of a server (staging, production…): how a release is deployed
     /// there, and their journal.
     Env {
@@ -636,6 +642,11 @@ enum Command {
         /// (`github.com,*.crates.io`).
         #[arg(long, value_delimiter = ',', value_name = "HOSTS")]
         fork_hosts: Vec<String>,
+        /// Policy: the most jobs of an organisation (the owner of the projects of their
+        /// pipelines) that run at once: `acme=4`, or `*=8` for every organisation without
+        /// a quota of its own (repeatable). The others wait, and say why.
+        #[arg(long = "quota", value_name = "ORGANISATION=JOBS", value_parser = runix_api::Quota::parse)]
+        quotas: Vec<runix_api::Quota>,
         /// The badges of the branches (`/badge.svg?branch=main`) are served to
         /// everybody, without a token: for a public repository.
         #[arg(long)]
@@ -1226,6 +1237,17 @@ pub(crate) enum TokenCommand {
     },
     /// The name, role and permissions of the token used.
     Whoami {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum OrgCommand {
+    /// The organisations: their projects, pipelines, jobs running, held, and quota.
+    List {
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -2875,6 +2897,7 @@ fn main() -> ExitCode {
         Command::Token { command } => remote::tokens(command, &paint),
         Command::Invite { command } => remote::invitations(command, &paint),
         Command::Team { command } => remote::teams(command, &paint),
+        Command::Org { command } => remote::organisations(command, &paint),
         Command::Package { command } => remote::package(command, &paint),
         Command::Plugin { command } => plugins(command, &paint),
         Command::Lab {
@@ -3217,6 +3240,7 @@ fn main() -> ExitCode {
             isolate_forks,
             fork_network,
             fork_hosts,
+            quotas,
             public_badges,
             forge_token,
             public_url,
@@ -3256,6 +3280,7 @@ fn main() -> ExitCode {
                 isolate_forks,
                 fork_network,
                 fork_hosts,
+                quotas,
                 public_badges,
                 forge_token,
                 public_url,

@@ -30,6 +30,14 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   about in the last hour (an agent may be about to report them).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
+- **Organisations and their quotas**: an organisation is the owner of the projects of
+  its pipelines (`acme` for `https://github.com/acme/api.git`). `--quota acme=4` lets
+  acme run 4 jobs at once at most, on all the machines together, `--quota '*=8'` every
+  organisation without a quota of its own (repeatable). Beyond it, its ready jobs wait
+  and say why (`the quota of the organisation acme: 4 jobs at once, 4 running`), and go
+  as soon as one of its jobs ends; the jobs of the other organisations are not held by
+  it. `runix org list` (`GET /api/v1/organisations`) says each organisation, its
+  projects, its pipelines, its jobs running, those held by its quota, and its quota.
 - **Git webhooks** (`--webhook-secret`, or `RUNIX_WEBHOOK_SECRET`): point the forge at
   `/api/v1/hooks/git`; a push signed with that secret starts the pipeline of the
   repository when its trigger accepts it, and so does a pull request opened or updated

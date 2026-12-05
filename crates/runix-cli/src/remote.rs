@@ -52,6 +52,8 @@ pub struct ServerOptions {
     pub fork_network: Option<String>,
     /// `--fork-hosts`.
     pub fork_hosts: Vec<String>,
+    /// `--quota`.
+    pub quotas: Vec<runix_api::Quota>,
     pub public_badges: bool,
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
@@ -88,6 +90,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         isolate_forks,
         fork_network,
         fork_hosts,
+        quotas,
         public_badges,
         forge_token,
         public_url,
@@ -171,6 +174,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         assistant,
         peers,
         git_credentials,
+        quotas,
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint
@@ -2361,6 +2365,45 @@ fn scope(projects: &[String], team: Option<&String>) -> String {
         Some(t) => format!(" of the team {t}"),
         None => only(projects),
     }
+}
+
+/// `runix org …`.
+pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
+    let crate::OrgCommand::List { server, token } = command;
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = api
+        .get(protocol::ORGANISATIONS)
+        .and_then(parse::<Vec<protocol::OrganisationView>>)
+        .map(|list| {
+            if list.is_empty() {
+                println!("no organisation");
+            }
+            for o in list {
+                let quota = match o.quota {
+                    Some(q) => format!("{} running of {q} at once", o.running),
+                    None => format!("{} running, no quota", o.running),
+                };
+                let held = if o.held > 0 {
+                    paint.err(&format!(" · {} held by its quota", o.held))
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{} · {} pipeline{} · {quota}{held} · {}",
+                    o.name,
+                    o.pipelines,
+                    if o.pipelines == 1 { "" } else { "s" },
+                    if o.projects.is_empty() {
+                        "no project yet".to_owned()
+                    } else {
+                        o.projects.join(", ")
+                    }
+                );
+            }
+        });
+    done(result, paint)
 }
 
 /// `runix team …`.

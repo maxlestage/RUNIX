@@ -671,6 +671,25 @@ pub const AUDIT: &str = "/api/v1/audit";
 pub const TOKENS: &str = "/api/v1/tokens";
 /// Who a token is: its name, role and permissions.
 pub const WHOAMI: &str = "/api/v1/whoami";
+/// The organisations: the owners of the projects of the pipelines.
+pub const ORGANISATIONS: &str = "/api/v1/organisations";
+
+/// An organisation, as the server sees it: the owner of the projects of its pipelines.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrganisationView {
+    pub name: String,
+    /// Its projects that have pipelines, by name.
+    pub projects: Vec<String>,
+    pub pipelines: usize,
+    /// Its jobs running now.
+    pub running: usize,
+    /// Its jobs ready but waiting for its quota.
+    pub held: usize,
+    /// The most of its jobs that run at once, if it has a quota.
+    #[serde(default)]
+    pub quota: Option<usize>,
+}
+
 /// The teams: listed, made or changed and removed (`/{name}`).
 pub const TEAMS: &str = "/api/v1/teams";
 /// The invitations: listed, made, revoked (`/{id}`).

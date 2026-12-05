@@ -161,6 +161,8 @@ runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --require-signed-artifacts
 runix server --isolate-forks
 runix server --fork-network restricted --fork-hosts github.com,*.crates.io
+runix server --quota acme=4 --quota '*=8'
+runix org list --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org
 runix server --notify notify.yml
 runix server --peers /etc/runix/peers.yml

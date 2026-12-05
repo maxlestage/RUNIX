@@ -138,6 +138,89 @@ pub struct Policy {
     /// What opens the private repositories, by the prefix of their address
     /// (`--git-credentials`): for the server, and the clones of their jobs.
     pub git_credentials: Vec<runix_runner::credentials::GitCredential>,
+    /// The most jobs of an organisation (the owner of the projects of their pipelines)
+    /// that run at once (`--quota acme=4`, `--quota '*=8'` for every other one).
+    pub quotas: Vec<Quota>,
+}
+
+/// The most jobs of an organisation that run at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quota {
+    /// Its name, or `*` for every organisation without a quota of its own.
+    pub organisation: String,
+    pub jobs: usize,
+}
+
+impl Quota {
+    /// `acme=4`, `*=8`.
+    pub fn parse(text: &str) -> Result<Quota, String> {
+        let (organisation, jobs) = text
+            .split_once('=')
+            .ok_or_else(|| format!("`{text}`: ORGANISATION=JOBS, as acme=4 (or *=8)"))?;
+        let organisation = organisation.trim().to_ascii_lowercase();
+        let jobs: usize = jobs
+            .trim()
+            .parse()
+            .map_err(|_| format!("`{text}`: the jobs at once are a number"))?;
+        if jobs == 0 {
+            return Err(format!("`{text}`: at least one job at once"));
+        }
+        let valid = organisation == "*"
+            || (!organisation.is_empty()
+                && organisation
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
+        if !valid {
+            return Err(format!(
+                "`{text}`: an organisation is the owner of projects, as acme"
+            ));
+        }
+        Ok(Quota { organisation, jobs })
+    }
+}
+
+/// The quota of `organisation`: its own, or that of every organisation.
+fn quota_of<'a>(quotas: &'a [Quota], organisation: &str) -> Option<&'a Quota> {
+    quotas
+        .iter()
+        .find(|q| q.organisation == organisation)
+        .or_else(|| quotas.iter().find(|q| q.organisation == "*"))
+}
+
+/// The jobs running now, by organisation.
+fn running_by_organisation(pipelines: &[Pipeline]) -> std::collections::HashMap<String, usize> {
+    let mut running = std::collections::HashMap::new();
+    for p in pipelines {
+        let n = p
+            .jobs
+            .iter()
+            .filter(|j| j.state == JobState::Running)
+            .count();
+        if n > 0 {
+            *running
+                .entry(runix_auth::organisation_of(&p.source.repository))
+                .or_insert(0) += n;
+        }
+    }
+    running
+}
+
+/// Why a job of `repository` waits for its organisation, if its quota is reached.
+fn over_quota(
+    quotas: &[Quota],
+    running: &std::collections::HashMap<String, usize>,
+    repository: &str,
+) -> Option<String> {
+    let organisation = runix_auth::organisation_of(repository);
+    let quota = quota_of(quotas, &organisation)?;
+    let now = running.get(&organisation).copied().unwrap_or(0);
+    (now >= quota.jobs).then(|| {
+        format!(
+            "the quota of the organisation {organisation}: {} job{} at once, {now} running",
+            quota.jobs,
+            if quota.jobs == 1 { "" } else { "s" }
+        )
+    })
 }
 
 impl Default for Policy {
@@ -155,6 +238,7 @@ impl Default for Policy {
             assistant: None,
             peers: Vec::new(),
             git_credentials: Vec::new(),
+            quotas: Vec::new(),
         }
     }
 }
@@ -373,6 +457,8 @@ struct Inner {
     /// The shared cache: the last result of each job that keeps a cache, by repository,
     /// job, system and architecture.
     shared: std::collections::HashMap<SharedKey, runix_cache::Entry>,
+    /// The quotas of the organisations (those of the policy of the server).
+    quotas: Vec<Quota>,
 }
 
 /// An entry of the shared cache: repository, job, system (`linux`), architecture.
@@ -430,6 +516,10 @@ type Shared = Arc<Server>;
 
 /// The routes of the API, with the state in memory only.
 pub fn router(config: Config) -> Router {
+    let inner = Inner {
+        quotas: config.policy.quotas.clone(),
+        ..Inner::default()
+    };
     routes(Server {
         store: runix_artifacts::Store::new(config.data.join("artifacts")),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
@@ -438,7 +528,7 @@ pub fn router(config: Config) -> Router {
         notified: Default::default(),
         digests: Default::default(),
         config,
-        inner: Mutex::new(Inner::default()),
+        inner: Mutex::new(inner),
         db: None,
         metrics: Default::default(),
         guard: Default::default(),
@@ -451,7 +541,10 @@ pub fn router(config: Config) -> Router {
 /// The routes of the API, with the state written through to the database, and reloaded
 /// from it first.
 pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
-    let mut inner = Inner::default();
+    let mut inner = Inner {
+        quotas: config.policy.quotas.clone(),
+        ..Inner::default()
+    };
     let now = Instant::now();
     for row in db.agents().await? {
         inner.registered = inner.registered.max(row.seq);
@@ -765,6 +858,7 @@ fn routes(server: Server) -> Router {
         .route(protocol::WHOAMI, get(access::whoami))
         .route(protocol::TOKENS, get(access::list).post(access::create))
         .route(protocol::TEAMS, get(teams::list))
+        .route(protocol::ORGANISATIONS, get(organisations))
         .route(
             "/api/v1/teams/{name}",
             axum::routing::put(teams::set).delete(teams::remove),
@@ -1285,6 +1379,7 @@ impl Inner {
         };
         let (real, simulated) = (slots(false), slots(true));
         let mut placed: Vec<(bool, Need, Placement)> = Vec::new();
+        let running = running_by_organisation(&self.pipelines);
         for pipeline in self.pipelines.iter_mut().skip(first) {
             if pipeline.done {
                 continue;
@@ -1306,6 +1401,14 @@ impl Inner {
                     }
                     let planned = &pipeline.plan.jobs[i];
                     let simulation = planned.execution == Execution::Simulated;
+                    // A real job waits while its organisation runs as many as it may.
+                    if !simulation
+                        && let Some(why) =
+                            over_quota(&self.quotas, &running, &pipeline.source.repository)
+                    {
+                        pipeline.jobs[i].waiting = Some(why);
+                        continue;
+                    }
                     let need = Need::of(planned);
                     let placement = match placed
                         .iter()
@@ -1605,6 +1708,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
         .filter(|&p| !inner.pipelines[p].done && !inner.pipelines[p].paused)
         .collect();
     by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
+    let running = running_by_organisation(&inner.pipelines);
     for p in by_priority {
         let pipeline = &mut inner.pipelines[p];
         // Its ready jobs, those that failed the most in their last runs first.
@@ -1620,6 +1724,13 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
             }
             let planned = &pipeline.plan.jobs[i];
             if (planned.execution == Execution::Simulated) != mine {
+                continue;
+            }
+            // Not while its organisation runs as many jobs as it may.
+            if !mine
+                && let Some(why) = over_quota(&inner.quotas, &running, &pipeline.source.repository)
+            {
+                pipeline.jobs[i].waiting = Some(why);
                 continue;
             }
             // A job this machine cannot run is not for it: no placement among all the
@@ -2343,6 +2454,72 @@ fn view(p: &Pipeline) -> PipelineView {
         pull_request: p.pull_request,
         fork: p.fork,
     }
+}
+
+/// `GET /api/v1/organisations`: the owners of the projects of the pipelines, their
+/// projects, their jobs running now and those waiting for their quota.
+async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = access::caller(&server, &headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().await;
+    inner.sweep(server.config.offline_after);
+    inner.explain();
+    let mut all: std::collections::BTreeMap<String, protocol::OrganisationView> =
+        std::collections::BTreeMap::new();
+    // Those with a quota, even without a pipeline yet.
+    for q in inner.quotas.iter().filter(|q| q.organisation != "*") {
+        all.entry(q.organisation.clone())
+            .or_insert_with(|| protocol::OrganisationView {
+                name: q.organisation.clone(),
+                projects: Vec::new(),
+                pipelines: 0,
+                running: 0,
+                held: 0,
+                quota: None,
+            });
+    }
+    for p in &inner.pipelines {
+        let name = runix_auth::organisation_of(&p.source.repository);
+        let view = all
+            .entry(name.clone())
+            .or_insert_with(|| protocol::OrganisationView {
+                name,
+                projects: Vec::new(),
+                pipelines: 0,
+                running: 0,
+                held: 0,
+                quota: None,
+            });
+        let project = runix_auth::project_of(&p.source.repository);
+        if !view.projects.contains(&project) {
+            view.projects.push(project);
+        }
+        view.pipelines += 1;
+        view.running += p
+            .jobs
+            .iter()
+            .filter(|j| j.state == JobState::Running)
+            .count();
+        view.held += p
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.waiting
+                    .as_deref()
+                    .is_some_and(|w| w.starts_with("the quota of the organisation"))
+            })
+            .count();
+    }
+    let views: Vec<protocol::OrganisationView> = all
+        .into_values()
+        .map(|mut v| {
+            v.projects.sort();
+            v.quota = quota_of(&inner.quotas, &v.name).map(|q| q.jobs);
+            v
+        })
+        .collect();
+    Json(views).into_response()
 }
 
 async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response {
