@@ -796,7 +796,8 @@ pub struct AuditEntry {
     pub at: u64,
     /// Who: `token:` and the name of a named token, or the start of the SHA-256 of a
     /// token the server started with (never the token); `web` or `web:NAME` (a session
-    /// of the web interface), `webhook`, or `anonymous`.
+    /// of the web interface), `webhook`, `agent:NAME` (what an agent did: a job taken
+    /// or ended, an artifact published), or `anonymous`.
     pub actor: String,
     /// From where: the address, masked (`203.0.113.0/24`) or left out (`-`) as the
     /// server is told.

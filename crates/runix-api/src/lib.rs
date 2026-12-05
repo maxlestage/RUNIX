@@ -2111,8 +2111,18 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         git,
                         cache: shared,
                     };
+                    let started = format!(
+                        "job {} of pipeline {} (attempt {})",
+                        planned.id, pipeline.id, job.attempts
+                    );
+                    let agent = agent.name.clone();
                     server.persist(inner).await;
-                    return Json(assignment).into_response();
+                    let mut response = Json(assignment).into_response();
+                    response.extensions_mut().insert(guard::AgentActions {
+                        agent,
+                        actions: vec![("job.start", started)],
+                    });
+                    return response;
                 }
                 Placement::On(_) => pipeline.jobs[i].waiting = None,
                 Placement::Wait(reason) => pipeline.jobs[i].waiting = Some(reason),
@@ -2264,6 +2274,9 @@ async fn finish(
     // simulated agent never reports a real success: what it passes is simulated.
     let simulated = is_simulated(&inner.agents[me]);
     let profile = inner.agents[me].profile.clone();
+    let agent = inner.agents[me].name.clone();
+    // What the audit trail keeps of it: its end, and the artifacts it published.
+    let mut actions = Vec::new();
     if let Some(p) = inner.pipeline(pipeline) {
         let status = match result.status {
             Status::Passed if simulated => Status::Simulated,
@@ -2356,7 +2369,26 @@ async fn finish(
                 ),
             });
         }
+        let what = format!("job {} of pipeline {pipeline}", p.plan.jobs[job].id);
+        for a in &p.jobs[job].artifacts {
+            actions.push((
+                "artifact.publish",
+                format!(
+                    "artifact {} of {what}: {} file(s), {} bytes",
+                    a.name,
+                    a.files.len(),
+                    a.files.iter().map(|f| f.size).sum::<u64>()
+                ),
+            ));
+        }
         p.jobs[job].state = JobState::Done(status);
+        actions.insert(
+            0,
+            (
+                "job.finish",
+                format!("{what}: {}", observe::state_name(&p.jobs[job].state)),
+            ),
+        );
         let key = job_key(p, job);
         settle(p);
         if let Some(passed) = outcome {
@@ -2438,7 +2470,11 @@ async fn finish(
     // A deployment whose pipeline ended: succeeded, or failed (and rolled back).
     deploys::progress(&mut inner);
     server.persist(&mut inner).await;
-    StatusCode::NO_CONTENT.into_response()
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response
+        .extensions_mut()
+        .insert(guard::AgentActions { agent, actions });
+    response
 }
 
 async fn submit(
