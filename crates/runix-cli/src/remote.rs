@@ -2448,6 +2448,87 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
+/// `runix agent list|pause|resume|revoke`.
+pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
+    use crate::AgentCommand as C;
+    let (server, token, agent, action) = match command {
+        C::List { server, token } => (server, token, None, ""),
+        C::Pause {
+            agent,
+            server,
+            token,
+        } => (server, token, Some(agent), "pause"),
+        C::Resume {
+            agent,
+            server,
+            token,
+        } => (server, token, Some(agent), "resume"),
+        C::Revoke {
+            agent,
+            server,
+            token,
+        } => (server, token, Some(agent), "revoke"),
+        _ => return ExitCode::FAILURE,
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let line = |a: &protocol::AgentView| {
+        let mut state = vec![if a.online { "online" } else { "offline" }.to_owned()];
+        if a.paused {
+            state.push("paused".into());
+        }
+        if !a.organisations.is_empty() {
+            state.push(format!("reserved to {}", a.organisations.join(", ")));
+        }
+        format!(
+            "{} {} · {} {} · {}/{} running · {}",
+            a.id,
+            a.name,
+            a.platform,
+            a.architecture,
+            a.running,
+            a.capacity,
+            state.join(", ")
+        )
+    };
+    let result = match (agent, action) {
+        (None, _) => api
+            .get(protocol::AGENTS)
+            .and_then(parse::<Vec<protocol::AgentView>>)
+            .map(|list| {
+                if list.is_empty() {
+                    println!("no agent");
+                }
+                for a in &list {
+                    println!("{}", line(a));
+                }
+            }),
+        (Some(agent), "revoke") => api
+            .delete(&format!("{}/{agent}", protocol::AGENTS))
+            .and_then(parse::<protocol::AgentView>)
+            .map(|a| {
+                println!(
+                    "{} {} revoked: refused from now on{}",
+                    paint.ok("✓"),
+                    a.name,
+                    match a.running {
+                        0 => String::new(),
+                        n => format!(", its {n} job(s) back in the queue"),
+                    }
+                );
+            }),
+        (Some(agent), action) => api
+            .post(
+                &format!("{}/{agent}/{action}", protocol::AGENTS),
+                &serde_json::json!({}),
+            )
+            .and_then(parse::<protocol::AgentView>)
+            .map(|a| println!("{} {}", paint.ok("✓"), line(&a))),
+    };
+    done(result, paint)
+}
+
 /// `runix team …`.
 pub fn teams(command: crate::TeamCommand, paint: &Paint) -> ExitCode {
     use crate::TeamCommand as C;

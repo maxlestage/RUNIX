@@ -1,0 +1,365 @@
+//! Managing the runners: a real server, real agents asking for jobs.
+//!
+//! A machine reserved to acme takes the jobs of acme only; the shared ones take every
+//! job, and a job of another organisation is placed among them alone, whatever the
+//! reserved machine has free. A job no shared machine can take says which are reserved.
+//!
+//! A machine paused takes no new job, and the jobs waiting say so; resumed, it takes them
+//! again. A machine revoked is refused (told so), and the job it ran goes back to the
+//! queue. Only a role with `runners` manages them.
+
+use std::time::Duration;
+
+use runix_runner::protocol::{self, AgentView, PipelineView, Register, Source, Submit, Submitted};
+use runix_runner::{Client, Error};
+use runix_runner_agent::{Capability, Machine, Profile};
+
+const TOKEN: &str = "reserved-owner-token-0123456789";
+
+fn start() -> String {
+    let (address, stop) = start_at(None);
+    // Serves until the test ends.
+    std::mem::forget(stop);
+    format!("http://{address}")
+}
+
+/// A server on the database at `database` if any; it stops when the sender is dropped.
+fn start_at(database: Option<&str>) -> (String, std::sync::mpsc::Sender<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: std::env::temp_dir().join(format!("runix-runners-{}", std::process::id())),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    let database = database.map(str::to_owned);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = runtime.block_on(async {
+            match database {
+                Some(url) => {
+                    let db = runix_db::Db::connect(&url).await.unwrap();
+                    runix_api::open(config, db).await.unwrap()
+                }
+                None => runix_api::router(config),
+            }
+        });
+        runtime.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await
+        });
+        ready.send(()).unwrap();
+        let _ = stopped.recv();
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    });
+    started.recv_timeout(Duration::from_secs(60)).unwrap();
+    (address, stop)
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn get<T: serde::de::DeserializeOwned>(server: &str, path: &str) -> T {
+    http()
+        .get(format!("{server}{path}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap()
+}
+
+fn submit(server: &str, repository: &str) -> u64 {
+    let submitted: Submitted = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n".into(),
+            source: Source {
+                repository: repository.into(),
+                revision: "abc123".into(),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    submitted.pipeline
+}
+
+fn waiting(server: &str, pipeline: u64) -> Option<String> {
+    let view: PipelineView = get(server, &format!("/api/v1/pipelines/{pipeline}"));
+    view.jobs[0].waiting.clone()
+}
+
+fn registration(name: &str, capacity: usize, organisations: &[&str]) -> Register {
+    Register {
+        token: TOKEN.into(),
+        name: name.into(),
+        capacity,
+        organisations: organisations.iter().map(|o| (*o).to_owned()).collect(),
+        profile: Profile {
+            machine: Machine {
+                name: name.into(),
+                platform: "linux".into(),
+                execution: "real".into(),
+                architecture: "x86_64".into(),
+                os_version: String::new(),
+                cpus: 4,
+                memory: 8 << 30,
+                disk_free: 50 << 30,
+            },
+            capabilities: vec![Capability {
+                name: "docker".into(),
+                available: false,
+                detail: "test".into(),
+            }],
+            simulators: Vec::new(),
+            pools: runix_runner_agent::pools("linux", |_| false),
+        },
+    }
+}
+
+fn register(
+    server: &str,
+    name: &str,
+    capacity: usize,
+    organisations: &[&str],
+) -> Result<Client, Error> {
+    let mut client = Client::new(server);
+    client.register(&registration(name, capacity, organisations))?;
+    Ok(client)
+}
+
+#[test]
+fn a_runner_reserved_to_an_organisation_takes_its_jobs_only() {
+    let server = start();
+    for bad in ["a/b", "*", "", "a b"] {
+        match register(&server, "bad", 1, &[bad]) {
+            Err(Error::Refused(400, why)) => assert!(why.contains("not an organisation"), "{why}"),
+            Err(e) => panic!("{bad}: {e}"),
+            Ok(_) => panic!("{bad}: registered"),
+        }
+    }
+    let acme = register(&server, "acme-box", 4, &["ACME", "acme"]).unwrap();
+
+    // Only a machine reserved to acme: a job of another organisation waits, and says why.
+    let zero = submit(&server, "https://github.com/other/zero.git");
+    assert!(acme.next().unwrap().is_none());
+    assert_eq!(
+        waiting(&server, zero).as_deref(),
+        Some("acme-box: reserved to acme")
+    );
+
+    // A shared machine takes it.
+    let shared = register(&server, "shared", 2, &[]).unwrap();
+    let a = shared.next().unwrap().expect("the job of other");
+    assert_eq!(a.task.pipeline, zero);
+
+    // Another one goes to the shared machine, busier than the reserved one: it is not for
+    // the reserved one, so it does not wait for it.
+    let two = submit(&server, "https://github.com/other/two.git");
+    let b = shared.next().unwrap().expect("the second job of other");
+    assert_eq!(b.task.pipeline, two);
+
+    // The shared machine full, a third waits for it, not for the reserved one.
+    let three = submit(&server, "https://github.com/other/three.git");
+    assert!(acme.next().unwrap().is_none());
+    assert!(shared.next().unwrap().is_none());
+    let why = waiting(&server, three).expect("it waits");
+    assert!(!why.contains("acme-box"), "{why}");
+
+    // A job of acme goes to the machine reserved to it.
+    let mine = submit(&server, "git@github.com:acme/api.git");
+    let c = acme.next().unwrap().expect("the job of acme");
+    assert_eq!(c.task.pipeline, mine);
+    assert_eq!(waiting(&server, three), Some(why));
+
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    let reserved: Vec<(&str, Vec<String>)> = agents
+        .iter()
+        .map(|a| (a.name.as_str(), a.organisations.clone()))
+        .collect();
+    assert_eq!(
+        reserved,
+        [
+            ("acme-box", vec!["acme".to_owned()]),
+            ("shared", Vec::new())
+        ]
+    );
+}
+
+/// `POST /api/v1/agents/{agent}/{action}`, or `DELETE /api/v1/agents/{agent}`.
+fn manage(server: &str, token: &str, agent: &str, action: &str) -> (u16, String) {
+    let request = if action == "revoke" {
+        http()
+            .delete(format!("{server}{}/{agent}", protocol::AGENTS))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+    } else {
+        http()
+            .post(format!("{server}{}/{agent}/{action}", protocol::AGENTS))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(serde_json::json!({}))
+    };
+    let mut answer = request.unwrap();
+    (
+        answer.status().as_u16(),
+        answer.body_mut().read_to_string().unwrap(),
+    )
+}
+
+#[test]
+fn a_runner_paused_takes_no_job_and_one_revoked_is_refused() {
+    let server = start();
+    let a = register(&server, "a", 1, &[]).unwrap();
+    let b = register(&server, "b", 1, &[]).unwrap();
+
+    // Only a role with `runners` manages them.
+    let viewer: runix_auth::Created = http()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "name": "watcher", "role": "viewer" }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let (status, body) = manage(&server, &viewer.token, "a", "pause");
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("register or manage agents"), "{body}");
+    assert_eq!(manage(&server, TOKEN, "nobody", "pause").0, 404);
+
+    // Both paused: the job waits, and says why.
+    let first = submit(&server, "https://github.com/acme/api.git");
+    let (status, body) = manage(&server, TOKEN, "a", "pause");
+    assert_eq!(status, 200, "{body}");
+    let view: AgentView = serde_json::from_str(&body).unwrap();
+    assert!(view.paused);
+    let (status, _) = manage(&server, TOKEN, "agent-2", "pause");
+    assert_eq!(status, 200);
+    assert!(a.next().unwrap().is_none());
+    assert!(b.next().unwrap().is_none());
+    assert_eq!(
+        waiting(&server, first).as_deref(),
+        Some("a: paused; b: paused")
+    );
+
+    // b resumed takes it.
+    assert_eq!(manage(&server, TOKEN, "b", "resume").0, 200);
+    let job = b.next().unwrap().expect("the job, once b is resumed");
+    assert_eq!(job.task.pipeline, first);
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(
+        agents
+            .iter()
+            .map(|a| (a.name.as_str(), a.paused, a.running))
+            .collect::<Vec<_>>(),
+        [("a", true, 0), ("b", false, 1)]
+    );
+
+    // b revoked: its job goes back to the queue, and b is refused from then on.
+    let (status, body) = manage(&server, TOKEN, "b", "revoke");
+    assert_eq!(status, 200, "{body}");
+    let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{first}"));
+    assert_eq!(view.jobs[0].state, protocol::JobState::Queued);
+    match b.next() {
+        Err(Error::Refused(403, why)) => assert!(why.contains("the agent b is revoked"), "{why}"),
+        other => panic!("b is not refused: {other:?}"),
+    }
+    assert_eq!(manage(&server, TOKEN, "b", "resume").0, 404);
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(agents.len(), 1);
+
+    // a resumed takes the job b gave back.
+    assert_eq!(manage(&server, TOKEN, "a", "resume").0, 200);
+    let again = a.next().unwrap().expect("the job b gave back");
+    assert_eq!(again.task.pipeline, first);
+    let log: String = http()
+        .get(format!("{server}/api/v1/pipelines/{first}/jobs/0/log"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        log.contains("agent b was revoked: the job goes back to the queue"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_runner_paused_or_revoked_stays_so_over_a_restart() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    let a = register(&server, "a", 1, &["acme"]).unwrap();
+    let mut b = Client::new(&server);
+    let secret = b.register(&registration("b", 1, &[])).unwrap().secret;
+    let c = register(&server, "c", 1, &[]).unwrap();
+    assert_eq!(manage(&server, TOKEN, "a", "pause").0, 200);
+    assert_eq!(manage(&server, TOKEN, "b", "revoke").0, 200);
+    drop(first);
+
+    // Another server on the same database: a still paused and reserved, b still refused,
+    // c as it was; a new agent does not take the number of one before it.
+    let (address, _second) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(
+        agents
+            .iter()
+            .map(|a| (
+                a.id.as_str(),
+                a.name.as_str(),
+                a.paused,
+                a.organisations.clone()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("agent-1", "a", true, vec!["acme".to_owned()]),
+            ("agent-3", "c", false, Vec::new()),
+        ]
+    );
+    let mut refused = http()
+        .post(format!("{server}{}", protocol::NEXT))
+        .header("Authorization", format!("Bearer {secret}"))
+        .send_json(serde_json::json!({}))
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 403);
+    let why = refused.body_mut().read_to_string().unwrap();
+    assert!(why.contains("the agent b is revoked"), "{why}");
+    let d = register(&server, "d", 1, &[]).unwrap();
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(agents.last().map(|a| a.id.as_str()), Some("agent-4"));
+    drop((a, b, c, d));
+}

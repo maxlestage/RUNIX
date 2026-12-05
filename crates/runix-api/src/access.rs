@@ -32,6 +32,13 @@ fn now() -> u64 {
 /// about their jobs, the webhooks of the forge) or that anyone may reach.
 pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     use Permission::*;
+    // Pausing, resuming or revoking an agent: managing the runners.
+    if matches!(
+        route,
+        "/api/v1/agents/{agent}" | "/api/v1/agents/{agent}/pause" | "/api/v1/agents/{agent}/resume"
+    ) {
+        return Some(Permission::Runners);
+    }
     // The agents about their jobs use the secret of their registration; registering
     // (a token in the body) is checked where it is handled.
     if route.starts_with("/api/v1/agents/") {
@@ -217,7 +224,7 @@ fn describe(p: Permission) -> &'static str {
         Permission::Deploy => "deploy",
         Permission::Release => "change releases, crates or images",
         Permission::Secrets => "change secrets",
-        Permission::Runners => "register agents",
+        Permission::Runners => "register or manage agents",
         Permission::Audit => "read the audit trail",
         Permission::Admin => "do this",
         Permission::Debug => "debug jobs",
