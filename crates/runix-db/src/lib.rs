@@ -1019,6 +1019,29 @@ impl Db {
             .collect()
     }
 
+    /// Sets a security policy, by its name.
+    pub async fn save_policy(&self, name: &str, value: &serde_json::Value) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO policies (name, value) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET value = $2, updated_at = now()",
+        )
+        .bind(name)
+        .bind(Json(value))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The security policies changed while the server ran, by name.
+    pub async fn policies(&self) -> Result<Vec<(String, serde_json::Value)>, Error> {
+        let rows = sqlx::query("SELECT name, value FROM policies ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.try_get("name")?, row.try_get("value")?)))
+            .collect()
+    }
+
     /// Sets the quota of an organisation (`*` for every other one): the most of its jobs
     /// that run at once, or none.
     pub async fn save_quota(&self, organisation: &str, jobs: Option<u32>) -> Result<(), Error> {

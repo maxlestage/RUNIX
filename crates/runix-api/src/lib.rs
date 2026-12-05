@@ -34,6 +34,7 @@ mod notify;
 mod npm;
 mod observe;
 mod oci;
+mod policies;
 mod pypi;
 mod registry;
 mod releases;
@@ -557,6 +558,8 @@ struct Server {
     invitations: std::sync::RwLock<Vec<invitations::Invitation>>,
     /// The teams, whose role and projects their members take.
     teams: std::sync::RwLock<Vec<runix_auth::Team>>,
+    /// The security policies, as they are now.
+    rules: std::sync::RwLock<policies::Rules>,
 }
 
 type Shared = Arc<Server>;
@@ -574,7 +577,6 @@ pub fn router(config: Config) -> Router {
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
         digests: Default::default(),
-        config,
         inner: Mutex::new(inner),
         db: None,
         metrics: Default::default(),
@@ -582,6 +584,8 @@ pub fn router(config: Config) -> Router {
         named: Default::default(),
         invitations: Default::default(),
         teams: Default::default(),
+        rules: std::sync::RwLock::new(policies::Rules::of(&config.policy)),
+        config,
     })
 }
 
@@ -686,6 +690,9 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         }
     }
     let teams = db.teams().await?;
+    // The policies changed while it ran win over those it starts with.
+    let mut rules = policies::Rules::of(&config.policy);
+    policies::kept(&mut rules, db.policies().await?);
     // The quotas changed while it ran win over those it starts with.
     for (organisation, jobs) in db.quotas().await? {
         with_quota(
@@ -797,6 +804,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         named: std::sync::RwLock::new(named),
         invitations: std::sync::RwLock::new(invited),
         teams: std::sync::RwLock::new(teams),
+        rules: std::sync::RwLock::new(rules),
     }))
 }
 
@@ -930,6 +938,7 @@ fn routes(server: Server) -> Router {
         .route(protocol::TOKENS, get(access::list).post(access::create))
         .route(protocol::TEAMS, get(teams::list))
         .route(protocol::ORGANISATIONS, get(organisations))
+        .route(protocol::POLICIES, get(policies::list).put(policies::set))
         .route(
             "/api/v1/organisations/{name}/quota",
             axum::routing::put(set_quota),
@@ -1285,6 +1294,14 @@ impl Server {
             deploys::previews_for(inner, id);
         }
         deploys::announce(&self.config.forge, inner);
+    }
+
+    /// The security policies, as they are now.
+    fn rules(&self) -> policies::Rules {
+        self.rules
+            .read()
+            .map(|r| *r)
+            .unwrap_or_else(|_| policies::Rules::of(&self.config.policy))
     }
 
     async fn persist(&self, inner: &mut Inner) {

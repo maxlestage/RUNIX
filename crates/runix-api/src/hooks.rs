@@ -519,7 +519,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
     let origin = Origin {
         pull_request: Some(pr.number),
         fork: pr.fork,
-        isolated: pr.fork && server.config.policy.isolate_forks,
+        isolated: pr.fork && server.rules().isolate_forks,
         network: server
             .config
             .policy

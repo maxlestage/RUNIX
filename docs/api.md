@@ -14,8 +14,8 @@ starts with are owner tokens; the others are named tokens (`/api/v1/tokens`):
 - `maintainer`: `read`, `run`, `approve`, `deploy`, `release`, `debug`;
 - `developer`: `read`, `run`;
 - `viewer`: `read`;
-- `runner-admin`: `read`, `runners` (registers agents);
-- `security-admin`: `read`, `audit`, `secrets`.
+- `runner-admin`: `read`, `runners` (registers, pauses, resumes and revokes agents);
+- `security-admin`: `read`, `audit`, `secrets`, `policies` (the security policies).
 
 Every `GET` needs `read` (the audit trail: `audit`; the tokens: `admin`); starting,
 replaying, cancelling, pausing and resuming pipelines need `run`; approving or cancelling
@@ -102,6 +102,8 @@ everything but `/api/v1/nodes`.
 | `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on, and its web sessions end |
 | `GET` | `/api/v1/organisations` | token | The organisations (the owners of the projects of the pipelines): their projects, pipelines, jobs running, jobs held by their quota, and quota (`runix server --quota`) |
 | `PUT` | `/api/v1/organisations/{name}/quota` | token (admin) | `{"jobs": 6}`: the most of its jobs that run at once (`*` for every organisation without one of its own), `{"jobs": null}` for none of its own; kept over a restart, ahead of `--quota`. Answers `{"organisation", "jobs"}`, the quota it has then (that of `*` when none of its own) |
+| `GET` | `/api/v1/policies` | token | The security policies as they are now: `require_sbom`, `block_vulnerabilities` (a level, or null), `block_leaks`, `require_signed_artifacts`, `isolate_forks`, `public_badges` |
+| `PUT` | `/api/v1/policies` | token (policies) | Changes those it names (`{"require_sbom": true, "block_vulnerabilities": "high"}`, `"off"` for none), all or none; kept over a restart, ahead of the options of the server; in the audit trail as `policy.set`, with what changed |
 | `GET` | `/api/v1/teams` | token | The teams: name, role, projects, maker, and the tokens of their members that still work |
 | `PUT` | `/api/v1/teams/{name}` | token | Make or change one: `{ role, projects }`; its members take them at once, and their web sessions end |
 | `DELETE` | `/api/v1/teams/{name}` | token | Remove one: the tokens of its members are refused from then on |

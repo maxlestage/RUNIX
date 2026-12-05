@@ -342,6 +342,32 @@ async fn teams_are_kept_changed_and_removed() {
 }
 
 #[tokio::test]
+async fn policies_are_kept_and_changed() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    assert!(db.policies().await.unwrap().is_empty());
+    db.save_policy("require_sbom", &serde_json::json!(true))
+        .await
+        .unwrap();
+    db.save_policy("block_vulnerabilities", &serde_json::json!("high"))
+        .await
+        .unwrap();
+    db.save_policy("require_sbom", &serde_json::json!(false))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.policies().await.unwrap(),
+        vec![
+            (
+                "block_vulnerabilities".to_owned(),
+                serde_json::json!("high")
+            ),
+            ("require_sbom".to_owned(), serde_json::json!(false)),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn quotas_are_kept_changed_and_removed() {
     let Some(postgres) = database() else { return };
     let db = Db::connect(&postgres.url).await.unwrap();

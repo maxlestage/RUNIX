@@ -678,6 +678,46 @@ pub const WHOAMI: &str = "/api/v1/whoami";
 /// The organisations: the owners of the projects of the pipelines.
 pub const ORGANISATIONS: &str = "/api/v1/organisations";
 
+/// The security policies of the server: read by any token, changed by a role with the
+/// `policies` permission.
+pub const POLICIES: &str = "/api/v1/policies";
+
+/// The security policies of a server, as they are now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policies {
+    /// A release is published only with an SBOM among its files.
+    pub require_sbom: bool,
+    /// Nor with a known vulnerability at or above this level (`low`, `medium`, `high`,
+    /// `critical`); none: not checked.
+    pub block_vulnerabilities: Option<String>,
+    /// Nor with a credential of a known service in its files.
+    pub block_leaks: bool,
+    /// An artifact is served, and a release published, only signed by the server.
+    pub require_signed_artifacts: bool,
+    /// The jobs of a pull request from a fork run only in a container.
+    pub isolate_forks: bool,
+    /// The badges of the branches are served to everybody.
+    pub public_badges: bool,
+}
+
+/// A change of the security policies: only those it names change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPolicies {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_sbom: Option<bool>,
+    /// A level, or `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_vulnerabilities: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_leaks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_signed_artifacts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate_forks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_badges: Option<bool>,
+}
+
 /// The quota of an organisation, set while the server runs (`PUT
 /// /api/v1/organisations/{name}/quota`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

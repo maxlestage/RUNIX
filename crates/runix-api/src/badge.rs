@@ -38,7 +38,7 @@ pub(crate) async fn badge(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !server.config.policy.public_badges {
+    if !server.rules().public_badges {
         let token = crate::bearer(&headers)
             .map(|t| t.into_owned())
             .or_else(|| query.get("token").cloned());

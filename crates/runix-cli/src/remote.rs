@@ -2448,6 +2448,70 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
+/// `runix policy list|set`.
+pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
+    use crate::PolicyCommand as C;
+    let (server, token) = match &command {
+        C::List { server, token } | C::Set { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let show = |p: &protocol::Policies| {
+        let on = |b: bool| if b { "on" } else { "off" };
+        println!("require-sbom              {}", on(p.require_sbom));
+        println!(
+            "block-vulnerabilities     {}",
+            p.block_vulnerabilities.as_deref().unwrap_or("off")
+        );
+        println!("block-leaks               {}", on(p.block_leaks));
+        println!(
+            "require-signed-artifacts  {}",
+            on(p.require_signed_artifacts)
+        );
+        println!("isolate-forks             {}", on(p.isolate_forks));
+        println!("public-badges             {}", on(p.public_badges));
+    };
+    let result = match command {
+        C::List { .. } => api
+            .get(protocol::POLICIES)
+            .and_then(parse::<protocol::Policies>)
+            .map(|p| show(&p)),
+        C::Set {
+            require_sbom,
+            block_vulnerabilities,
+            block_leaks,
+            require_signed_artifacts,
+            isolate_forks,
+            public_badges,
+            ..
+        } => {
+            let set = protocol::SetPolicies {
+                require_sbom,
+                block_vulnerabilities,
+                block_leaks,
+                require_signed_artifacts,
+                isolate_forks,
+                public_badges,
+            };
+            if set == protocol::SetPolicies::default() {
+                eprintln!(
+                    "{} name a policy to change: --require-sbom on, --block-vulnerabilities high…",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+            api.put(protocol::POLICIES, &set)
+                .and_then(parse::<protocol::Policies>)
+                .map(|p| {
+                    println!("{} policies changed", paint.ok("✓"));
+                    show(&p);
+                })
+        }
+    };
+    done(result, paint)
+}
+
 /// `runix agent list|pause|resume|revoke`.
 pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
     use crate::AgentCommand as C;

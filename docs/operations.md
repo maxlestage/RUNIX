@@ -537,6 +537,22 @@ level stops it, named in the refusal; when OSV cannot be asked, nothing is publi
 (`--osv` sets the API). With `--block-leaks`, a release whose files hold a credential
 is not published.
 
+These policies, `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
+change while the server runs, at once:
+
+```sh
+runix policy list --server http://127.0.0.1:7878
+runix policy set --require-sbom on --block-vulnerabilities high --server http://127.0.0.1:7878
+runix policy set --block-vulnerabilities off --public-badges on --server http://127.0.0.1:7878
+```
+
+Any token reads them (`GET /api/v1/policies`); changing them (`PUT /api/v1/policies`)
+needs the `policies` permission (owner, admin, security-admin), and those not named stay
+as they are; a value a policy cannot hold changes none. A policy changed is kept in
+PostgreSQL and wins over the options of the server when it starts again; the audit trail
+keeps each change, who made it and what changed (`policy.set`, `policies
+block_vulnerabilities=high, public_badges=true`).
+
 ## Signed artifacts
 
 ```sh
@@ -559,7 +575,7 @@ and the refusal says which.
 The tokens given to `runix server` (`--token`, `RUNIX_TOKEN`) are owner tokens. For
 everyone and everything else, make a named token with the role it needs: `owner`,
 `admin`, `maintainer`, `developer`, `viewer`, `runner-admin` (registers agents) or
-`security-admin` (the audit trail and the secrets); see [the API](api.md) for what each
+`security-admin` (the audit trail, the secrets and the security policies); see [the API](api.md) for what each
 may do. An owner makes tokens of any role, an admin of the roles below admin. A token is
 shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
 restart), and refused once revoked or expired; revoking it ends its web sessions.

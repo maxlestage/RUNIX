@@ -493,6 +493,12 @@ enum Command {
         #[command(subcommand)]
         command: OrgCommand,
     },
+    /// The security policies of a server, changed while it runs and kept over a restart:
+    /// what a release needs, the jobs of forks, the badges.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     /// The environments of a server (staging, production…): how a release is deployed
     /// there, and their journal.
     Env {
@@ -1237,6 +1243,52 @@ pub(crate) enum TokenCommand {
     },
     /// The name, role and permissions of the token used.
     Whoami {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+/// `on` or `off`.
+fn switch(text: &str) -> Result<bool, String> {
+    match text {
+        "on" | "true" | "yes" => Ok(true),
+        "off" | "false" | "no" => Ok(false),
+        _ => Err(format!("`{text}`: on or off")),
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PolicyCommand {
+    /// The security policies, as they are now.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Change some of them at once (the `policies` permission: owner, admin,
+    /// security-admin); those not named stay as they are.
+    Set {
+        /// A release is published only with an SBOM among its files.
+        #[arg(long, value_name = "on|off", value_parser = switch)]
+        require_sbom: Option<bool>,
+        /// Nor with a known vulnerability at or above this level.
+        #[arg(long, value_name = "critical|high|medium|low|off")]
+        block_vulnerabilities: Option<String>,
+        /// Nor with a credential of a known service in its files.
+        #[arg(long, value_name = "on|off", value_parser = switch)]
+        block_leaks: Option<bool>,
+        /// An artifact is served, and a release published, only signed by the server.
+        #[arg(long, value_name = "on|off", value_parser = switch)]
+        require_signed_artifacts: Option<bool>,
+        /// The jobs of a pull request from a fork run only in a container.
+        #[arg(long, value_name = "on|off", value_parser = switch)]
+        isolate_forks: Option<bool>,
+        /// The badges of the branches are served to everybody.
+        #[arg(long, value_name = "on|off", value_parser = switch)]
+        public_badges: Option<bool>,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -2969,6 +3021,7 @@ fn main() -> ExitCode {
         Command::Invite { command } => remote::invitations(command, &paint),
         Command::Team { command } => remote::teams(command, &paint),
         Command::Org { command } => remote::organisations(command, &paint),
+        Command::Policy { command } => remote::policies(command, &paint),
         Command::Package { command } => remote::package(command, &paint),
         Command::Plugin { command } => plugins(command, &paint),
         Command::Lab {
