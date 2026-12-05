@@ -2086,10 +2086,23 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
         C::Create {
             name,
             role,
+            team,
             expires,
             projects,
             ..
         } => {
+            let role = match role.as_deref().map(runix_auth::Role::parse) {
+                Some(None) => {
+                    eprintln!(
+                        "{} --role: {}",
+                        paint.err("✗"),
+                        runix_auth::Role::ALL.map(|r| r.name()).join(", ")
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Some(Some(role)) => Some(role),
+                None => None,
+            };
             if let Some(bad) = projects.iter().find(|p| !runix_auth::valid_project(p)) {
                 eprintln!(
                     "{} --projects: `{bad}` is not a project: `owner/name`, or `owner/*`",
@@ -2097,14 +2110,6 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
-            let Some(role) = runix_auth::Role::parse(&role) else {
-                eprintln!(
-                    "{} --role: {}",
-                    paint.err("✗"),
-                    runix_auth::Role::ALL.map(|r| r.name()).join(", ")
-                );
-                return ExitCode::FAILURE;
-            };
             let expires_in = match expires
                 .as_deref()
                 .map(runix_workflow::units::parse_duration)
@@ -2123,6 +2128,7 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                     role,
                     expires_in,
                     projects,
+                    team,
                 },
             )
             .and_then(parse::<runix_auth::Created>)
@@ -2132,7 +2138,7 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                     paint.ok("✓"),
                     c.info.name,
                     c.info.role,
-                    only(&c.info.projects),
+                    scope(&c.info.projects, c.info.team.as_ref()),
                     c.info
                         .expires_at
                         .map(|at| format!(" · expires {}", when(at)))
@@ -2164,7 +2170,7 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                         "{} · {}{} · made by {} {} · {state}",
                         t.name,
                         t.role,
-                        only(&t.projects),
+                        scope(&t.projects, t.team.as_ref()),
                         t.created_by,
                         crate::ago(t.created_at)
                     );
@@ -2181,7 +2187,7 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                     "{} · {}{} · may {}",
                     w.name,
                     w.role,
-                    only(&w.projects),
+                    scope(&w.projects, w.team.as_ref()),
                     w.permissions
                         .iter()
                         .map(|p| p.name())
@@ -2235,7 +2241,7 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                     paint.ok("✓"),
                     c.info.name,
                     c.info.role,
-                    only(&c.info.projects)
+                    scope(&c.info.projects, c.info.team.as_ref())
                 );
                 println!("{}", c.token);
             });
@@ -2253,17 +2259,22 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
     let result = match command {
         C::Create {
             role,
+            team,
             projects,
             expires,
             ..
         } => {
-            let Some(role) = runix_auth::Role::parse(&role) else {
-                eprintln!(
-                    "{} --role: {}",
-                    paint.err("✗"),
-                    runix_auth::Role::ALL.map(|r| r.name()).join(", ")
-                );
-                return ExitCode::FAILURE;
+            let role = match role.as_deref().map(runix_auth::Role::parse) {
+                Some(None) => {
+                    eprintln!(
+                        "{} --role: {}",
+                        paint.err("✗"),
+                        runix_auth::Role::ALL.map(|r| r.name()).join(", ")
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Some(Some(role)) => Some(role),
+                None => None,
             };
             if let Some(bad) = projects.iter().find(|p| !runix_auth::valid_project(p)) {
                 eprintln!(
@@ -2289,6 +2300,7 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                     role,
                     projects,
                     expires_in,
+                    team,
                 },
             )
             .and_then(parse::<runix_auth::Invited>)
@@ -2298,7 +2310,7 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                     paint.ok("✓"),
                     i.info.id,
                     i.info.role,
-                    only(&i.info.projects),
+                    scope(&i.info.projects, i.info.team.as_ref()),
                     when(i.info.expires_at)
                 );
                 println!("{}", i.code);
@@ -2328,7 +2340,7 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                         "{} · {}{} · made by {} {} · {state}",
                         i.id,
                         i.role,
-                        only(&i.projects),
+                        scope(&i.projects, i.team.as_ref()),
                         i.created_by,
                         when(i.created_at)
                     );
@@ -2338,6 +2350,112 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
             .delete(&format!("{}/{id}", protocol::INVITATIONS))
             .map(|_| println!("{} invitation {id} revoked", paint.ok("✓"))),
         C::Accept { .. } => unreachable!("taken above"),
+    };
+    done(result, paint)
+}
+
+/// ` for acme/*` when a token is limited to some projects, ` of the team backend` when
+/// it belongs to a team.
+fn scope(projects: &[String], team: Option<&String>) -> String {
+    match team {
+        Some(t) => format!(" of the team {t}"),
+        None => only(projects),
+    }
+}
+
+/// `runix team …`.
+pub fn teams(command: crate::TeamCommand, paint: &Paint) -> ExitCode {
+    use crate::TeamCommand as C;
+    let (server, token) = match &command {
+        C::Set { server, token, .. }
+        | C::List { server, token }
+        | C::Delete { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let members = |m: &[String]| {
+        if m.is_empty() {
+            "no member".to_owned()
+        } else {
+            format!("members {}", m.join(", "))
+        }
+    };
+    let result = match command {
+        C::Set {
+            name,
+            role,
+            projects,
+            ..
+        } => {
+            let Some(role) = runix_auth::Role::parse(&role) else {
+                eprintln!(
+                    "{} --role: {}",
+                    paint.err("✗"),
+                    runix_auth::Role::ALL.map(|r| r.name()).join(", ")
+                );
+                return ExitCode::FAILURE;
+            };
+            if let Some(bad) = projects.iter().find(|p| !runix_auth::valid_project(p)) {
+                eprintln!(
+                    "{} --projects: `{bad}` is not a project: `owner/name`, or `owner/*`",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+            api.put(
+                &format!("{}/{name}", protocol::TEAMS),
+                &runix_auth::SetTeam { role, projects },
+            )
+            .and_then(parse::<runix_auth::Team>)
+            .map(|t| {
+                println!(
+                    "{} team {} · {}{} · {}",
+                    paint.ok("✓"),
+                    t.name,
+                    t.role,
+                    only(&t.projects),
+                    members(&t.members)
+                );
+            })
+        }
+        C::List { .. } => api
+            .get(protocol::TEAMS)
+            .and_then(parse::<Vec<runix_auth::Team>>)
+            .map(|list| {
+                if list.is_empty() {
+                    println!("no team");
+                }
+                for t in list {
+                    println!(
+                        "{} · {}{} · {} · made by {} {}",
+                        t.name,
+                        t.role,
+                        only(&t.projects),
+                        members(&t.members),
+                        t.created_by,
+                        crate::ago(t.created_at)
+                    );
+                }
+            }),
+        C::Delete { name, .. } => api
+            .delete(&format!("{}/{name}", protocol::TEAMS))
+            .and_then(parse::<runix_auth::Team>)
+            .map(|t| {
+                println!(
+                    "{} team {} removed{}",
+                    paint.ok("✓"),
+                    t.name,
+                    if t.members.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ": the tokens {} are refused from now on",
+                            t.members.join(", ")
+                        )
+                    }
+                );
+            }),
     };
     done(result, paint)
 }

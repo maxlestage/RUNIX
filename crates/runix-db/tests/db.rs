@@ -315,6 +315,27 @@ async fn environments_and_the_journal_are_kept() {
 }
 
 #[tokio::test]
+async fn teams_are_kept_changed_and_removed() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let mut team = runix_auth::Team {
+        name: "backend".into(),
+        role: runix_auth::Role::Developer,
+        projects: vec!["acme/api".into()],
+        created_at: 100,
+        created_by: "server".into(),
+        members: Vec::new(),
+    };
+    db.save_team(&team).await.unwrap();
+    assert_eq!(db.teams().await.unwrap(), vec![team.clone()]);
+    team.role = runix_auth::Role::Maintainer;
+    db.save_team(&team).await.unwrap();
+    assert_eq!(db.teams().await.unwrap(), vec![team]);
+    db.delete_team("backend").await.unwrap();
+    assert!(db.teams().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn invitations_are_kept_by_their_hash_only() {
     let Some(postgres) = database() else { return };
     let db = Db::connect(&postgres.url).await.unwrap();
@@ -322,6 +343,7 @@ async fn invitations_are_kept_by_their_hash_only() {
         id: "a1b2c3d4e5f6".into(),
         role: runix_auth::Role::Developer,
         projects: vec!["acme/*".into()],
+        team: None,
         created_at: 100,
         created_by: "server".into(),
         expires_at: 200,
@@ -354,6 +376,7 @@ async fn named_tokens_are_kept_by_their_hash_only() {
         expires_at: Some(200),
         revoked_at: None,
         projects: vec!["acme/*".into()],
+        team: Some("backend".into()),
     };
     let hash = [7u8; 32];
     db.save_token(&info, &hash).await.unwrap();

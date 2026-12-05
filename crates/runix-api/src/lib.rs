@@ -40,6 +40,7 @@ mod releases;
 mod replay;
 mod retention;
 mod rubygems;
+mod teams;
 pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
@@ -421,6 +422,8 @@ struct Server {
     named: std::sync::RwLock<Vec<access::Named>>,
     /// The invitations (the SHA-256 of their codes).
     invitations: std::sync::RwLock<Vec<invitations::Invitation>>,
+    /// The teams, whose role and projects their members take.
+    teams: std::sync::RwLock<Vec<runix_auth::Team>>,
 }
 
 type Shared = Arc<Server>;
@@ -441,6 +444,7 @@ pub fn router(config: Config) -> Router {
         guard: Default::default(),
         named: Default::default(),
         invitations: Default::default(),
+        teams: Default::default(),
     })
 }
 
@@ -531,6 +535,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             named.push(access::Named { info, hash });
         }
     }
+    let teams = db.teams().await?;
     let mut invited = Vec::new();
     for (info, stored) in db.invitations().await? {
         if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
@@ -633,6 +638,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         guard: Default::default(),
         named: std::sync::RwLock::new(named),
         invitations: std::sync::RwLock::new(invited),
+        teams: std::sync::RwLock::new(teams),
     }))
 }
 
@@ -758,6 +764,11 @@ fn routes(server: Server) -> Router {
         .route(protocol::AUDIT, get(guard::trail))
         .route(protocol::WHOAMI, get(access::whoami))
         .route(protocol::TOKENS, get(access::list).post(access::create))
+        .route(protocol::TEAMS, get(teams::list))
+        .route(
+            "/api/v1/teams/{name}",
+            axum::routing::put(teams::set).delete(teams::remove),
+        )
         .route(
             protocol::INVITATIONS,
             get(invitations::list).post(invitations::create),
@@ -1007,13 +1018,29 @@ impl Server {
                 found = Some(&t.info);
             }
         }
-        found
-            .filter(|info| info.active(now))
-            .map(|info| runix_auth::Identity {
-                name: info.name.clone(),
-                role: info.role,
-                projects: info.projects.clone(),
-            })
+        let info = found.filter(|info| info.active(now))?;
+        let (role, projects) = self.held(info)?;
+        Some(runix_auth::Identity {
+            name: info.name.clone(),
+            role,
+            projects,
+            team: info.team.clone(),
+        })
+    }
+
+    /// The role of a named token and the projects it holds for: those of its team, whatever
+    /// they are now; none when its team no longer exists.
+    fn held(&self, info: &runix_auth::TokenInfo) -> Option<(runix_auth::Role, Vec<String>)> {
+        match &info.team {
+            None => Some((info.role, info.projects.clone())),
+            Some(name) => self
+                .teams
+                .read()
+                .ok()?
+                .iter()
+                .find(|t| t.name == *name)
+                .map(|t| (t.role, t.projects.clone())),
+        }
     }
 
     /// A person or a tool with a token of the server.

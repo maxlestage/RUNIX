@@ -54,7 +54,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     if method == Method::GET || method == Method::HEAD {
         return Some(match route {
             protocol::AUDIT => Audit,
-            protocol::TOKENS | protocol::INVITATIONS => Admin,
+            protocol::TOKENS | protocol::INVITATIONS | protocol::TEAMS => Admin,
             _ => Read,
         });
     }
@@ -255,6 +255,7 @@ pub(crate) async fn whoami(State(server): State<Shared>, headers: HeaderMap) -> 
             name: who.name,
             role: who.role,
             projects: who.projects,
+            team: who.team,
         })
         .into_response(),
         Err(r) => r.into_response(),
@@ -266,11 +267,17 @@ pub(crate) async fn list(State(server): State<Shared>, headers: HeaderMap) -> Re
     if let Err(r) = caller(&server, &headers) {
         return r.into_response();
     }
-    let list: Vec<TokenInfo> = server
+    let mut list: Vec<TokenInfo> = server
         .named
         .read()
         .map(|n| n.iter().map(|t| t.info.clone()).collect())
         .unwrap_or_default();
+    // The role of a member is that of its team now.
+    for info in list.iter_mut().filter(|i| i.team.is_some()) {
+        if let Some((role, _)) = server.held(info) {
+            info.role = role;
+        }
+    }
     Json(list).into_response()
 }
 
@@ -291,25 +298,10 @@ pub(crate) async fn create(
         )
         .into_response();
     }
-    if !who.role.may_grant(new.role) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            format!(
-                "the token `{}` ({}) may not make a token of the role {}",
-                who.name, who.role, new.role
-            ),
-        )
-        .into_response();
-    }
-    if let Some(bad) = new.projects.iter().find(|p| !runix_auth::valid_project(p)) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "`{bad}` is not a project: the path of its repositories, `owner/name`, or `owner/*` for all those of an owner"
-            ),
-        )
-        .into_response();
-    }
+    let role = match grant(&server, &who, new.role, &new.projects, new.team.as_deref()) {
+        Ok(role) => role,
+        Err(r) => return r.into_response(),
+    };
     if new.expires_in == Some(0) {
         return refuse(
             StatusCode::BAD_REQUEST,
@@ -320,17 +312,70 @@ pub(crate) async fn create(
     let at = now();
     let info = TokenInfo {
         name: new.name.clone(),
-        role: new.role,
+        role,
         created_at: at,
         created_by: who.name,
         expires_at: new.expires_in.map(|s| at.saturating_add(s)),
         revoked_at: None,
         projects: new.projects.clone(),
+        team: new.team.clone(),
     };
     match issue(&server, info).await {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
         Err(r) => r.into_response(),
     }
+}
+
+/// The role a token (or an invitation) of `who` may be given: `role` with `projects`, or
+/// that of `team` (which then gives its projects too), within what `who` may grant.
+pub(crate) fn grant(
+    server: &Shared,
+    who: &Identity,
+    role: Option<Role>,
+    projects: &[String],
+    team: Option<&str>,
+) -> Result<Role, crate::Refusal> {
+    let role = match (role, team) {
+        (Some(role), None) => role,
+        (None, Some(name)) => {
+            if !projects.is_empty() {
+                return Err(refuse(
+                    StatusCode::BAD_REQUEST,
+                    format!("the projects are those of the team {name}"),
+                ));
+            }
+            server
+                .teams
+                .read()
+                .ok()
+                .and_then(|teams| teams.iter().find(|t| t.name == name).map(|t| t.role))
+                .ok_or_else(|| refuse(StatusCode::NOT_FOUND, format!("no team named {name}")))?
+        }
+        _ => {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "a role, or a team whose role it takes: one of them",
+            ));
+        }
+    };
+    if !who.role.may_grant(role) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` ({}) may not give the role {role}",
+                who.name, who.role
+            ),
+        ));
+    }
+    if let Some(bad) = projects.iter().find(|p| !runix_auth::valid_project(p)) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{bad}` is not a project: the path of its repositories, `owner/name`, or `owner/*` for all those of an owner"
+            ),
+        ));
+    }
+    Ok(role)
 }
 
 /// A new named token of `info`, kept (by its SHA-256): its value, shown this once.
@@ -387,12 +432,14 @@ pub(crate) async fn revoke(
         let Some(token) = named.iter_mut().find(|t| t.info.name == name) else {
             return refuse(StatusCode::NOT_FOUND, format!("no token named {name}")).into_response();
         };
-        if !who.role.may_grant(token.info.role) {
+        // The role it holds now: that of its team, if it has one.
+        let role = server.held(&token.info).map_or(token.info.role, |(r, _)| r);
+        if !who.role.may_grant(role) {
             return refuse(
                 StatusCode::FORBIDDEN,
                 format!(
-                    "the token `{}` ({}) may not revoke a token of the role {}",
-                    who.name, who.role, token.info.role
+                    "the token `{}` ({}) may not revoke a token of the role {role}",
+                    who.name, who.role
                 ),
             )
             .into_response();

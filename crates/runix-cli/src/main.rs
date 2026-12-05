@@ -481,6 +481,12 @@ enum Command {
         #[command(subcommand)]
         command: InviteCommand,
     },
+    /// The teams of a server: a role and its projects, which the tokens of their members
+    /// take, whatever they become.
+    Team {
+        #[command(subcommand)]
+        command: TeamCommand,
+    },
     /// The environments of a server (staging, production…): how a release is deployed
     /// there, and their journal.
     Env {
@@ -1185,8 +1191,11 @@ pub(crate) enum TokenCommand {
         /// Its name: lowercase letters, digits, `-`, `_` and `.`.
         name: String,
         /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
-        #[arg(long)]
-        role: String,
+        #[arg(long, required_unless_present = "team", conflicts_with = "team")]
+        role: Option<String>,
+        /// The team it joins: its role and projects are the team's, whatever they become.
+        #[arg(long, conflicts_with = "projects")]
+        team: Option<String>,
         /// It is refused after this long (90d, 12h…); never otherwise.
         #[arg(long)]
         expires: Option<String>,
@@ -1225,12 +1234,50 @@ pub(crate) enum TokenCommand {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum TeamCommand {
+    /// Make a team, or change it: its members take its new role and projects at once.
+    Set {
+        /// Its name: lowercase letters, digits, `-`, `_` and `.`.
+        name: String,
+        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        #[arg(long)]
+        role: String,
+        /// Its role holds only for the pipelines of these projects (`acme/app,acme/*`).
+        #[arg(long, value_delimiter = ',', value_name = "PROJECTS")]
+        projects: Vec<String>,
+        #[arg(long)]
+        server: String,
+        /// An owner's or an admin's token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The teams, their roles, projects and members.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove a team: the tokens of its members are refused from then on.
+    Delete {
+        name: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum InviteCommand {
     /// Invite someone: a code of a role, printed this once, to hand to them.
     Create {
         /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
-        #[arg(long)]
-        role: String,
+        #[arg(long, required_unless_present = "team", conflicts_with = "team")]
+        role: Option<String>,
+        /// The team the token it gives joins, instead of a role of its own.
+        #[arg(long, conflicts_with = "projects")]
+        team: Option<String>,
         /// The role holds only for the pipelines of these projects (`acme/app,acme/*`).
         #[arg(long, value_delimiter = ',', value_name = "PROJECTS")]
         projects: Vec<String>,
@@ -2827,6 +2874,7 @@ fn main() -> ExitCode {
         Command::Secret { command } => remote::secret(command, &paint),
         Command::Token { command } => remote::tokens(command, &paint),
         Command::Invite { command } => remote::invitations(command, &paint),
+        Command::Team { command } => remote::teams(command, &paint),
         Command::Package { command } => remote::package(command, &paint),
         Command::Plugin { command } => plugins(command, &paint),
         Command::Lab {

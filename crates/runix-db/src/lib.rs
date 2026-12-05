@@ -1000,6 +1000,38 @@ impl Db {
             .collect()
     }
 
+    /// Creates or changes a team.
+    pub async fn save_team(&self, team: &runix_auth::Team) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO teams (name, body) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(&team.name)
+        .bind(Json(team))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a team.
+    pub async fn delete_team(&self, name: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM teams WHERE name = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The teams, by name.
+    pub async fn teams(&self) -> Result<Vec<runix_auth::Team>, Error> {
+        let rows = sqlx::query("SELECT body FROM teams ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("team", row.try_get("body")?))
+            .collect()
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(

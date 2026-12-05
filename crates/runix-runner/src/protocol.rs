@@ -671,6 +671,8 @@ pub const AUDIT: &str = "/api/v1/audit";
 pub const TOKENS: &str = "/api/v1/tokens";
 /// Who a token is: its name, role and permissions.
 pub const WHOAMI: &str = "/api/v1/whoami";
+/// The teams: listed, made or changed and removed (`/{name}`).
+pub const TEAMS: &str = "/api/v1/teams";
 /// The invitations: listed, made, revoked (`/{id}`).
 pub const INVITATIONS: &str = "/api/v1/invitations";
 /// An invitation taken: its code for a named token, without any token.

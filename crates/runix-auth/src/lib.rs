@@ -168,6 +168,9 @@ pub struct Identity {
     /// The projects its role holds for (see [`valid_project`]); every project when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// The team its role and projects come from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 impl Identity {
@@ -177,6 +180,7 @@ impl Identity {
             name: SERVER.to_owned(),
             role: Role::Owner,
             projects: Vec::new(),
+            team: None,
         }
     }
 
@@ -264,6 +268,9 @@ pub struct TokenInfo {
     /// The projects its role holds for; every project when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// The team it belongs to: its role and projects are the team's, whatever they become.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 impl TokenInfo {
@@ -277,11 +284,41 @@ impl TokenInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewToken {
     pub name: String,
-    pub role: Role,
+    /// Its role; none when it joins a team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
     /// How long it lasts, in seconds; forever when absent.
     #[serde(default)]
     pub expires_in: Option<u64>,
     /// The projects its role holds for (see [`valid_project`]); every project when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// The team it belongs to, instead of a role and projects of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+}
+
+/// A team: a role and the projects it holds for, which the tokens of its members take,
+/// whatever they become.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Team {
+    pub name: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Seconds since 1970.
+    pub created_at: u64,
+    /// The token that made it.
+    pub created_by: String,
+    /// The names of the tokens of its members that still work (when listed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+}
+
+/// A team to make, or to change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTeam {
+    pub role: Role,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
 }
@@ -308,6 +345,9 @@ pub struct InvitationInfo {
     pub role: Role,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// The team the token it gives joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     /// Seconds since 1970.
     pub created_at: u64,
     /// The token that made it.
@@ -332,9 +372,14 @@ impl InvitationInfo {
 /// An invitation to make.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewInvitation {
-    pub role: Role,
+    /// The role of the token it gives; none when that token joins a team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// The team the token it gives joins, instead of a role and projects of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     /// How long it lasts, in seconds; [`INVITATION_LIFETIME`] when absent.
     #[serde(default)]
     pub expires_in: Option<u64>,
@@ -362,6 +407,8 @@ pub struct WhoAmI {
     pub permissions: Vec<Permission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 /// A name a token can have: lowercase letters, digits, `-`, `_` and `.`, 64 at most.
@@ -460,6 +507,7 @@ mod tests {
             expires_at: Some(100),
             revoked_at: None,
             projects: Vec::new(),
+            team: None,
         };
         assert!(info.active(99));
         assert!(!info.active(100));
