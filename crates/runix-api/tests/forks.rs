@@ -63,6 +63,16 @@ fn start_with(name: &str, policy: runix_api::Policy) -> String {
     address
 }
 
+/// A test the system here does not allow says so and stops; unless
+/// `RUNIX_REQUIRE_ISOLATION` is set (in CI, as root), where it must run, and fails.
+fn skip(why: &str) {
+    assert!(
+        std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+        "RUNIX_REQUIRE_ISOLATION: it must run here, but: {why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -396,7 +406,9 @@ fn a_fork_gets_the_network_of_the_policy_whatever_it_asks() {
         log.contains("policy: network: restricted to github.com, for a pull request from a fork (the policy of this server)"),
         "{log}"
     );
-    if !log.contains("not enforced: its allow-list") {
+    if log.contains("not enforced: its allow-list") {
+        skip(&log);
+    } else {
         assert!(
             log.contains("network only through its proxy, to github.com ("),
             "{log}"
@@ -420,7 +432,9 @@ fn a_fork_gets_the_network_of_the_policy_whatever_it_asks() {
         ),
         "{log}"
     );
-    if !log.contains("not enforced: no network") {
+    if log.contains("not enforced: no network") {
+        skip(&log);
+    } else {
         assert!(log.contains("no network (a "), "{log}");
         assert!(log.contains("interfaces lo "), "{log}");
         assert!(
@@ -432,7 +446,9 @@ fn a_fork_gets_the_network_of_the_policy_whatever_it_asks() {
     // The repository's own pull request keeps what its workflow asks.
     let log = run(restricted, "net-own", false);
     assert!(!log.contains("policy:"), "{log}");
-    if !log.contains("not enforced: its allow-list") {
+    if log.contains("not enforced: its allow-list") {
+        skip(&log);
+    } else {
         assert!(
             log.contains("network only through its proxy, to example.com ("),
             "{log}"

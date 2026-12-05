@@ -33,6 +33,25 @@ jobs:
         run: pipx install twine
       - name: Tests (website and platform)
         run: cargo test --workspace
+      # The runner is not root: there, the network of a job cannot be cut by a namespace
+      # of its own, and these tests say so and stop. Run again as root, they must run.
+      - name: Isolation as root (namespaces, allow-lists, the network of a fork)
+        run: |
+          set -euo pipefail
+          cargo test -p runix-sandbox -p runix-executor -p runix-api \
+            --test sandbox --test docker --test forks --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test) | "\(.target.name) \(.executable)"' \
+            > "$RUNNER_TEMP/isolation-tests"
+          while read -r name binary; do
+            case "$name" in
+              docker) filter=restricted ;;
+              forks) filter=network ;;
+              *) filter= ;;
+            esac
+            echo "::group::$name $filter"
+            sudo env "PATH=$PATH" HOME=/root RUNIX_REQUIRE_ISOLATION=1 "$binary" $filter --nocapture --test-threads=2
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/isolation-tests"
       - name: RUNIX checks its own pipeline
         run: cargo run -p runix-cli -- validate .runix/pipeline.yml
       - name: Browser bundle and static export

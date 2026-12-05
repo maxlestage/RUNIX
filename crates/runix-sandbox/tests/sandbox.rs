@@ -29,6 +29,16 @@ fn sh(sandbox: &Sandbox, script: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+/// A test the system here does not allow says so and stops; unless
+/// `RUNIX_REQUIRE_ISOLATION` is set (in CI, as root), where it must run, and fails.
+fn skip(why: &str) {
+    assert!(
+        std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+        "RUNIX_REQUIRE_ISOLATION: it must run here, but: {why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -85,6 +95,7 @@ fn processes_cpus_and_what_is_left_behind() {
         },
     );
     let Some(groups) = sandbox.groups().cloned() else {
+        // Control groups are not what RUNIX_REQUIRE_ISOLATION asks for: the network is.
         eprintln!("skipped: {:?}", sandbox.report());
         return;
     };
@@ -171,7 +182,7 @@ fn no_network_but_a_loopback() {
     let report = sandbox.report().join("\n");
     if sandbox.network().is_none() {
         assert!(report.contains("not enforced: no network: "), "{report}");
-        eprintln!("skipped: {report}");
+        skip(&report);
         return;
     }
     assert!(report.contains("no network (a "), "{report}");
@@ -503,7 +514,7 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
             report.contains("not enforced: its allow-list: "),
             "{report}"
         );
-        eprintln!("skipped: {report}");
+        skip(&report);
         return;
     }
     assert!(
@@ -567,10 +578,12 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
         ),
     );
     assert_eq!(code, Some(0));
-    assert!(
-        body.ends_with(" 403") && body.contains("localhost is an address inside (127.0.0.1)"),
-        "{body}"
-    );
+    // Its first address, by the resolver of the machine: 127.0.0.1 or ::1.
+    let local = ["127.0.0.1", "::1"]
+        .into_iter()
+        .find(|ip| body.contains(&format!("localhost is an address inside ({ip})")));
+    assert!(body.ends_with(" 403") && local.is_some(), "{body}");
+    let local = local.unwrap();
     let (code, body, _) = run_fenced(
         &sandbox,
         "curl -s --max-time 20 -w ' %{http_code}' http://169.254.169.254/latest/meta-data/",
@@ -588,7 +601,7 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
             "sandbox: network: example.com refused (not in its allow-list)",
             "sandbox: network: example.org refused (not in its allow-list)",
             "sandbox: network: gist.github.com refused (in its deny-list)",
-            "sandbox: network: localhost refused (an address inside, 127.0.0.1)",
+            &format!("sandbox: network: localhost refused (an address inside, {local})"),
             "sandbox: network: 169.254.169.254 refused (an address inside, 169.254.169.254)",
         ],
         "{said:?}"
@@ -614,7 +627,7 @@ fn a_host_of_the_internet_it_may_reach() {
         },
     );
     if sandbox.network() != Some(FENCE.0) {
-        eprintln!("skipped: {:?}", sandbox.report());
+        skip(&format!("{:?}", sandbox.report()));
         return;
     }
     let (code, out, err) = run_fenced(
