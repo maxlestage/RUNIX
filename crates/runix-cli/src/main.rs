@@ -791,6 +791,20 @@ enum ServerCommand {
         #[arg(last = true)]
         options: Vec<String>,
     },
+    /// Start the service of the server installed here (`runix server install`).
+    Start {
+        /// The service of the system (Linux, as root).
+        #[arg(long)]
+        system: bool,
+    },
+    /// The service of the server installed here: its state, its address, and the
+    /// health of the server it runs (every service checked, the alerts), asked with its
+    /// own token. Fails when no server is installed or it is not healthy.
+    Status {
+        /// The service of the system (Linux, as root).
+        #[arg(long)]
+        system: bool,
+    },
     /// Stop the service of the server and remove it (its folder and its database stay).
     Uninstall {
         /// The service of the system (Linux, as root).
@@ -3347,6 +3361,10 @@ fn main() -> ExitCode {
             ServerCommand::Uninstall { system } => {
                 service::uninstall(service::Kind::Server, system, &paint)
             }
+            ServerCommand::Start { system } => {
+                service::start(service::Kind::Server, system, &paint)
+            }
+            ServerCommand::Status { system } => service::status(system, &paint),
         },
         Command::Server {
             action: None,
