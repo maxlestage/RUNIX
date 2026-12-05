@@ -229,6 +229,13 @@ pub fn project_of(repository: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The organisation of a repository: the owner of its project, the first part of its
+/// path (`acme` for `https://github.com/acme/app.git`).
+pub fn organisation_of(repository: &str) -> String {
+    let project = project_of(repository);
+    project.split('/').next().unwrap_or_default().to_owned()
+}
+
 /// Whether `projects` reach `repository`: all when empty.
 pub fn covers(projects: &[String], repository: &str) -> bool {
     if projects.is_empty() {
