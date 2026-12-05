@@ -48,4 +48,5 @@ runix agent run --server http://127.0.0.1:7878
 runix pipeline submit --server http://127.0.0.1:7878 --wait
 ```
 
-The web interface is at `http://127.0.0.1:7878/` (sign in with the token).
+The web interface is at `http://127.0.0.1:7878/` (sign in with the token): it opens on an
+overview of the pipelines, the agents, the alerts in force and the latest deployments.

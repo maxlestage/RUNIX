@@ -65,6 +65,8 @@ input{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;b
 button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
 button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
 .error{color:var(--red)}
+.stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
+@media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:no-preference){.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
 "#;
@@ -734,7 +736,29 @@ fn short(revision: &str) -> &str {
     &revision[..revision.len().min(10)]
 }
 
+/// One figure of the overview: its value and what it is.
+fn stat(out: &mut String, class: &str, value: &str, what: &str) {
+    let _ = write!(
+        out,
+        "<li><b class=\"{class}\">{}</b><span>{}</span></li>",
+        esc(value),
+        esc(what)
+    );
+}
+
+/// A duration read by people: `42s`, `3m 05s`, `1h 02m`.
+fn took(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    // What is wrong now, by the rules of the alerts (they read the state themselves).
+    let alerts = crate::observe::evaluate(&server).await;
     let mut inner = server.inner.lock().await;
     if !signed_in(&mut inner, &headers) {
         return to_login();
@@ -764,6 +788,119 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         );
     } else {
         let _ = write!(body, "<p class=\"sub\">{} submitted</p>", views.len());
+    }
+    // The overview: where the pipelines stand, how often they pass and how long they
+    // take; for whoever sees everything, the machines, what is wrong and the latest
+    // deployments too.
+    let count = |o: Option<Outcome>| views.iter().filter(|v| v.outcome == o).count();
+    let (running, passed, failed) = (
+        count(None),
+        count(Some(Outcome::Passed)),
+        count(Some(Outcome::Failed)),
+    );
+    body.push_str("<h2>Overview</h2><ul class=\"stats\">");
+    stat(&mut body, "run", &running.to_string(), "running");
+    stat(&mut body, "bad", &failed.to_string(), "failed");
+    stat(&mut body, "ok", &passed.to_string(), "passed");
+    let rate = (passed * 100)
+        .checked_div(passed + failed)
+        .map_or_else(|| "–".to_owned(), |r| format!("{r}%"));
+    stat(&mut body, "", &rate, "success rate (passed or failed)");
+    let times: Vec<Duration> = inner
+        .pipelines
+        .iter()
+        .filter(|p| who.as_ref().is_none_or(|w| w.covers(&p.source.repository)))
+        .filter(|p| {
+            matches!(
+                view(p).outcome,
+                Some(Outcome::Passed | Outcome::Failed | Outcome::Hybrid)
+            )
+        })
+        .filter_map(crate::observe::took_time)
+        .collect();
+    let mean = if times.is_empty() {
+        "–".to_owned()
+    } else {
+        took(times.iter().sum::<Duration>() / times.len() as u32)
+    };
+    stat(&mut body, "", &mean, "mean time of a pipeline");
+    if everything {
+        let online = inner
+            .agents
+            .iter()
+            .filter(|a| a.online && !a.paused)
+            .count();
+        let unavailable = inner.agents.len() - online;
+        stat(&mut body, "ok", &online.to_string(), "agents online");
+        stat(
+            &mut body,
+            if unavailable > 0 { "warn" } else { "off" },
+            &unavailable.to_string(),
+            "agents offline or paused",
+        );
+        // The memory of the machines of the agents online, as they measured it.
+        let (total, available) = inner
+            .agents
+            .iter()
+            .filter(|a| a.online)
+            .filter_map(|a| a.machine.as_ref())
+            .fold((0u64, 0u64), |(t, f), m| {
+                (
+                    t + m.memory_total,
+                    f + m.memory_available.min(m.memory_total),
+                )
+            });
+        let memory = ((total - available) * 100)
+            .checked_div(total)
+            .map_or_else(|| "–".to_owned(), |m| format!("{m}%"));
+        stat(&mut body, "", &memory, "memory used on agents");
+    }
+    body.push_str("</ul>");
+    if everything {
+        body.push_str("<h2>Alerts</h2>");
+        if alerts.is_empty() {
+            body.push_str("<p class=\"empty\">No alert: all is well.</p>");
+        } else {
+            body.push_str("<ul class=\"list\">");
+            for a in &alerts {
+                let class = match a.severity.as_str() {
+                    "critical" => "bad",
+                    "warning" => "warn",
+                    _ => "off",
+                };
+                let _ = write!(
+                    body,
+                    "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+                    esc(&a.name)
+                );
+                badge(&mut body, (class, a.severity.as_str()));
+                let _ = write!(body, "</div><p class=\"why\">{}</p></li>", esc(&a.summary));
+            }
+            body.push_str("</ul>");
+        }
+        if !inner.deployments.is_empty() {
+            use runix_deploy::DeploymentState as S;
+            body.push_str("<h2>Recent deployments</h2><ul class=\"list\">");
+            for d in inner.deployments.iter().rev().take(5) {
+                let (class, word) = match d.state {
+                    S::Succeeded => ("ok", "succeeded"),
+                    S::Failed => ("bad", "failed"),
+                    S::Running => ("run", "running"),
+                    S::WaitingApproval => ("wait", "waiting for approval"),
+                    S::Cancelled => ("off", "cancelled"),
+                };
+                let _ = write!(
+                    body,
+                    "<li><a class=\"card\" href=\"/environments\"><div class=\"row\"><span class=\"name\">#{} {} → {}</span>",
+                    d.id,
+                    esc(&d.environment),
+                    esc(&d.version)
+                );
+                badge(&mut body, (class, word));
+                body.push_str("</div></a></li>");
+            }
+            body.push_str("</ul>");
+        }
     }
     body.push_str("<h2>Latest</h2>");
     if views.is_empty() {
