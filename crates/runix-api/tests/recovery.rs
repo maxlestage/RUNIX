@@ -326,6 +326,33 @@ fn a_job_survives_its_server_stopping_and_coming_back() {
             "{wanted}: {text}"
         );
     }
+    // How long it ran, from its start, kept by the first server, to its end, known by
+    // the second: a restart in the middle loses neither.
+    let metrics = http()
+        .get(format!("{server}/metrics"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .into_body()
+        .read_to_string()
+        .unwrap();
+    let sample = |series: &str| -> Option<f64> {
+        metrics
+            .lines()
+            .find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+    };
+    let ran = "{result=\"passed\",execution=\"real\"}";
+    assert_eq!(
+        sample(&format!("runix_job_duration_seconds_count{ran}")),
+        Some(1.0),
+        "{metrics}"
+    );
+    let took = sample(&format!("runix_job_duration_seconds_sum{ran}")).unwrap();
+    assert!(took >= 2.0, "{took}");
+    assert_eq!(
+        sample("runix_pipeline_duration_seconds_count{outcome=\"passed\"}"),
+        Some(1.0)
+    );
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

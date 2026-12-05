@@ -3,7 +3,7 @@
 //!
 //! - `GET /metrics` (with a token): the Prometheus text format. HTTP requests by route,
 //!   method and status, with a histogram of their durations; agents, jobs and
-//!   pipelines by state; scheduler placements and the time jobs waited in the queue
+//!   pipelines by state; how long the jobs ran and the pipelines took (histograms); scheduler placements and the time jobs waited in the queue
 //!   (a histogram), the jobs ready and the oldest wait; artifact uploads; deployments;
 //!   faults of the lab; the cache (jobs that reused a result, of their machine or of
 //!   another, or ran again, the time saved, the results shared); what each registry
@@ -80,6 +80,27 @@ impl Histogram {
         let _ = writeln!(out, "{name}_sum{braces} {}", self.sum);
         let _ = writeln!(out, "{name}_count{braces} {}", self.count);
     }
+}
+
+/// The bounds of the histograms of the jobs and pipelines, in seconds: from a second
+/// to an hour.
+const RUN_BUCKETS: [f64; 11] = [
+    1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0,
+];
+
+/// A histogram of `values` (seconds), over [`RUN_BUCKETS`].
+fn spread(out: &mut String, name: &str, labels: &str, values: &[f64]) {
+    for bound in RUN_BUCKETS {
+        let n = values.iter().filter(|v| **v <= bound).count();
+        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{bound}\"}} {n}");
+    }
+    let _ = writeln!(
+        out,
+        "{name}_bucket{{{labels},le=\"+Inf\"}} {}",
+        values.len()
+    );
+    let _ = writeln!(out, "{name}_sum{{{labels}}} {}", values.iter().sum::<f64>());
+    let _ = writeln!(out, "{name}_count{{{labels}}} {}", values.len());
 }
 
 /// What is counted as it happens.
@@ -383,9 +404,26 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
         }
         let mut jobs: BTreeMap<&str, u64> = BTreeMap::new();
         let mut outcomes: BTreeMap<&str, u64> = BTreeMap::new();
+        // How long the jobs ran, by result and execution, and the pipelines took, from
+        // the queueing of their first job to the end of their last, by outcome: from
+        // the times kept with each job, so a restart loses none.
+        let mut ran: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
+        let mut took: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
         for p in &inner.pipelines {
-            for j in &p.jobs {
+            for (j, planned) in p.jobs.iter().zip(&p.plan.jobs) {
                 *jobs.entry(state_name(&j.state)).or_default() += 1;
+                if let (JobState::Done(_), Some(started), Some(ended)) =
+                    (&j.state, j.started, j.ended)
+                    && let Ok(d) = ended.duration_since(started)
+                {
+                    let execution = match planned.execution {
+                        runix_workflow::Execution::Simulated => "simulated",
+                        _ => "real",
+                    };
+                    ran.entry((state_name(&j.state), execution))
+                        .or_default()
+                        .push(d.as_secs_f64());
+                }
             }
             let outcome = match view(p).outcome {
                 None => "running",
@@ -396,6 +434,41 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
                 Some(Outcome::Cancelled) => "cancelled",
             };
             *outcomes.entry(outcome).or_default() += 1;
+            if !["running", "waiting"].contains(&outcome)
+                && let Some(first) = p.jobs.iter().filter_map(|j| j.queued).min()
+                && let Some(last) = p.jobs.iter().filter_map(|j| j.ended).max()
+                && let Ok(d) = last.duration_since(first)
+            {
+                took.entry(outcome).or_default().push(d.as_secs_f64());
+            }
+        }
+        metric(
+            &mut out,
+            "runix_job_duration_seconds",
+            "histogram",
+            "How long the jobs kept ran on their machine, by result and execution.",
+        );
+        for ((result, execution), values) in &ran {
+            spread(
+                &mut out,
+                "runix_job_duration_seconds",
+                &format!("result=\"{result}\",execution=\"{execution}\""),
+                values,
+            );
+        }
+        metric(
+            &mut out,
+            "runix_pipeline_duration_seconds",
+            "histogram",
+            "How long the pipelines kept took, from the queueing of their first job to the end of their last, by outcome.",
+        );
+        for (outcome, values) in &took {
+            spread(
+                &mut out,
+                "runix_pipeline_duration_seconds",
+                &format!("outcome=\"{outcome}\""),
+                values,
+            );
         }
         metric(
             &mut out,

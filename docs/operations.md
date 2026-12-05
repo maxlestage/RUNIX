@@ -364,7 +364,11 @@ runix status --server http://127.0.0.1:7878
 - `GET /metrics` (with a token), in the Prometheus text format: the HTTP requests by
   route, method and status with a histogram of their durations; the agents online and
   offline, real and simulated, their running jobs and capacity; the jobs by state, the
-  pipelines by outcome; the placements of the scheduler and the time the jobs waited in
+  pipelines by outcome; how long the jobs ran on their machine, by result and real or
+  simulated (`runix_job_duration_seconds`), and the pipelines took, from the queueing
+  of their first job to the end of their last, by outcome
+  (`runix_pipeline_duration_seconds`): histograms from a second to an hour, from the
+  times kept with each job, so a restart loses none; the placements of the scheduler and the time the jobs waited in
   the queue; the uploads of artifacts by result; the deployments; the faults of the lab;
   the jobs ready and how long the oldest has waited (`runix_queue_ready_jobs`,
   `runix_queue_oldest_wait_seconds`); the cache (`runix_cache_jobs` by result: reused
