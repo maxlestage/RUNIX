@@ -8,9 +8,11 @@
 //!   faults of the lab; the cache (jobs that reused a result, of their machine or of
 //!   another, or ran again, the time saved, the results shared); what each registry
 //!   holds; the deliveries of the forges; the jobs running and the quota of each
-//!   organisation; the agents paused.
+//!   organisation; the agents paused; what the server process uses (the standard
+//!   `process_*` metrics) and its machine (CPUs, memory, load, the disk of its data).
 //! - `GET /api/v1/health`: every service checked for real: the database (a query),
-//!   the artifact store (a file written and read back), the secrets vault, the agents,
+//!   the artifact store (a file written and read back), the disk of the data (room
+//!   left), the secrets vault, the agents,
 //!   the queue (refused when jobs are ready and no machine takes any), the scheduler
 //!   (every ready job placed again, timed), the cache, the registries, the webhooks
 //!   (refused when the last delivery could not be handled).
@@ -239,6 +241,15 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
         "runix_build_info{{version=\"{}\"}} 1",
         env!("CARGO_PKG_VERSION")
     );
+    let data = server.config.data.clone();
+    if let Ok((usage, host, disk)) = tokio::task::spawn_blocking(move || {
+        use runix_runner_agent::system;
+        (system::usage(), system::host(), system::disk(&data))
+    })
+    .await
+    {
+        system_metrics(&mut out, usage, &host, disk);
+    }
     {
         let mut inner = server.inner.lock().await;
         inner.sweep(server.config.offline_after);
@@ -548,6 +559,131 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
         .into_response()
 }
 
+/// The machine the server runs on and what the server itself uses: the standard
+/// `process_*` metrics of Prometheus, then the memory, load and CPUs of the machine and
+/// the disk of the data of the server.
+fn system_metrics(
+    out: &mut String,
+    usage: Option<runix_runner_agent::system::Usage>,
+    host: &runix_runner_agent::system::Host,
+    disk: Option<runix_runner_agent::system::Disk>,
+) {
+    if let Some(u) = usage {
+        metric(
+            out,
+            "process_cpu_seconds_total",
+            "counter",
+            "CPU time the server spent, user and system, in seconds.",
+        );
+        let _ = writeln!(out, "process_cpu_seconds_total {}", u.cpu_seconds);
+        metric(
+            out,
+            "process_resident_memory_bytes",
+            "gauge",
+            "Memory the server holds resident, in bytes.",
+        );
+        let _ = writeln!(out, "process_resident_memory_bytes {}", u.resident);
+        metric(
+            out,
+            "process_virtual_memory_bytes",
+            "gauge",
+            "Virtual memory of the server, in bytes.",
+        );
+        let _ = writeln!(out, "process_virtual_memory_bytes {}", u.virtual_memory);
+        metric(
+            out,
+            "process_start_time_seconds",
+            "gauge",
+            "When the server started, in seconds since the Unix epoch.",
+        );
+        let _ = writeln!(out, "process_start_time_seconds {}", u.started);
+        if let Some(n) = u.open_files {
+            metric(
+                out,
+                "process_open_fds",
+                "gauge",
+                "Files the server holds open.",
+            );
+            let _ = writeln!(out, "process_open_fds {n}");
+        }
+        if let Some(n) = u.threads {
+            metric(out, "process_threads", "gauge", "Threads of the server.");
+            let _ = writeln!(out, "process_threads {n}");
+        }
+    }
+    metric(
+        out,
+        "runix_system_cpus",
+        "gauge",
+        "Logical CPUs of the machine the server can use.",
+    );
+    let _ = writeln!(out, "runix_system_cpus {}", host.cpus);
+    metric(
+        out,
+        "runix_system_memory_bytes",
+        "gauge",
+        "Memory of the machine of the server: all of it, and what new work can still have.",
+    );
+    let _ = writeln!(
+        out,
+        "runix_system_memory_bytes{{kind=\"total\"}} {}",
+        host.memory_total
+    );
+    let _ = writeln!(
+        out,
+        "runix_system_memory_bytes{{kind=\"available\"}} {}",
+        host.memory_available
+    );
+    if let Some(load) = host.load {
+        metric(
+            out,
+            "runix_system_load",
+            "gauge",
+            "Load average of the machine of the server, over 1, 5 and 15 minutes.",
+        );
+        for (period, l) in ["1m", "5m", "15m"].iter().zip(load) {
+            let _ = writeln!(out, "runix_system_load{{period=\"{period}\"}} {l}");
+        }
+    }
+    if let Some(d) = disk {
+        metric(
+            out,
+            "runix_data_disk_bytes",
+            "gauge",
+            "The disk the data of the server is on: its size, and what can still be written.",
+        );
+        let mount = label(&d.mount.to_string_lossy());
+        let _ = writeln!(
+            out,
+            "runix_data_disk_bytes{{mount=\"{mount}\",kind=\"total\"}} {}",
+            d.total
+        );
+        let _ = writeln!(
+            out,
+            "runix_data_disk_bytes{{mount=\"{mount}\",kind=\"available\"}} {}",
+            d.available
+        );
+    }
+}
+
+/// Whether a disk still has room enough for the server to write: down below 1 % or
+/// below 100 MB free, whichever is larger.
+fn disk_ok(total: u64, available: u64) -> bool {
+    available >= (total / 100).max(100_000_000)
+}
+
+/// A size for people: 26.1 GB, 512.0 MB.
+fn size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1e12 {
+        format!("{:.1} TB", b / 1e12)
+    } else if b >= 1e9 {
+        format!("{:.1} GB", b / 1e9)
+    } else {
+        format!("{:.1} MB", b / 1e6)
+    }
+}
+
 async fn checks(server: &crate::Server) -> Vec<Check> {
     let mut checks = vec![Check {
         service: "api".into(),
@@ -604,6 +740,34 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
             service: "artifact store".into(),
             ok: false,
             detail: e.to_string(),
+        },
+    });
+    // The disk of the data of the server: room left to write.
+    let data = server.config.data.clone();
+    let disk = tokio::task::spawn_blocking(move || runix_runner_agent::system::disk(&data))
+        .await
+        .ok()
+        .flatten();
+    checks.push(match disk {
+        Some(d) => Check {
+            service: "disk".into(),
+            ok: disk_ok(d.total, d.available),
+            detail: format!(
+                "{} free of {} on {} ({:.0} %)",
+                size(d.available),
+                size(d.total),
+                d.mount.display(),
+                if d.total == 0 {
+                    0.0
+                } else {
+                    d.available as f64 * 100.0 / d.total as f64
+                }
+            ),
+        },
+        None => Check {
+            service: "disk".into(),
+            ok: true,
+            detail: "the disk of the data could not be found".into(),
         },
     });
     checks.push(match &server.vault {
@@ -885,4 +1049,27 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
         });
     }
     Json(alerts).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_is_down_below_one_percent_or_100_mb_free() {
+        // A large disk: 1 % of it is the floor.
+        assert!(disk_ok(1_000_000_000_000, 10_000_000_000));
+        assert!(!disk_ok(1_000_000_000_000, 9_999_999_999));
+        // A small disk: 100 MB is the floor.
+        assert!(disk_ok(1_000_000_000, 100_000_000));
+        assert!(!disk_ok(1_000_000_000, 99_999_999));
+        assert!(!disk_ok(0, 0));
+    }
+
+    #[test]
+    fn sizes_read_for_people() {
+        assert_eq!(size(26_100_000_000), "26.1 GB");
+        assert_eq!(size(512_000_000), "512.0 MB");
+        assert_eq!(size(2_500_000_000_000), "2.5 TB");
+    }
 }

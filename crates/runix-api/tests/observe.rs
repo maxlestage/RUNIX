@@ -117,6 +117,7 @@ fn metrics_health_and_alerts_follow_what_happens() {
             "api",
             "database",
             "artifact store",
+            "disk",
             "secrets",
             "agents",
             "queue",
@@ -134,6 +135,13 @@ fn metrics_health_and_alerts_follow_what_happens() {
             .map(|c| (c.ok, c.detail.clone()))
             .unwrap()
     };
+    // The disk of the data: room left, and on which mount point.
+    let (ok, disk) = detail(&health, "disk");
+    assert!(ok, "{disk}");
+    assert!(
+        disk.contains(" free of ") && disk.ends_with(" %)"),
+        "{disk}"
+    );
     assert_eq!(detail(&health, "queue"), (true, "no job waiting".into()));
     assert_eq!(
         detail(&health, "webhooks"),
@@ -266,6 +274,49 @@ fn metrics_health_and_alerts_follow_what_happens() {
     // The job no machine runs is ready; nothing of the cache nor of the registries.
     assert_eq!(sample(&metrics, "runix_queue_ready_jobs"), Some(1.0));
     assert_eq!(sample(&metrics, "runix_agents_paused"), Some(0.0));
+    // What the server process uses, and its machine.
+    assert!(sample(&metrics, "process_resident_memory_bytes").unwrap() > 0.0);
+    assert!(
+        sample(&metrics, "process_virtual_memory_bytes").unwrap()
+            >= sample(&metrics, "process_resident_memory_bytes").unwrap()
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let started = sample(&metrics, "process_start_time_seconds").unwrap();
+    assert!(started > now - 3600.0 && started <= now, "{started} {now}");
+    if cfg!(target_os = "linux") {
+        assert!(sample(&metrics, "process_cpu_seconds_total").unwrap() > 0.0);
+        assert!(sample(&metrics, "process_open_fds").unwrap() >= 3.0);
+        assert!(sample(&metrics, "process_threads").unwrap() >= 1.0);
+    }
+    assert!(sample(&metrics, "runix_system_cpus").unwrap() >= 1.0);
+    let total = sample(&metrics, "runix_system_memory_bytes{kind=\"total\"}").unwrap();
+    let available = sample(&metrics, "runix_system_memory_bytes{kind=\"available\"}").unwrap();
+    assert!(total > 0.0 && available <= total);
+    if cfg!(unix) {
+        assert!(sample(&metrics, "runix_system_load{period=\"1m\"}").unwrap() >= 0.0);
+    }
+    // The disk of the data, the same mount point as the health check says.
+    let mount = metrics
+        .lines()
+        .find_map(|l| l.strip_prefix("runix_data_disk_bytes{mount=\""))
+        .and_then(|l| l.split('"').next())
+        .expect("the disk of the data is measured")
+        .to_owned();
+    assert!(disk.contains(&format!(" on {mount} (")), "{disk} {mount}");
+    let total = sample(
+        &metrics,
+        &format!("runix_data_disk_bytes{{mount=\"{mount}\",kind=\"total\"}}"),
+    )
+    .unwrap();
+    let free = sample(
+        &metrics,
+        &format!("runix_data_disk_bytes{{mount=\"{mount}\",kind=\"available\"}}"),
+    )
+    .unwrap();
+    assert!(total > 0.0 && free <= total);
     assert_eq!(
         sample(&metrics, "runix_cache_jobs{result=\"missed\"}"),
         Some(0.0)

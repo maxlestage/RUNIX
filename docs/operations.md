@@ -371,9 +371,16 @@ runix status --server http://127.0.0.1:7878
   (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, generic); the
   deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); the
   jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
-  `runix_organisation_quota`); the agents paused.
+  `runix_organisation_quota`); the agents paused; what the server process uses (the
+  standard `process_cpu_seconds_total`, `process_resident_memory_bytes`,
+  `process_virtual_memory_bytes`, `process_start_time_seconds`, and on Linux
+  `process_open_fds`, `process_threads`) and its machine (`runix_system_cpus`,
+  `runix_system_memory_bytes` total and available, `runix_system_load` over 1, 5 and
+  15 minutes outside Windows, `runix_data_disk_bytes`: the disk of `--data`, its size
+  and what can still be written).
 - `GET /api/v1/health` checks every service for real: PostgreSQL answers a query, the
-  artifact store writes a file and reads it back, the key of the secrets opens, the
+  artifact store writes a file and reads it back, the disk of `--data` has room (down
+  below 1 % or 100 MB free, whichever is larger), the key of the secrets opens, the
   agents online (and paused); the queue (down when jobs are ready and no machine takes
   any: none online, or all paused), the scheduler (every ready job placed again, timed),
   the cache (what it reused and missed, the results shared), the registries (what each
