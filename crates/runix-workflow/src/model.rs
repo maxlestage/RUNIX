@@ -148,6 +148,9 @@ pub struct Job {
     /// on its machine from their official site, kept there, first in its `PATH`.
     #[serde(default)]
     pub toolchains: IndexMap<String, Scalar>,
+    /// The shell its steps run in ([`SHELLS`]): `sh` by default, PowerShell on Windows.
+    #[serde(default)]
+    pub shell: Option<String>,
     /// The packages of the monorepo it builds or tests: it runs only when a change
     /// touches one of them (or what they depend on). Every change touches it when empty.
     #[serde(default)]
@@ -453,6 +456,9 @@ pub struct Matrix {
 
 /// The words of a matrix that are not axes.
 pub const MATRIX_WORDS: [&str; 3] = ["exclude", "include", "allow_failures"];
+
+/// The shells a job may run its steps in (`shell:`).
+pub const SHELLS: [&str; 5] = ["sh", "bash", "pwsh", "powershell", "cmd"];
 
 /// The languages whose toolchain a job may declare (`toolchains:`).
 pub const TOOLCHAINS: [&str; 5] = ["node", "go", "rust", "python", "java"];

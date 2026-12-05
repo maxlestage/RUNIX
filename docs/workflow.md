@@ -83,6 +83,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `runner` | Where it runs: an operating system or a label (`linux`, `macos`, `windows`), or `{ os, arch, labels }` |
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one |
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards |
+| `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
 | `if` | A condition on `branch`, `tag` and `event`, with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
 | `manual` | Waits for an approval (`--approve NAME` or `--approve all`, or the web interface) |
@@ -207,6 +208,39 @@ jobs:
 
 Quote a version that ends in 0 (`"1.20"`): YAML reads 1.20 as the number 1.2. A
 container brings its own tools: a job with `container:` cannot also declare toolchains.
+
+### Shell
+
+The steps of a job run in `sh`, unless it names its shell with `shell:`. On Windows,
+a job that names none runs them in PowerShell, as GitHub Actions does: PowerShell 7
+(`pwsh`) when the machine has it, else Windows PowerShell, which every Windows has.
+
+| Shell | How a step runs |
+|---|---|
+| `sh`, `bash` | `sh -c` or `bash -c`, the step as written; it fails with the exit code of its last command |
+| `pwsh`, `powershell` | The step is written to a script that stops at its first error (`$ErrorActionPreference = 'Stop'`) and ends with the exit code of the last program it ran: a program that fails fails the step |
+| `cmd` | The step is written to a batch file (`.cmd`), run with `cmd /D /E:ON /V:OFF`; it fails with the exit code of its last command |
+
+```yaml
+jobs:
+  windows:
+    runner: windows
+    steps:
+      - checkout
+      - run: |
+          $version = (Get-Content VERSION)
+          cargo build --release
+  installer:
+    runner: windows
+    shell: cmd
+    steps:
+      - run: build.cmd
+```
+
+`cmd` and `powershell` are shells of Windows: a job of another system cannot name
+them. A container runs `sh` or `bash`. Out of time or cancelled, a step on Windows is
+stopped with every process it started (its whole tree), as on Linux and macOS (its
+process group).
 
 ### Services
 

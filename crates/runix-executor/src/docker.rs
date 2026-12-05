@@ -271,12 +271,13 @@ impl Container {
     /// Runs a command of the shell of the container, in the workspace.
     pub(crate) fn run(
         &self,
+        shell: &str,
         command: &str,
         env: &[(String, String)],
         deadline: Option<Instant>,
         output: &Output,
     ) -> End {
-        self.exec(command, env, deadline, output, None)
+        self.exec(shell, command, env, deadline, output, None)
     }
 
     /// [`Container::run`], fed with `input` (see [`process::run_fed`]).
@@ -288,11 +289,12 @@ impl Container {
         output: &Output,
         input: &process::Input,
     ) -> End {
-        self.exec(command, env, deadline, output, Some(input))
+        self.exec("sh", command, env, deadline, output, Some(input))
     }
 
     fn exec(
         &self,
+        shell: &str,
         command: &str,
         env: &[(String, String)],
         deadline: Option<Instant>,
@@ -310,7 +312,7 @@ impl Container {
             exec.arg("--env").arg(key);
             exec.env(key, value);
         }
-        exec.args([&self.name, "sh", "-c", command]);
+        exec.args([&self.name, shell, "-c", command]);
         if let Some(disk) = &self.disk {
             disk.running.store(true, Ordering::SeqCst);
         }

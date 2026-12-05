@@ -23,16 +23,150 @@ pub enum End {
     Error(String),
 }
 
-fn shell(command: &str) -> Command {
-    if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
+/// The shell a step runs in (`shell:` of its job).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell {
+    Sh,
+    Bash,
+    /// PowerShell 7.
+    Pwsh,
+    /// Windows PowerShell (5.1).
+    PowerShell,
+    Cmd,
+}
+
+impl Shell {
+    /// The shell a job names (one of `runix_workflow::model::SHELLS`).
+    pub fn named(name: &str) -> Option<Shell> {
+        Some(match name {
+            "sh" => Shell::Sh,
+            "bash" => Shell::Bash,
+            "pwsh" => Shell::Pwsh,
+            "powershell" => Shell::PowerShell,
+            "cmd" => Shell::Cmd,
+            _ => return None,
+        })
     }
+
+    /// The shell of this machine, for a job that names none: `sh`; on Windows,
+    /// PowerShell 7 when it is installed, else Windows PowerShell, which every Windows
+    /// has (as GitHub Actions does).
+    pub fn here() -> Shell {
+        if !cfg!(windows) {
+            Shell::Sh
+        } else if on_path("pwsh") {
+            Shell::Pwsh
+        } else {
+            Shell::PowerShell
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Shell::Sh => "sh",
+            Shell::Bash => "bash",
+            Shell::Pwsh => "pwsh",
+            Shell::PowerShell => "powershell",
+            Shell::Cmd => "cmd",
+        }
+    }
+
+    /// The program and its arguments that run `command`, and the script it is
+    /// written to when this shell reads one from a file (removed when dropped).
+    ///
+    /// PowerShell stops at the first error (`$ErrorActionPreference = 'Stop'`) and
+    /// ends with the exit code of the last program it ran, so that a program that
+    /// fails fails the step; `cmd` ends with the exit code of its last command.
+    pub fn program(self, command: &str) -> std::io::Result<(Vec<String>, Option<Script>)> {
+        let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        Ok(match self {
+            Shell::Sh | Shell::Bash => (owned(&[self.name(), "-c", command]), None),
+            Shell::Pwsh | Shell::PowerShell => {
+                // A BOM, or Windows PowerShell reads the file in the code page of
+                // the machine.
+                let script = Script::write(
+                    "ps1",
+                    &format!(
+                        "\u{feff}$ErrorActionPreference = 'Stop'\n{command}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n"
+                    ),
+                )?;
+                let mut args = owned(&[self.name(), "-NoLogo", "-NoProfile", "-NonInteractive"]);
+                if cfg!(windows) {
+                    args.extend(owned(&["-ExecutionPolicy", "Bypass"]));
+                }
+                args.push("-File".into());
+                args.push(script.0.display().to_string());
+                (args, Some(script))
+            }
+            Shell::Cmd => {
+                let script = Script::write(
+                    "cmd",
+                    &format!(
+                        "@echo off\r\n{}\r\n",
+                        command.lines().collect::<Vec<_>>().join("\r\n")
+                    ),
+                )?;
+                let mut args = owned(&["cmd", "/D", "/E:ON", "/V:OFF", "/C", "call"]);
+                args.push(script.0.display().to_string());
+                (args, Some(script))
+            }
+        })
+    }
+}
+
+/// Whether a program of this name is in the `PATH`.
+pub fn on_path(program: &str) -> bool {
+    let file = if cfg!(windows) {
+        format!("{program}.exe")
+    } else {
+        program.to_owned()
+    };
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&file).is_file()))
+}
+
+/// The script of a step, in the temporary folder of the machine, removed when dropped.
+pub struct Script(std::path::PathBuf);
+
+impl Script {
+    fn write(extension: &str, text: &str) -> std::io::Result<Script> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "runix-step-{}-{}.{extension}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, text)?;
+        Ok(Script(path))
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The command that runs `command` in `shell`, in the sandbox of the job when it has
+/// one (not on Windows).
+fn prepare(
+    shell: Shell,
+    command: &str,
+    sandbox: Option<&runix_sandbox::Sandbox>,
+) -> Result<(Command, Option<Script>), End> {
+    let (args, script) = shell
+        .program(command)
+        .map_err(|e| End::Error(format!("its script: {e}")))?;
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let cmd = match sandbox {
+        Some(sandbox) if !cfg!(windows) => sandbox.command(&args[0], &rest),
+        _ => {
+            let mut c = Command::new(&args[0]);
+            c.args(&rest);
+            c
+        }
+    };
+    Ok((cmd, script))
 }
 
 /// Sends every line of `reader` to the output.
@@ -53,6 +187,15 @@ fn forward(reader: impl Read, stream: Stream, output: &Output) {
 
 /// Stops the command and everything it started.
 fn stop(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        // What it started too: its whole tree.
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     #[cfg(unix)]
     {
         // The command leads its own process group: stop the whole group.
@@ -66,8 +209,9 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Runs a command of the shell in `workdir`.
+/// Runs a command of `shell` in `workdir`.
 pub fn run(
+    shell: Shell,
     command: &str,
     workdir: &Path,
     env: &[(String, String)],
@@ -75,9 +219,9 @@ pub fn run(
     output: &Output,
     sandbox: Option<&runix_sandbox::Sandbox>,
 ) -> End {
-    let mut cmd = match sandbox {
-        Some(sandbox) if !cfg!(windows) => sandbox.command("sh", &["-c", command]),
-        _ => shell(command),
+    let (mut cmd, _script) = match prepare(shell, command, sandbox) {
+        Ok(prepared) => prepared,
+        Err(end) => return end,
     };
     cmd.current_dir(workdir)
         .envs(env.iter().map(|(k, v)| (k, v)));
@@ -98,9 +242,9 @@ pub fn run_fed(
     sandbox: Option<&runix_sandbox::Sandbox>,
     input: &Input,
 ) -> End {
-    let mut cmd = match sandbox {
-        Some(sandbox) if !cfg!(windows) => sandbox.command("sh", &["-c", command]),
-        _ => shell(command),
+    let (mut cmd, _script) = match prepare(Shell::Sh, command, sandbox) {
+        Ok(prepared) => prepared,
+        Err(end) => return end,
     };
     cmd.current_dir(workdir)
         .envs(env.iter().map(|(k, v)| (k, v)));

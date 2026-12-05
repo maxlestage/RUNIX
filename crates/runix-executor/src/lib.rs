@@ -16,7 +16,7 @@ pub mod federation;
 mod process;
 
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
-pub use process::Input;
+pub use process::{Input, Shell};
 mod services;
 
 use std::fs::{self, File};
@@ -1151,6 +1151,28 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
             .unwrap_or(path);
         env.push(("PATH".into(), joined.to_string_lossy().into_owned()));
     }
+    // Its shell: the one it names, or that of its machine (PowerShell on Windows).
+    let shell = match job.shell.as_deref() {
+        None if container.is_some() => Shell::Sh,
+        None => Shell::here(),
+        Some(name) => match Shell::named(name) {
+            Some(shell) => shell,
+            None => {
+                output.line(Stream::Runix, &format!("shell: no `{name}`"));
+                if let Some(sandbox) = sandbox.take() {
+                    sandbox.stop_all();
+                }
+                let _ = fs::remove_dir_all(&workdir);
+                return Attempt::Failed {
+                    step: 0,
+                    code: None,
+                };
+            }
+        },
+    };
+    if shell != Shell::Sh {
+        output.line(Stream::Runix, &format!("shell: {}", shell.name()));
+    }
     let mut artifacts = Vec::new();
     let mut result = None;
     for (index, action) in job.actions.iter().enumerate() {
@@ -1201,9 +1223,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     step_env.push((format!("RUNIX_WITH_{}", variable(key)), value.clone()));
                 }
                 let end = match &container {
-                    Some(c) => c.run(command, &step_env, deadline, output),
+                    Some(c) => c.run(shell.name(), command, &step_env, deadline, output),
                     None => {
                         let end = process::run(
+                            shell,
                             command,
                             &workdir,
                             &step_env,
@@ -1276,9 +1299,10 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 step_env.push(("RUNIX_PLUGIN_DIR".into(), dir));
                 let command = &found.manifest.run;
                 let end = match &container {
-                    Some(c) => c.run(command, &step_env, deadline, output),
+                    Some(c) => c.run("sh", command, &step_env, deadline, output),
                     None => {
                         let end = process::run(
+                            Shell::here(),
                             command,
                             &workdir,
                             &step_env,

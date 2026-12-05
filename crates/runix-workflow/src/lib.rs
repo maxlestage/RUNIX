@@ -344,6 +344,32 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 _ => {}
             }
         }
+        if let Some(shell) = &job.shell {
+            if !model::SHELLS.contains(&shell.as_str()) {
+                say(format!(
+                    "shell: no `{shell}`: the steps run in {}",
+                    model::SHELLS.join(", ")
+                ));
+            } else if job.container.is_some() && !matches!(shell.as_str(), "sh" | "bash") {
+                say(format!(
+                    "shell: a container runs `sh` or `bash`, not `{shell}`"
+                ));
+            } else if matches!(shell.as_str(), "cmd" | "powershell") {
+                let target = match (&job.runner, &job.machine) {
+                    (Some(model::Runner::Label(label)), _) => Some(label.as_str()),
+                    (Some(model::Runner::Spec(spec)), _) => Some(spec.os.as_str()),
+                    (None, Some(machine)) => Some(machine.os.as_str()),
+                    _ => None,
+                };
+                if let Some(os) = target.and_then(plan::os_of)
+                    && os != "windows"
+                {
+                    say(format!(
+                        "shell: `{shell}` is a shell of Windows, not of {os}"
+                    ));
+                }
+            }
+        }
         if !job.toolchains.is_empty() && job.container.is_some() {
             say(
                 "toolchains: a container brings its own tools (use an image that has them)"
