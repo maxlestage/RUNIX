@@ -44,6 +44,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             | "/logout"
             | "/ui.css"
             | "/api/v1/hooks/git"
+            // Its code is its credential: checked where it is taken.
+            | protocol::ACCEPT
             // Its token may be in its address: checked where it is served.
             | "/badge.svg"
     ) {
@@ -52,7 +54,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     if method == Method::GET || method == Method::HEAD {
         return Some(match route {
             protocol::AUDIT => Audit,
-            protocol::TOKENS => Admin,
+            protocol::TOKENS | protocol::INVITATIONS => Admin,
             _ => Read,
         });
     }
@@ -315,10 +317,6 @@ pub(crate) async fn create(
         )
         .into_response();
     }
-    let token = match runix_auth::generate() {
-        Ok(t) => t,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    };
     let at = now();
     let info = TokenInfo {
         name: new.name.clone(),
@@ -329,21 +327,28 @@ pub(crate) async fn create(
         revoked_at: None,
         projects: new.projects.clone(),
     };
+    match issue(&server, info).await {
+        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// A new named token of `info`, kept (by its SHA-256): its value, shown this once.
+pub(crate) async fn issue(server: &Shared, info: TokenInfo) -> Result<Created, crate::Refusal> {
+    let token = runix_auth::generate().map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let hash = crate::hash(&token);
     {
         let Ok(mut named) = server.named.write() else {
-            return refuse(
+            return Err(refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the tokens are unreadable",
-            )
-            .into_response();
+            ));
         };
-        if named.iter().any(|t| t.info.name == new.name) {
-            return refuse(
+        if named.iter().any(|t| t.info.name == info.name) {
+            return Err(refuse(
                 StatusCode::CONFLICT,
-                format!("there is a token named {} already", new.name),
-            )
-            .into_response();
+                format!("there is a token named {} already", info.name),
+            ));
         }
         named.push(Named {
             info: info.clone(),
@@ -356,9 +361,9 @@ pub(crate) async fn create(
         if let Ok(mut named) = server.named.write() {
             named.retain(|t| t.info.name != info.name);
         }
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
-    (StatusCode::CREATED, Json(Created { token, info })).into_response()
+    Ok(Created { token, info })
 }
 
 /// `DELETE /api/v1/tokens/{name}`: revoked, from now on; its sessions end.

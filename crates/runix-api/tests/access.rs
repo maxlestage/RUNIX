@@ -578,3 +578,127 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
     assert_eq!(page(&format!("/pipelines/{theirs}")).0, 403);
     assert_eq!(page("/releases").0, 403);
 }
+
+#[test]
+fn an_invitation_gives_one_token_once() {
+    let config = runix_api::Config {
+        tokens: vec![OWNER.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("invitations"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+    };
+    let api = Api(serve(runix_api::router(config)));
+    let invite = |by: &str, body: Value| api.send("POST", by, protocol::INVITATIONS, &body);
+    let accept = |code: &str, name: &str| -> (u16, String) {
+        Api::answer(
+            Api::http()
+                .post(format!("{}{}", api.0, protocol::ACCEPT))
+                .send_json(json!({ "code": code, "name": name })),
+        )
+    };
+
+    let (code, body) = invite(
+        OWNER,
+        json!({ "role": "developer", "projects": ["acme/*"] }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let invited: Value = serde_json::from_str(&body).unwrap();
+    let secret = invited["code"].as_str().unwrap().to_owned();
+    let id = invited["info"]["id"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("rnxi_"), "{secret}");
+    // 7 days when not said.
+    let info = &invited["info"];
+    assert_eq!(
+        info["expires_at"].as_u64().unwrap() - info["created_at"].as_u64().unwrap(),
+        7 * 24 * 3600
+    );
+
+    // Listed without its code.
+    let (_, list) = api.get(OWNER, protocol::INVITATIONS);
+    assert!(list.contains(&id) && !list.contains(&secret), "{list}");
+
+    // Taken, without any token: a named token of its role and projects.
+    let (code, body) = accept(&secret, "alice");
+    assert_eq!(code, 201, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let alice = created["token"].as_str().unwrap().to_owned();
+    assert_eq!(created["info"]["created_by"], "server");
+    let (code, me) = api.get(&alice, protocol::WHOAMI);
+    assert_eq!(code, 200);
+    let me: Value = serde_json::from_str(&me).unwrap();
+    assert_eq!(
+        (&me["name"], &me["role"], &me["projects"]),
+        (&json!("alice"), &json!("developer"), &json!(["acme/*"]))
+    );
+    // Once.
+    let (code, body) = accept(&secret, "mallory");
+    assert_eq!(code, 401, "{body}");
+    assert!(
+        body.contains("unknown, taken, revoked or expired"),
+        "{body}"
+    );
+    let (_, list) = api.get(OWNER, protocol::INVITATIONS);
+    let list: Vec<Value> = serde_json::from_str(&list).unwrap();
+    assert_eq!(list[0]["accepted_by"], "alice");
+    assert_eq!(
+        api.send(
+            "DELETE",
+            OWNER,
+            &format!("/api/v1/invitations/{id}"),
+            &json!(null)
+        )
+        .0,
+        409
+    );
+
+    // A name already taken leaves the invitation open.
+    let (_, body) = invite(OWNER, json!({ "role": "viewer" }));
+    let again = serde_json::from_str::<Value>(&body).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(accept(&again, "alice").0, 409);
+    assert_eq!(accept(&again, "bob").0, 201);
+
+    // An admin invites to the roles below its own, as it makes tokens.
+    let admin = api.token(OWNER, "ops", "admin", None);
+    let (code, body) = invite(&admin, json!({ "role": "owner" }));
+    assert_eq!(code, 403, "{body}");
+    let (code, body) = invite(
+        &admin,
+        json!({ "role": "maintainer", "projects": ["acme"] }),
+    );
+    assert_eq!(code, 400, "{body}");
+    // A developer does not invite.
+    assert_eq!(invite(&alice, json!({ "role": "viewer" })).0, 403);
+
+    // Revoked, expired, unknown: refused.
+    let (_, body) = invite(&admin, json!({ "role": "viewer" }));
+    let revoked: Value = serde_json::from_str(&body).unwrap();
+    let (code, body) = api.send(
+        "DELETE",
+        &admin,
+        &format!(
+            "/api/v1/invitations/{}",
+            revoked["info"]["id"].as_str().unwrap()
+        ),
+        &json!(null),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(accept(revoked["code"].as_str().unwrap(), "carol").0, 401);
+    let (_, body) = invite(&admin, json!({ "role": "viewer", "expires_in": 1 }));
+    let brief = serde_json::from_str::<Value>(&body).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(accept(&brief, "dave").0, 401);
+    assert_eq!(accept("rnxi_0000", "erin").0, 401);
+}

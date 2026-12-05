@@ -965,6 +965,41 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates an invitation, by the SHA-256 of its code.
+    pub async fn save_invitation(
+        &self,
+        info: &runix_auth::InvitationInfo,
+        hash: &[u8],
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO invitations (id, hash, body) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET body = $3, updated_at = now()",
+        )
+        .bind(&info.id)
+        .bind(hash)
+        .bind(Json(info))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The invitations and the SHA-256 of their codes, the oldest first.
+    pub async fn invitations(&self) -> Result<Vec<(runix_auth::InvitationInfo, Vec<u8>)>, Error> {
+        let rows = sqlx::query(
+            "SELECT hash, body FROM invitations ORDER BY (body->>'created_at')::BIGINT, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    decode("invitation", row.try_get("body")?)?,
+                    row.try_get("hash")?,
+                ))
+            })
+            .collect()
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(

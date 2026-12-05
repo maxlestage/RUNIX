@@ -27,6 +27,7 @@ mod forge;
 mod generic;
 mod guard;
 mod hooks;
+mod invitations;
 mod lab;
 mod maven;
 mod notify;
@@ -418,6 +419,8 @@ struct Server {
     digests: std::sync::Mutex<std::collections::HashMap<usize, SystemTime>>,
     /// The named tokens (their SHA-256), with their roles.
     named: std::sync::RwLock<Vec<access::Named>>,
+    /// The invitations (the SHA-256 of their codes).
+    invitations: std::sync::RwLock<Vec<invitations::Invitation>>,
 }
 
 type Shared = Arc<Server>;
@@ -437,6 +440,7 @@ pub fn router(config: Config) -> Router {
         metrics: Default::default(),
         guard: Default::default(),
         named: Default::default(),
+        invitations: Default::default(),
     })
 }
 
@@ -525,6 +529,12 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     for (info, stored) in db.tokens().await? {
         if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
             named.push(access::Named { info, hash });
+        }
+    }
+    let mut invited = Vec::new();
+    for (info, stored) in db.invitations().await? {
+        if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
+            invited.push(invitations::Invitation { info, hash });
         }
     }
     let vault = runix_secrets::Vault::open(&config.data.join("secrets.key"));
@@ -622,6 +632,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         metrics: Default::default(),
         guard: Default::default(),
         named: std::sync::RwLock::new(named),
+        invitations: std::sync::RwLock::new(invited),
     }))
 }
 
@@ -747,6 +758,15 @@ fn routes(server: Server) -> Router {
         .route(protocol::AUDIT, get(guard::trail))
         .route(protocol::WHOAMI, get(access::whoami))
         .route(protocol::TOKENS, get(access::list).post(access::create))
+        .route(
+            protocol::INVITATIONS,
+            get(invitations::list).post(invitations::create),
+        )
+        .route(protocol::ACCEPT, post(invitations::accept))
+        .route(
+            "/api/v1/invitations/{id}",
+            axum::routing::delete(invitations::revoke),
+        )
         .route(
             "/api/v1/tokens/{name}",
             axum::routing::delete(access::revoke),

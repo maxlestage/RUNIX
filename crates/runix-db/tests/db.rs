@@ -315,6 +315,34 @@ async fn environments_and_the_journal_are_kept() {
 }
 
 #[tokio::test]
+async fn invitations_are_kept_by_their_hash_only() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let mut info = runix_auth::InvitationInfo {
+        id: "a1b2c3d4e5f6".into(),
+        role: runix_auth::Role::Developer,
+        projects: vec!["acme/*".into()],
+        created_at: 100,
+        created_by: "server".into(),
+        expires_at: 200,
+        accepted_by: None,
+        accepted_at: None,
+        revoked_at: None,
+    };
+    let hash = [9u8; 32];
+    db.save_invitation(&info, &hash).await.unwrap();
+    assert_eq!(
+        db.invitations().await.unwrap(),
+        vec![(info.clone(), hash.to_vec())]
+    );
+    // Taken: the same row, changed.
+    info.accepted_by = Some("alice".into());
+    info.accepted_at = Some(150);
+    db.save_invitation(&info, &hash).await.unwrap();
+    assert_eq!(db.invitations().await.unwrap(), vec![(info, hash.to_vec())]);
+}
+
+#[tokio::test]
 async fn named_tokens_are_kept_by_their_hash_only() {
     let Some(postgres) = database() else { return };
     let db = Db::connect(&postgres.url).await.unwrap();

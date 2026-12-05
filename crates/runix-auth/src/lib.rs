@@ -293,6 +293,67 @@ pub struct Created {
     pub info: TokenInfo,
 }
 
+/// What tells an invitation code from a token.
+pub const INVITATION_PREFIX: &str = "rnxi_";
+
+/// How long an invitation lasts when its maker does not say: 7 days.
+pub const INVITATION_LIFETIME: u64 = 7 * 24 * 3600;
+
+/// An invitation, as it is listed (never its code): taken once, for a named token of its
+/// role and projects, before it expires.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationInfo {
+    /// The start of the SHA-256 of its code, in hexadecimal: what names it.
+    pub id: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Seconds since 1970.
+    pub created_at: u64,
+    /// The token that made it.
+    pub created_by: String,
+    pub expires_at: u64,
+    /// The token it gave, once taken.
+    #[serde(default)]
+    pub accepted_by: Option<String>,
+    #[serde(default)]
+    pub accepted_at: Option<u64>,
+    #[serde(default)]
+    pub revoked_at: Option<u64>,
+}
+
+impl InvitationInfo {
+    /// Neither taken, revoked nor expired at `now`.
+    pub fn open(&self, now: u64) -> bool {
+        self.accepted_by.is_none() && self.revoked_at.is_none() && now < self.expires_at
+    }
+}
+
+/// An invitation to make.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewInvitation {
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// How long it lasts, in seconds; [`INVITATION_LIFETIME`] when absent.
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+}
+
+/// An invitation just made: its code is shown this once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invited {
+    pub code: String,
+    pub info: InvitationInfo,
+}
+
+/// An invitation taken: its code, and the name of the token it gives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accept {
+    pub code: String,
+    pub name: String,
+}
+
 /// Who a token is, with what it may do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoAmI {
@@ -316,10 +377,19 @@ pub fn valid_name(name: &str) -> bool {
 
 /// A new token: `rnx_` and 32 random bytes in hexadecimal.
 pub fn generate() -> Result<String, String> {
+    random(PREFIX)
+}
+
+/// A new invitation code: `rnxi_` and 32 random bytes in hexadecimal.
+pub fn generate_invitation() -> Result<String, String> {
+    random(INVITATION_PREFIX)
+}
+
+fn random(prefix: &str) -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("{PREFIX}{hex}"))
+    Ok(format!("{prefix}{hex}"))
 }
 
 #[cfg(test)]

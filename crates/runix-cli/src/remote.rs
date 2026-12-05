@@ -2193,6 +2193,155 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
+/// `runix invite …`.
+pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
+    use crate::InviteCommand as C;
+    let since = |at: u64| -> (u64, bool) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        (at.abs_diff(now), at > now)
+    };
+    let when = |at: u64| {
+        if since(at).1 {
+            crate::within(at)
+        } else {
+            crate::ago(at)
+        }
+    };
+    if let C::Accept { code, name, server } = command {
+        let Some(code) = code.or_else(|| std::env::var("RUNIX_INVITATION").ok()) else {
+            eprintln!(
+                "{} an invitation code is needed: set RUNIX_INVITATION (or give it)",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        };
+        let server = server.trim_end_matches('/').to_owned();
+        let calls = Calls {
+            server: server.clone(),
+            auth: String::new(),
+        };
+        let result = calls
+            .answer(
+                http()
+                    .post(format!("{server}{}", protocol::ACCEPT))
+                    .send_json(&runix_auth::Accept { code, name }),
+            )
+            .and_then(parse::<runix_auth::Created>)
+            .map(|c| {
+                eprintln!(
+                    "{} token {} · {}{} · shown this once, keep it now:",
+                    paint.ok("✓"),
+                    c.info.name,
+                    c.info.role,
+                    only(&c.info.projects)
+                );
+                println!("{}", c.token);
+            });
+        return done(result, paint);
+    }
+    let (server, token) = match &command {
+        C::Create { server, token, .. }
+        | C::List { server, token }
+        | C::Revoke { server, token, .. } => (server.clone(), token.clone()),
+        C::Accept { .. } => unreachable!("taken above"),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = match command {
+        C::Create {
+            role,
+            projects,
+            expires,
+            ..
+        } => {
+            let Some(role) = runix_auth::Role::parse(&role) else {
+                eprintln!(
+                    "{} --role: {}",
+                    paint.err("✗"),
+                    runix_auth::Role::ALL.map(|r| r.name()).join(", ")
+                );
+                return ExitCode::FAILURE;
+            };
+            if let Some(bad) = projects.iter().find(|p| !runix_auth::valid_project(p)) {
+                eprintln!(
+                    "{} --projects: `{bad}` is not a project: `owner/name`, or `owner/*`",
+                    paint.err("✗")
+                );
+                return ExitCode::FAILURE;
+            }
+            let expires_in = match expires
+                .as_deref()
+                .map(runix_workflow::units::parse_duration)
+                .transpose()
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("{} --expires: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            api.post(
+                protocol::INVITATIONS,
+                &runix_auth::NewInvitation {
+                    role,
+                    projects,
+                    expires_in,
+                },
+            )
+            .and_then(parse::<runix_auth::Invited>)
+            .map(|i| {
+                eprintln!(
+                    "{} invitation {} · {}{} · expires {} · shown this once, hand it over:",
+                    paint.ok("✓"),
+                    i.info.id,
+                    i.info.role,
+                    only(&i.info.projects),
+                    when(i.info.expires_at)
+                );
+                println!("{}", i.code);
+            })
+        }
+        C::List { .. } => api
+            .get(protocol::INVITATIONS)
+            .and_then(parse::<Vec<runix_auth::InvitationInfo>>)
+            .map(|list| {
+                if list.is_empty() {
+                    println!("no invitation");
+                }
+                for i in list {
+                    let state = match (&i.accepted_by, i.accepted_at, i.revoked_at) {
+                        (Some(name), at, _) => {
+                            paint.ok(&format!("taken by {name} {}", when(at.unwrap_or(0))))
+                        }
+                        (None, _, Some(at)) => paint.err(&format!("revoked {}", when(at))),
+                        (None, _, None) if !since(i.expires_at).1 => {
+                            paint.err(&format!("expired {}", when(i.expires_at)))
+                        }
+                        (None, _, None) => {
+                            paint.ok(&format!("open, expires {}", when(i.expires_at)))
+                        }
+                    };
+                    println!(
+                        "{} · {}{} · made by {} {} · {state}",
+                        i.id,
+                        i.role,
+                        only(&i.projects),
+                        i.created_by,
+                        when(i.created_at)
+                    );
+                }
+            }),
+        C::Revoke { id, .. } => api
+            .delete(&format!("{}/{id}", protocol::INVITATIONS))
+            .map(|_| println!("{} invitation {id} revoked", paint.ok("✓"))),
+        C::Accept { .. } => unreachable!("taken above"),
+    };
+    done(result, paint)
+}
+
 /// ` for acme/app, acme/*` when a token is limited to some projects.
 fn only(projects: &[String]) -> String {
     if projects.is_empty() {
