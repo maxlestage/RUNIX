@@ -9,7 +9,7 @@ use runix_runner_agent::{Machine, Profile};
 
 const TOKEN: &str = "ui-test-token-0123456789";
 
-fn start() -> String {
+fn start(name: &str) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -17,7 +17,7 @@ fn start() -> String {
         tokens: vec![TOKEN.to_owned()],
         offline_after: Duration::from_secs(30),
         webhook_secret: None,
-        data: std::env::temp_dir().join(format!("runix-data-{}", std::process::id())),
+        data: std::env::temp_dir().join(format!("runix-ui-{name}-{}", std::process::id())),
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
@@ -94,7 +94,7 @@ fn profile() -> Profile {
 
 #[test]
 fn signing_in_then_following_a_pipeline_down_to_its_log() {
-    let server = start();
+    let server = start("follow");
 
     // Signed out: every page leads to the sign-in page.
     let (code, _, headers) = get(&format!("{server}/"), None);
@@ -201,4 +201,124 @@ fn signing_in_then_following_a_pipeline_down_to_its_log() {
     assert_eq!(response.status(), 303);
     assert_eq!(get(&format!("{server}/"), Some(&session)).0, 303);
     assert_eq!(get(&format!("{server}/ui.css"), None).0, 200);
+}
+
+#[test]
+fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
+    let server = start("overview");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+
+    // Nothing yet: no rate, no time, no agent, nothing wrong.
+    let (_, html, _) = get(&format!("{server}/"), Some(&session));
+    assert!(html.contains("<h2>Overview</h2>"), "{html}");
+    assert!(
+        html.contains("<b class=\"\">–</b><span>success rate"),
+        "{html}"
+    );
+    assert!(html.contains("No alert"), "{html}");
+
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    // Its machine: 4 GB, 1 GB of it still free.
+    agent
+        .heartbeat(
+            Vec::new(),
+            Some(protocol::MachineLoad {
+                memory_total: 4 << 30,
+                memory_available: 1 << 30,
+                load: None,
+                disk_total: 100 << 30,
+                disk_available: 50 << 30,
+            }),
+        )
+        .unwrap();
+    let submit = |runner: &str| {
+        let response = browser()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!(
+                    "jobs:\n  build:\n    runner: {runner}\n    steps:\n      - run: make\n"
+                ),
+                source: Source {
+                    repository: "https://example.org/app.git".into(),
+                    revision: "0123456789abcdef".into(),
+                },
+                branch: None,
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    };
+    let result = |status| runix_executor::JobResult {
+        id: "build".into(),
+        status,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: None,
+    };
+    // One passes, one fails, one waits for a Mac no one has.
+    submit("linux");
+    let job = agent.next().unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    agent
+        .finish(job.task, result(runix_executor::Status::Passed))
+        .unwrap();
+    submit("linux");
+    let job = agent.next().unwrap().unwrap();
+    agent
+        .finish(
+            job.task,
+            result(runix_executor::Status::Failed {
+                step: 0,
+                code: Some(2),
+            }),
+        )
+        .unwrap();
+    submit("macos");
+
+    let (code, html, _) = get(&format!("{server}/"), Some(&session));
+    assert_eq!(code, 200);
+    for (value, what) in [
+        ("<b class=\"run\">1</b>", "running"),
+        ("<b class=\"bad\">1</b>", "failed"),
+        ("<b class=\"ok\">1</b>", "passed"),
+        ("<b class=\"\">50%</b>", "success rate (passed or failed)"),
+        ("<b class=\"ok\">1</b>", "agents online"),
+        ("<b class=\"off\">0</b>", "agents offline or paused"),
+        ("<b class=\"\">75%</b>", "memory used on agents"),
+    ] {
+        assert!(
+            html.contains(&format!("{value}<span>{what}</span>")),
+            "{value} {what}: {html}"
+        );
+    }
+    // Two pipelines ended, one of them after a second at least: a mean time.
+    assert!(
+        !html.contains("<b class=\"\">–</b><span>mean time"),
+        "{html}"
+    );
+    assert!(
+        html.contains("s</b><span>mean time of a pipeline"),
+        "{html}"
+    );
+    // What is wrong: the job for a Mac no online machine can run.
+    assert!(html.contains("jobs-without-machine"), "{html}");
+    assert!(html.contains("badge warn\">warning"), "{html}");
+    assert!(!html.contains("No alert"), "{html}");
 }

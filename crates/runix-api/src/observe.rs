@@ -249,6 +249,13 @@ fn metric(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
+/// How long a pipeline took: from the queueing of its first job to the end of its last.
+pub(crate) fn took_time(p: &crate::Pipeline) -> Option<Duration> {
+    let first = p.jobs.iter().filter_map(|j| j.queued).min()?;
+    let last = p.jobs.iter().filter_map(|j| j.ended).max()?;
+    last.duration_since(first).ok()
+}
+
 pub(crate) fn state_name(state: &JobState) -> &'static str {
     match state {
         JobState::Queued => "queued",
@@ -435,9 +442,7 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
             };
             *outcomes.entry(outcome).or_default() += 1;
             if !["running", "waiting"].contains(&outcome)
-                && let Some(first) = p.jobs.iter().filter_map(|j| j.queued).min()
-                && let Some(last) = p.jobs.iter().filter_map(|j| j.ended).max()
-                && let Ok(d) = last.duration_since(first)
+                && let Some(d) = took_time(p)
             {
                 took.entry(outcome).or_default().push(d.as_secs_f64());
             }
@@ -1059,8 +1064,13 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
     if let Err(r) = server.user(&headers) {
         return r.into_response();
     }
+    Json(evaluate(&server).await).into_response()
+}
+
+/// The built-in rules of the alerts, evaluated now: what is wrong.
+pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
     let mut alerts = Vec::new();
-    for check in checks(&server).await.into_iter().filter(|c| !c.ok) {
+    for check in checks(server).await.into_iter().filter(|c| !c.ok) {
         alerts.push(Alert {
             name: format!("{}-unhealthy", check.service.replace(' ', "-")),
             severity: "critical".into(),
@@ -1226,7 +1236,7 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
             summary: format!("{faults} faults of the lab in force"),
         });
     }
-    Json(alerts).into_response()
+    alerts
 }
 
 #[cfg(test)]

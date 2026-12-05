@@ -151,7 +151,7 @@ everything but `/api/v1/nodes`.
 | `DELETE` | `/v2/{*rest}` | token | `NAME/manifests/TAG`: the tag; `NAME/manifests/DIGEST`: the manifest and its tags; `NAME/blobs/uploads/ID`: an upload given up |
 | `GET` | `/health` | none | `ok`, for a load balancer |
 | `GET` | `/badge.svg` | token, or `token=` in the query (none with `--public-badges`) | The badge of a branch (`?branch=`, `pipeline=`, `label=`): an SVG image of its last pipeline that ended |
-| `GET` | `/` | web session | The web interface: the pipelines and the agents |
+| `GET` | `/` | web session | The web interface: an overview (pipelines by state, success rate, mean time, agents, memory of their machines, alerts, latest deployments), the pipelines and the agents |
 | `GET` | `/ui.css` | none | Its style sheet |
 | `GET` | `/login` | none | The sign-in page |
 | `POST` | `/login` | none | Sign in with a token |
