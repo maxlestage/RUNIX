@@ -245,6 +245,39 @@ pub struct Registered {
 pub struct Heartbeat {
     /// The jobs it is running.
     pub running: Vec<Task>,
+    /// What its machine uses now, as it measured it; none for a machine of RUNIX LAB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineLoad>,
+}
+
+/// What the machine of an agent uses now, measured on the machine by the agent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachineLoad {
+    /// Bytes of memory.
+    pub memory_total: u64,
+    /// Bytes of memory new work can still have.
+    pub memory_available: u64,
+    /// Load averages over 1, 5 and 15 minutes; none on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<[f64; 3]>,
+    /// The disk the agent works on: its size, and what can still be written.
+    pub disk_total: u64,
+    pub disk_available: u64,
+}
+
+impl MachineLoad {
+    /// This machine now, the agent working in `work`.
+    pub fn measure(work: &std::path::Path) -> MachineLoad {
+        let host = runix_runner_agent::system::host();
+        let disk = runix_runner_agent::system::disk(work);
+        MachineLoad {
+            memory_total: host.memory_total,
+            memory_available: host.memory_available,
+            load: host.load,
+            disk_total: disk.as_ref().map_or(0, |d| d.total),
+            disk_available: disk.map_or(0, |d| d.available),
+        }
+    }
 }
 
 /// The answer to a heartbeat.
@@ -1002,4 +1035,7 @@ pub struct AgentView {
     /// It takes no new job (`runix agent pause`); it finishes those it runs.
     #[serde(default)]
     pub paused: bool,
+    /// What its machine used at its last heartbeat; none before the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineLoad>,
 }

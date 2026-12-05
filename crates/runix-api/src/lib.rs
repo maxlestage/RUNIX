@@ -263,6 +263,8 @@ struct Agent {
     seq: u64,
     /// It takes no new job; it finishes those it runs.
     paused: bool,
+    /// What its machine used at its last heartbeat.
+    machine: Option<protocol::MachineLoad>,
 }
 
 /// An agent revoked: refused, and told so.
@@ -620,6 +622,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             organisations: row.organisations,
             seq: row.seq,
             paused: row.paused,
+            machine: None,
         });
     }
     inner.secrets = db.secrets().await?;
@@ -1806,6 +1809,7 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         organisations,
         seq,
         paused: false,
+        machine: None,
     });
     server.persist(&mut inner).await;
     Json(Registered {
@@ -1819,11 +1823,14 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
 async fn heartbeat(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Json(_beat): Json<Heartbeat>,
+    Json(beat): Json<Heartbeat>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
     match inner.agent(&headers) {
         Ok(me) => {
+            if beat.machine.is_some() {
+                inner.agents[me].machine = beat.machine;
+            }
             // The jobs it runs that were cancelled since: it stops them.
             let cancel: Vec<Task> = inner.agents[me]
                 .running
@@ -2892,5 +2899,6 @@ fn agent_view(a: &Agent, now: Instant) -> AgentView {
         last_seen: now.duration_since(a.last_seen).as_secs(),
         organisations: a.organisations.clone(),
         paused: a.paused,
+        machine: a.machine.clone(),
     }
 }

@@ -2545,8 +2545,20 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         if !a.organisations.is_empty() {
             state.push(format!("reserved to {}", a.organisations.join(", ")));
         }
+        let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+        let machine = a.machine.as_ref().map_or(String::new(), |m| {
+            format!(
+                " · memory {} free of {}{} · disk {} free of {}",
+                gb(m.memory_available),
+                gb(m.memory_total),
+                m.load
+                    .map_or(String::new(), |l| format!(" · load {:.2}", l[0])),
+                gb(m.disk_available),
+                gb(m.disk_total)
+            )
+        });
         format!(
-            "{} {} · {} {} · {}/{} running · {}",
+            "{} {} · {} {} · {}/{} running{machine} · {}",
             a.id,
             a.name,
             a.platform,

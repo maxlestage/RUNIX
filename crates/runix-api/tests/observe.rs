@@ -357,4 +357,86 @@ fn metrics_health_and_alerts_follow_what_happens() {
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
+
+    // What the machine of the agent uses, as it measured it: shown by the server.
+    let memory = sample(
+        &metrics,
+        "runix_agent_memory_bytes{agent=\"machine-a\",kind=\"total\"}",
+    )
+    .expect("the memory of the machine of the agent");
+    assert!(memory > 0.0);
+    let disk = sample(
+        &metrics,
+        "runix_agent_disk_bytes{agent=\"machine-a\",kind=\"total\"}",
+    )
+    .unwrap();
+    let free = sample(
+        &metrics,
+        "runix_agent_disk_bytes{agent=\"machine-a\",kind=\"available\"}",
+    )
+    .unwrap();
+    assert!(disk > 0.0 && free <= disk);
+    if cfg!(unix) {
+        assert!(
+            sample(
+                &metrics,
+                "runix_agent_load{agent=\"machine-a\",period=\"1m\"}"
+            )
+            .is_some()
+        );
+    }
+    let (_, body) = get(&server, protocol::AGENTS);
+    let agents: Vec<protocol::AgentView> = serde_json::from_str(&body).unwrap();
+    let machine = agents[0].machine.clone().expect("measured");
+    assert_eq!(machine.memory_total as f64, memory);
+    assert_eq!(machine.disk_total as f64, disk);
+
+    // An agent whose disk is nearly full: a warning that names it, gone once there is
+    // room again.
+    let mut full = runix_runner::Client::new(&server);
+    full.register(&protocol::Register {
+        token: TOKEN.into(),
+        name: "nearly-full".into(),
+        capacity: 1,
+        profile: runix_runner_agent::detect(&work),
+        organisations: Vec::new(),
+    })
+    .unwrap();
+    let mut load = protocol::MachineLoad {
+        memory_total: 8_000_000_000,
+        memory_available: 4_000_000_000,
+        load: Some([0.5, 0.4, 0.3]),
+        disk_total: 50_000_000_000,
+        disk_available: 120_000_000,
+    };
+    full.heartbeat(Vec::new(), Some(load.clone())).unwrap();
+    let a = alerts(&server);
+    let warning = a
+        .iter()
+        .find(|a| a.name == "agent-disk-full")
+        .unwrap_or_else(|| panic!("{a:?}"));
+    assert_eq!(warning.severity, "warning");
+    assert_eq!(
+        warning.summary,
+        "the disk of agents is nearly full: nearly-full (120.0 MB free of 50.0 GB)"
+    );
+    let (_, metrics) = get(&server, protocol::METRICS);
+    assert_eq!(
+        sample(
+            &metrics,
+            "runix_agent_disk_bytes{agent=\"nearly-full\",kind=\"available\"}"
+        ),
+        Some(120_000_000.0)
+    );
+    assert_eq!(
+        sample(
+            &metrics,
+            "runix_agent_load{agent=\"nearly-full\",period=\"15m\"}"
+        ),
+        Some(0.3)
+    );
+    load.disk_available = 20_000_000_000;
+    full.heartbeat(Vec::new(), Some(load)).unwrap();
+    let a = alerts(&server);
+    assert!(a.iter().all(|a| a.name != "agent-disk-full"), "{a:?}");
 }

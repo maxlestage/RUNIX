@@ -1523,7 +1523,8 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         system: bool,
     },
-    /// The agents of a server: online or not, paused, reserved, their jobs.
+    /// The agents of a server: online or not, paused, reserved, their jobs, and what their
+    /// machine uses (memory, load, disk).
     List {
         #[arg(long)]
         server: String,
