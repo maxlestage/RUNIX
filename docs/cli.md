@@ -129,6 +129,7 @@ runix agent run --server http://ci.example.org:7878 --capacity 2
 runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mini
 runix agent install --server https://ci.example.org --capacity 2 --start
 runix agent uninstall
+runix kubernetes manifests --image runix:0.1.0 --agents 2 | kubectl apply -f -
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
 runix status --server http://127.0.0.1:7878
 runix efficiency --server http://127.0.0.1:7878 --since 7d
@@ -162,6 +163,11 @@ runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix 
 runix artifacts collect --server http://127.0.0.1:7878
 runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
 ```
+
+`runix kubernetes manifests` writes the manifests of a server and its agents for a
+Kubernetes cluster (see [operations](operations.md#on-kubernetes)): the server on a
+volume of its own behind the service `runix`, the agents named after their pods, the
+token taken from a secret, every container without privileges on a read-only root.
 
 See [operations](operations.md) for what the server keeps and how a cluster of nodes
 fails over.

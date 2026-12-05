@@ -85,6 +85,50 @@ jobs:
       - name: A server hands real jobs to the agent of a Windows machine
         run: cargo test -p runix-api --test windows -- --nocapture
 
+  kubernetes:
+    name: Kubernetes (kind)
+    # Its glibc is older than that of the image (Debian trixie): the binary runs there.
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: runix, and its image from the Dockerfile
+        run: |
+          cargo build -p runix-cli
+          mkdir image && cp Dockerfile target/debug/runix image/
+          docker build --build-arg BINARY=prebuilt --tag runix:ci image
+      - name: A cluster (kind)
+        run: kind create cluster --wait 180s && kind load docker-image runix:ci
+      - name: The manifests of runix kubernetes, applied
+        run: |
+          echo "RUNIX_TOKEN=kubernetes-ci-$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          mkdir kubernetes
+          target/debug/runix kubernetes manifests --image runix:ci --agents 2 > kubernetes/runix.yaml
+          target/debug/runix iac kubernetes
+          kubectl apply -f kubernetes/runix.yaml
+      - name: The server and its agents, ready
+        run: |
+          kubectl create secret generic runix --namespace runix --from-literal=token="$RUNIX_TOKEN"
+          kubectl rollout status deployment/runix-server --namespace runix --timeout=180s
+          kubectl rollout status deployment/runix-agent --namespace runix --timeout=180s
+      - name: A pipeline run by the agents of the pods
+        run: |
+          kubectl port-forward --namespace runix service/runix 7878:7878 > port-forward.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:7878/api/v1/health && break; sleep 2; done
+          for i in $(seq 1 30); do
+            agents=$(curl -sf -H "Authorization: Bearer $RUNIX_TOKEN" http://127.0.0.1:7878/api/v1/agents | jq '[.[] | select(.online and (.name | startswith("runix-agent-")))] | length')
+            [ "$agents" = 2 ] && break; sleep 2
+          done
+          test "$agents" = 2
+          target/debug/runix pipeline submit --server http://127.0.0.1:7878 --wait tests/kubernetes/pipeline.yml
+          target/debug/runix status --server http://127.0.0.1:7878
+      - name: What the pods said
+        if: failure()
+        run: kubectl get all --namespace runix && kubectl logs --namespace runix --all-containers --prefix --selector app.kubernetes.io/name=runix --tail=100
+
   image:
     name: Container image (from source)
     runs-on: ubuntu-latest
@@ -100,7 +144,7 @@ jobs:
 
   merge:
     name: Merge into master
-    needs: [test, mac-agent, windows-agent, image]
+    needs: [test, mac-agent, windows-agent, kubernetes, image]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')

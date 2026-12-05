@@ -126,6 +126,36 @@ volume: keep it (it holds the keys of the secrets and of the signatures). Any co
 of `runix` runs in it, `agent run` among others. The secrets come from the environment
 (`RUNIX_TOKEN`, `RUNIX_DATABASE_URL`…), never from the command line.
 
+### On Kubernetes
+
+```sh
+runix kubernetes manifests --image registry.example.org/runix:0.1.0 --agents 3 > runix.yaml
+kubectl apply -f runix.yaml
+kubectl create secret generic runix --namespace runix --from-literal=token="$RUNIX_TOKEN"
+```
+
+`runix kubernetes manifests` writes the manifests of a server and its agents, in the
+namespace `runix` (`--namespace`), with the image built from the `Dockerfile` (with its
+tag: an image without one, or `latest`, is refused):
+
+- the server: one replica, replaced by stopping it first (never two on one data
+  folder), its folder on a `PersistentVolumeClaim` of `--storage` (10Gi), ready and
+  alive while `/api/v1/health` answers, behind the service `runix` on port 7878. With
+  `--database-secret NAME`, its state is in the PostgreSQL database whose address is the
+  key `url` of that secret;
+- the agents: `--agents` replicas (2), each named after its pod, joining the server at
+  `http://runix.NAMESPACE.svc:7878`, running `--capacity` jobs at once (1) within
+  `--agent-cpu` (2) and `--agent-memory` (4Gi), their work in a volume of the pod.
+  They run the jobs of a Linux machine without Docker (no `container:` nor `services:`);
+- the token: the key `token` of the secret `runix` (`--secret`), made apart, never
+  written in the manifests.
+
+Every container runs as the user of the image (10001), without privilege escalation
+nor capabilities, with the default seccomp profile, on a read-only root filesystem
+(its folders are volumes), within limits, and without the token of the Kubernetes API:
+`runix iac` finds nothing to say about the manifests. The CI applies them to a real
+cluster (kind) and runs a pipeline on its agents.
+
 ## Diagnosis
 
 ```sh
