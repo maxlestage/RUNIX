@@ -166,52 +166,14 @@ fn a_job_that_writes_beyond_its_disk_is_stopped() {
     );
 }
 
-/// An address of this machine the job has no way to of its own: on Linux, one of the
-/// loopback of the agent (the job has its own); on macOS, one of its network (Seatbelt
-/// leaves the job only the loopback).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn outside_address() -> Option<String> {
-    if cfg!(target_os = "linux") {
-        return Some("127.0.0.2".into());
-    }
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
-}
-
-/// A server of plain HTTP on `address`, that answers `body` to every request.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn serve(address: &str, body: &'static str) -> u16 {
-    use std::io::{Read as _, Write as _};
-    let listener = std::net::TcpListener::bind((address, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    port
-}
-
 /// `network: restricted` with its `hosts`: each step reaches the hosts allowed through
 /// the proxy of the job, and no other; what is refused is said in its log.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_restricted_job_reaches_only_its_hosts() {
-    let Some(address) = outside_address() else {
-        eprintln!("skipped: no address of this machine outside its loopback");
-        return;
-    };
-    let port = serve(&address, "allowed");
     let dir = project("restricted");
     let runner = std::env::consts::OS;
+    let page = "https://github.com/maxlestage/RUNIX";
     let (report, lines) = go(
         &dir,
         &format!(
@@ -221,12 +183,12 @@ fn a_restricted_job_reaches_only_its_hosts() {
     resources:
       network: restricted
       hosts:
-        allow: ["{address}"]
+        allow: [github.com]
     steps:
-      - run: echo "got $(curl -sS --max-time 20 http://{address}:{port}/)"
+      - run: curl -sS --max-time 30 -o /dev/null -w 'github.com %{{http_code}}\n' {page}
       - run: |
           curl -s --max-time 20 -o /dev/null -w 'example.com %{{http_code}}\n' http://example.com/
-          if curl -s --max-time 5 --noproxy '*' http://{address}:{port}/; then echo direct; else echo "no way of its own"; fi
+          if curl -s --max-time 10 --noproxy '*' -o /dev/null {page}; then echo direct; else echo "no way of its own"; fi
 "#
         ),
     );
@@ -243,12 +205,12 @@ fn a_restricted_job_reaches_only_its_hosts() {
     assert!(
         lines.iter().any(|l| l.starts_with("runix: sandbox: ")
             && l.contains(&format!(
-                "network only through its proxy, to {address} ({how})"
+                "network only through its proxy, to github.com ({how})"
             ))),
         "{lines:#?}"
     );
     for line in [
-        "got allowed",
+        "github.com 200",
         "example.com 403",
         "no way of its own",
         "runix: sandbox: network: example.com refused (not in its allow-list)",

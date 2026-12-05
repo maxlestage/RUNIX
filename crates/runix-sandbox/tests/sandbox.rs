@@ -428,22 +428,8 @@ fn no_network_on_a_mac_but_the_loopback() {
     }
 }
 
-/// An address of this machine the job has no way to of its own: on Linux, one of the
-/// loopback of the agent (the job has its own); on macOS, one of its network (Seatbelt
-/// leaves the job only the loopback).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn outside_address() -> Option<String> {
-    if cfg!(target_os = "linux") {
-        return Some("127.0.0.2".into());
-    }
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
-}
-
 /// A server of plain HTTP on `address`, that answers `body` to every request.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn serve(address: &str, body: &'static str) -> u16 {
     use std::io::{Read as _, Write as _};
     let listener = std::net::TcpListener::bind((address, 0)).unwrap();
@@ -486,14 +472,12 @@ fn run_fenced(sandbox: &Sandbox, script: &str) -> (Option<i32>, String, String) 
 }
 
 /// `network: restricted`: no network but its loopback, where its proxy listens, the only
-/// way to the hosts it may reach; the others are refused, and said.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// way to the hosts it may reach; the others are refused, and said. (On Linux: a server
+/// of this machine on an address of the loopback of the agent, not the job's.)
+#[cfg(target_os = "linux")]
 #[test]
 fn only_the_hosts_it_may_reach_through_its_proxy() {
-    let Some(address) = outside_address() else {
-        eprintln!("skipped: no address of this machine outside its loopback");
-        return;
-    };
+    let address = "127.0.0.2".to_owned();
     let port = serve(&address, "hello from outside");
     let mut sandbox = Sandbox::new(
         &name("egress"),
@@ -522,14 +506,12 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
         )),
         "{report}"
     );
-    // On Linux, its interfaces: only its loopback, the same for each of its commands.
-    if cfg!(target_os = "linux") {
-        let (_, interfaces, _) = run_fenced(
-            &sandbox,
-            "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '",
-        );
-        assert_eq!(interfaces.trim(), "lo");
-    }
+    // Its interfaces: only its loopback, the same for each of its commands.
+    let (_, interfaces, _) = run_fenced(
+        &sandbox,
+        "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '",
+    );
+    assert_eq!(interfaces.trim(), "lo");
     // The allowed host, through its proxy: plain HTTP, and in a tunnel.
     let url = format!("http://{address}:{port}/");
     let (code, body, err) = run_fenced(&sandbox, &format!("curl -sS --max-time 20 {url}"));
@@ -583,8 +565,9 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
     assert!(sandbox.kills().is_empty());
 }
 
-/// The same, to a host of the Internet: HTTPS, its name resolved by the proxy (on Linux,
-/// the job has no DNS), through the proxy of the agent when it has one.
+/// The same, to a host of the Internet, on Linux and macOS: HTTPS, its name resolved by
+/// the proxy (on Linux, the job has no DNS), through the proxy of the agent when it has
+/// one; not reached without it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_host_of_the_internet_it_may_reach() {
@@ -608,6 +591,16 @@ fn a_host_of_the_internet_it_may_reach() {
         "curl -sS --max-time 30 -o /dev/null -w '%{http_code}' https://github.com/maxlestage/RUNIX",
     );
     assert_eq!((code, out.as_str()), (Some(0), "200"), "{err}");
+    // Not without its proxy.
+    let (code, _, _) = run_fenced(
+        &sandbox,
+        "curl -sS --max-time 10 --noproxy '*' -o /dev/null https://github.com/maxlestage/RUNIX",
+    );
+    assert_ne!(code, Some(0), "reached without its proxy");
+    // Nor another host.
+    let (code, _, err) = run_fenced(&sandbox, "curl -sS --max-time 20 https://example.com/");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("403"), "{err}");
     if cfg!(target_os = "linux") {
         let (code, _, _) = run_fenced(&sandbox, "getent hosts github.com");
         assert_ne!(code, Some(0), "the job resolved a name");

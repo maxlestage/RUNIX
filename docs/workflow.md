@@ -285,7 +285,9 @@ through it too.
   the loopback is there for the next one). The agent must run as root; otherwise the
   log says so, and each step has no network.
 - On a Mac, the steps run under the Seatbelt profile of `none`, which leaves them the
-  loopback, where the proxy listens.
+  loopback, where the proxy listens. As with `none`, Seatbelt counts the addresses of
+  the machine itself as its loopback: a server of the Mac stays reachable without the
+  proxy; the other machines do not.
 - On Windows, the network of a job on its machine is not cut: the log says so.
 
 ### Services
