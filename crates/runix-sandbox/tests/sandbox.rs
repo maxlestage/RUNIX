@@ -578,12 +578,12 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
         ),
     );
     assert_eq!(code, Some(0));
-    assert!(
-        body.ends_with(" 403")
-            && (body.contains("localhost is an address inside (127.0.0.1)")
-                || body.contains("localhost is an address inside (::1)")),
-        "{body}"
-    );
+    // Its first address, by the resolver of the machine: 127.0.0.1 or ::1.
+    let local = ["127.0.0.1", "::1"]
+        .into_iter()
+        .find(|ip| body.contains(&format!("localhost is an address inside ({ip})")));
+    assert!(body.ends_with(" 403") && local.is_some(), "{body}");
+    let local = local.unwrap();
     let (code, body, _) = run_fenced(
         &sandbox,
         "curl -s --max-time 20 -w ' %{http_code}' http://169.254.169.254/latest/meta-data/",
@@ -601,7 +601,7 @@ fn only_the_hosts_it_may_reach_through_its_proxy() {
             "sandbox: network: example.com refused (not in its allow-list)",
             "sandbox: network: example.org refused (not in its allow-list)",
             "sandbox: network: gist.github.com refused (in its deny-list)",
-            "sandbox: network: localhost refused (an address inside, 127.0.0.1)",
+            &format!("sandbox: network: localhost refused (an address inside, {local})"),
             "sandbox: network: 169.254.169.254 refused (an address inside, 169.254.169.254)",
         ],
         "{said:?}"
