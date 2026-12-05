@@ -110,6 +110,11 @@ impl Addresses {
 #[derive(Clone)]
 pub(crate) struct Object(pub(crate) String);
 
+/// More the audit trail keeps of a request than what it was: each action on its object,
+/// by the same actor (a change of the workflow a pipeline was made of).
+#[derive(Clone)]
+pub(crate) struct Also(pub(crate) Vec<(&'static str, String)>);
+
 /// What an agent did that the audit trail keeps, said by the handler of its request:
 /// the agent, and each action (`job.start`, `job.finish`, `artifact.publish`) on its
 /// object. The rest of the traffic of the agents (heartbeats, lines) is not kept.
@@ -513,6 +518,18 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
         action,
         object,
     };
+    let also = response.extensions().get::<Also>().cloned();
+    for (action, object) in also.map(|a| a.0).unwrap_or_default() {
+        keep(
+            &server,
+            AuditEntry {
+                action: action.to_owned(),
+                object: Some(object),
+                ..entry.clone()
+            },
+        )
+        .await;
+    }
     keep(&server, entry).await;
     response
 }

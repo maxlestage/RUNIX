@@ -428,6 +428,9 @@ struct Pipeline {
     status_url: Option<String>,
     /// Where the comment of its pull request goes.
     comments_url: Option<String>,
+    /// The SHA-256 of the text of its workflow; none when no workflow of its
+    /// repository made it (a replay, a debug run, a deployment).
+    workflow: Option<String>,
 }
 
 /// Where the code of a new pipeline comes from.
@@ -444,6 +447,8 @@ pub(crate) struct Origin {
     pub(crate) status_url: Option<String>,
     /// Where the comment of its pull request goes.
     pub(crate) comments_url: Option<String>,
+    /// The SHA-256 of the text of its workflow.
+    pub(crate) workflow: Option<String>,
 }
 
 impl Pipeline {
@@ -461,6 +466,7 @@ impl Pipeline {
             fork: self.fork,
             status_url: self.status_url.clone(),
             comments_url: self.comments_url.clone(),
+            workflow: self.workflow.clone(),
         }
     }
 }
@@ -785,6 +791,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             fork: stored.pipeline.fork,
             status_url: stored.pipeline.status_url,
             comments_url: stored.pipeline.comments_url,
+            workflow: stored.pipeline.workflow,
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
@@ -2499,31 +2506,68 @@ async fn submit(
         tag: request.tag,
         event: request.event,
     };
+    let origin = Origin {
+        workflow: Some(runix_artifacts::sha256_of_bytes(
+            request.workflow.as_bytes(),
+        )),
+        ..Origin::default()
+    };
     let (id, count) = server
-        .create(&workflow, request.source, &context, request.approve)
+        .create_narrowed(
+            &workflow,
+            request.source,
+            &context,
+            request.approve,
+            None,
+            origin,
+        )
         .await;
-    Json(Submitted {
+    let mut response = Json(Submitted {
         pipeline: id,
         jobs: count,
     })
-    .into_response()
+    .into_response();
+    server.changed_workflow(id, &mut response).await;
+    response
 }
 
 impl Server {
-    /// A new pipeline of the workflow, planned for the context; its id and its number
-    /// of jobs.
-    async fn create(
-        &self,
-        workflow: &runix_workflow::Workflow,
-        source: Source,
-        context: &Context,
-        approve: Vec<String>,
-    ) -> (u64, usize) {
-        self.create_narrowed(workflow, source, context, approve, None, Origin::default())
-            .await
+    /// When the workflow of pipeline `id` is not the one of the last pipeline of the
+    /// same name and repository: said to the audit trail, with the answer that made it.
+    pub(crate) async fn changed_workflow(&self, id: u64, response: &mut Response) {
+        let inner = self.inner.lock().await;
+        let Some(new) = inner.pipelines.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let Some(digest) = &new.workflow else {
+            return;
+        };
+        let before = inner.pipelines.iter().rev().find(|p| {
+            p.id < id
+                && p.workflow.is_some()
+                && p.source.repository == new.source.repository
+                && p.plan.name == new.plan.name
+        });
+        if let Some(before) = before
+            && let Some(old) = &before.workflow
+            && old != digest
+        {
+            response.extensions_mut().insert(guard::Also(vec![(
+                "workflow.change",
+                format!(
+                    "workflow {} of {}: changed since pipeline {} ({} → {}), in pipeline {id}",
+                    new.plan.name,
+                    new.source.repository,
+                    before.id,
+                    &old[..12.min(old.len())],
+                    &digest[..12.min(digest.len())]
+                ),
+            )]));
+        }
     }
 
-    /// [`Server::create`], the jobs no change touches left out (monorepo).
+    /// A new pipeline of the workflow, planned for the context, the jobs no change
+    /// touches left out (monorepo); its id and its number of jobs.
     async fn create_narrowed(
         &self,
         workflow: &runix_workflow::Workflow,
@@ -2587,6 +2631,7 @@ impl Inner {
             fork: origin.fork,
             status_url: origin.status_url.clone(),
             comments_url: origin.comments_url.clone(),
+            workflow: origin.workflow.clone(),
         };
         // A fork's network is that of the policy, whatever its workflow says.
         if let Some((network, hosts)) = &origin.network {

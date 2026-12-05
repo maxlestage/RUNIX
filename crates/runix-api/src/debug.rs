@@ -89,6 +89,7 @@ pub(crate) async fn start(
         // Its result is reported nowhere: it is not a result of the branch.
         status_url: None,
         comments_url: None,
+        workflow: None,
     };
     settle(&mut pipeline);
     inner.pipelines.push(pipeline);

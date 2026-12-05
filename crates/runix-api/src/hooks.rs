@@ -549,6 +549,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
             .map(|network| (network, server.config.policy.fork_hosts.clone())),
         status_url: pr.status_url,
         comments_url: pr.comments_url,
+        workflow: None,
     };
     let context = Context {
         branch: Some(pr.head_reference.clone()),
@@ -995,6 +996,7 @@ async fn start(
         Err(e) => runix_monorepo::Affected::everything(e.clone()),
     };
     let graph = graph.unwrap_or_default();
+    origin.workflow = Some(runix_artifacts::sha256_of_bytes(text.as_bytes()));
     let (id, jobs) = server
         .create_narrowed(
             &workflow,
@@ -1016,13 +1018,15 @@ async fn start(
             );
         }
     }
-    answer(
+    let mut response = answer(
         StatusCode::CREATED,
         serde_json::json!({
             "pipeline": id, "jobs": jobs, "affected": affected,
             "pull_request": origin.pull_request, "fork": origin.fork,
         }),
-    )
+    );
+    server.changed_workflow(id, &mut response).await;
+    response
 }
 
 /// What a commit holds: its workflow, its packages, and its whole hash.
