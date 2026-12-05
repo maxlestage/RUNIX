@@ -97,6 +97,10 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/tokens` | token | The named tokens: name, role, maker, creation, expiry, revocation (never their values) |
 | `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in, projects }` (seconds; `projects`: `owner/name` or `owner/*`, every project when absent); its value is in the answer, only there |
 | `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on, and its web sessions end |
+| `GET` | `/api/v1/invitations` | token | The invitations: id, role, projects, maker, expiry, who took them, revocation (never their codes) |
+| `POST` | `/api/v1/invitations` | token | Invite: `{ role, projects, expires_in }` (seconds, 7 days when absent); its code is in the answer, only there |
+| `DELETE` | `/api/v1/invitations/{id}` | token | Revoke one not taken yet |
+| `POST` | `/api/v1/invitations/accept` | its code | Take one, once: `{ code, name }`; a named token of its role and projects, its value in the answer, only there |
 | `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node) |
 | `GET` | `/metrics` | token | The metrics, in the Prometheus text format |
 | `GET` | `/registry/cargo/index/config.json` | token | The Cargo registry: where it downloads from and publishes to; `auth-required` |

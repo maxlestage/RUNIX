@@ -547,6 +547,17 @@ the secrets, it lists those of its projects, and sets or removes them if its rol
 every project (agents, environments, releases, registries, tokens, the audit trail…) is
 refused to it whatever its role (403, naming its projects).
 
+To give someone a token without ever holding it, invite them: `runix invite create --role
+developer --projects 'acme/*'` prints a code (`rnxi_…`), to hand over, that lasts 7 days
+(`--expires`); the person invited runs `runix invite accept --name alice` with the code in
+`RUNIX_INVITATION`, without any token, and gets a named token of that role and those
+projects, made by whoever invited them, shown to them alone. A code is taken once; the
+server keeps its SHA-256 only (in PostgreSQL when there is one), and a code that is
+unknown, taken, revoked or expired is a failed authentication (401, counted with the
+others). An admin invites to the roles below its own, as it makes tokens; `runix invite
+list` says which invitations are open, taken (and by which token) or revoked, and `runix
+invite revoke ID` closes one.
+
 ### Debugging a job
 
 `runix job debug 12 test --server …` runs the job `test` of pipeline 12 again, as
@@ -568,6 +579,8 @@ branch.
 runix token create ci-bot --role developer --expires 90d --server http://127.0.0.1:7878
 runix token create build-machines --role runner-admin --server http://127.0.0.1:7878
 runix token create acme-ci --role developer --projects 'acme/*' --server http://127.0.0.1:7878
+runix invite create --role developer --projects 'acme/*' --expires 3d --server http://127.0.0.1:7878
+runix invite accept "$RUNIX_INVITATION" --name alice --server http://127.0.0.1:7878
 runix token list --server http://127.0.0.1:7878
 runix token revoke ci-bot --server http://127.0.0.1:7878
 ```

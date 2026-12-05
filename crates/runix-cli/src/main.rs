@@ -475,6 +475,12 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Invitations to a server: a code of a role (and its projects) that the person
+    /// invited takes once for a named token of their own.
+    Invite {
+        #[command(subcommand)]
+        command: InviteCommand,
+    },
     /// The environments of a server (staging, production…): how a release is deployed
     /// there, and their journal.
     Env {
@@ -1215,6 +1221,53 @@ pub(crate) enum TokenCommand {
         server: String,
         #[arg(long)]
         token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum InviteCommand {
+    /// Invite someone: a code of a role, printed this once, to hand to them.
+    Create {
+        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        #[arg(long)]
+        role: String,
+        /// The role holds only for the pipelines of these projects (`acme/app,acme/*`).
+        #[arg(long, value_delimiter = ',', value_name = "PROJECTS")]
+        projects: Vec<String>,
+        /// It can no longer be taken after this long (7d when not said).
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long)]
+        server: String,
+        /// The token that invites: an owner's or an admin's (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The invitations, what they give, who made them, and who took them.
+    List {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Revoke an invitation not taken yet.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Take an invitation: its code (better: RUNIX_INVITATION) for a named token of
+    /// your own, printed this once; no token needed.
+    Accept {
+        /// The code; read from RUNIX_INVITATION when not given.
+        code: Option<String>,
+        /// The name of your token: lowercase letters, digits, `-`, `_` and `.`.
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        server: String,
     },
 }
 
@@ -2773,6 +2826,7 @@ fn main() -> ExitCode {
         ),
         Command::Secret { command } => remote::secret(command, &paint),
         Command::Token { command } => remote::tokens(command, &paint),
+        Command::Invite { command } => remote::invitations(command, &paint),
         Command::Package { command } => remote::package(command, &paint),
         Command::Plugin { command } => plugins(command, &paint),
         Command::Lab {

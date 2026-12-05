@@ -671,6 +671,10 @@ pub const AUDIT: &str = "/api/v1/audit";
 pub const TOKENS: &str = "/api/v1/tokens";
 /// Who a token is: its name, role and permissions.
 pub const WHOAMI: &str = "/api/v1/whoami";
+/// The invitations: listed, made, revoked (`/{id}`).
+pub const INVITATIONS: &str = "/api/v1/invitations";
+/// An invitation taken: its code for a named token, without any token.
+pub const ACCEPT: &str = "/api/v1/invitations/accept";
 
 /// An action on the server, in the audit trail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

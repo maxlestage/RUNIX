@@ -367,8 +367,8 @@ pub(crate) async fn limit(State(server): State<Shared>, request: Request, next: 
     }
     // A failed authentication is one that tried credentials: a request without any is
     // asked for them (as Docker and Cargo are first), not guessing.
-    let tried =
-        request.headers().contains_key(header::AUTHORIZATION) || request.uri().path() == "/login";
+    let tried = request.headers().contains_key(header::AUTHORIZATION)
+        || matches!(request.uri().path(), "/login" | protocol::ACCEPT);
     let mut response = next.run(request).await;
     if tried
         && response.status() == StatusCode::UNAUTHORIZED
