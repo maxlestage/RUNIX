@@ -50,11 +50,21 @@ fn view(s: &Sealed) -> SecretView {
 }
 
 pub(crate) async fn list(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
+    let who = match crate::access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
     let inner = server.inner.lock().await;
-    Json(inner.secrets.iter().map(view).collect::<Vec<_>>()).into_response()
+    // A token limited to some projects sees their secrets only.
+    Json(
+        inner
+            .secrets
+            .iter()
+            .filter(|s| who.covers(&s.repository))
+            .map(view)
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
 }
 
 pub(crate) async fn set(
@@ -75,6 +85,11 @@ pub(crate) async fn set(
     }
     if request.repository.is_empty() {
         return refuse(StatusCode::BAD_REQUEST, "the repository is needed").into_response();
+    }
+    if let Err(refusal) = crate::access::caller(&server, &headers)
+        .and_then(|who| crate::access::within(&who, &request.repository))
+    {
+        return refusal.into_response();
     }
     let vault = match &server.vault {
         Ok(v) => v,
@@ -129,7 +144,9 @@ pub(crate) async fn remove(
     Path(name): Path<String>,
     Query(which): Query<Which>,
 ) -> Response {
-    if let Err(refusal) = server.user(&headers) {
+    if let Err(refusal) = crate::access::caller(&server, &headers)
+        .and_then(|who| crate::access::within(&who, &which.repository))
+    {
         return refusal.into_response();
     }
     let mut inner = server.inner.lock().await;

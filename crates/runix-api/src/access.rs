@@ -166,8 +166,9 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
 
 /// Why a token limited to some projects may not make this request, if it may not: it
 /// reaches the pipelines of its projects (their jobs, logs, artifacts…), the list of
-/// pipelines (theirs only), a new pipeline of one of them, and who it is; nothing that
-/// belongs to every project (agents, environments, releases, registries, secrets…).
+/// pipelines (theirs only), a new pipeline of one of them, their secrets as its role
+/// allows, and who it is; nothing that belongs to every project (agents, environments,
+/// releases, registries, tokens…).
 async fn beyond(
     server: &Shared,
     who: &Identity,
@@ -195,9 +196,14 @@ async fn beyond(
             )
         });
     }
-    // The list and a new pipeline are checked where they are handled.
-    let reached = matches!(route, protocol::PIPELINES | protocol::WHOAMI | "/")
-        && (method == Method::GET || method == Method::HEAD || route == protocol::PIPELINES);
+    // The lists, a new pipeline and the secrets of a repository are checked where they
+    // are handled.
+    let reached = match route {
+        protocol::PIPELINES | protocol::SECRETS => true,
+        "/api/v1/secrets/{name}" => true,
+        protocol::WHOAMI | "/" => method == Method::GET || method == Method::HEAD,
+        _ => false,
+    };
     (!reached).then(|| format!("{limited}: it reaches only their pipelines"))
 }
 
@@ -216,8 +222,24 @@ fn describe(p: Permission) -> &'static str {
     }
 }
 
+/// Refused (403) when `who` is limited to projects and `repository` is not one of them.
+pub(crate) fn within(who: &Identity, repository: &str) -> Result<(), crate::Refusal> {
+    if who.covers(repository) {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        format!(
+            "the token `{}` is limited to the projects {}: {} is not one of them",
+            who.name,
+            who.projects.join(", "),
+            runix_auth::project_of(repository)
+        ),
+    ))
+}
+
 /// The identity of the request, when its token is valid.
-fn caller(server: &Shared, headers: &HeaderMap) -> Result<Identity, crate::Refusal> {
+pub(crate) fn caller(server: &Shared, headers: &HeaderMap) -> Result<Identity, crate::Refusal> {
     crate::bearer(headers)
         .and_then(|t| server.identity(&t))
         .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed"))

@@ -751,14 +751,20 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         .filter(|p| who.as_ref().is_none_or(|w| w.covers(&p.source.repository)))
         .map(view)
         .collect();
+    // The agents belong to every project: not shown to a token limited to some.
+    let everything = who.as_ref().is_none_or(|w| w.projects.is_empty());
     let mut body = String::from("<h1>Pipelines</h1>");
     let agents = inner.agents.len();
-    let _ = write!(
-        body,
-        "<p class=\"sub\">{} submitted · {agents} agent{}</p>",
-        views.len(),
-        if agents == 1 { "" } else { "s" }
-    );
+    if everything {
+        let _ = write!(
+            body,
+            "<p class=\"sub\">{} submitted · {agents} agent{}</p>",
+            views.len(),
+            if agents == 1 { "" } else { "s" }
+        );
+    } else {
+        let _ = write!(body, "<p class=\"sub\">{} submitted</p>", views.len());
+    }
     body.push_str("<h2>Latest</h2>");
     if views.is_empty() {
         body.push_str(
@@ -790,13 +796,13 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         }
         body.push_str("</ul>");
     }
-    body.push_str("<h2>Agents</h2>");
-    if inner.agents.is_empty() {
+    if everything && inner.agents.is_empty() {
+        body.push_str("<h2>Agents</h2>");
         body.push_str(
             "<p class=\"empty\">No agent yet: <code>runix agent run --server …</code></p>",
         );
-    } else {
-        body.push_str("<ul class=\"list two\">");
+    } else if everything {
+        body.push_str("<h2>Agents</h2><ul class=\"list two\">");
         let now = Instant::now();
         for a in &inner.agents {
             let _ = write!(

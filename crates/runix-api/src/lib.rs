@@ -2062,20 +2062,10 @@ async fn submit(
     headers: HeaderMap,
     Json(request): Json<Submit>,
 ) -> Response {
-    let Some(who) = bearer(&headers).and_then(|t| server.identity(&t)) else {
-        return refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed").into_response();
-    };
-    if !who.covers(&request.source.repository) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            format!(
-                "the token `{}` is limited to the projects {}: {} is not one of them",
-                who.name,
-                who.projects.join(", "),
-                runix_auth::project_of(&request.source.repository)
-            ),
-        )
-        .into_response();
+    if let Err(refusal) = access::caller(&server, &headers)
+        .and_then(|who| access::within(&who, &request.source.repository))
+    {
+        return refusal.into_response();
     }
     let workflow = match runix_workflow::parse(&request.workflow) {
         Ok(w) => w,
@@ -2309,8 +2299,9 @@ fn view(p: &Pipeline) -> PipelineView {
 }
 
 async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    let Some(who) = bearer(&headers).and_then(|t| server.identity(&t)) else {
-        return refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed").into_response();
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
     };
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
