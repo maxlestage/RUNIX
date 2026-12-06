@@ -220,7 +220,8 @@ price. `--json` gives the whole report. The times of the jobs are kept in the da
 and survive a restart.
 
 The page `/analytics` of the web interface draws the pipelines of the last 7, 30 or 90
-days day by day: how many passed and failed, their median time, the share of the cached
+days day by day: how many passed and failed, their median time, how long their jobs
+waited for a machine once they could start, the share of the cached
 jobs reused and the machine time of their jobs, split by what their steps did:
 downloading (`git clone`, `docker pull`, `cargo fetch`, `npm ci`, `pip install`…),
 building (`cargo build`, `make`, `npm run build`, `go build`…), testing (`cargo test`,
