@@ -74,7 +74,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
-.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
+.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .cpu{fill:var(--orange)}.chart .memory{fill:var(--blue)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:no-preference){.dag .run rect{animation:pulse 1.2s infinite}.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
@@ -2275,6 +2275,13 @@ struct Day {
     build: Duration,
     test: Duration,
     rest: Duration,
+    /// What their jobs consumed, as measured on their machines: CPU time, together;
+    /// the most memory one held at once; the largest workspace one left. With how many
+    /// jobs measured it.
+    cpu_ms: u64,
+    memory: u64,
+    disk: u64,
+    measured: usize,
     /// Releases made, and published, that day.
     releases: usize,
     published: usize,
@@ -2381,6 +2388,12 @@ pub(crate) async fn analytics(
             if let (Some(started), Some(ended)) = (j.started, j.ended) {
                 d.machine += ended.duration_since(started).unwrap_or_default();
             }
+            if let Some(usage) = &j.usage {
+                d.cpu_ms += usage.cpu_ms;
+                d.memory = d.memory.max(usage.memory);
+                d.disk = d.disk.max(usage.disk.unwrap_or(0));
+                d.measured += 1;
+            }
             let ended = j.ended.map(crate::epoch_millis);
             for step in runix_runner::phases::steps(&j.log, ended) {
                 let ms = Duration::from_millis(step.ms);
@@ -2474,6 +2487,10 @@ pub(crate) async fn analytics(
         all.build += d.build;
         all.test += d.test;
         all.rest += d.rest;
+        all.cpu_ms += d.cpu_ms;
+        all.memory = all.memory.max(d.memory);
+        all.disk = all.disk.max(d.disk);
+        all.measured += d.measured;
         all.releases += d.releases;
         all.published += d.published;
         all.deployed += d.deployed;
@@ -2643,10 +2660,75 @@ pub(crate) async fn analytics(
     );
     body.push_str("<p class=\"legend\"><span><i class=\"key download\"></i>downloading</span><span><i class=\"key build\"></i>building</span><span><i class=\"key test\"></i>testing</span><span><i class=\"key other\"></i>other</span></p>");
 
+    body.push_str("<h2>Resources</h2>");
+    if all.measured == 0 {
+        body.push_str("<p class=\"empty\">No job measured what it consumed in this period (an agent measures the jobs it runs).</p>");
+    } else {
+        body.push_str("<ul class=\"stats\">");
+        stat(&mut body, "", &cpu_time(all.cpu_ms), "CPU time of the jobs");
+        stat(&mut body, "", &size(all.memory), "most memory a job held");
+        if all.disk > 0 {
+            stat(
+                &mut body,
+                "",
+                &size(all.disk),
+                "largest workspace a job left",
+            );
+        }
+        body.push_str("</ul>");
+        let most = by_day.iter().map(|d| d.cpu_ms).max().unwrap_or(0).max(1);
+        chart(
+            &mut body,
+            "CPU time of the jobs, a day",
+            &cpu_time(most),
+            &by_day
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    (
+                        if d.measured == 0 {
+                            format!("{}: no job measured", label(i))
+                        } else {
+                            format!(
+                                "{}: {} of CPU time, {} jobs measured",
+                                label(i),
+                                cpu_time(d.cpu_ms),
+                                d.measured
+                            )
+                        },
+                        vec![("cpu", d.cpu_ms as f64 / most as f64)],
+                    )
+                })
+                .collect::<Vec<_>>(),
+            (&label(0), &label(by_day.len() - 1)),
+        );
+        let most = by_day.iter().map(|d| d.memory).max().unwrap_or(0).max(1);
+        chart(
+            &mut body,
+            "Most memory a job held, a day",
+            &size(most),
+            &by_day
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    (
+                        if d.measured == 0 {
+                            format!("{}: no job measured", label(i))
+                        } else {
+                            format!("{}: {} at most", label(i), size(d.memory))
+                        },
+                        vec![("memory", d.memory as f64 / most as f64)],
+                    )
+                })
+                .collect::<Vec<_>>(),
+            (&label(0), &label(by_day.len() - 1)),
+        );
+    }
+
     body.push_str(&delivery);
 
     // The same, as figures: the days that had pipelines, the latest first.
-    body.push_str("<h2>Day by day</h2><div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Day</th><th>Pipelines</th><th>Passed</th><th>Failed</th><th>Median</th><th>Cache reused</th><th>Machine time</th><th>Downloading</th><th>Building</th><th>Testing</th></tr></thead><tbody>");
+    body.push_str("<h2>Day by day</h2><div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Day</th><th>Pipelines</th><th>Passed</th><th>Failed</th><th>Median</th><th>Cache reused</th><th>Machine time</th><th>Downloading</th><th>Building</th><th>Testing</th><th>CPU time</th><th>Peak memory</th></tr></thead><tbody>");
     for (i, d) in by_day
         .iter()
         .enumerate()
@@ -2655,7 +2737,7 @@ pub(crate) async fn analytics(
     {
         let _ = write!(
             body,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             label(i),
             d.pipelines(),
             d.passed,
@@ -2666,7 +2748,17 @@ pub(crate) async fn analytics(
             took(d.machine),
             took(d.download),
             took(d.build),
-            took(d.test)
+            took(d.test),
+            if d.measured == 0 {
+                "–".to_owned()
+            } else {
+                cpu_time(d.cpu_ms)
+            },
+            if d.measured == 0 {
+                "–".to_owned()
+            } else {
+                size(d.memory)
+            }
         );
     }
     body.push_str("</tbody></table></div>");

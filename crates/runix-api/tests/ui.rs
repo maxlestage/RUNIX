@@ -1729,7 +1729,12 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         tests: Vec::new(),
         coverage: None,
         cache: Some(cache),
-        usage: None,
+        // What each consumed, as its machine measured it.
+        usage: Some(runix_executor::Usage {
+            cpu_ms: 1_500,
+            memory: 64 * 1024 * 1024,
+            disk: Some(2 * 1024 * 1024),
+        }),
     };
     // One passes, its result reused; one fails, run because its steps changed; one waits
     // for a Mac no one has.
@@ -1829,8 +1834,9 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             "{value} {what}: {html}"
         );
     }
-    // A bar a day of the 30 days, today's in parts, its figures in its tooltip.
-    assert_eq!(html.matches("<rect class=\"hit\"").count(), 4 * 30);
+    // A bar a day of the 30 days in each of the six charts, today's in parts, its figures
+    // in its tooltip.
+    assert_eq!(html.matches("<rect class=\"hit\"").count(), 6 * 30);
     assert!(
         html.contains(&format!(
             "<title>{today}: 1 passed, 1 failed, 1 other</title>"
@@ -1861,14 +1867,37 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         "{html}"
     );
     assert!(
-        html.contains("<td>2s</td><td>3s</td><td>4s</td></tr>"),
+        html.contains("<td>2s</td><td>3s</td><td>4s</td><td>3.0 s</td><td>64.0 MB</td></tr>"),
+        "{html}"
+    );
+    // What the jobs consumed: their CPU time together, the most memory one held.
+    for (value, what) in [
+        ("3.0 s", "CPU time of the jobs"),
+        ("64.0 MB", "most memory a job held"),
+        ("2.0 MB", "largest workspace a job left"),
+    ] {
+        assert!(
+            html.contains(&format!(
+                "<li><b class=\"\">{value}</b><span>{what}</span></li>"
+            )),
+            "{value} {what}: {html}"
+        );
+    }
+    assert!(
+        html.contains(&format!(
+            "<title>{today}: 3.0 s of CPU time, 2 jobs measured</title>"
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!("<title>{today}: 64.0 MB at most</title>")),
         "{html}"
     );
 
     // Another period; one that is not.
     let (_, week, _) = get(&format!("{server}/analytics?since=7d"), Some(&session));
     assert!(week.contains("<b class=\"pill\">7 days</b>"));
-    assert_eq!(week.matches("<rect class=\"hit\"").count(), 4 * 7);
+    assert_eq!(week.matches("<rect class=\"hit\"").count(), 6 * 7);
     let (code, _, _) = get(&format!("{server}/analytics?since=forever"), Some(&session));
     assert_eq!(code, 400);
 
