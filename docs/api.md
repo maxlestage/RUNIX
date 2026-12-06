@@ -66,7 +66,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/approve` | token (`approve`) | Approve a manual job that waits: it is queued, and so are the jobs left out because it waited; the approval is kept with the pipeline (audited as `job.approve`). 409 for a job that does not wait |
 | `POST` | `/api/v1/pipelines/{pipeline}/pause` | token | Pause it: none of its jobs is handed out |
 | `POST` | `/api/v1/pipelines/{pipeline}/resume` | token | Resume it |
-| `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/log` | token | The log of a job, as text |
+| `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/log` | token | The log of a job, as text; `?timestamps=true` puts before each line when it was written (`2026-12-06T08:40:01.123Z   out | …`): dated by the machine that ran the job for its own lines, by the server for those it adds, kept in PostgreSQL |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/history` | token | The history of a job: its runs in the pipelines of the same name of the same repository (the job of the same id, wherever it is in each), newest first, 30 at most; each with its pipeline, its place there, its branch, how it ended, its attempts, its machine, its start and end |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/diagnosis` | token | Why a job did not pass, read from what the server knows of it (no assistant needed): a summary (`failed at step 2, exit code 127`), the step and its command, what its exit code most likely means (a command not found, named; killed, most often out of memory, with its limit and what it held; a segmentation fault…), its time limit when it ran out of time, and the lines of its log that show it (12 at most), numbered as in the whole log. 409 for a job that did not end badly |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/debug` | token (`debug`) | Run the job again, alone, to be debugged (`{"time": "30m"}`, 2h at most): a new pipeline (201), whose job opens a shell once its checkouts are done |
@@ -161,7 +161,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/login` | none | Sign in with a token |
 | `POST` | `/logout` | web session | Sign out |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default); for a job that did not pass, its diagnosis (each line linked to its place in the log); what its steps consumed (CPU time, CPUs busy on average, peak memory, workspace); its variables and the names of its secrets; its history, when it ran before |
-| `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save; `?timestamps=true` with when each line was written |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/approve` | web session (`approve`) | Approve a manual job that waits, then show it |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/retry` | web session (`run`) | Run a job that did not pass again, then show it |
 | `GET` | `/pipelines/{pipeline}` | web session | A pipeline: the graph of its jobs (drawn by the server, in SVG), then its jobs with what each waits for |

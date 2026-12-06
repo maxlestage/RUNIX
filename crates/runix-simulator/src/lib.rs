@@ -234,6 +234,7 @@ pub fn play(
             lines.push(Line {
                 stream: Stream::Runix,
                 text: format!("{MARK} {text}"),
+                at: None,
             });
         }
     };

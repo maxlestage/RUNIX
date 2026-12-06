@@ -68,7 +68,7 @@ button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);col
 button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
 .error{color:var(--red)}
 .dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
-.log .ln{display:inline-block;min-width:5ch;margin-right:12px;color:var(--dim);text-align:right;text-decoration:none;user-select:none}.log>span{display:block;padding-left:calc(5ch + 12px);text-indent:calc(-5ch - 12px)}.log .ln{text-indent:0}.log>span:target{background:#15202a}.log mark{background:#5c4a00;color:inherit;border-radius:3px}
+.log .ln{display:inline-block;min-width:5ch;margin-right:12px;color:var(--dim);text-align:right;text-decoration:none;user-select:none}.log>span{display:block;padding-left:calc(5ch + 12px);text-indent:calc(-5ch - 12px)}.log .ln{text-indent:0}.log>span:target{background:#15202a}.log .ts{margin-right:10px;color:var(--dim);font-size:.92em;user-select:none}.log mark{background:#5c4a00;color:inherit;border-radius:3px}
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 12rem auto;align-items:end}}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
@@ -1539,6 +1539,7 @@ pub(crate) async fn log_text(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((id, index)): Path<(u64, usize)>,
+    Query(asked): Query<crate::LogText>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
     if !signed_in(&mut inner, &headers) {
@@ -1560,7 +1561,7 @@ pub(crate) async fn log_text(
                 format!("attachment; filename=\"pipeline-{id}-job-{index}.log\""),
             ),
         ],
-        crate::log_text(&job.log),
+        crate::log_text(&job.log, asked.timestamps),
     )
         .into_response()
 }
@@ -1867,7 +1868,7 @@ pub(crate) async fn job(
         }
         let _ = write!(
             body,
-            "</select></div><button>Show</button></form><p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a></p>",
+            "</select></div><button>Show</button></form><p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a><a href=\"/pipelines/{id}/jobs/{index}/log.txt?timestamps=true\" download>with timestamps</a></p>",
             if kept.len() == job.log.len() {
                 format!("{} lines", job.log.len())
             } else {
@@ -1883,9 +1884,17 @@ pub(crate) async fn job(
                     Some(n) => marked(&plain(&line.text), n),
                     None => ansi(&line.text),
                 };
+                // When it was written: its time of day (UTC), the whole instant on hover.
+                let time = line.at.map_or_else(String::new, |at| {
+                    let instant = crate::instant(at);
+                    format!(
+                        "<time class=\"ts\" datetime=\"{instant}\" title=\"{instant}\">{}</time>",
+                        &instant[11..19]
+                    )
+                });
                 let _ = write!(
                     body,
-                    "<span id=\"L{number}\" class=\"{}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{text}</span>",
+                    "<span id=\"L{number}\" class=\"{}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{time}{text}</span>",
                     name(line.stream)
                 );
             }

@@ -1485,6 +1485,7 @@ impl Inner {
             job.log.push(Line {
                 stream: Stream::Runix,
                 text,
+                at: None,
             });
             settle(pipeline);
         }
@@ -1581,10 +1582,7 @@ impl Inner {
                         Placement::Nowhere(_) if simulation && !held => {
                             let job = &mut pipeline.jobs[i];
                             job.state = JobState::Done(Status::Simulated);
-                            job.log.push(Line {
-                                stream: Stream::Runix,
-                                text: "[simulated] no simulated machine of this kind is registered: marked simulated without being played".into(),
-                            });
+                            job.log.push(Line::now(Stream::Runix, "[simulated] no simulated machine of this kind is registered: marked simulated without being played"));
                             changed = true;
                             None
                         }
@@ -1731,14 +1729,14 @@ fn settle(pipeline: &mut Pipeline) {
             let running = job.state == JobState::Running;
             job.state = JobState::Done(Status::Cancelled(runix_executor::FAST_FINISH.into()));
             job.waiting = None;
-            job.log.push(Line {
-                stream: Stream::Runix,
-                text: if running {
+            job.log.push(Line::now(
+                Stream::Runix,
+                if running {
                     format!("{}: its agent stops it", runix_executor::FAST_FINISH)
                 } else {
                     runix_executor::FAST_FINISH.to_owned()
                 },
-            });
+            ));
         }
     }
     pipeline.done = pipeline
@@ -2079,13 +2077,10 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         .and_then(|(_, key)| inner.history.record_of(key))
                         && record.failed > 0
                     {
-                        job.log.push(Line {
-                            stream: Stream::Runix,
-                            text: format!(
+                        job.log.push(Line::now(Stream::Runix, format!(
                                 "handed out first among the ready jobs: it failed {} of its last {} runs",
                                 record.failed, record.runs
-                            ),
-                        });
+                            )));
                     }
                     // Placed by its cache, or by what it took before: said in its log.
                     let timed = known.took.iter().flatten().count();
@@ -2107,6 +2102,7 @@ async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
                         job.log.push(Line {
                             stream: Stream::Runix,
                             text,
+                            at: None,
                         });
                     }
                     // The peers it names that its repository may use; never for a fork.
@@ -2259,12 +2255,14 @@ async fn lines(
         for line in lines.into_iter().skip(skip) {
             let (text, hits) =
                 runix_security::leaks::redact(&runix_secrets::mask(&line.text, &masks));
-            job.log.push(Line { text, ..line });
+            // A line its agent did not date (an agent of before) is dated now.
+            let at = line.at.or_else(|| Some(protocol::now_millis()));
+            job.log.push(Line { text, at, ..line });
             for rule in hits {
-                job.log.push(Line {
-                    stream: Stream::Runix,
-                    text: format!("{LEAKED} ({rule}) in the line above: redacted"),
-                });
+                job.log.push(Line::now(
+                    Stream::Runix,
+                    format!("{LEAKED} ({rule}) in the line above: redacted"),
+                ));
             }
         }
     }
@@ -2300,10 +2298,9 @@ async fn finish(
     if let Some(p) = inner.pipeline(pipeline)
         && matches!(p.jobs[job].state, JobState::Done(Status::Cancelled(_)))
     {
-        p.jobs[job].log.push(Line {
-            stream: Stream::Runix,
-            text: "the agent stopped it".into(),
-        });
+        p.jobs[job]
+            .log
+            .push(Line::now(Stream::Runix, "the agent stopped it"));
         server.persist(&mut inner).await;
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -2322,10 +2319,10 @@ async fn finish(
             // Its cache on the agent: the result of an earlier run, reused there.
             s @ Status::Reused(_) if !simulated => s,
             other => {
-                p.jobs[job].log.push(Line {
-                    stream: Stream::Runix,
-                    text: format!("the agent reported {other:?}, not the result of a job that ran"),
-                });
+                p.jobs[job].log.push(Line::now(
+                    Stream::Runix,
+                    format!("the agent reported {other:?}, not the result of a job that ran"),
+                ));
                 Status::Failed {
                     step: 0,
                     code: None,
@@ -2352,10 +2349,10 @@ async fn finish(
                         &p.plan.jobs[job].id,
                     ))),
                     Err(e) => {
-                        p.jobs[job].log.push(Line {
-                            stream: Stream::Runix,
-                            text: format!("artifact {} not signed: {e}", artifact.name),
-                        });
+                        p.jobs[job].log.push(Line::now(
+                            Stream::Runix,
+                            format!("artifact {} not signed: {e}", artifact.name),
+                        ));
                         None
                     }
                 };
@@ -2400,12 +2397,9 @@ async fn finish(
         });
         let shared_key = shared.as_ref().map(|_| shared_key(p, job, &profile));
         if let Some((_, _, platform, architecture)) = &shared_key {
-            p.jobs[job].log.push(Line {
-                stream: Stream::Runix,
-                text: format!(
+            p.jobs[job].log.push(Line::now(Stream::Runix, format!(
                     "shared cache: its result is shared with the other {platform} {architecture} machines"
-                ),
-            });
+                )));
         }
         let what = format!("job {} of pipeline {pipeline}", p.plan.jobs[job].id);
         for a in &p.jobs[job].artifacts {
@@ -2955,10 +2949,18 @@ async fn pipeline(
     }
 }
 
+/// `?timestamps=true`: each line of a log after when it was written.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct LogText {
+    #[serde(default)]
+    pub(crate) timestamps: bool,
+}
+
 async fn log(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((id, job)): Path<(u64, usize)>,
+    Query(asked): Query<LogText>,
 ) -> Response {
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
@@ -2967,7 +2969,7 @@ async fn log(
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
-    log_text(&p.jobs[job].log).into_response()
+    log_text(&p.jobs[job].log, asked.timestamps).into_response()
 }
 
 async fn job_history(
@@ -3051,8 +3053,10 @@ pub(crate) fn runs(pipelines: &[Pipeline], of: &Pipeline, job: usize) -> Vec<pro
     runs
 }
 
-/// A log as text: each line after the stream it came from (`  out | …`).
-pub(crate) fn log_text(log: &[Line]) -> String {
+/// A log as text: each line after the stream it came from (`  out | …`), and after
+/// when it was written with `timestamps` (`2026-12-06T08:40:01.123Z   out | …`; blank
+/// for a line kept before lines were dated).
+pub(crate) fn log_text(log: &[Line], timestamps: bool) -> String {
     let mut text = String::new();
     for line in log {
         let mark = match line.stream {
@@ -3060,9 +3064,19 @@ pub(crate) fn log_text(log: &[Line]) -> String {
             Stream::Stdout => "out",
             Stream::Stderr => "err",
         };
+        if timestamps {
+            let at = line.at.map(instant).unwrap_or_default();
+            text.push_str(&format!("{at:<24} "));
+        }
         text.push_str(&format!("{mark:>5} | {}\n", line.text));
     }
     text
+}
+
+/// Milliseconds since 1970, as `2026-12-06T08:40:01.123Z`.
+pub(crate) fn instant(ms: u64) -> String {
+    let seconds = guard::iso8601(ms / 1000);
+    format!("{}.{:03}Z", seconds.trim_end_matches('Z'), ms % 1000)
 }
 
 async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {

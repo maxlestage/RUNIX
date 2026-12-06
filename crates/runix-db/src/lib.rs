@@ -350,9 +350,10 @@ impl Db {
             })
             .collect();
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        let times: Vec<Option<i64>> = lines.iter().map(|l| l.at.map(int)).collect();
         sqlx::query(
-            "INSERT INTO job_lines (pipeline, index, line, stream, text)
-             SELECT $1, $2, * FROM UNNEST($3::INTEGER[], $4::TEXT[], $5::TEXT[])
+            "INSERT INTO job_lines (pipeline, index, line, stream, text, at)
+             SELECT $1, $2, * FROM UNNEST($3::INTEGER[], $4::TEXT[], $5::TEXT[], $6::BIGINT[])
              ON CONFLICT DO NOTHING",
         )
         .bind(int(pipeline))
@@ -360,6 +361,7 @@ impl Db {
         .bind(&numbers)
         .bind(&streams)
         .bind(&texts)
+        .bind(&times)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1183,7 +1185,7 @@ impl Db {
             .fetch_all(&self.pool)
             .await?;
             let lines = sqlx::query(
-                "SELECT index, stream, text FROM job_lines WHERE pipeline = $1 ORDER BY index, line",
+                "SELECT index, stream, text, at FROM job_lines WHERE pipeline = $1 ORDER BY index, line",
             )
             .bind(id)
             .fetch_all(&self.pool)
@@ -1227,6 +1229,7 @@ impl Db {
                     log.push(Line {
                         stream: decode("stream", serde_json::Value::String(stream))?,
                         text: line.try_get("text")?,
+                        at: millis(line.try_get("at")?),
                     });
                 }
             }

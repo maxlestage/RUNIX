@@ -168,6 +168,7 @@ fn failed_pipeline(server: &str) -> u64 {
                 .map(|i| Line {
                     stream: Stream::Stdout,
                     text: format!("   Compiling crate-{i} v0.1.0"),
+                    at: None,
                 })
                 .collect();
             lines.extend(
@@ -179,6 +180,7 @@ fn failed_pipeline(server: &str) -> u64 {
                 .map(|text| Line {
                     stream: Stream::Stderr,
                     text: text.into(),
+                    at: None,
                 }),
             );
             agent.lines(given.task, &lines).unwrap();

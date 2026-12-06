@@ -530,6 +530,7 @@ fn a_server_that_restarts_carries_on_where_it_was() {
             &[protocol::Line {
                 stream: runix_executor::Stream::Stdout,
                 text: "compiling app".into(),
+                at: None,
             }],
         )
         .unwrap();

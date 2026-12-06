@@ -603,10 +603,7 @@ pub fn serve_with(
                             Err(e) => format!("artifacts not sent: {e}"),
                         };
                         if let Ok(mut lines) = job.lines.lock() {
-                            lines.push(Line {
-                                stream: Stream::Runix,
-                                text: note,
-                            });
+                            lines.push(Line::now(Stream::Runix, note));
                         }
                     }
                     job.stored = Some(stored);
@@ -685,10 +682,7 @@ pub fn serve_with(
                     && let Some(text) = share.seed(entry)
                     && let Ok(mut lines) = lines.lock()
                 {
-                    lines.push(Line {
-                        stream: Stream::Runix,
-                        text,
-                    });
+                    lines.push(Line::now(Stream::Runix, text));
                 }
                 let handle = {
                     let lines = lines.clone();
@@ -810,7 +804,7 @@ fn execute(
 ) -> JobResult {
     let say = |stream: Stream, text: String| {
         if let Ok(mut lines) = lines.lock() {
-            lines.push(Line { stream, text });
+            lines.push(Line::now(stream, text));
         }
     };
     let task = assignment.task;
@@ -851,10 +845,7 @@ fn execute(
             if let Event::Line { stream, text, .. } = event
                 && let Ok(mut lines) = lines.lock()
             {
-                lines.push(Line {
-                    stream: *stream,
-                    text: text.clone(),
-                });
+                lines.push(Line::now(*stream, text.clone()));
             }
         })
     };

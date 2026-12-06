@@ -490,3 +490,59 @@ fn what_a_job_consumed_on_its_machine_reaches_the_server() {
     assert_eq!(usage.disk, Some(3_000_000), "{usage:?}");
     assert!(usage.memory > 0, "{usage:?}");
 }
+
+#[test]
+fn the_lines_of_a_job_are_dated_by_the_machine_that_runs_it() {
+    let mut lab = Lab::start("dated");
+    let os = std::env::consts::OS;
+    let id = lab.submit(&format!(
+        "  dated:\n    runner: {os}\n    steps:\n      - run: echo one && sleep 0.3 && echo two\n"
+    ));
+    lab.agent();
+    lab.wait("it passes", || {
+        lab.view(id).outcome == Some(Outcome::Passed)
+    });
+    let dated = http()
+        .get(format!(
+            "{}{}?timestamps=true",
+            lab.server,
+            protocol::log(protocol::Task {
+                pipeline: id,
+                job: 0
+            })
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    // Every line is dated, in order, within the run; two after one, by its sleep.
+    let times: Vec<(&str, &str)> = dated.lines().map(|l| (&l[..24], &l[24..])).collect();
+    assert!(times.iter().all(|(t, _)| t.ends_with('Z')), "{dated}");
+    assert!(times.windows(2).all(|w| w[0].0 <= w[1].0), "{dated}");
+    let one = times
+        .iter()
+        .find(|(_, l)| l.ends_with("out | one"))
+        .unwrap()
+        .0;
+    let two = times
+        .iter()
+        .find(|(_, l)| l.ends_with("out | two"))
+        .unwrap()
+        .0;
+    let millis = |t: &str| {
+        // HH:MM:SS.mmm of the same day.
+        let clock = &t[11..23];
+        let (h, rest) = clock.split_at(2);
+        let m = &rest[1..3];
+        let s = &rest[4..6];
+        let ms = &rest[7..10];
+        ((h.parse::<u64>().unwrap() * 60 + m.parse::<u64>().unwrap()) * 60
+            + s.parse::<u64>().unwrap())
+            * 1000
+            + ms.parse::<u64>().unwrap()
+    };
+    let gap = millis(two).saturating_sub(millis(one));
+    assert!((250..5000).contains(&gap), "{gap} ms\n{dated}");
+}
