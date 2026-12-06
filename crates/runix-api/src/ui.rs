@@ -73,6 +73,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
+.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:no-preference){.dag .run rect{animation:pulse 1.2s infinite}.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
@@ -109,7 +110,7 @@ fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &st
         esc(title)
     );
     if signed_in {
-        html.push_str("<nav class=\"nav\"><a href=\"/environments\">Deploys</a><a href=\"/releases\">Releases</a><a href=\"/tests\">Tests</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
+        html.push_str("<nav class=\"nav\"><a href=\"/environments\">Deploys</a><a href=\"/releases\">Releases</a><a href=\"/tests\">Tests</a><a href=\"/analytics\">Analytics</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
     }
     let _ = write!(html, "</header><main>{body}</main></body></html>");
     let mut response = (code, html).into_response();
@@ -2241,4 +2242,367 @@ mod tests {
         );
         assert_eq!(cookie(&headers), None);
     }
+}
+
+/// `?since=30d`: the period of the analytics, back from now.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct Period {
+    #[serde(default)]
+    since: Option<String>,
+}
+
+/// The periods offered, in days.
+const PERIODS: [u64; 3] = [7, 30, 90];
+
+/// What the pipelines that started on a day did.
+#[derive(Default)]
+struct Day {
+    passed: usize,
+    failed: usize,
+    /// Cancelled, hybrid, still running or waiting.
+    other: usize,
+    /// How long those that ended took, from their first job queued to their last done.
+    took: Vec<Duration>,
+    /// Of the jobs with a cache: reused, or run because it changed.
+    hits: usize,
+    misses: usize,
+    /// How long their jobs ran on their machines, together.
+    machine: Duration,
+}
+
+impl Day {
+    fn pipelines(&self) -> usize {
+        self.passed + self.failed + self.other
+    }
+
+    fn median(&self) -> Option<Duration> {
+        let mut took = self.took.clone();
+        took.sort();
+        took.get(took.len().saturating_sub(1) / 2).copied()
+    }
+
+    fn hit_rate(&self) -> Option<f64> {
+        let all = self.hits + self.misses;
+        (all > 0).then(|| self.hits as f64 * 100.0 / all as f64)
+    }
+}
+
+/// How the pipelines went, day by day over a period: how many passed and failed, how
+/// long they took, how often the cache was reused, how much machine time their jobs
+/// took; as charts drawn by the server, then as a table.
+pub(crate) async fn analytics(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Query(asked): Query<Period>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let days = match asked.since.as_deref().filter(|s| !s.is_empty()) {
+        None => 30,
+        Some(text) => match runix_workflow::units::parse_duration(text) {
+            Ok(seconds) if (1..=366 * 86_400).contains(&seconds) => seconds.div_ceil(86_400),
+            _ => {
+                return page(
+                    StatusCode::BAD_REQUEST,
+                    "Analytics",
+                    false,
+                    true,
+                    &format!(
+                        "<a class=\"back\" href=\"/analytics\">← Analytics</a><h1>Analytics</h1><p class=\"error\">The period `{}` is not one: 7d, 30d, 90d… a year at most.</p>",
+                        esc(text)
+                    ),
+                );
+            }
+        },
+    };
+    // A session of a token limited to some projects counts their pipelines only.
+    let who = session(&mut inner, &headers);
+    let today = now_ms() / 86_400_000;
+    let first = today + 1 - days;
+    let mut by_day: Vec<Day> = (0..days).map(|_| Day::default()).collect();
+    for p in inner
+        .pipelines
+        .iter()
+        .filter(|p| who.as_ref().is_none_or(|w| w.covers(&p.source.repository)))
+    {
+        let started = p
+            .jobs
+            .iter()
+            .filter_map(|j| j.queued)
+            .min()
+            .unwrap_or(p.created);
+        let day = crate::epoch_millis(started) / 86_400_000;
+        let Some(d) = day
+            .checked_sub(first)
+            .and_then(|i| by_day.get_mut(i as usize))
+        else {
+            continue;
+        };
+        match view(p).outcome {
+            Some(Outcome::Passed) => d.passed += 1,
+            Some(Outcome::Failed) => d.failed += 1,
+            _ => d.other += 1,
+        }
+        if view(p).outcome.is_some_and(|o| o != Outcome::Waiting)
+            && let Some(took) = crate::observe::took_time(p)
+        {
+            d.took.push(took);
+        }
+        for j in &p.jobs {
+            if let (Some(started), Some(ended)) = (j.started, j.ended) {
+                d.machine += ended.duration_since(started).unwrap_or_default();
+            }
+            if let Some(note) = &j.cache {
+                if note.reused.is_some() {
+                    d.hits += 1;
+                } else if note.miss.is_some() {
+                    d.misses += 1;
+                }
+            }
+        }
+    }
+    drop(inner);
+    let date = |day: u64| crate::guard::iso8601(day * 86_400)[..10].to_owned();
+    let label = |i: usize| date(first + i as u64);
+
+    let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a><h1>Analytics</h1>");
+    let _ = write!(
+        body,
+        "<p class=\"sub\">The pipelines started from {} to {}, day by day.</p><p class=\"levels\">",
+        date(first),
+        date(today)
+    );
+    for period in PERIODS {
+        if period == days {
+            let _ = write!(body, "<b class=\"pill\">{period} days</b>");
+        } else {
+            let _ = write!(
+                body,
+                "<a class=\"pill\" href=\"/analytics?since={period}d\">{period} days</a>"
+            );
+        }
+    }
+    body.push_str("</p>");
+
+    // The period in all.
+    let all = by_day.iter().fold(Day::default(), |mut all, d| {
+        all.passed += d.passed;
+        all.failed += d.failed;
+        all.other += d.other;
+        all.took.extend(&d.took);
+        all.hits += d.hits;
+        all.misses += d.misses;
+        all.machine += d.machine;
+        all
+    });
+    if all.pipelines() == 0 {
+        body.push_str("<p class=\"empty\">No pipeline started in this period.</p>");
+        return page(StatusCode::OK, "Analytics", false, true, &body);
+    }
+    body.push_str("<ul class=\"stats\">");
+    stat(&mut body, "", &all.pipelines().to_string(), "pipelines");
+    let rate = (all.passed * 100)
+        .checked_div(all.passed + all.failed)
+        .map_or_else(|| "–".to_owned(), |r| format!("{r}%"));
+    stat(&mut body, "", &rate, "success rate (passed or failed)");
+    stat(
+        &mut body,
+        "",
+        &all.median().map_or_else(|| "–".to_owned(), took),
+        "median time of a pipeline",
+    );
+    stat(
+        &mut body,
+        "",
+        &all.hit_rate()
+            .map_or_else(|| "–".to_owned(), |r| format!("{r:.0}%")),
+        "of the cached jobs reused",
+    );
+    body.push_str("</ul>");
+
+    body.push_str("<h2>Pipelines</h2>");
+    let most = by_day.iter().map(Day::pipelines).max().unwrap_or(0).max(1);
+    chart(
+        &mut body,
+        "Pipelines a day, passed and failed",
+        &most.to_string(),
+        &by_day
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                (
+                    format!(
+                        "{}: {} passed, {} failed, {} other",
+                        label(i),
+                        d.passed,
+                        d.failed,
+                        d.other
+                    ),
+                    vec![
+                        ("ok", d.passed as f64 / most as f64),
+                        ("bad", d.failed as f64 / most as f64),
+                        ("other", d.other as f64 / most as f64),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>(),
+        (&label(0), &label(by_day.len() - 1)),
+    );
+    body.push_str("<p class=\"legend\"><span><i class=\"key ok\"></i>passed</span><span><i class=\"key bad\"></i>failed</span><span><i class=\"key other\"></i>cancelled, hybrid or not ended</span></p>");
+
+    body.push_str("<h2>Median time of a pipeline</h2>");
+    let longest = by_day
+        .iter()
+        .filter_map(Day::median)
+        .max()
+        .unwrap_or_default();
+    let scale = longest.as_secs_f64().max(1.0);
+    chart(
+        &mut body,
+        "Median time of a pipeline, a day",
+        &took(longest),
+        &by_day
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let median = d.median();
+                (
+                    format!(
+                        "{}: {}",
+                        label(i),
+                        median.map_or_else(|| "no pipeline ended".to_owned(), took)
+                    ),
+                    vec![("one", median.map_or(0.0, |m| m.as_secs_f64() / scale))],
+                )
+            })
+            .collect::<Vec<_>>(),
+        (&label(0), &label(by_day.len() - 1)),
+    );
+
+    body.push_str("<h2>Cache</h2>");
+    if all.hits + all.misses == 0 {
+        body.push_str("<p class=\"empty\">No job with a cache (<code>cache:</code> in its workflow) ran in this period.</p>");
+    } else {
+        chart(
+            &mut body,
+            "Share of the cached jobs reused, a day",
+            "100%",
+            &by_day
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    (
+                        format!(
+                            "{}: {}",
+                            label(i),
+                            d.hit_rate().map_or_else(
+                                || "no cached job".to_owned(),
+                                |r| format!("{r:.0}% reused ({} of {})", d.hits, d.hits + d.misses)
+                            )
+                        ),
+                        vec![("reused", d.hit_rate().unwrap_or(0.0) / 100.0)],
+                    )
+                })
+                .collect::<Vec<_>>(),
+            (&label(0), &label(by_day.len() - 1)),
+        );
+    }
+
+    body.push_str("<h2>Machine time</h2>");
+    let busiest = by_day.iter().map(|d| d.machine).max().unwrap_or_default();
+    let scale = busiest.as_secs_f64().max(1.0);
+    chart(
+        &mut body,
+        "Time the jobs ran on the machines, a day",
+        &took(busiest),
+        &by_day
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                (
+                    format!("{}: {} of machine time", label(i), took(d.machine)),
+                    vec![("machine", d.machine.as_secs_f64() / scale)],
+                )
+            })
+            .collect::<Vec<_>>(),
+        (&label(0), &label(by_day.len() - 1)),
+    );
+
+    // The same, as figures: the days that had pipelines, the latest first.
+    body.push_str("<h2>Day by day</h2><div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Day</th><th>Pipelines</th><th>Passed</th><th>Failed</th><th>Median</th><th>Cache reused</th><th>Machine time</th></tr></thead><tbody>");
+    for (i, d) in by_day
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, d)| d.pipelines() > 0)
+    {
+        let _ = write!(
+            body,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            label(i),
+            d.pipelines(),
+            d.passed,
+            d.failed,
+            d.median().map_or_else(|| "–".to_owned(), took),
+            d.hit_rate()
+                .map_or_else(|| "–".to_owned(), |r| format!("{r:.0}%")),
+            took(d.machine)
+        );
+    }
+    body.push_str("</tbody></table></div>");
+    page(StatusCode::OK, "Analytics", false, true, &body)
+}
+
+/// A bar a day, drawn by the server in SVG: each bar its parts (a class and a share of
+/// the height, from the bottom), each day its figures in a tooltip; the highest value
+/// on top, the first and last days below.
+fn chart(
+    out: &mut String,
+    what: &str,
+    top: &str,
+    days: &[(String, Vec<(&str, f64)>)],
+    ends: (&str, &str),
+) {
+    // In units of the drawing: 10 a day, 100 high; stretched to the width of the page.
+    const WIDE: f64 = 10.0;
+    const HIGH: f64 = 100.0;
+    const GAP: f64 = 1.5;
+    let width = days.len() as f64 * WIDE;
+    let _ = write!(
+        out,
+        "<figure class=\"chart\"><div class=\"axis\"><span>{}</span></div><svg viewBox=\"0 0 {width} {HIGH}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{}\"><line class=\"grid\" x1=\"0\" y1=\"50\" x2=\"{width}\" y2=\"50\"/>",
+        esc(top),
+        esc(what)
+    );
+    for (i, (title, parts)) in days.iter().enumerate() {
+        let x = i as f64 * WIDE;
+        let _ = write!(
+            out,
+            "<g><title>{}</title><rect class=\"hit\" x=\"{x}\" y=\"0\" width=\"{WIDE}\" height=\"{HIGH}\"/>",
+            esc(title)
+        );
+        let mut bottom = HIGH;
+        for (class, share) in parts.iter().filter(|(_, s)| *s > 0.0) {
+            let height = (share * HIGH).max(1.0);
+            let y = bottom - height;
+            let _ = write!(
+                out,
+                "<rect class=\"{class}\" x=\"{:.1}\" y=\"{y:.2}\" width=\"{:.1}\" height=\"{:.2}\"/>",
+                x + WIDE * 0.15,
+                WIDE * 0.7,
+                // A gap between the parts of a bar.
+                (height - GAP).max(0.5)
+            );
+            bottom = y;
+        }
+        out.push_str("</g>");
+    }
+    let _ = write!(
+        out,
+        "<line class=\"base\" x1=\"0\" y1=\"{HIGH}\" x2=\"{width}\" y2=\"{HIGH}\"/></svg><div class=\"axis\"><span>{}</span><span>{}</span></div></figure>",
+        esc(ends.0),
+        esc(ends.1)
+    );
 }

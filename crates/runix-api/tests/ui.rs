@@ -1679,3 +1679,176 @@ fn the_log_of_a_pipeline_is_the_lines_of_its_jobs_as_they_were_written() {
         "attachment; filename=\"pipeline-1.log\""
     );
 }
+
+#[test]
+fn the_analytics_draw_the_pipelines_day_by_day() {
+    let server = start("analytics");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let submit = |runner: &str| {
+        let response = browser()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!(
+                    "jobs:\n  build:\n    runner: {runner}\n    steps:\n      - run: make\n"
+                ),
+                source: Source {
+                    repository: "https://example.org/acme/app.git".into(),
+                    revision: "0123456789abcdef".into(),
+                },
+                branch: None,
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    };
+    let result = |status, cache| runix_executor::JobResult {
+        id: "build".into(),
+        status,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: Some(cache),
+        usage: None,
+    };
+    // One passes, its result reused; one fails, run because its steps changed; one waits
+    // for a Mac no one has.
+    submit("linux");
+    let job = agent.next().unwrap().unwrap();
+    agent
+        .finish(
+            job.task,
+            result(
+                runix_executor::Status::Passed,
+                runix_cache::Note {
+                    reused: Some(1),
+                    saved_ms: 4000,
+                    miss: None,
+                    shared: false,
+                },
+            ),
+        )
+        .unwrap();
+    submit("linux");
+    let job = agent.next().unwrap().unwrap();
+    agent
+        .finish(
+            job.task,
+            result(
+                runix_executor::Status::Failed {
+                    step: 0,
+                    code: Some(2),
+                },
+                runix_cache::Note {
+                    reused: None,
+                    saved_ms: 0,
+                    miss: Some(runix_cache::Cause::Steps { run: 1 }),
+                    shared: false,
+                },
+            ),
+        )
+        .unwrap();
+    submit("macos");
+
+    let (_, home, _) = get(&format!("{server}/"), Some(&session));
+    assert!(
+        home.contains("<a href=\"/analytics\">Analytics</a>"),
+        "{home}"
+    );
+    let (code, html, _) = get(&format!("{server}/analytics"), Some(&session));
+    assert_eq!(code, 200, "{html}");
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 86_400;
+    // Today, in the calendar (1970-01-01 is day 0).
+    let today = {
+        let z = days as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        format!("{y:04}-{m:02}-{d:02}")
+    };
+    for (value, what) in [
+        ("3", "pipelines"),
+        ("50%", "success rate (passed or failed)"),
+        ("50%", "of the cached jobs reused"),
+    ] {
+        assert!(
+            html.contains(&format!(
+                "<li><b class=\"\">{value}</b><span>{what}</span></li>"
+            )),
+            "{value} {what}: {html}"
+        );
+    }
+    // A bar a day of the 30 days, today's in parts, its figures in its tooltip.
+    assert_eq!(html.matches("<rect class=\"hit\"").count(), 4 * 30);
+    assert!(
+        html.contains(&format!(
+            "<title>{today}: 1 passed, 1 failed, 1 other</title>"
+        )),
+        "{html}"
+    );
+    assert!(html.contains("<rect class=\"ok\""));
+    assert!(html.contains("<rect class=\"bad\""));
+    assert!(html.contains("<rect class=\"other\""));
+    assert!(
+        html.contains(&format!("<title>{today}: 50% reused (1 of 2)</title>")),
+        "{html}"
+    );
+    // The same as a table.
+    assert!(
+        html.contains(&format!(
+            "<tr><td>{today}</td><td>3</td><td>1</td><td>1</td>"
+        )),
+        "{html}"
+    );
+
+    // Another period; one that is not.
+    let (_, week, _) = get(&format!("{server}/analytics?since=7d"), Some(&session));
+    assert!(week.contains("<b class=\"pill\">7 days</b>"));
+    assert_eq!(week.matches("<rect class=\"hit\"").count(), 4 * 7);
+    let (code, _, _) = get(&format!("{server}/analytics?since=forever"), Some(&session));
+    assert_eq!(code, 400);
+
+    // A token of other projects counts none of these.
+    let created: runix_auth::Created = browser()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(
+            serde_json::json!({ "name": "other", "role": "viewer", "projects": ["other/*"] }),
+        )
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let (_, cookie) = sign_in(&server, &created.token);
+    let other = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let (_, none, _) = get(&format!("{server}/analytics"), Some(&other));
+    assert!(
+        none.contains("No pipeline started in this period."),
+        "{none}"
+    );
+}

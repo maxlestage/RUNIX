@@ -174,6 +174,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/pipelines/{pipeline}/replay` | web session | Replay it |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | web session | Download a file of an artifact |
 | `GET` | `/tests` | web session | The tests |
+| `GET` | `/analytics` | web session | The pipelines of a period (`?since=7d`, `30d` by default, a year at most) day by day, drawn by the server in SVG (each day's figures in its tooltip): how many passed and failed, their median time, the share of the cached jobs reused, the machine time of their jobs; then the same as a table. A token limited to some projects counts their pipelines only |
 | `GET` | `/environments` | web session | The environments |
 | `POST` | `/deployments/{id}/{action}` | web session | Approve or cancel a deployment |
 | `GET` | `/releases` | web session | The releases |
