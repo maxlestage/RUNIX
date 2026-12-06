@@ -62,6 +62,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/pipelines/{pipeline}/compare` | token | A replay against its original, job by job |
 | `POST` | `/api/v1/pipelines/{pipeline}/cancel` | token | Cancel it: its jobs that had not ended end cancelled, the running ones are stopped by their agents |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/cancel` | token | Cancel one job; what depends on it does not run |
+| `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/retry` | token (`run`) | Run again a job that ended without passing (failed, out of time, cancelled, no machine for it): a new attempt, and the jobs left out because it did not pass are queued again (audited as `job.retry`). 409 for any other job |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/approve` | token (`approve`) | Approve a manual job that waits: it is queued, and so are the jobs left out because it waited; the approval is kept with the pipeline (audited as `job.approve`). 409 for a job that does not wait |
 | `POST` | `/api/v1/pipelines/{pipeline}/pause` | token | Pause it: none of its jobs is handed out |
 | `POST` | `/api/v1/pipelines/{pipeline}/resume` | token | Resume it |
@@ -160,6 +161,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default) |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/approve` | web session (`approve`) | Approve a manual job that waits, then show it |
+| `POST` | `/pipelines/{pipeline}/jobs/{job}/retry` | web session (`run`) | Run a job that did not pass again, then show it |
 | `GET` | `/pipelines/{pipeline}` | web session | A pipeline: the graph of its jobs (drawn by the server, in SVG), then its jobs with what each waits for |
 | `POST` | `/pipelines/{pipeline}/replay` | web session | Replay it |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | web session | Download a file of an artifact |

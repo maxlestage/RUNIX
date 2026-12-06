@@ -599,3 +599,88 @@ fn a_manual_job_is_approved_from_its_page() {
         .unwrap();
     assert_eq!(r.status(), 409);
 }
+
+#[test]
+fn a_failed_job_runs_again_from_its_page() {
+    let server = start("retry");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let result = |status| runix_executor::JobResult {
+        id: "build".into(),
+        status,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: None,
+    };
+    let first = agent.next().unwrap().unwrap();
+    // While it runs, nothing to run again.
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(!html.contains("Run again"), "{html}");
+    agent
+        .finish(
+            first.task,
+            result(runix_executor::Status::Failed {
+                step: 1,
+                code: Some(1),
+            }),
+        )
+        .unwrap();
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(
+        html.contains("action=\"/pipelines/1/jobs/0/retry\"><button>Run again</button>"),
+        "{html}"
+    );
+    let r = browser()
+        .post(format!("{server}/pipelines/1/jobs/0/retry"))
+        .header("Cookie", &session)
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers().get("location").unwrap(), "/pipelines/1/jobs/0");
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(html.contains("badge off\">queued"), "{html}");
+    assert!(
+        html.contains("run again by hand: attempt 2 queued"),
+        "{html}"
+    );
+    assert!(!html.contains("Run again</button>"));
+    // The agent gets it again, as its second attempt; it passes.
+    let second = agent.next().unwrap().unwrap();
+    assert_eq!((second.job.id.as_str(), second.attempt), ("build", 2));
+    agent
+        .finish(second.task, result(runix_executor::Status::Passed))
+        .unwrap();
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(html.contains("badge ok\">passed"), "{html}");
+    assert!(html.contains("attempt 2"), "{html}");
+}

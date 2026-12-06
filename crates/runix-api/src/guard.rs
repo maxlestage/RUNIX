@@ -163,6 +163,16 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
                 .get(1)
                 .map(|j| format!("job {j} of pipeline {}", values[0])),
         ),
+        (
+            "POST",
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/retry"
+            | "/pipelines/{pipeline}/jobs/{job}/retry",
+        ) => (
+            "job.retry".to_owned(),
+            values
+                .get(1)
+                .map(|j| format!("job {j} of pipeline {}", values[0])),
+        ),
         ("POST", "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel") => (
             "job.cancel".to_owned(),
             values
