@@ -405,3 +405,140 @@ fn the_pipeline_page_draws_its_jobs_as_a_graph() {
     assert!(html.contains("after test, lint"), "{html}");
     assert!(html.contains("after build"), "{html}");
 }
+
+#[test]
+fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
+    let server = start("log");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let build = agent.next().unwrap().unwrap();
+    // 1200 lines: compiling, then a coloured error on stderr at line 1201.
+    let mut lines: Vec<Line> = (1..=1200)
+        .map(|n| Line {
+            stream: Stream::Stdout,
+            text: format!("compiling unit {n}"),
+        })
+        .collect();
+    lines.push(Line {
+        stream: Stream::Stderr,
+        text: "\u{1b}[1;31merror\u{1b}[0m: unit 77 <broke>".into(),
+    });
+    agent.lines(build.task, &lines).unwrap();
+    agent
+        .finish(
+            build.task,
+            runix_executor::JobResult {
+                id: "build".into(),
+                status: runix_executor::Status::Failed {
+                    step: 1,
+                    code: Some(2),
+                },
+                attempts: 1,
+                duration: Duration::ZERO,
+                log: None,
+                artifacts: Vec::new(),
+                tests: Vec::new(),
+                coverage: None,
+                cache: None,
+            },
+        )
+        .unwrap();
+    let page = |query: &str| {
+        let (code, html, _) = get(
+            &format!("{server}/pipelines/1/jobs/0{query}"),
+            Some(&session),
+        );
+        assert_eq!(code, 200, "{html}");
+        html
+    };
+
+    // At first, the last page: the end of the log, its colours, how it ended.
+    let html = page("");
+    assert!(html.contains("exit code 2"), "{html}");
+    assert!(html.contains("1201 lines"), "{html}");
+    assert!(html.contains("page 3 of 3 · lines 1001–1201"), "{html}");
+    assert!(html.contains(
+        "<span id=\"L1201\" class=\"err\"><a class=\"ln\" href=\"#L1201\">1201</a><span class=\"f1 a-b\">error</span>: unit 77 &lt;broke&gt;</span>"
+    ), "{html}");
+    assert!(!html.contains("\u{1b}"));
+    assert!(!html.contains("id=\"L1000\""));
+    assert!(html.contains("href=\"/pipelines/1/jobs/0?page=2\">← earlier</a>"));
+    assert!(!html.contains("later →"));
+    // The first page, asked.
+    let html = page("?page=1");
+    assert!(html.contains("id=\"L1\"") && html.contains("id=\"L500\""));
+    assert!(!html.contains("id=\"L501\""));
+    assert!(html.contains("href=\"/pipelines/1/jobs/0?page=2\">later →</a>"));
+    // A page past the last is the last.
+    assert!(page("?page=99").contains("page 3 of 3"));
+
+    // A search, any case: the lines that hold it, with their own numbers, marked.
+    let html = page("?q=UNIT+77");
+    assert!(html.contains("2 of 1201 lines"), "{html}");
+    assert!(html.contains("<span id=\"L77\" class=\"out\"><a class=\"ln\" href=\"#L77\">77</a>compiling <mark>unit 77</mark></span>"), "{html}");
+    assert!(
+        html.contains("<mark>unit 77</mark> &lt;broke&gt;"),
+        "{html}"
+    );
+    assert!(html.contains("value=\"UNIT 77\""), "{html}");
+    assert!(!html.contains("page 1 of"));
+    // A stream: only the errors.
+    let html = page("?stream=err");
+    assert!(html.contains("1 of 1201 lines"), "{html}");
+    assert!(html.contains("<option value=\"err\" selected>"));
+    // Both, and nothing found.
+    let html = page("?q=unit+12&stream=err");
+    assert!(html.contains("No line matches."), "{html}");
+    // A search kept through the pages.
+    let html = page("?q=compiling&page=1");
+    assert!(html.contains("1200 of 1201 lines"), "{html}");
+    assert!(
+        html.contains("href=\"/pipelines/1/jobs/0?page=2&amp;q=compiling\">later →</a>"),
+        "{html}"
+    );
+
+    // The whole log, to save: the text of the API, as a file.
+    let (code, text, headers) = get(
+        &format!("{server}/pipelines/1/jobs/0/log.txt"),
+        Some(&session),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(
+        headers.get("content-disposition").unwrap(),
+        "attachment; filename=\"pipeline-1-job-0.log\""
+    );
+    assert!(text.starts_with("  out | compiling unit 1\n"), "{text}");
+    assert!(text.ends_with("  err | \u{1b}[1;31merror\u{1b}[0m: unit 77 <broke>\n"));
+    assert_eq!(text.lines().count(), 1201);
+    // Signed out, it is not given.
+    assert_eq!(
+        get(&format!("{server}/pipelines/1/jobs/0/log.txt"), None).0,
+        303
+    );
+}

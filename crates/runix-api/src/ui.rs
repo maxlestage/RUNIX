@@ -10,7 +10,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use runix_executor::{Outcome, Status, Stream};
@@ -66,6 +66,9 @@ button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);col
 button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
 .error{color:var(--red)}
 .dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
+.log .ln{display:inline-block;min-width:5ch;margin-right:12px;color:var(--dim);text-align:right;text-decoration:none;user-select:none}.log>span{display:block;padding-left:calc(5ch + 12px);text-indent:calc(-5ch - 12px)}.log .ln{text-indent:0}.log>span:target{background:#15202a}.log mark{background:#5c4a00;color:inherit;border-radius:3px}
+.a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
+form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 12rem auto;align-items:end}}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
@@ -1268,10 +1271,254 @@ pub(crate) async fn replay(
     }
 }
 
+/// Lines of a log shown at once.
+const LOG_PAGE: usize = 500;
+
+/// A text with its ANSI escape sequences (colours, bold…) left out.
+pub(crate) fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        skip_escape(&mut chars);
+    }
+    out
+}
+
+/// Past an escape sequence whose ESC was read: `ESC [ … final` (CSI), `ESC ] … BEL`
+/// or `ESC ] … ESC \` (OSC), or `ESC` and one character. The parameters of a CSI are
+/// given back with its final character.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<(String, char)> {
+    match chars.next()? {
+        '[' => {
+            let mut params = String::new();
+            for c in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&c) {
+                    return Some((params, c));
+                }
+                params.push(c);
+            }
+            None
+        }
+        ']' => {
+            while let Some(c) = chars.next() {
+                if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                    break;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The style of the text so far, as ANSI SGR sequences set it.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Style {
+    fg: Option<u8>,
+    bg: Option<u8>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+}
+
+impl Style {
+    /// Changed by the parameters of an SGR sequence (`ESC [ 1;31 m`).
+    fn apply(&mut self, params: &str) {
+        let codes: Vec<u16> = if params.is_empty() {
+            vec![0]
+        } else {
+            params.split(';').map(|p| p.parse().unwrap_or(0)).collect()
+        };
+        let mut i = 0;
+        while i < codes.len() {
+            match codes[i] {
+                0 => *self = Style::default(),
+                1 => self.bold = true,
+                2 => self.dim = true,
+                3 => self.italic = true,
+                4 => self.underline = true,
+                22 => (self.bold, self.dim) = (false, false),
+                23 => self.italic = false,
+                24 => self.underline = false,
+                c @ 30..=37 => self.fg = Some((c - 30) as u8),
+                39 => self.fg = None,
+                c @ 40..=47 => self.bg = Some((c - 40) as u8),
+                49 => self.bg = None,
+                c @ 90..=97 => self.fg = Some((c - 90 + 8) as u8),
+                c @ 100..=107 => self.bg = Some((c - 100) as u8),
+                // 256 colours: the first 16 are those above; a true colour is left out.
+                c @ (38 | 48) => {
+                    let colour = match codes.get(i + 1) {
+                        Some(5) => {
+                            i += 2;
+                            codes.get(i).filter(|n| **n < 16).map(|n| *n as u8)
+                        }
+                        Some(2) => {
+                            i += 4;
+                            None
+                        }
+                        _ => None,
+                    };
+                    if c == 38 {
+                        self.fg = colour;
+                    } else {
+                        self.bg = colour.map(|n| n % 8);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn classes(&self) -> String {
+        let mut c = Vec::new();
+        if let Some(f) = self.fg {
+            c.push(format!("f{f}"));
+        }
+        if let Some(b) = self.bg {
+            c.push(format!("g{b}"));
+        }
+        for (on, name) in [
+            (self.bold, "a-b"),
+            (self.dim, "a-d"),
+            (self.italic, "a-i"),
+            (self.underline, "a-u"),
+        ] {
+            if on {
+                c.push(name.to_owned());
+            }
+        }
+        c.join(" ")
+    }
+}
+
+/// A line of a log in HTML: its text escaped, its ANSI colours and weights as classes
+/// (the page allows no inline style), its other escape sequences left out.
+pub(crate) fn ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut style = Style::default();
+    let mut run = String::new();
+    let flush = |out: &mut String, run: &mut String, style: &Style| {
+        if run.is_empty() {
+            return;
+        }
+        let classes = style.classes();
+        if classes.is_empty() {
+            out.push_str(&esc(run));
+        } else {
+            let _ = write!(out, "<span class=\"{classes}\">{}</span>", esc(run));
+        }
+        run.clear();
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            run.push(c);
+            continue;
+        }
+        if let Some((params, 'm')) = skip_escape(&mut chars) {
+            let mut next = style;
+            next.apply(&params);
+            if next != style {
+                flush(&mut out, &mut run, &style);
+                style = next;
+            }
+        }
+    }
+    flush(&mut out, &mut run, &style);
+    out
+}
+
+/// A value for the query of an address: every byte but the unreserved ones encoded.
+fn url_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A text escaped, every place it holds `needle` (any case) marked.
+fn marked(text: &str, needle: &str) -> String {
+    let lower = text.to_lowercase();
+    let wanted = needle.to_lowercase();
+    // Marked only where lowering kept the offsets (ASCII and most scripts).
+    if wanted.is_empty() || lower.len() != text.len() {
+        return esc(text);
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(found) = lower[at..].find(&wanted) {
+        let start = at + found;
+        let end = start + wanted.len();
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            break;
+        }
+        out.push_str(&esc(&text[at..start]));
+        let _ = write!(out, "<mark>{}</mark>", esc(&text[start..end]));
+        at = end;
+    }
+    out.push_str(&esc(&text[at..]));
+    out
+}
+
+/// What the log of a job is narrowed to: a text, a stream, a page.
+#[derive(serde::Deserialize)]
+pub(crate) struct LogQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    stream: Option<String>,
+    #[serde(default)]
+    page: Option<usize>,
+}
+
+/// The log of a job, to save: the text the API gives, as a file.
+pub(crate) async fn log_text(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let Some(job) = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.jobs.get(index))
+    else {
+        return not_found("No such job");
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"pipeline-{id}-job-{index}.log\""),
+            ),
+        ],
+        crate::log_text(&job.log),
+    )
+        .into_response()
+}
+
 pub(crate) async fn job(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((id, index)): Path<(u64, usize)>,
+    Query(query): Query<LogQuery>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
     if !signed_in(&mut inner, &headers) {
@@ -1290,8 +1537,26 @@ pub(crate) async fn job(
     );
     badge(&mut body, state_badge(&job.state));
     body.push_str("</div>");
+    // Where, for how long, how it ended, which attempt.
+    let mut sub = Vec::new();
     if let Some(agent) = &job.agent {
-        let _ = write!(body, "<p class=\"sub\">on {}</p>", esc(agent));
+        sub.push(format!("on {}", esc(agent)));
+    }
+    if let Some(started) = job.started {
+        let end = job.ended.unwrap_or_else(std::time::SystemTime::now);
+        sub.push(took(end.duration_since(started).unwrap_or_default()));
+    }
+    if let JobState::Done(Status::Failed {
+        code: Some(code), ..
+    }) = &job.state
+    {
+        sub.push(format!("exit code {code}"));
+    }
+    if job.attempts > 1 {
+        sub.push(format!("attempt {}", job.attempts));
+    }
+    if !sub.is_empty() {
+        let _ = write!(body, "<p class=\"sub\">{}</p>", sub.join(" · "));
     }
     if !job.tests.is_empty() {
         let s = runix_tests::summary(&job.tests);
@@ -1350,19 +1615,108 @@ pub(crate) async fn job(
         }
         body.push_str("</ul><h2>Log</h2>");
     }
+    if !body.ends_with("<h2>Log</h2>") {
+        body.push_str("<h2>Log</h2>");
+    }
     if job.log.is_empty() {
         body.push_str("<p class=\"empty\">No output yet.</p>");
     } else {
-        body.push_str("<pre class=\"log\">");
-        for line in &job.log {
-            let class = match line.stream {
-                Stream::Runix => "runix",
-                Stream::Stdout => "out",
-                Stream::Stderr => "err",
-            };
-            let _ = writeln!(body, "<span class=\"{class}\">{}</span>", esc(&line.text));
+        let name = |s: Stream| match s {
+            Stream::Runix => "runix",
+            Stream::Stdout => "out",
+            Stream::Stderr => "err",
+        };
+        let needle = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+        let stream = query
+            .stream
+            .as_deref()
+            .filter(|s| ["out", "err", "runix"].contains(s));
+        // The lines kept, numbered as in the whole log, so that a line keeps its address.
+        let kept: Vec<(usize, &runix_runner::protocol::Line)> = job
+            .log
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| stream.is_none_or(|s| s == name(l.stream)))
+            .filter(|(_, l)| {
+                needle.is_none_or(|n| plain(&l.text).to_lowercase().contains(&n.to_lowercase()))
+            })
+            .map(|(i, l)| (i + 1, l))
+            .collect();
+        let pages = kept.len().div_ceil(LOG_PAGE).max(1);
+        // The last page when none is asked: the newest lines of a job that runs.
+        let current = query.page.unwrap_or(pages).clamp(1, pages);
+        let link = |page: usize| {
+            let mut params = vec![format!("page={page}")];
+            if let Some(n) = needle {
+                params.push(format!("q={}", url_encode(n)));
+            }
+            if let Some(s) = stream {
+                params.push(format!("stream={s}"));
+            }
+            format!("/pipelines/{id}/jobs/{index}?{}", params.join("&amp;"))
+        };
+        let _ = write!(
+            body,
+            "<form class=\"logs\" method=\"get\" action=\"/pipelines/{id}/jobs/{index}\"><div><label for=\"q\">Search</label><input id=\"q\" name=\"q\" value=\"{}\" placeholder=\"error, test name…\"></div><div><label for=\"stream\">Stream</label><select id=\"stream\" name=\"stream\">",
+            esc(needle.unwrap_or(""))
+        );
+        for (value, label) in [
+            ("", "all"),
+            ("out", "output"),
+            ("err", "errors"),
+            ("runix", "RUNIX"),
+        ] {
+            let _ = write!(
+                body,
+                "<option value=\"{value}\"{}>{label}</option>",
+                if stream.unwrap_or("") == value {
+                    " selected"
+                } else {
+                    ""
+                }
+            );
         }
-        body.push_str("</pre>");
+        let _ = write!(
+            body,
+            "</select></div><button>Show</button></form><p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a></p>",
+            if kept.len() == job.log.len() {
+                format!("{} lines", job.log.len())
+            } else {
+                format!("{} of {} lines", kept.len(), job.log.len())
+            }
+        );
+        if kept.is_empty() {
+            body.push_str("<p class=\"empty\">No line matches.</p>");
+        } else {
+            body.push_str("<pre class=\"log\">");
+            for (number, line) in kept.iter().skip((current - 1) * LOG_PAGE).take(LOG_PAGE) {
+                let text = match needle {
+                    Some(n) => marked(&plain(&line.text), n),
+                    None => ansi(&line.text),
+                };
+                let _ = write!(
+                    body,
+                    "<span id=\"L{number}\" class=\"{}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{text}</span>",
+                    name(line.stream)
+                );
+            }
+            body.push_str("</pre>");
+        }
+        if pages > 1 {
+            let first = (current - 1) * LOG_PAGE + 1;
+            let last = (current * LOG_PAGE).min(kept.len());
+            let _ = write!(
+                body,
+                "<p class=\"pages\"><span>page {current} of {pages} · lines {first}–{last}</span>"
+            );
+            if current > 1 {
+                let _ = write!(body, "<a href=\"{}\">← earlier</a>", link(current - 1));
+            }
+            if current < pages {
+                let _ = write!(body, "<a href=\"{}\">later →</a>", link(current + 1));
+            }
+            body.push_str("</p>");
+        }
     }
     let running = !matches!(job.state, JobState::Done(_));
     page(StatusCode::OK, &planned.id, running, true, &body)
@@ -1378,6 +1732,37 @@ mod tests {
             esc("<script>alert('x') & \"y\"</script>"),
             "&lt;script&gt;alert(&#39;x&#39;) &amp; &quot;y&quot;&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn ansi_colours_become_classes_and_other_sequences_go() {
+        assert_eq!(
+            ansi("\u{1b}[1;31merror\u{1b}[0m: <bad>"),
+            "<span class=\"f1 a-b\">error</span>: &lt;bad&gt;"
+        );
+        // Bright, 256 colours among the first 16, a background, a true colour left out.
+        assert_eq!(
+            ansi(
+                "\u{1b}[92mok\u{1b}[39m \u{1b}[38;5;4mblue\u{1b}[0m \u{1b}[44mbg\u{1b}[49m \u{1b}[38;2;1;2;3mrgb"
+            ),
+            "<span class=\"f10\">ok</span> <span class=\"f4\">blue</span> <span class=\"g4\">bg</span> rgb"
+        );
+        // A cursor move, a title (OSC) and a lone reset are left out.
+        assert_eq!(ansi("\u{1b}[2K\u{1b}]0;title\u{7}done\u{1b}[m"), "done");
+        assert_eq!(
+            plain("\u{1b}[1;31merror\u{1b}[0m \u{1b}]8;;http://x\u{1b}\\link"),
+            "error link"
+        );
+    }
+
+    #[test]
+    fn a_search_is_marked_whatever_its_case() {
+        assert_eq!(
+            marked("Error: an ERROR <here>", "error"),
+            "<mark>Error</mark>: an <mark>ERROR</mark> &lt;here&gt;"
+        );
+        assert_eq!(marked("nothing", "error"), "nothing");
+        assert_eq!(url_encode("a b&c/é"), "a%20b%26c%2F%C3%A9");
     }
 
     #[test]
