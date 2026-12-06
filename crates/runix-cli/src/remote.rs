@@ -3940,10 +3940,11 @@ pub fn analytics(
     until: Option<&str>,
     branch: Option<&str>,
     against: Option<&str>,
+    by: Option<&str>,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
-    use runix_runner::analytics::{Analytics, report};
+    use runix_runner::analytics::{Analytics, By, compare, report};
     use runix_runner::efficiency::human;
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
@@ -3960,6 +3961,10 @@ pub fn analytics(
         if until <= since {
             return Err("--until is not after --since".into());
         }
+        let by = by
+            .map(By::parse)
+            .transpose()
+            .map_err(|e| format!("--by {e}"))?;
         // What to compare with: the period before, of the same length, or a branch.
         let against = match against {
             None => None,
@@ -4008,10 +4013,24 @@ pub fn analytics(
         let other = against
             .as_ref()
             .map(|(s, u, b, label)| (of(*s, *u, b.as_deref()), label.clone()));
+        let groups = by.map(|by| {
+            compare(
+                &pipelines,
+                &deployments,
+                since * 1000,
+                until * 1000,
+                branch,
+                by,
+                runix_auth::project_of,
+            )
+        });
         if json {
-            let value = match &other {
-                Some((o, _)) => serde_json::json!({ "current": r, "against": o }),
-                None => serde_json::to_value(&r).map_err(|e| e.to_string())?,
+            let value = match (&other, by, &groups) {
+                (Some((o, _)), _, _) => serde_json::json!({ "current": r, "against": o }),
+                (None, Some(by), Some(groups)) => {
+                    serde_json::json!({ "report": r, "by": by.name(), "groups": groups })
+                }
+                _ => serde_json::to_value(&r).map_err(|e| e.to_string())?,
             };
             println!("{value}");
             return Ok(());
@@ -4099,6 +4118,10 @@ pub fn analytics(
                 );
             }
         }
+        if let (Some(by), Some(groups)) = (by, &groups) {
+            println!();
+            print!("{}", groups_text(by, groups, paint));
+        }
         let d = &r.delivery;
         println!();
         println!(
@@ -4134,6 +4157,70 @@ pub fn analytics(
         Ok(())
     })();
     done(result, paint)
+}
+
+/// The groups of `runix analytics --by`, a row each: its pipelines (none for a group of
+/// jobs), then its jobs.
+fn groups_text(
+    by: runix_runner::analytics::By,
+    groups: &[runix_runner::analytics::Group],
+    paint: &Paint,
+) -> String {
+    use runix_runner::efficiency::human;
+    let dash = || "–".to_owned();
+    let time = |d: &runix_runner::analytics::Durations| {
+        if d.count == 0 {
+            dash()
+        } else {
+            human(d.median_ms)
+        }
+    };
+    let mut rows = vec![[
+        by.name().to_owned(),
+        "pipelines".into(),
+        "passed".into(),
+        "median".into(),
+        "jobs".into(),
+        "failed".into(),
+        "ran".into(),
+        "waited".into(),
+    ]];
+    for g in groups {
+        let p = g.pipelines.as_ref();
+        rows.push([
+            g.key.clone(),
+            p.map_or_else(dash, |p| p.pipelines.to_string()),
+            p.and_then(|p| p.success())
+                .map_or_else(dash, |s| format!("{s:.0}%")),
+            p.map_or_else(dash, |p| time(&p.durations)),
+            g.runs.to_string(),
+            g.failure().map_or_else(dash, |f| format!("{f:.0}%")),
+            time(&g.durations),
+            time(&g.waited),
+        ]);
+    }
+    let widths: Vec<usize> = (0..rows[0].len())
+        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        let line: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(c, (cell, &w))| {
+                if c == 0 {
+                    format!("{cell:<w$}")
+                } else {
+                    format!("{cell:>w$}")
+                }
+            })
+            .collect();
+        let line = line.join("  ").trim_end().to_owned();
+        out.push_str(&if i == 0 { paint.dim(&line) } else { line });
+        out.push('\n');
+    }
+    out
 }
 
 /// `runix cache`: how the caches of the jobs did over a period.

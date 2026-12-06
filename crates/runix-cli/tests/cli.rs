@@ -2088,6 +2088,63 @@ fn analytics_of_pipelines_jobs_and_deliveries() {
         text(&out.stderr).contains("`previous`, or `branch:NAME`"),
         "{out:?}"
     );
+
+    // Compared by branch: each one's pipelines and jobs.
+    let r = report(&["--by", "branch"]);
+    assert_eq!(r["by"], "branch", "{r}");
+    assert_eq!(r["report"]["pipelines"], 3, "{r}");
+    let groups = r["groups"].as_array().unwrap();
+    let keys: Vec<&str> = groups.iter().map(|g| g["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["feature", "main"], "{r}");
+    let main = &groups[1];
+    assert_eq!(
+        (
+            main["pipelines"]["pipelines"].as_u64(),
+            main["pipelines"]["failed"].as_u64(),
+            main["runs"].as_u64(),
+            main["failed"].as_u64()
+        ),
+        (Some(2), Some(1), Some(4), Some(1)),
+        "{r}"
+    );
+    assert!(main["waited"]["count"].as_u64().unwrap() == 4, "{r}");
+    // By commit: the three commits; by platform and runner: the jobs, every one here.
+    assert_eq!(
+        report(&["--by", "commit"])["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let r = report(&["--by", "platform"]);
+    let groups = r["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{r}");
+    assert_eq!(groups[0]["key"], os, "{r}");
+    assert_eq!(
+        (groups[0]["runs"].as_u64(), groups[0]["failed"].as_u64()),
+        (Some(6), Some(1)),
+        "{r}"
+    );
+    assert!(groups[0].get("pipelines").is_none(), "{r}");
+    let r = report(&["--by", "runner"]);
+    assert_eq!(r["groups"][0]["runs"], 6, "{r}");
+    let shown = text(&ok(&["analytics", "--since", "1h", "--by", "branch"]).stdout);
+    assert!(
+        shown.contains("branch   pipelines  passed  median  jobs  failed"),
+        "{shown}"
+    );
+    assert!(
+        shown
+            .lines()
+            .any(|l| l.starts_with("main ") && l.contains(" 2     50% ")),
+        "{shown}"
+    );
+    let out = run(&["analytics", "--by", "colour"]);
+    assert!(
+        !out.status.success()
+            && text(&out.stderr).contains("--by `colour`: branch, commit, project"),
+        "{out:?}"
+    );
 }
 
 /// The server started with `--log-format json` and the level asked; the requests made
