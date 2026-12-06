@@ -1169,6 +1169,104 @@ pub fn diagnose(
     ExitCode::SUCCESS
 }
 
+/// `runix job follow PIPELINE JOB --server …`: the log of a job as it is written, then
+/// how the job ended.
+pub fn follow_log(
+    pipeline: u64,
+    job: &str,
+    timestamps: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    use std::io::{Read, Write};
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let index = match calls
+        .get(&protocol::pipeline(pipeline))
+        .and_then(parse::<protocol::PipelineView>)
+        .and_then(|view| {
+            view.jobs
+                .iter()
+                .position(|j| j.id == job)
+                .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))
+        }) {
+        Ok(index) => index,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    // No overall time limit: a job runs as long as it runs.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let url = format!(
+        "{server}{}?follow=true{}",
+        protocol::job_log(pipeline, index),
+        if timestamps { "&timestamps=true" } else { "" }
+    );
+    let mut response = match agent.get(&url).header("Authorization", &calls.auth).call() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = response.status().as_u16();
+    if !(200..300).contains(&code) {
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        eprintln!("{} refused ({code}): {text}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
+    let mut body = response.body_mut().as_reader();
+    let mut out = std::io::stdout().lock();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match body.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out
+                    .write_all(&chunk[..n])
+                    .and_then(|()| out.flush())
+                    .is_err()
+                {
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(e) => {
+                eprintln!("{} the log was cut: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    drop(out);
+    let state = match calls
+        .get(&protocol::pipeline(pipeline))
+        .and_then(parse::<protocol::PipelineView>)
+    {
+        Ok(view) => view.jobs.get(index).map(|j| j.state.clone()),
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    match state {
+        Some(protocol::JobState::Done(Status::Passed)) => {
+            eprintln!("{} {job} passed", paint.ok("✓"));
+            ExitCode::SUCCESS
+        }
+        Some(state) => {
+            eprintln!("{} {job} {}", paint.err("✗"), state_word(&state));
+            ExitCode::FAILURE
+        }
+        None => ExitCode::FAILURE,
+    }
+}
+
 /// `runix job history PIPELINE JOB --server …`: the runs of a job, newest first.
 pub fn history(
     pipeline: u64,

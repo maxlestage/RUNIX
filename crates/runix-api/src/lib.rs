@@ -2949,11 +2949,73 @@ async fn pipeline(
     }
 }
 
-/// `?timestamps=true`: each line of a log after when it was written.
+/// `?timestamps=true`: each line of a log after when it was written; `?follow=true`
+/// (the API): its lines as they come, until the job ends.
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct LogText {
     #[serde(default)]
     pub(crate) timestamps: bool,
+    #[serde(default)]
+    pub(crate) follow: bool,
+}
+
+/// How often a followed log looks for new lines.
+const FOLLOW_EVERY: Duration = Duration::from_millis(200);
+
+/// The log of a job as it is written: its lines so far, then each new one, until the
+/// job is done (or its pipeline is no more, or the one who follows it goes away).
+fn follow(server: Shared, id: u64, job: usize, timestamps: bool) -> Response {
+    let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut sent = 0;
+        loop {
+            let (text, done) = {
+                let inner = server.inner.lock().await;
+                let Some(j) = inner
+                    .pipelines
+                    .iter()
+                    .find(|p| p.id == id)
+                    .and_then(|p| p.jobs.get(job))
+                else {
+                    break;
+                };
+                let from = sent.min(j.log.len());
+                sent = j.log.len();
+                (
+                    log_text(&j.log[from..], timestamps),
+                    matches!(j.state, JobState::Done(_)),
+                )
+            };
+            if !text.is_empty()
+                && (writer.write_all(text.as_bytes()).await.is_err()
+                    || writer.flush().await.is_err())
+            {
+                break;
+            }
+            if done {
+                break;
+            }
+            tokio::time::sleep(FOLLOW_EVERY).await;
+        }
+        let _ = writer.shutdown().await;
+    });
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            // Not held back by a proxy that buffers (nginx).
+            (
+                axum::http::header::HeaderName::from_static("x-accel-buffering"),
+                "no",
+            ),
+        ],
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+    )
+        .into_response()
 }
 
 async fn log(
@@ -2969,6 +3031,10 @@ async fn log(
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
+    if asked.follow {
+        drop(inner);
+        return follow(server.clone(), id, job, asked.timestamps);
+    }
     log_text(&p.jobs[job].log, asked.timestamps).into_response()
 }
 
