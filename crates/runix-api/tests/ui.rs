@@ -1735,6 +1735,28 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
     // for a Mac no one has.
     submit("linux");
     let job = agent.next().unwrap().unwrap();
+    // Its steps, dated by the machine: a clone, a build, the tests, then something else.
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 60_000;
+    let step = |text: &str, at| Line {
+        stream: Stream::Runix,
+        text: text.into(),
+        at: Some(at),
+    };
+    agent
+        .lines(
+            job.task,
+            &[
+                step("$ git clone https://example.org/app.git @ 0123", at),
+                step("$ cargo build --release", at + 2_000),
+                step("$ cargo test --workspace", at + 5_000),
+                step("$ echo done", at + 9_000),
+            ],
+        )
+        .unwrap();
     agent
         .finish(
             job.task,
@@ -1822,11 +1844,24 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         html.contains(&format!("<title>{today}: 50% reused (1 of 2)</title>")),
         "{html}"
     );
+    // The machine time, by what the steps did, from their log.
+    assert!(
+        html.contains("s downloading, 3s building, 4s testing, "),
+        "{html}"
+    );
+    assert!(html.contains(": 2s downloading,"), "{html}");
+    assert!(html.contains("<rect class=\"download\""));
+    assert!(html.contains("<rect class=\"build\""));
+    assert!(html.contains("<rect class=\"test\""));
     // The same as a table.
     assert!(
         html.contains(&format!(
             "<tr><td>{today}</td><td>3</td><td>1</td><td>1</td>"
         )),
+        "{html}"
+    );
+    assert!(
+        html.contains("<td>2s</td><td>3s</td><td>4s</td></tr>"),
         "{html}"
     );
 

@@ -10,6 +10,7 @@ pub mod analytics;
 pub mod caching;
 pub mod credentials;
 pub mod efficiency;
+pub mod phases;
 pub mod protocol;
 
 use std::collections::HashMap;
