@@ -566,6 +566,19 @@ fn a_server_that_restarts_carries_on_where_it_was() {
     let third = start_on(&postgres.url);
     let v = view(&third, id);
     assert_eq!(v.outcome, Some(runix_executor::Outcome::Passed));
+    // The log of a job that ended is kept compressed, and read back the same.
+    assert!(log(&third, id, 0).contains("compiling app"));
+    let stored = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        runix_db::Db::connect(&postgres.url)
+            .await
+            .unwrap()
+            .pipelines()
+            .await
+            .unwrap()
+    });
+    let packed = stored[0].packed[0].expect("the log of build, packed");
+    assert!(packed.lines >= 1 && packed.stored > 0, "{packed:?}");
+    assert_eq!(stored[0].jobs[0].1.len(), packed.lines);
     assert_eq!(submit(&third, workflow, source), id + 1);
     let mut response = http()
         .get(format!("{third}{}", protocol::AGENTS))

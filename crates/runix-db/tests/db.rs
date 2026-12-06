@@ -652,3 +652,80 @@ async fn only_the_last_results_of_a_job_stay() {
     assert_eq!(build, (2..12).map(|i| i % 3 != 0).collect::<Vec<_>>());
     assert_eq!(kept.last(), Some(&row("lint", false)));
 }
+
+#[tokio::test]
+async fn the_log_of_a_job_that_ended_is_kept_compressed() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let workflow = runix_workflow::parse(
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n",
+    )
+    .unwrap();
+    let pipeline = PipelineRow {
+        id: 7,
+        source: Source {
+            repository: "https://example.org/app.git".into(),
+            revision: "0123abcd".into(),
+        },
+        plan: runix_workflow::plan(&workflow, &Context::default()),
+        approve: Vec::new(),
+        branch: None,
+        tag: None,
+        replay_of: None,
+        paused: false,
+        pull_request: None,
+        fork: false,
+        status_url: None,
+        comments_url: None,
+        workflow: None,
+    };
+    db.add_pipeline(&pipeline, &[job(JobState::Queued)])
+        .await
+        .unwrap();
+    let line = |n: usize| Line {
+        stream: if n.is_multiple_of(7) {
+            Stream::Stderr
+        } else {
+            Stream::Stdout
+        },
+        text: format!("   Compiling crate-{n} v1.0.{} (registry)", n % 10),
+        at: (!n.is_multiple_of(3)).then_some(1_764_000_000_000 + n as u64),
+    };
+    let first: Vec<Line> = (0..2000).map(line).collect();
+    db.add_lines(7, 0, 0, &first).await.unwrap();
+    // Nothing packed yet: all its lines one by one.
+    let stored = db.pipelines().await.unwrap();
+    assert_eq!(stored[0].jobs[0].1, first);
+    assert_eq!(stored[0].packed, [None]);
+
+    // Packed: the same lines, in a fraction of their size.
+    let packed = db.pack_lines(7, 0).await.unwrap().expect("lines to pack");
+    assert_eq!(packed.lines, 2000);
+    assert!(packed.raw > 100_000, "{packed:?}");
+    assert!(packed.stored * 5 < packed.raw, "{packed:?}");
+    let stored = db.pipelines().await.unwrap();
+    assert_eq!(stored[0].jobs[0].1, first);
+    assert_eq!(stored[0].packed, [Some(packed)]);
+    // Packed once.
+    assert_eq!(db.pack_lines(7, 0).await.unwrap(), None);
+
+    // Retried: the lines of its new attempt come after, then join the others; a line
+    // of before sent again is not kept twice.
+    let second: Vec<Line> = (2000..2003).map(line).collect();
+    db.add_lines(7, 0, 2000, &second).await.unwrap();
+    db.add_lines(7, 0, 0, &first[..2]).await.unwrap();
+    let all: Vec<Line> = first.iter().chain(&second).cloned().collect();
+    let stored = db.pipelines().await.unwrap();
+    assert_eq!(stored[0].jobs[0].1, all);
+    assert_eq!(stored[0].packed, [Some(packed)]);
+    let again = db.pack_lines(7, 0).await.unwrap().expect("the new lines");
+    assert_eq!(again.lines, 2003);
+    let stored = Db::connect(&postgres.url)
+        .await
+        .unwrap()
+        .pipelines()
+        .await
+        .unwrap();
+    assert_eq!(stored[0].jobs[0].1, all);
+    assert_eq!(stored[0].packed, [Some(again)]);
+}

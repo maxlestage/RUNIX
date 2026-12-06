@@ -347,6 +347,10 @@ struct Job {
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
     saved_lines: usize,
+    /// How much of its log the database keeps compressed (a job that ended is packed),
+    /// and up to which line it was looked at for that.
+    packed: Option<runix_db::Packed>,
+    packed_upto: usize,
     /// Since when it waits in the queue (to measure the wait).
     queued_at: Option<std::time::Instant>,
     /// Lines received from the agent of the current attempt.
@@ -726,6 +730,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         let id = stored.pipeline.id;
         let mut jobs = Vec::with_capacity(stored.jobs.len());
         for (index, (row, log)) in stored.jobs.into_iter().enumerate() {
+            let packed = stored.packed.get(index).copied().flatten();
             // The values to mask in what a running job still sends.
             let masks = if row.state == JobState::Running {
                 let names = stored
@@ -764,6 +769,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 agent: row.agent.clone(),
                 attempts: row.attempts,
                 saved_lines: log.len(),
+                packed,
+                packed_upto: packed.map_or(0, |p| p.lines),
                 log,
                 waiting: row.waiting.clone(),
                 masks,
@@ -1387,6 +1394,19 @@ impl Server {
                     let new = &job.log[job.saved_lines..];
                     match db.add_lines(pipeline.id, index, job.saved_lines, new).await {
                         Ok(()) => job.saved_lines = job.log.len(),
+                        Err(e) => failed = Some(e),
+                    }
+                }
+                // A job that ended, its lines all written: its log is kept compressed.
+                if matches!(job.state, JobState::Done(_))
+                    && job.saved_lines == job.log.len()
+                    && job.packed_upto < job.log.len()
+                {
+                    match db.pack_lines(pipeline.id, index).await {
+                        Ok(packed) => {
+                            job.packed = packed.or(job.packed);
+                            job.packed_upto = job.log.len();
+                        }
                         Err(e) => failed = Some(e),
                     }
                 }
