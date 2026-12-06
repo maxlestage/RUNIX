@@ -2128,6 +2128,36 @@ fn analytics_of_pipelines_jobs_and_deliveries() {
     assert!(groups[0].get("pipelines").is_none(), "{r}");
     let r = report(&["--by", "runner"]);
     assert_eq!(r["groups"][0]["runs"], 6, "{r}");
+    // By job: the runs of each job of the workflow, the same six together.
+    let r = report(&["--by", "job"]);
+    let groups = r["groups"].as_array().unwrap();
+    assert!(groups.len() > 1, "{r}");
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| g["runs"].as_u64().unwrap())
+            .sum::<u64>(),
+        6,
+        "{r}"
+    );
+    assert!(groups.iter().all(|g| g.get("pipelines").is_none()), "{r}");
+    // By environment: the pipelines of the deployments, which the others leave out:
+    // prod's failed, staging's (two deployments, a rollback) passed.
+    let r = report(&["--by", "environment"]);
+    let groups = r["groups"].as_array().unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| (
+                g["key"].as_str().unwrap(),
+                g["pipelines"]["passed"].as_u64().unwrap(),
+                g["pipelines"]["failed"].as_u64().unwrap(),
+                g["failed"].as_u64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [("prod", 0, 1, 1), ("staging", 3, 0, 0)],
+        "{r}"
+    );
     let shown = text(&ok(&["analytics", "--since", "1h", "--by", "branch"]).stdout);
     assert!(
         shown.contains("branch   pipelines  passed  median  jobs  failed"),

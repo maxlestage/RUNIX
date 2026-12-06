@@ -245,8 +245,9 @@ and `--against branch:NAME` with another branch over the same period (the change
 the share that passed, in points, and of the median duration). `--by` compares groups
 over the period instead: `branch`, `commit`, `project`, `organisation` (the pipelines
 of each: how many, the share that passed, their median time; and their jobs), or
-`runner` (the agent that ran each job) and `platform` (the system it ran on: their jobs
-only): the jobs that ran, their failure rate, how long they ran and how long they
+`environment` (the pipelines of its deployments and rollbacks, which the other groups
+leave out), or `runner` (the agent that ran each job), `platform` (the system it ran
+on) and `job` (the job of the workflow, by its name: their jobs only): the jobs that ran, their failure rate, how long they ran and how long they
 waited for a machine once they could start (median). `--json` gives the report, or
 `current` and `against`, or `report`, `by` and `groups`.
 

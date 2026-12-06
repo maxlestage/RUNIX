@@ -334,6 +334,11 @@ pub enum By {
     Runner,
     /// The system each job ran on: `linux`, `macos`, `windows`…
     Platform,
+    /// The job of the workflow, by its name: `build`, `test`…
+    Job,
+    /// The environment deployed to: the pipelines of its deployments (and rollbacks),
+    /// which the other groups leave out.
+    Environment,
 }
 
 impl By {
@@ -345,9 +350,11 @@ impl By {
             "organisation" => By::Organisation,
             "runner" => By::Runner,
             "platform" => By::Platform,
+            "job" => By::Job,
+            "environment" => By::Environment,
             other => {
                 return Err(format!(
-                    "`{other}`: branch, commit, project, organisation, runner or platform"
+                    "`{other}`: branch, commit, project, organisation, runner, platform, job or environment"
                 ));
             }
         })
@@ -361,12 +368,14 @@ impl By {
             By::Organisation => "organisation",
             By::Runner => "runner",
             By::Platform => "platform",
+            By::Job => "job",
+            By::Environment => "environment",
         }
     }
 
     /// Its groups are of jobs, which a pipeline does not belong to as a whole.
     pub fn of_jobs(self) -> bool {
-        matches!(self, By::Runner | By::Platform)
+        matches!(self, By::Runner | By::Platform | By::Job)
     }
 }
 
@@ -413,7 +422,8 @@ impl Group {
 }
 
 /// The pipelines and jobs of `[since, until)` (of `branch`, when given) compared by
-/// `by`; the pipelines of deployments left out, as in [`report`]. `project` names the
+/// `by`; the pipelines of deployments left out, as in [`report`], except by environment,
+/// which compares them alone. `project` names the
 /// project of a repository (`acme/app`), its organisation its first part.
 pub fn compare(
     pipelines: &[PipelineView],
@@ -425,8 +435,11 @@ pub fn compare(
     project: impl Fn(&str) -> String,
 ) -> Vec<Group> {
     let within = |at: u64| (since..until).contains(&at);
-    let deploying: std::collections::BTreeSet<u64> =
-        deployments.iter().filter_map(|d| d.pipeline).collect();
+    // The pipelines of deployments, and the environment each deployed to.
+    let deploying: BTreeMap<u64, &str> = deployments
+        .iter()
+        .filter_map(|d| Some((d.pipeline?, d.environment.as_str())))
+        .collect();
     #[derive(Default)]
     struct Tally {
         pipelines: Pipelines,
@@ -437,7 +450,10 @@ pub fn compare(
     }
     let mut groups: BTreeMap<String, Tally> = BTreeMap::new();
     for p in pipelines {
-        if deploying.contains(&p.id) || branch.is_some_and(|b| p.branch.as_deref() != Some(b)) {
+        let environment = deploying.get(&p.id).copied();
+        if (by == By::Environment) != environment.is_some()
+            || branch.is_some_and(|b| p.branch.as_deref() != Some(b))
+        {
             continue;
         }
         let whole = match by {
@@ -451,7 +467,8 @@ pub fn compare(
                     .unwrap_or_default()
                     .to_owned(),
             ),
-            By::Runner | By::Platform => None,
+            By::Environment => environment.map(str::to_owned),
+            By::Runner | By::Platform | By::Job => None,
         };
         if let Some(key) = &whole
             && let Some((outcome, took)) = over(p, &within)
@@ -480,6 +497,7 @@ pub fn compare(
                     .and_then(|r| r.split_whitespace().next())
                     .unwrap_or("(none)")
                     .to_owned(),
+                By::Job => job.id.clone(),
                 _ => whole.clone().unwrap_or_default(),
             };
             let t = groups.entry(key).or_default();
@@ -713,6 +731,80 @@ mod tests {
             project,
         );
         assert_eq!(main_only[1].runs, 3);
+
+        // By job: the runs of each job of the workflow, whatever its pipeline.
+        let jobs = of(By::Job);
+        assert_eq!(
+            jobs.iter()
+                .map(|g| (
+                    g.key.as_str(),
+                    g.runs,
+                    g.failed,
+                    g.reused,
+                    g.pipelines.is_some()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("build", 2, 0, 1, false),
+                ("lint", 1, 1, 0, false),
+                ("test", 2, 1, 0, false),
+            ]
+        );
+
+        // By environment: the pipelines of the deployments alone, which the others leave
+        // out.
+        let deploy = |id, environment: &str, pipeline| Deployment {
+            id,
+            environment: environment.into(),
+            version: "1.0.0".into(),
+            from: None,
+            kind: Kind::Deploy,
+            strategy: runix_deploy::Strategy::Rolling,
+            state: DeploymentState::Succeeded,
+            pipeline: Some(pipeline),
+            rolls_back: None,
+            slot: None,
+            created_at: 0,
+            finished_at: Some(10),
+            reason: None,
+            pull_request: None,
+            url: None,
+            repository: None,
+            comments_url: None,
+        };
+        let deployments = [deploy(1, "staging", 1), deploy(2, "prod", 2)];
+        let environments = compare(
+            &pipelines,
+            &deployments,
+            0,
+            50_000,
+            None,
+            By::Environment,
+            project,
+        );
+        assert_eq!(
+            environments
+                .iter()
+                .map(|g| {
+                    let p = g.pipelines.as_ref().unwrap();
+                    (g.key.as_str(), p.passed, p.failed, g.runs, g.failed)
+                })
+                .collect::<Vec<_>>(),
+            [("prod", 0, 1, 2, 2), ("staging", 1, 0, 2, 0)]
+        );
+        let branches = compare(
+            &pipelines,
+            &deployments,
+            0,
+            50_000,
+            None,
+            By::Branch,
+            project,
+        );
+        assert_eq!(
+            branches.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(),
+            ["feature"]
+        );
         assert_eq!(By::parse("platform"), Ok(By::Platform));
         assert!(By::parse("colour").unwrap_err().contains("branch, commit"));
         for by in [
@@ -722,6 +814,8 @@ mod tests {
             By::Organisation,
             By::Runner,
             By::Platform,
+            By::Job,
+            By::Environment,
         ] {
             assert_eq!(By::parse(by.name()), Ok(by));
         }
