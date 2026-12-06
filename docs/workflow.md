@@ -86,7 +86,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
 | `if` | A condition on `branch`, `tag` and `event`, with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
-| `manual` | Waits for an approval (`--approve NAME` or `--approve all`, or the web interface) |
+| `manual` | Waits for an approval: given in advance (`--approve NAME` or `--approve all`), or, on a server, once it waits (`runix job approve PIPELINE JOB`, the button of its page in the web interface, or the API), with the `approve` permission; it then runs, and so do the jobs left out because it waited |
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |

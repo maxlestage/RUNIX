@@ -410,3 +410,56 @@ fn named_tokens_outlive_their_server() {
     );
     assert_eq!(whoami(&revoked).status().as_u16(), 401);
 }
+
+#[test]
+fn an_approval_outlives_its_server() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let server = format!("http://{address}");
+    let source = Source {
+        repository: "https://example.org/app.git".into(),
+        revision: "0123456789abcdef0123456789abcdef01234567".into(),
+    };
+    // deploy waits for an approval; check waits for deploy.
+    let id = submit(
+        &server,
+        "jobs:\n  deploy:\n    runner: linux\n    manual: true\n    steps:\n      - run: echo deployed\n  check:\n    runner: linux\n    depends_on: [deploy]\n    steps:\n      - run: echo checked\n",
+        &source,
+    );
+    assert_eq!(
+        view(&server, id).jobs[0].state,
+        JobState::Done(Status::WaitingApproval)
+    );
+    let r = http()
+        .post(format!("{server}{}/jobs/0/approve", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v = view(&server, id);
+    assert_eq!(v.jobs[0].state, JobState::Queued, "{v:?}");
+    assert_eq!(v.jobs[1].state, JobState::Queued, "{v:?}");
+    first.send(()).unwrap();
+
+    // The server comes back on its database: the approval is still there, the jobs
+    // still queued, not waiting again.
+    let (address, _second) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let server = format!("http://{address}");
+    // Its jobs looked at again (resuming it settles them): the approval holds.
+    let r = http()
+        .post(format!("{server}{}/resume", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v = view(&server, id);
+    assert_eq!(v.jobs[0].state, JobState::Queued, "{v:?}");
+    assert_eq!(v.jobs[1].state, JobState::Queued, "{v:?}");
+    assert_eq!(v.outcome, None);
+}

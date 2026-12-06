@@ -2203,3 +2203,76 @@ fn the_server_logs_its_requests_as_json_at_the_level_asked() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn a_manual_job_approved_from_the_command_line() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-approve-token-0123456789";
+    let dir = folder("approve");
+    let data = dir.join("server-data");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(&data)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    std::fs::write(
+        dir.join("pipeline.yml"),
+        "jobs:\n  deploy:\n    runner: linux\n    manual: true\n    steps:\n      - run: echo deployed\n  smoke:\n    runner: linux\n    needs: [deploy]\n    steps:\n      - run: echo smoke\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[
+        "pipeline",
+        "submit",
+        "pipeline.yml",
+        "--repository",
+        "https://example.org/app.git",
+        "--revision",
+        "0123456789abcdef0123456789abcdef01234567",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+
+    let out = run(&["job", "approve", "1", "deploy"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdout.trim(),
+        "✓ deploy of pipeline #1 approved: queued, with smoke"
+    );
+    // Not twice, and not a job it does not have.
+    let out = run(&["job", "approve", "1", "deploy"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("job deploy does not wait for an approval"),
+        "{out:?}"
+    );
+    let out = run(&["job", "approve", "1", "nope"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pipeline #1 has no job nope"));
+}

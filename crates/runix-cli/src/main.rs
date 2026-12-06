@@ -1613,6 +1613,17 @@ enum JobCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Approve a manual job of a pipeline of a RUNIX server that waits for an approval:
+    /// it runs, then the jobs that waited for it. Needs the `approve` permission.
+    Approve {
+        pipeline: u64,
+        /// The job: its name, or its full id for a job of a matrix.
+        job: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Ask the assistant of a RUNIX server why a job of a pipeline failed (when the
     /// server has one: it is optional).
     Explain {
@@ -2977,6 +2988,15 @@ fn main() -> ExitCode {
                     token,
                 },
         } => remote::debug(pipeline, &job, &server, token, time, &paint),
+        Command::Job {
+            command:
+                JobCommand::Approve {
+                    pipeline,
+                    job,
+                    server,
+                    token,
+                },
+        } => remote::approve(pipeline, &job, &server, token, &paint),
         Command::Agent {
             command: AgentCommand::Status { json },
         } => agent_status(json, &paint),
