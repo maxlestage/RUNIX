@@ -1015,6 +1015,32 @@ pub struct PipelineView {
     pub priority: runix_workflow::Priority,
 }
 
+/// `GET`: the history of a job of a pipeline, newest first, answer `Vec<JobRun>`.
+pub fn job_history(id: u64, job: usize) -> String {
+    format!("{PIPELINES}/{id}/jobs/{job}/history")
+}
+
+/// One run of a job, in its history: the job of the same id in a pipeline of the same
+/// name of the same repository.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobRun {
+    pub pipeline: u64,
+    /// Where the job is in that pipeline.
+    pub job: usize,
+    /// The branch that pipeline ran for, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub state: JobState,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentView {
     pub id: String,

@@ -2411,3 +2411,113 @@ fn a_failed_job_run_again_from_the_command_line() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
+
+#[test]
+fn the_history_of_a_job_from_the_command_line() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-history-token-0123456789";
+    let dir = folder("job-history");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("job-history-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--name",
+        "builder",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    // It fails the first time (its mark not there yet), passes the second.
+    let mark = dir.join("ran-once");
+    std::fs::write(
+        dir.join("pipeline.yml"),
+        format!(
+            "jobs:\n  flaky:\n    runner: {os}\n    steps:\n      - run: test -f '{0}' || {{ touch '{0}'; exit 1; }}\n",
+            mark.display()
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "pipeline.yml"]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["pipeline", "submit", "pipeline.yml", "--wait"]);
+    assert!(!out.status.success(), "it fails the first time: {out:?}");
+    let out = run(&["pipeline", "submit", "pipeline.yml", "--wait"]);
+    assert!(out.status.success(), "it passes the second time: {out:?}");
+
+    let out = run(&["job", "history", "2", "flaky"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0], "flaky: 2 runs");
+    assert!(lines[1].starts_with("  #2      passed"), "{text}");
+    assert!(lines[1].ends_with("on builder ← this one"), "{text}");
+    assert!(lines[2].starts_with("  #1      failed"), "{text}");
+    assert!(lines[2].ends_with("on builder"), "{text}");
+
+    let out = run(&["job", "history", "1", "flaky", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let runs: Vec<runix_runner::protocol::JobRun> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(runs.iter().map(|r| r.pipeline).collect::<Vec<_>>(), [2, 1]);
+
+    let out = run(&["job", "history", "1", "nothing"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pipeline #1 has no job nothing"),
+        "{out:?}"
+    );
+}

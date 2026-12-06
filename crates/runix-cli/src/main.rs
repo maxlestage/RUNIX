@@ -1625,6 +1625,21 @@ enum JobCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The history of a job of a pipeline of a RUNIX server: its runs in the pipelines of
+    /// the same name of the same repository, newest first (30 at most), how each ended,
+    /// for how long, on which branch and machine.
+    History {
+        pipeline: u64,
+        /// The job: its name, or its full id for a job of a matrix.
+        job: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Approve a manual job of a pipeline of a RUNIX server that waits for an approval:
     /// it runs, then the jobs that waited for it. Needs the `approve` permission.
     Approve {
@@ -3009,6 +3024,16 @@ fn main() -> ExitCode {
                     token,
                 },
         } => remote::approve(pipeline, &job, &server, token, &paint),
+        Command::Job {
+            command:
+                JobCommand::History {
+                    pipeline,
+                    job,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::history(pipeline, &job, json, &server, token, &paint),
         Command::Job {
             command:
                 JobCommand::Retry {

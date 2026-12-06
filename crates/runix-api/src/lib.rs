@@ -861,6 +861,10 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/history",
+            get(job_history),
+        )
+        .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/debug",
             post(debug::start),
         )
@@ -2952,6 +2956,56 @@ async fn log(
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
     log_text(&p.jobs[job].log).into_response()
+}
+
+async fn job_history(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, job)): Path<(u64, usize)>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let inner = server.inner.lock().await;
+    let Some(p) = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == id)
+        .filter(|p| job < p.jobs.len())
+    else {
+        return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
+    };
+    Json(runs(&inner.pipelines, p, job)).into_response()
+}
+
+/// How many runs of a job its history keeps.
+pub(crate) const HISTORY: usize = 30;
+
+/// The runs of a job, newest first, its own among them: the job of the same id in the
+/// pipelines of the same name of the same repository.
+pub(crate) fn runs(pipelines: &[Pipeline], of: &Pipeline, job: usize) -> Vec<protocol::JobRun> {
+    let id = &of.plan.jobs[job].id;
+    let mut runs: Vec<protocol::JobRun> = pipelines
+        .iter()
+        .filter(|p| p.source.repository == of.source.repository && p.plan.name == of.plan.name)
+        .filter_map(|p| {
+            let index = p.plan.jobs.iter().position(|j| &j.id == id)?;
+            let run = p.jobs.get(index)?;
+            Some(protocol::JobRun {
+                pipeline: p.id,
+                job: index,
+                branch: p.branch.clone(),
+                state: run.state.clone(),
+                attempts: run.attempts,
+                agent: run.agent.clone(),
+                started_at: run.started.map(epoch_millis),
+                ended_at: run.ended.map(epoch_millis),
+            })
+        })
+        .collect();
+    runs.sort_by_key(|r| std::cmp::Reverse(r.pipeline));
+    runs.truncate(HISTORY);
+    runs
 }
 
 /// A log as text: each line after the stream it came from (`  out | …`).
