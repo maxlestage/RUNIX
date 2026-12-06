@@ -978,11 +978,16 @@ fn look_up(
     let key = runix_cache::Cache::key(&job.id, std::env::consts::OS, &arch);
     let files = checkout::files(&context.project);
     let inputs = runix_cache::inputs(&context.project, &files, &rule.inputs)?;
-    // What the job does: its steps, its image, its matrix values.
+    // What the job does: its steps, its image, its matrix values, its variables.
+    let does = (&job.actions, &job.container, &job.matrix, &job.services);
     let signature = runix_cache::sha256(
-        serde_json::to_string(&(&job.actions, &job.container, &job.matrix, &job.services))
-            .map_err(|e| e.to_string())?
-            .as_bytes(),
+        if job.env.is_empty() {
+            serde_json::to_string(&does)
+        } else {
+            serde_json::to_string(&(does, &job.env))
+        }
+        .map_err(|e| e.to_string())?
+        .as_bytes(),
     );
     let cache = runix_cache::Cache::in_dir(context.cache.clone());
     let mut verdict = cache.verdict(&key, &signature, &inputs);
@@ -1162,6 +1167,8 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
     ];
+    // The variables of its workflow.
+    env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     // Its way out to the hosts it may reach (`network: restricted`).
     if let Some(sandbox) = &sandbox {
         env.extend(sandbox.env());

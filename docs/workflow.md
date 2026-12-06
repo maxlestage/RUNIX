@@ -95,6 +95,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d` |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
+| `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
 | `services` | Containers started before its steps and removed after them (a database, a queue, a search engine, any OCI image), by name: `image`, `env`, `ports`, `ready` (a command run in it until it succeeds), `timeout` (`60s` by default); the machine needs Docker |
 
@@ -168,6 +169,36 @@ jobs:
 Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 `test (macos, stable)`, `test (macos, nightly)` and `test (linux, 1.85, true)`; the two
 `nightly` ones may fail.
+
+### Variables
+
+`env:` gives variables to the steps: at the top of the file (or under `pipeline:`) for
+every job, and in a job for its own, over those of the workflow. A value may use
+`${{ matrix.NAME }}`; it is given as written, never run through a shell.
+
+```yaml
+env:
+  RUST_LOG: info
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runner: linux
+    matrix:
+      region: [eu, us]
+    env:
+      RUST_LOG: debug
+      REGION: ${{ matrix.region }}
+    steps:
+      - run: cargo test
+```
+
+A name is made of letters, digits and `_`, and does not start with a digit. RUNIX
+refuses, when it reads the workflow, a name starting with `RUNIX` (those it gives:
+`RUNIX_JOB`, `RUNIX_WORKSPACE`, `RUNIX_MATRIX_*`…), `PATH` (its `toolchains:` come
+first in it), and a name that is also one of the job's `secrets`. The variables reach
+its steps on the machine and in its container; a change of one of them is a change of
+the job, whose cached result is then not reused. The page of the job on a server lists
+them, with the names of its secrets (never their values).
 
 ### Toolchains
 
