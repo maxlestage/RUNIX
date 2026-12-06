@@ -368,6 +368,18 @@ pipeline:
         - run: ./integration-tests.sh
 ```
 
+### What a job consumes
+
+The machine that runs a job measures what its steps consume, on Linux and macOS: the
+CPU time of each step (user and system, with the processes it waited for) added up, the
+most memory one of its processes held at once (its peak resident set), and what its
+workspace holds once its steps ended. `runix pipeline run` prints it after each job
+(`CPU 0.46s · peak memory 105.8 MB · workspace 2.9 MB`), the report of the run
+(`run.json`) keeps it, and on a server the page of the job shows it (with the CPUs it
+kept busy on average), as `GET /api/v1/pipelines/{pipeline}` does, kept in PostgreSQL.
+The steps of a job in a `container:` are not measured from the machine; nor is a job
+on Windows.
+
 ## Steps
 
 | Step | What it does |

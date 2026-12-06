@@ -22,3 +22,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "2"
 ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -2799,6 +2799,16 @@ fn run_pipeline(
                 } else {
                     println!("{line}");
                 }
+                if let Some(usage) = &result.usage {
+                    let mut said = vec![
+                        format!("CPU {:.2}s", usage.cpu_ms as f64 / 1000.0),
+                        format!("peak memory {}", size(usage.memory)),
+                    ];
+                    if let Some(disk) = usage.disk {
+                        said.push(format!("workspace {}", size(disk)));
+                    }
+                    println!("  {}", paint.dim(&said.join(" · ")));
+                }
             }
         }
     };

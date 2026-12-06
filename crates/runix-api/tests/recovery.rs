@@ -147,6 +147,7 @@ fn passed() -> JobResult {
         tests: Vec::new(),
         coverage: None,
         cache: None,
+        usage: None,
     }
 }
 

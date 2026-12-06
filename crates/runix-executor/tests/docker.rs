@@ -349,5 +349,7 @@ fn the_variables_of_a_job_reach_its_container() {
         lines.contains(&"hello from a container".to_owned()),
         "{lines:#?}"
     );
+    // What runs in a container is not measured from the machine (its `docker exec`).
+    assert_eq!(report.jobs[0].usage, None);
     assert_eq!(leftover_containers("vars"), "");
 }

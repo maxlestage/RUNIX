@@ -474,3 +474,19 @@ fn a_job_that_failed_runs_again_by_hand_and_so_does_what_it_held_back() {
         [format!("job 0 of pipeline {id}")]
     );
 }
+
+#[test]
+fn what_a_job_consumed_on_its_machine_reaches_the_server() {
+    let mut lab = Lab::start("usage");
+    let os = std::env::consts::OS;
+    let id = lab.submit(&format!(
+        "  write:\n    runner: {os}\n    steps:\n      - run: head -c 3000000 /dev/zero > big.bin\n"
+    ));
+    lab.agent();
+    lab.wait("it passes", || {
+        lab.view(id).outcome == Some(Outcome::Passed)
+    });
+    let usage = lab.view(id).jobs[0].usage.expect("measured on the agent");
+    assert_eq!(usage.disk, Some(3_000_000), "{usage:?}");
+    assert!(usage.memory > 0, "{usage:?}");
+}

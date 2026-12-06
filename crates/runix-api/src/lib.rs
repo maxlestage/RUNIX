@@ -339,6 +339,8 @@ struct Job {
     coverage: Option<runix_tests::coverage::Coverage>,
     /// What its cache decided, when it keeps one.
     cache: Option<runix_cache::Note>,
+    /// What its steps consumed on their machine, when it was measured.
+    usage: Option<runix_executor::Usage>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -379,6 +381,7 @@ impl Job {
             tests: self.tests.clone(),
             coverage: self.coverage.clone(),
             cache: self.cache.clone(),
+            usage: self.usage,
             received: self.received,
             queued_at: self.queued.map(epoch_millis),
             started_at: self.started.map(epoch_millis),
@@ -767,6 +770,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 tests: row.tests.clone(),
                 coverage: row.coverage.clone(),
                 cache: row.cache.clone(),
+                usage: row.usage,
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 received: row.received,
                 queued: row.queued_at.map(from_millis),
@@ -2358,6 +2362,7 @@ async fn finish(
             p.jobs[job].tests = result.tests;
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].cache = result.cache.clone();
+            p.jobs[job].usage = result.usage;
         }
         // What a job that passed took, on this machine: where it goes next time.
         let took = (status == Status::Passed)
@@ -2733,6 +2738,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 tests: Vec::new(),
                 coverage: None,
                 cache: None,
+                usage: None,
             }),
             _ => None,
         })
@@ -2776,6 +2782,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 tests: job.tests.clone(),
                 coverage: job.coverage.clone(),
                 cache: job.cache.clone(),
+                usage: job.usage,
             })
             .collect(),
         replay_of: p.replay_of,

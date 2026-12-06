@@ -57,7 +57,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals |
 | `GET` | `/api/v1/pipelines` | token | The pipelines; each job with its runner and when it was queued, could start, started and ended (milliseconds since 1970) |
 | `POST` | `/api/v1/pipelines/simulate` | token | Simulate a pipeline before it runs (the body of a submission): its plan, where each job would go, its usual times, what would stop it; nothing is queued |
-| `GET` | `/api/v1/pipelines/{pipeline}` | token | A pipeline, its priority, its jobs and where each runs or why it waits |
+| `GET` | `/api/v1/pipelines/{pipeline}` | token | A pipeline, its priority, its jobs and where each runs or why it waits; for each job that ran on its machine, what its steps consumed (`usage`: `cpu_ms`, `memory` in bytes, `disk` in bytes) |
 | `POST` | `/api/v1/pipelines/{pipeline}/replay` | token | Replay it at the same commit with the same plan |
 | `GET` | `/api/v1/pipelines/{pipeline}/compare` | token | A replay against its original, job by job |
 | `POST` | `/api/v1/pipelines/{pipeline}/cancel` | token | Cancel it: its jobs that had not ended end cancelled, the running ones are stopped by their agents |
@@ -159,7 +159,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/login` | none | The sign-in page |
 | `POST` | `/login` | none | Sign in with a token |
 | `POST` | `/logout` | web session | Sign out |
-| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default); its variables and the names of its secrets; its history, when it ran before |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default); what its steps consumed (CPU time, CPUs busy on average, peak memory, workspace); its variables and the names of its secrets; its history, when it ran before |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/approve` | web session (`approve`) | Approve a manual job that waits, then show it |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/retry` | web session (`run`) | Run a job that did not pass again, then show it |

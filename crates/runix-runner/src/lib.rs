@@ -556,6 +556,7 @@ pub fn serve_with(
                     tests: Vec::new(),
                     coverage: None,
                     cache: None,
+                    usage: None,
                 });
                 say(&format!("{}: {:?}", result.id, result.status));
                 let mut result = result;
@@ -841,6 +842,7 @@ fn execute(
             tests: Vec::new(),
             coverage: None,
             cache: None,
+            usage: None,
         };
     }
     let on_event: Arc<dyn Fn(&Event) + Send + Sync> = {

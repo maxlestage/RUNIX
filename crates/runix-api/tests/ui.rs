@@ -271,6 +271,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
         tests: Vec::new(),
         coverage: None,
         cache: None,
+        usage: None,
     };
     // One passes, one fails, one waits for a Mac no one has.
     submit("linux");
@@ -466,6 +467,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
                 tests: Vec::new(),
                 coverage: None,
                 cache: None,
+                usage: None,
             },
         )
         .unwrap();
@@ -641,6 +643,7 @@ fn a_failed_job_runs_again_from_its_page() {
         tests: Vec::new(),
         coverage: None,
         cache: None,
+        usage: None,
     };
     let first = agent.next().unwrap().unwrap();
     // While it runs, nothing to run again.
@@ -747,6 +750,7 @@ fn the_page_of_a_job_shows_its_history() {
                     tests: Vec::new(),
                     coverage: None,
                     cache: None,
+                    usage: None,
                 },
             )
             .unwrap();
@@ -854,4 +858,93 @@ fn the_page_of_a_job_shows_its_environment() {
         "{html}"
     );
     assert!(!html.contains("DEPLOY_TOKEN"), "{html}");
+}
+
+#[test]
+fn the_page_of_a_job_shows_what_it_consumed() {
+    let server = start("usage");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let task = agent.next().unwrap().unwrap();
+    // Not measured yet: no resources.
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(!html.contains("<h2>Resources</h2>"), "{html}");
+    agent
+        .finish(
+            task.task,
+            runix_executor::JobResult {
+                id: "build".into(),
+                status: runix_executor::Status::Passed,
+                attempts: 1,
+                duration: Duration::ZERO,
+                log: None,
+                artifacts: Vec::new(),
+                tests: Vec::new(),
+                coverage: None,
+                cache: None,
+                usage: Some(runix_executor::Usage {
+                    cpu_ms: 12_400,
+                    memory: 512 << 20,
+                    disk: Some(3 << 20),
+                }),
+            },
+        )
+        .unwrap();
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    let section = &html[html.find("<h2>Resources</h2>").expect(&html)..];
+    let section = &section[..section.find("</ul>").unwrap()];
+    assert!(
+        section.contains("<li><b class=\"\">12.4 s</b><span>CPU time</span></li>"),
+        "{section}"
+    );
+    assert!(
+        section.contains("<li><b class=\"\">512.0 MB</b><span>peak memory</span></li>"),
+        "{section}"
+    );
+    assert!(
+        section.contains("<li><b class=\"\">3.0 MB</b><span>workspace at the end</span></li>"),
+        "{section}"
+    );
+    assert!(section.contains("CPUs busy, on average"), "{section}");
+    // The API says it too.
+    let mut r = browser()
+        .get(format!("{server}{}", protocol::pipeline(1)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let view: protocol::PipelineView = r.body_mut().read_json().unwrap();
+    assert_eq!(
+        view.jobs[0].usage,
+        Some(runix_executor::Usage {
+            cpu_ms: 12_400,
+            memory: 512 << 20,
+            disk: Some(3 << 20),
+        })
+    );
 }

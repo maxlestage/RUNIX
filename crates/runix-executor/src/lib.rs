@@ -107,6 +107,38 @@ pub struct JobResult {
     /// What its cache decided, when it keeps one: reused, or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Note>,
+    /// What its steps consumed on their machine, when it was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// What the steps of a job consumed on their machine (Linux, macOS), all its attempts
+/// together. Not measured for the steps that run in a container.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Usage {
+    /// CPU time, user and system, of its steps and the processes they waited for, in
+    /// milliseconds.
+    pub cpu_ms: u64,
+    /// The most memory one of its processes held at once (its resident set), in bytes.
+    pub memory: u64,
+    /// What its workspace held once its steps ended, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<u64>,
+}
+
+/// The size of the files under `dir`, links not followed.
+fn size_of(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => size_of(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// The result of the whole pipeline.
@@ -361,6 +393,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         tests: Vec::new(),
                         coverage: None,
                         cache: None,
+                        usage: None,
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -396,6 +429,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         tests: Vec::new(),
                         coverage: None,
                         cache: None,
+                        usage: None,
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -456,6 +490,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 tests: Vec::new(),
                 coverage: None,
                 cache: None,
+                usage: None,
             })
         })
         .collect();
@@ -751,9 +786,20 @@ struct Output {
     coverage: Mutex<Option<runix_tests::coverage::Coverage>>,
     /// Set when the job is cancelled.
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// What its steps consumed, once one was measured.
+    usage: Mutex<Option<Usage>>,
 }
 
 impl Output {
+    /// A step consumed `cpu_ms` of CPU time and held at most `memory` bytes.
+    pub(crate) fn consumed(&self, cpu_ms: u64, memory: u64) {
+        if let Ok(mut usage) = self.usage.lock() {
+            let u = usage.get_or_insert_with(Usage::default);
+            u.cpu_ms += cpu_ms;
+            u.memory = u.memory.max(memory);
+        }
+    }
+
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -802,6 +848,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             tests: Mutex::new(Vec::new()),
             coverage: Mutex::new(None),
             cancel: context.cancel.clone(),
+            usage: Mutex::new(None),
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -822,6 +869,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 tests: Vec::new(),
                 coverage: None,
                 cache: None,
+                usage: None,
             };
         }
     };
@@ -854,6 +902,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             tests: Vec::new(),
                             coverage: None,
                             cache: Some(runix_cache::Note::hit(run, saved)),
+                            usage: None,
                         };
                     }
                     Err(cause) => note = Some(runix_cache::Note::miss(cause)),
@@ -931,6 +980,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .unwrap_or_default(),
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
         cache: note,
+        usage: output.usage.lock().ok().and_then(|u| *u),
     }
 }
 
@@ -1614,6 +1664,13 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 ),
             );
         }
+    }
+    // What its workspace holds now, when its steps ran on this machine.
+    if container.is_none()
+        && let Ok(mut usage) = output.usage.lock()
+        && let Some(u) = usage.as_mut()
+    {
+        u.disk = Some(size_of(&workdir));
     }
     if context.keep {
         output.line(
