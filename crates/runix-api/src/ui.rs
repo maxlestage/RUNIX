@@ -73,7 +73,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
-.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
+.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:no-preference){.dag .run rect{animation:pulse 1.2s infinite}.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
@@ -2268,11 +2268,23 @@ struct Day {
     misses: usize,
     /// How long their jobs ran on their machines, together.
     machine: Duration,
+    /// Releases made, and published, that day.
+    releases: usize,
+    published: usize,
+    /// Deployments that ended that day (not rollbacks, not previews), and those failed.
+    deployed: usize,
+    deploy_failed: usize,
+    /// Rollbacks that ended that day.
+    rollbacks: usize,
 }
 
 impl Day {
     fn pipelines(&self) -> usize {
         self.passed + self.failed + self.other
+    }
+
+    fn deliveries(&self) -> usize {
+        self.releases + self.published + self.deployed + self.rollbacks
     }
 
     fn median(&self) -> Option<Duration> {
@@ -2363,6 +2375,44 @@ pub(crate) async fn analytics(
             }
         }
     }
+    // The releases and deployments belong to every project: for whoever sees them all.
+    let everything = who.as_ref().is_none_or(|w| w.projects.is_empty());
+    if everything {
+        let count = by_day.len();
+        let on = |seconds: u64| {
+            (seconds / 86_400)
+                .checked_sub(first)
+                .map(|i| i as usize)
+                .filter(|&i| i < count)
+        };
+        for r in &inner.releases {
+            if let Some(i) = on(r.created_at) {
+                by_day[i].releases += 1;
+            }
+            if let Some(i) = r.published_at.and_then(on) {
+                by_day[i].published += 1;
+            }
+        }
+        for deployment in &inner.deployments {
+            use runix_deploy::{DeploymentState, Kind};
+            let ended = matches!(
+                deployment.state,
+                DeploymentState::Succeeded | DeploymentState::Failed
+            );
+            let Some(i) = deployment.finished_at.filter(|_| ended).and_then(on) else {
+                continue;
+            };
+            let d = &mut by_day[i];
+            match deployment.kind {
+                Kind::Deploy => {
+                    d.deployed += 1;
+                    d.deploy_failed += usize::from(deployment.state == DeploymentState::Failed);
+                }
+                Kind::Rollback => d.rollbacks += 1,
+                Kind::Preview | Kind::Teardown => {}
+            }
+        }
+    }
     drop(inner);
     let date = |day: u64| crate::guard::iso8601(day * 86_400)[..10].to_owned();
     let label = |i: usize| date(first + i as u64);
@@ -2395,10 +2445,21 @@ pub(crate) async fn analytics(
         all.hits += d.hits;
         all.misses += d.misses;
         all.machine += d.machine;
+        all.releases += d.releases;
+        all.published += d.published;
+        all.deployed += d.deployed;
+        all.deploy_failed += d.deploy_failed;
+        all.rollbacks += d.rollbacks;
         all
     });
+    let delivery = if everything {
+        delivery(&by_day, &all, &label)
+    } else {
+        String::new()
+    };
     if all.pipelines() == 0 {
         body.push_str("<p class=\"empty\">No pipeline started in this period.</p>");
+        body.push_str(&delivery);
         return page(StatusCode::OK, "Analytics", false, true, &body);
     }
     body.push_str("<ul class=\"stats\">");
@@ -2530,6 +2591,8 @@ pub(crate) async fn analytics(
         (&label(0), &label(by_day.len() - 1)),
     );
 
+    body.push_str(&delivery);
+
     // The same, as figures: the days that had pipelines, the latest first.
     body.push_str("<h2>Day by day</h2><div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Day</th><th>Pipelines</th><th>Passed</th><th>Failed</th><th>Median</th><th>Cache reused</th><th>Machine time</th></tr></thead><tbody>");
     for (i, d) in by_day
@@ -2555,6 +2618,118 @@ pub(crate) async fn analytics(
     page(StatusCode::OK, "Analytics", false, true, &body)
 }
 
+/// How often the team delivered, day by day: the releases made (and published), the
+/// deployments (and those that failed), the rollbacks; then as a table.
+fn delivery(by_day: &[Day], all: &Day, label: &dyn Fn(usize) -> String) -> String {
+    let mut body = String::from("<h2>Delivery</h2>");
+    if all.deliveries() == 0 {
+        body.push_str("<p class=\"empty\">No release nor deployment in this period.</p>");
+        return body;
+    }
+    let share = |part: usize, whole: usize| {
+        (part * 100)
+            .checked_div(whole)
+            .map_or_else(|| "–".to_owned(), |r| format!("{r}%"))
+    };
+    body.push_str("<ul class=\"stats\">");
+    stat(
+        &mut body,
+        "",
+        &format!("{} ({} published)", all.releases, all.published),
+        "releases made",
+    );
+    stat(&mut body, "", &all.deployed.to_string(), "deployments");
+    stat(
+        &mut body,
+        "",
+        &share(all.deploy_failed, all.deployed),
+        "of the deployments failed",
+    );
+    stat(
+        &mut body,
+        "",
+        &share(all.rollbacks, all.deployed),
+        "rollbacks for a deployment",
+    );
+    body.push_str("</ul>");
+    let ends = (label(0), label(by_day.len() - 1));
+    let most = by_day.iter().map(|d| d.releases).max().unwrap_or(0).max(1);
+    chart(
+        &mut body,
+        "Releases made a day",
+        &most.to_string(),
+        &by_day
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                (
+                    format!(
+                        "{}: {} made, {} published",
+                        label(i),
+                        d.releases,
+                        d.published
+                    ),
+                    vec![("release", d.releases as f64 / most as f64)],
+                )
+            })
+            .collect::<Vec<_>>(),
+        (&ends.0, &ends.1),
+    );
+    let most = by_day
+        .iter()
+        .map(|d| d.deployed + d.rollbacks)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    chart(
+        &mut body,
+        "Deployments a day, failed ones and rollbacks",
+        &most.to_string(),
+        &by_day
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                (
+                    format!(
+                        "{}: {} deployed, {} failed, {} rolled back",
+                        label(i),
+                        d.deployed - d.deploy_failed,
+                        d.deploy_failed,
+                        d.rollbacks
+                    ),
+                    vec![
+                        ("ok", (d.deployed - d.deploy_failed) as f64 / most as f64),
+                        ("bad", d.deploy_failed as f64 / most as f64),
+                        ("rollback", d.rollbacks as f64 / most as f64),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>(),
+        (&ends.0, &ends.1),
+    );
+    body.push_str("<p class=\"legend\"><span><i class=\"key ok\"></i>deployed</span><span><i class=\"key bad\"></i>failed</span><span><i class=\"key rollback\"></i>rolled back</span></p>");
+    body.push_str("<div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Day</th><th>Releases</th><th>Published</th><th>Deployments</th><th>Failed</th><th>Rollbacks</th></tr></thead><tbody>");
+    for (i, d) in by_day
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, d)| d.deliveries() > 0)
+    {
+        let _ = write!(
+            body,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            label(i),
+            d.releases,
+            d.published,
+            d.deployed,
+            d.deploy_failed,
+            d.rollbacks
+        );
+    }
+    body.push_str("</tbody></table></div>");
+    body
+}
+
 /// A bar a day, drawn by the server in SVG: each bar its parts (a class and a share of
 /// the height, from the bottom), each day its figures in a tooltip; the highest value
 /// on top, the first and last days below.
@@ -2572,7 +2747,8 @@ fn chart(
     let width = days.len() as f64 * WIDE;
     let _ = write!(
         out,
-        "<figure class=\"chart\"><div class=\"axis\"><span>{}</span></div><svg viewBox=\"0 0 {width} {HIGH}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{}\"><line class=\"grid\" x1=\"0\" y1=\"50\" x2=\"{width}\" y2=\"50\"/>",
+        "<figure class=\"chart\"><figcaption>{}</figcaption><div class=\"axis\"><span>{}</span></div><svg viewBox=\"0 0 {width} {HIGH}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{}\"><line class=\"grid\" x1=\"0\" y1=\"50\" x2=\"{width}\" y2=\"50\"/>",
+        esc(what),
         esc(top),
         esc(what)
     );
