@@ -145,6 +145,8 @@ pub(crate) async fn take(
     headers: HeaderMap,
     Path((pipeline, job)): Path<(u64, usize)>,
     Query(batch): Query<protocol::Batch>,
+    // Read, unused: one left unread may close the connection the agent keeps open.
+    _body: axum::body::Bytes,
 ) -> Response {
     let task = Task { pipeline, job };
     let mut inner = server.inner.lock().await;

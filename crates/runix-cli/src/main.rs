@@ -1640,6 +1640,20 @@ enum JobCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Follow the log of a job of a pipeline of a RUNIX server as it is written: its
+    /// lines so far, then each new one, until the job ends. Exits 0 if it passed.
+    Follow {
+        pipeline: u64,
+        /// The job: its name, or its full id for a job of a matrix.
+        job: String,
+        /// Each line after when it was written.
+        #[arg(long)]
+        timestamps: bool,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// The history of a job of a pipeline of a RUNIX server: its runs in the pipelines of
     /// the same name of the same repository, newest first (30 at most), how each ended,
     /// for how long, on which branch and machine.
@@ -3059,6 +3073,16 @@ fn main() -> ExitCode {
                     token,
                 },
         } => remote::diagnose(pipeline, &job, json, &server, token, &paint),
+        Command::Job {
+            command:
+                JobCommand::Follow {
+                    pipeline,
+                    job,
+                    timestamps,
+                    server,
+                    token,
+                },
+        } => remote::follow_log(pipeline, &job, timestamps, &server, token, &paint),
         Command::Job {
             command:
                 JobCommand::History {

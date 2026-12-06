@@ -2631,3 +2631,141 @@ fn a_failed_job_diagnosed_from_the_command_line() {
         "{out:?}"
     );
 }
+
+#[test]
+fn the_log_of_a_running_job_followed_from_the_command_line() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const TOKEN: &str = "cli-follow-token-0123456789";
+    let dir = folder("job-follow");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("job-follow-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--name",
+        "builder",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join("pipeline.yml"),
+        format!(
+            "jobs:\n  slow:\n    runner: {os}\n    steps:\n      - run: echo first-line; sleep 3; echo second-line\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "pipeline.yml"]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    // Submitted without waiting: followed while it is queued, then while it runs.
+    let out = run(&["pipeline", "submit", "pipeline.yml"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let mut follow = spawn(&["job", "follow", "1", "slow", "--server", &address]);
+    let mut lines = std::io::BufReader::new(follow.0.stdout.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    let mut when = |wanted: &str| -> Instant {
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            seen.push(line.clone());
+            if line.ends_with(wanted) {
+                return Instant::now();
+            }
+        }
+        panic!("the log ended without `{wanted}`: {seen:?}");
+    };
+    let one = when("out | first-line");
+    // The first line came while the job still ran: the second came seconds later.
+    let history = run(&["job", "history", "1", "slow", "--json"]);
+    let runs: Vec<runix_runner::protocol::JobRun> =
+        serde_json::from_slice(&history.stdout).unwrap_or_else(|e| panic!("{e}: {history:?}"));
+    assert_eq!(
+        runs[0].state,
+        runix_runner::protocol::JobState::Running,
+        "the job runs while its first line is read"
+    );
+    let two = when("out | second-line");
+    assert!(
+        two - one >= Duration::from_secs(2),
+        "the lines came as they were written: {:?} apart",
+        two - one
+    );
+    let status = follow.0.wait().unwrap();
+    assert!(status.success(), "a job that passed: {status:?}");
+    let mut end = String::new();
+    std::io::Read::read_to_string(follow.0.stderr.as_mut().unwrap(), &mut end).unwrap();
+    assert!(end.contains("✓ slow passed"), "{end}");
+
+    // A job that ended: its whole log at once, with when each line was written.
+    let started = Instant::now();
+    let out = run(&["job", "follow", "1", "slow", "--timestamps"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let dated = text
+        .lines()
+        .find(|l| l.ends_with("out | first-line"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(dated.starts_with("20") && dated.contains('T'), "{dated}");
+
+    let out = run(&["job", "follow", "1", "nothing"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pipeline #1 has no job nothing"),
+        "{out:?}"
+    );
+}
