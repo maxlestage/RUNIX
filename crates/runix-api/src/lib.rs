@@ -854,6 +854,10 @@ fn routes(server: Server) -> Router {
             "/api/v1/pipelines/{pipeline}/jobs/{job}/approve",
             post(control::approve),
         )
+        .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/retry",
+            post(control::retry),
+        )
         .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route(
@@ -948,6 +952,7 @@ fn routes(server: Server) -> Router {
             "/pipelines/{pipeline}/jobs/{job}/approve",
             post(ui::approve),
         )
+        .route("/pipelines/{pipeline}/jobs/{job}/retry", post(ui::retry))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
             get(ui::download),

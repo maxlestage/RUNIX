@@ -127,26 +127,11 @@ pub(crate) async fn cancel_one(
     .await
 }
 
-/// Approves a manual job waiting for an approval: it, and the jobs left out because it
-/// waited, are queued again.
-pub(crate) fn approve_job(pipeline: &mut Pipeline, job: usize) -> Result<(), Refusal> {
-    let Some(planned) = pipeline.plan.jobs.get(job) else {
-        return Err(refuse(StatusCode::NOT_FOUND, "no such job"));
-    };
-    if pipeline.jobs[job].state != JobState::Done(Status::WaitingApproval) {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            format!("job {} does not wait for an approval", planned.id),
-        ));
-    }
-    let name = planned.id.clone();
-    if !pipeline.approve.contains(&name) {
-        pipeline.approve.push(name);
-    }
+/// Queues job `job` again, as new, and the jobs left out because of it (skipped for
+/// what they need, not by their own condition), and those left out because of them.
+fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
     let mut again = vec![false; pipeline.jobs.len()];
     again[job] = true;
-    // Downstream: a job skipped because of what it needs (not by its own condition),
-    // that needs a job queued again, is queued again too.
     let mut changed = true;
     while changed {
         changed = false;
@@ -163,21 +148,104 @@ pub(crate) fn approve_job(pipeline: &mut Pipeline, job: usize) -> Result<(), Ref
             }
         }
     }
-    let approved = job;
-    for (i, job) in pipeline.jobs.iter_mut().enumerate() {
-        if again[i] {
-            job.state = JobState::Queued;
-            job.waiting = None;
-            job.log.push(Line {
-                stream: Stream::Runix,
-                text: if i == approved {
-                    "approved: queued".to_owned()
-                } else {
-                    "queued again: what it waited for was approved".to_owned()
-                },
-            });
+    // It ends again later: its times, its status at the forge and its trace then.
+    pipeline.traced = false;
+    for (i, j) in pipeline.jobs.iter_mut().enumerate() {
+        if !again[i] {
+            continue;
         }
+        j.state = JobState::Queued;
+        j.waiting = None;
+        j.agent = None;
+        j.agent_id = None;
+        j.started = None;
+        j.ended = None;
+        j.queued = Some(std::time::SystemTime::now());
+        j.queued_at = Some(std::time::Instant::now());
+        // What the attempt before kept is not this one's.
+        j.artifacts.clear();
+        j.tests.clear();
+        j.coverage = None;
+        j.cache = None;
+        j.tools.clear();
+        j.log.push(Line {
+            stream: Stream::Runix,
+            text: if i == job {
+                first.clone()
+            } else {
+                others.to_owned()
+            },
+        });
     }
+}
+
+/// Runs again a job that ended without passing (failed, out of time, cancelled, or no
+/// machine for it): it is queued for a new attempt, and so are the jobs left out
+/// because it did not pass.
+pub(crate) fn retry_job(pipeline: &mut Pipeline, job: usize) -> Result<(), Refusal> {
+    let Some(planned) = pipeline.plan.jobs.get(job) else {
+        return Err(refuse(StatusCode::NOT_FOUND, "no such job"));
+    };
+    let retried = matches!(
+        pipeline.jobs[job].state,
+        JobState::Done(
+            Status::Failed { .. }
+                | Status::TimedOut { .. }
+                | Status::Cancelled(_)
+                | Status::Unavailable(_)
+        )
+    );
+    if !retried {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "job {} is {}: only a job that ended without passing runs again",
+                planned.id,
+                crate::observe::state_name(&pipeline.jobs[job].state).replace('_', " ")
+            ),
+        ));
+    }
+    let attempt = pipeline.jobs[job].attempts + 1;
+    requeue(
+        pipeline,
+        job,
+        format!("run again by hand: attempt {attempt} queued"),
+        "queued again: what it waited for runs again",
+    );
+    Ok(())
+}
+
+/// `POST /api/v1/pipelines/{pipeline}/jobs/{job}/retry`: a job run again.
+pub(crate) async fn retry(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, job)): Path<(u64, usize)>,
+) -> Response {
+    act(&server, &headers, id, |pipeline| retry_job(pipeline, job)).await
+}
+
+/// Approves a manual job waiting for an approval: it, and the jobs left out because it
+/// waited, are queued again.
+pub(crate) fn approve_job(pipeline: &mut Pipeline, job: usize) -> Result<(), Refusal> {
+    let Some(planned) = pipeline.plan.jobs.get(job) else {
+        return Err(refuse(StatusCode::NOT_FOUND, "no such job"));
+    };
+    if pipeline.jobs[job].state != JobState::Done(Status::WaitingApproval) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!("job {} does not wait for an approval", planned.id),
+        ));
+    }
+    let name = planned.id.clone();
+    if !pipeline.approve.contains(&name) {
+        pipeline.approve.push(name);
+    }
+    requeue(
+        pipeline,
+        job,
+        "approved: queued".to_owned(),
+        "queued again: what it waited for was approved",
+    );
     Ok(())
 }
 

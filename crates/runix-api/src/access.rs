@@ -74,6 +74,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/api/v1/pipelines/{pipeline}/pause"
         | "/api/v1/pipelines/{pipeline}/resume"
         | "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel"
+        | "/api/v1/pipelines/{pipeline}/jobs/{job}/retry"
+        | "/pipelines/{pipeline}/jobs/{job}/retry"
         | "/pipelines/{pipeline}/replay" => Run,
         "/api/v1/deployments/{id}/{action}"
         | "/deployments/{id}/{action}"

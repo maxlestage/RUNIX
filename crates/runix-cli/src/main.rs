@@ -1613,6 +1613,18 @@ enum JobCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Run again a job of a pipeline of a RUNIX server that ended without passing
+    /// (failed, out of time, cancelled, or no machine for it): a new attempt, then the
+    /// jobs left out because it did not pass. Needs the `run` permission.
+    Retry {
+        pipeline: u64,
+        /// The job: its name, or its full id for a job of a matrix.
+        job: String,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Approve a manual job of a pipeline of a RUNIX server that waits for an approval:
     /// it runs, then the jobs that waited for it. Needs the `approve` permission.
     Approve {
@@ -2997,6 +3009,15 @@ fn main() -> ExitCode {
                     token,
                 },
         } => remote::approve(pipeline, &job, &server, token, &paint),
+        Command::Job {
+            command:
+                JobCommand::Retry {
+                    pipeline,
+                    job,
+                    server,
+                    token,
+                },
+        } => remote::retry(pipeline, &job, &server, token, &paint),
         Command::Agent {
             command: AgentCommand::Status { json },
         } => agent_status(json, &paint),

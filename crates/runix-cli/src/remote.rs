@@ -1111,10 +1111,35 @@ pub fn approve(
     token: Option<String>,
     paint: &Paint,
 ) -> ExitCode {
+    queue_again(pipeline, job, server, token, paint, ("approve", "approved"))
+}
+
+/// `runix job retry PIPELINE JOB --server …`: a job that did not pass, run again; then
+/// the jobs left out because of it.
+pub fn retry(
+    pipeline: u64,
+    job: &str,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    queue_again(pipeline, job, server, token, paint, ("retry", "run again"))
+}
+
+/// A job of a pipeline queued again by an action (`approve`, `retry`) and said done
+/// (`approved`, `run again`), with the jobs queued again with it.
+fn queue_again(
+    pipeline: u64,
+    job: &str,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+    (action, done): (&str, &str),
+) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
     };
-    let result = (|| -> Result<(protocol::PipelineView, usize), String> {
+    let result = (|| -> Result<Vec<String>, String> {
         let before: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
         let index = before
             .jobs
@@ -1122,23 +1147,25 @@ pub fn approve(
             .position(|j| j.id == job)
             .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
         let after: protocol::PipelineView = parse(calls.post(
-            &format!("{}/jobs/{index}/approve", protocol::pipeline(pipeline)),
+            &format!("{}/jobs/{index}/{action}", protocol::pipeline(pipeline)),
             &serde_json::json!({}),
         )?)?;
-        Ok((after, index))
+        // Those queued again with it: queued now, not before.
+        Ok(after
+            .jobs
+            .iter()
+            .zip(&before.jobs)
+            .enumerate()
+            .filter(|(i, (a, b))| {
+                *i != index && a.state == protocol::JobState::Queued && b.state != a.state
+            })
+            .map(|(_, (a, _))| a.id.clone())
+            .collect())
     })();
     match result {
-        Ok((view, index)) => {
-            // The jobs queued again with it: those that waited for it.
-            let with: Vec<&str> = view
-                .jobs
-                .iter()
-                .enumerate()
-                .filter(|(i, j)| *i != index && j.state == protocol::JobState::Queued)
-                .map(|(_, j)| j.id.as_str())
-                .collect();
+        Ok(with) => {
             println!(
-                "{} {job} of pipeline #{pipeline} approved: queued{}",
+                "{} {job} of pipeline #{pipeline} {done}: queued{}",
                 paint.ok("✓"),
                 if with.is_empty() {
                     String::new()

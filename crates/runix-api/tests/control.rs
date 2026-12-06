@@ -349,6 +349,7 @@ fn a_manual_job_approved_afterwards_runs_and_so_does_what_waited_for_it() {
     let v = lab.view(id);
     for job in 0..4 {
         assert_eq!(v.jobs[job].state, JobState::Done(Status::Passed), "{v:?}");
+        assert!(v.jobs[job].ended_at.is_some(), "{v:?}");
     }
     assert!(lab.log(id, 1).contains("approved: queued"));
     assert!(lab.log(id, 1).contains("deployed"));
@@ -379,5 +380,97 @@ fn a_manual_job_approved_afterwards_runs_and_so_does_what_waited_for_it() {
     assert_eq!(
         ok[0].object.as_deref(),
         Some(format!("job 1 of pipeline {id}").as_str())
+    );
+}
+
+#[test]
+fn a_job_that_failed_runs_again_by_hand_and_so_does_what_it_held_back() {
+    let mut lab = Lab::start("retry");
+    let os = std::env::consts::OS;
+    // flaky fails the first time (its mark not yet there), passes the second.
+    let mark = lab.work.join("flaky-ran-once");
+    let id = lab.submit(&format!(
+        "  flaky:\n    runner: {os}\n    steps:\n      - run: test -f '{0}' || {{ touch '{0}'; echo first try; exit 4; }}\n  after:\n    runner: {os}\n    depends_on: [flaky]\n    steps:\n      - run: echo after\n",
+        mark.display()
+    ));
+    lab.agent();
+    lab.wait("the pipeline fails", || {
+        lab.view(id).outcome == Some(Outcome::Failed)
+    });
+    let v = lab.view(id);
+    assert_eq!(
+        v.jobs[0].state,
+        JobState::Done(Status::Failed {
+            step: 1,
+            code: Some(4)
+        })
+    );
+    assert_eq!(
+        v.jobs[1].state,
+        JobState::Done(Status::Skipped("flaky did not pass".into()))
+    );
+    // A job that did not end badly is not run again.
+    let (code, body) = lab.post(&format!("{}/jobs/1/retry", protocol::pipeline(id)));
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains("job after is skipped: only a job that ended without passing runs again"),
+        "{body}"
+    );
+    assert_eq!(
+        lab.post(&format!("{}/jobs/7/retry", protocol::pipeline(id)))
+            .0,
+        404
+    );
+
+    // Run again: a second attempt, then what it held back.
+    let (code, body) = lab.post(&format!("{}/jobs/0/retry", protocol::pipeline(id)));
+    assert_eq!(code, 200, "{body}");
+    let v: PipelineView = serde_json::from_str(&body).unwrap();
+    assert_eq!(v.outcome, None);
+    assert_eq!(v.jobs[1].state, JobState::Queued);
+    lab.wait("it passes the second time", || {
+        lab.view(id).outcome == Some(Outcome::Passed)
+    });
+    let v = lab.view(id);
+    assert_eq!(v.jobs[0].attempts, 2, "{v:?}");
+    assert_eq!(v.jobs[1].state, JobState::Done(Status::Passed));
+    // Timed again: its second attempt has its start and its end, so has what it held.
+    for job in &v.jobs {
+        let (Some(start), Some(end)) = (job.started_at, job.ended_at) else {
+            panic!("not timed: {job:?}");
+        };
+        assert!(end >= start, "{job:?}");
+    }
+    let log = lab.log(id, 0);
+    assert!(log.contains("first try"), "{log}");
+    assert!(log.contains("run again by hand: attempt 2 queued"), "{log}");
+    assert!(
+        lab.log(id, 1)
+            .contains("queued again: what it waited for runs again")
+    );
+    // Passed: not run again.
+    assert_eq!(
+        lab.post(&format!("{}/jobs/0/retry", protocol::pipeline(id)))
+            .0,
+        409
+    );
+    // The audit trail keeps it.
+    let mut r = http()
+        .get(format!(
+            "{}{}?action=job.retry",
+            lab.server,
+            protocol::AUDIT
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let trail: Vec<protocol::AuditEntry> = r.body_mut().read_json().unwrap();
+    assert_eq!(
+        trail
+            .iter()
+            .filter(|e| e.status == 200)
+            .map(|e| e.object.clone().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        [format!("job 0 of pipeline {id}")]
     );
 }

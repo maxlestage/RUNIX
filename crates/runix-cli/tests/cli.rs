@@ -2276,3 +2276,138 @@ fn a_manual_job_approved_from_the_command_line() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("pipeline #1 has no job nope"));
 }
+
+#[test]
+fn a_failed_job_run_again_from_the_command_line() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-retry-token-0123456789";
+    let dir = folder("job-retry");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("job-retry-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--name",
+        "builder",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    let mark = dir.join("ran-once");
+    std::fs::write(
+        dir.join("pipeline.yml"),
+        format!(
+            "jobs:\n  flaky:\n    runner: {os}\n    steps:\n      - run: test -f '{0}' || {{ touch '{0}'; exit 1; }}\n  after:\n    runner: {os}\n    needs: [flaky]\n    steps:\n      - run: 'true'\n",
+            mark.display()
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "pipeline.yml"]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["pipeline", "submit", "pipeline.yml", "--wait"]);
+    assert!(!out.status.success(), "it fails the first time: {out:?}");
+
+    // Not a job that did not fail.
+    let out = run(&["job", "retry", "1", "after"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("job after is skipped"),
+        "{out:?}"
+    );
+    let out = run(&["job", "retry", "1", "flaky"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "✓ flaky of pipeline #1 run again: queued, with after"
+    );
+    // It passes the second time, and so does what waited for it.
+    let started = std::time::Instant::now();
+    loop {
+        let view: runix_runner::protocol::PipelineView =
+            ureq::get(format!("{address}{}", runix_runner::protocol::pipeline(1)))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap();
+        if view.outcome == Some(runix_executor::Outcome::Passed) {
+            assert_eq!(view.jobs[0].attempts, 2, "{view:?}");
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60)
+            || view.outcome.is_some()
+                && view.jobs[0].attempts == 2
+                && view.outcome != Some(runix_executor::Outcome::Passed)
+        {
+            let log = ureq::get(format!(
+                "{address}{}",
+                runix_runner::protocol::log(runix_runner::protocol::Task {
+                    pipeline: 1,
+                    job: 0
+                })
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+            panic!("{view:?}\n{log}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}

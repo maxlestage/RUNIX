@@ -1289,6 +1289,28 @@ pub(crate) async fn approve(
     }
 }
 
+/// Runs a job again, for a signed-in person allowed to, then shows it.
+pub(crate) async fn retry(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
+        return not_found("No such pipeline");
+    };
+    if let Err(refusal) = crate::control::retry_job(pipeline, index) {
+        return refusal.into_response();
+    }
+    crate::settle(pipeline);
+    inner.explain();
+    server.persist(&mut inner).await;
+    Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response()
+}
+
 /// Lines of a log shown at once.
 const LOG_PAGE: usize = 500;
 
@@ -1575,6 +1597,21 @@ pub(crate) async fn job(
     }
     if !sub.is_empty() {
         let _ = write!(body, "<p class=\"sub\">{}</p>", sub.join(" · "));
+    }
+    // A job that ended without passing: run again from here.
+    if matches!(
+        job.state,
+        JobState::Done(
+            Status::Failed { .. }
+                | Status::TimedOut { .. }
+                | Status::Cancelled(_)
+                | Status::Unavailable(_)
+        )
+    ) {
+        let _ = write!(
+            body,
+            "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/retry\"><button>Run again</button><p class=\"meta\">A new attempt of this job, then of the jobs left out because it did not pass.</p></form>"
+        );
     }
     // A manual job that waits: approved from here, it runs (and what waited for it).
     if job.state == JobState::Done(Status::WaitingApproval) {
