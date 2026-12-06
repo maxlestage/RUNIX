@@ -998,6 +998,7 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
+        .route("/analytics", get(ui::analytics))
         .route("/environments", get(ui::environments))
         .route("/deployments/{id}/{action}", post(ui::deployment_decide))
         .route("/releases", get(ui::releases))

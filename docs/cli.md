@@ -218,6 +218,10 @@ by its whole name (`macos · mac-native`) or its first word (`macos`): RUNIX kno
 price. `--json` gives the whole report. The times of the jobs are kept in the database
 and survive a restart.
 
+The page `/analytics` of the web interface draws the pipelines of the last 7, 30 or 90
+days day by day: how many passed and failed, their median time, the share of the cached
+jobs reused and the machine time of their jobs.
+
 `runix analytics` reads the pipelines, the releases and the journals of the
 environments of the server and reports, over the period: the pipelines that ended
 (passed, hybrid ones included; failed; cancelled), the share that passed, and how long
