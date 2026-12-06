@@ -1899,6 +1899,24 @@ enum PipelineCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The log of a pipeline of a RUNIX server: the lines of all its jobs, in the order
+    /// they were written, each after the job that wrote it.
+    Logs {
+        pipeline: u64,
+        /// Each line after when it was written.
+        #[arg(long)]
+        timestamps: bool,
+        /// Only the lines of this level or worse: error, warning, info or debug.
+        #[arg(long)]
+        level: Option<String>,
+        /// Each line as a JSON object, one a line (JSON Lines), with its job.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Pause a pipeline of a RUNIX server: none of its jobs is handed out until it is
     /// resumed (those running go on).
     Pause {
@@ -3501,6 +3519,25 @@ fn main() -> ExitCode {
                     wait,
                 },
         } => remote::replay(pipeline, &server, token, wait, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Logs {
+                    pipeline,
+                    timestamps,
+                    level,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::print_log(
+            &format!("{}/{pipeline}/log", runix_runner::protocol::PIPELINES),
+            timestamps,
+            level.as_deref(),
+            json,
+            &server,
+            token,
+            &paint,
+        ),
         Command::Pipeline {
             command:
                 PipelineCommand::Cancel {
