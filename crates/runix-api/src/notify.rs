@@ -1,5 +1,6 @@
 //! What the server tells the channels of `--notify`: a pipeline that ended, a job that
-//! waits for an approval, a deployment that succeeded or failed, a credential found.
+//! waits for an approval, a deployment that succeeded or failed, a credential found, an
+//! agent that went offline or came back.
 //! Each event once; what was already there when the server started is not told again.
 
 use std::collections::HashSet;
@@ -183,7 +184,58 @@ fn events(
             },
         ));
     }
+    // The agents: each time one went offline (a period it was online ended), and each
+    // time it came back (a period after the first began).
+    let now_ms = crate::epoch_millis(now);
+    for a in &inner.agents {
+        let base = |title: String, text: String| Notification {
+            event: "runner",
+            title,
+            text,
+            link: link(format!(
+                "/agents/{}",
+                runix_runner::protocol::encode(&a.name)
+            )),
+            pipeline: None,
+            branch: None,
+            environment: None,
+        };
+        for &(from, to) in &a.presence {
+            out.push((
+                format!("runner-offline:{}:{to}", a.id),
+                base(
+                    format!("the runner {} is offline", a.name),
+                    format!(
+                        "not heard from since {}, after {} online",
+                        crate::guard::iso8601(to / 1000),
+                        span(to - from)
+                    ),
+                ),
+            ));
+        }
+        let periods = a.online_periods(now_ms);
+        for pair in periods.windows(2) {
+            let ((_, gone), (back, _)) = (pair[0], pair[1]);
+            out.push((
+                format!("runner-online:{}:{back}", a.id),
+                base(
+                    format!("the runner {} is back online", a.name),
+                    format!("after {} offline", span(back.saturating_sub(gone))),
+                ),
+            ));
+        }
+    }
     out
+}
+
+/// A length of time read by people: `42 s`, `3 min`, `2 h 05 min`.
+fn span(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        _ => format!("{} h {:02} min", s / 3600, s % 3600 / 60),
+    }
 }
 
 /// What was there already: not told.

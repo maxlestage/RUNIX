@@ -30,7 +30,9 @@
 //! Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job
 //! waits for one), `deployment` (a deployment succeeded or failed), `security` (a
 //! credential found in a log or an artifact), `stuck` (a job no online machine can run,
-//! for `stuck_after`), `slow` (a job that runs for `slow_after`). A channel with
+//! for `stuck_after`), `slow` (a job that runs for `slow_after`), `runner` (an agent
+//! went offline, not heard from for the server's `--offline-after`, or came back
+//! online). A channel with
 //! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets them in its own format,
 //! one after the other, in the order they happened.
 //!
@@ -51,7 +53,8 @@ use serde_json::{Value, json};
 /// What happened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
-    /// `failed`, `passed`, `cancelled`, `approval`, `deployment` or `security`.
+    /// `failed`, `passed`, `cancelled`, `approval`, `deployment`, `security`, `stuck`,
+    /// `slow` or `runner`.
     pub event: &'static str,
     pub title: String,
     pub text: String,
@@ -63,16 +66,17 @@ pub struct Notification {
 }
 
 /// The events a channel gets when it does not say.
-pub const DEFAULT_EVENTS: [&str; 6] = [
+pub const DEFAULT_EVENTS: [&str; 7] = [
     "failed",
     "approval",
     "deployment",
     "security",
     "stuck",
     "slow",
+    "runner",
 ];
 /// Every event there is.
-pub const EVENTS: [&str; 8] = [
+pub const EVENTS: [&str; 9] = [
     "failed",
     "passed",
     "cancelled",
@@ -81,6 +85,7 @@ pub const EVENTS: [&str; 8] = [
     "security",
     "stuck",
     "slow",
+    "runner",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

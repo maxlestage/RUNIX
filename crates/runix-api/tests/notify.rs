@@ -227,3 +227,117 @@ fn each_channel_gets_what_it_asked_for_in_its_format() {
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 }
+
+#[test]
+fn a_runner_that_goes_offline_and_comes_back_is_told() {
+    let got: Got = Arc::default();
+    let receiver = serve(
+        axum::Router::new()
+            .route(
+                "/{channel}",
+                post(
+                    |State(got): State<Got>,
+                     UrlPath(channel): UrlPath<String>,
+                     Json(body): Json<Value>| async move {
+                        got.lock().unwrap().push((channel, body));
+                        "ok"
+                    },
+                ),
+            )
+            .with_state(got.clone()),
+    );
+    // One channel with the default events (runner among them), one without them.
+    let channels = runix_notifications::parse(&format!(
+        "channels:\n  - kind: webhook\n    url: {receiver}/hook\n  - kind: webhook\n    url: {receiver}/failures\n    events: [failed]\n"
+    ))
+    .unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_millis(500),
+        webhook_secret: None,
+        data: temp("runner-data"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge {
+            token: None,
+            public_url: Some("https://ci.example.org".into()),
+        },
+        notify: runix_notifications::Settings {
+            channels,
+            ..runix_notifications::Settings::default()
+        },
+    };
+    let server = serve(runix_api::router(config));
+    let mut agent = runix_runner::Client::new(&server);
+    agent
+        .register(&protocol::Register {
+            token: TOKEN.into(),
+            name: "mac mini".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: runix_runner_agent::detect(&temp("runner-work")),
+        })
+        .unwrap();
+    // Heard from for over a second, then silent for longer than the server waits.
+    for _ in 0..6 {
+        assert!(agent.next().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    let look = || {
+        ureq::get(format!("{server}{}", protocol::AGENTS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+    };
+    let wait = |count: usize| -> Vec<Value> {
+        let started = Instant::now();
+        loop {
+            let hook: Vec<Value> = got
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(c, _)| c == "hook")
+                .map(|(_, b)| b.clone())
+                .collect();
+            if hook.len() >= count || started.elapsed() > Duration::from_secs(10) {
+                return hook;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // The server sees it is gone: told once.
+    look();
+    look();
+    let hook = wait(1);
+    assert_eq!(hook.len(), 1, "{hook:?}");
+    assert_eq!(hook[0]["event"], "runner");
+    assert_eq!(hook[0]["title"], "the runner mac mini is offline");
+    let text = hook[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("not heard from since 20") && text.ends_with(" after 1 s online"),
+        "{text}"
+    );
+    assert_eq!(hook[0]["link"], "https://ci.example.org/agents/mac%20mini");
+
+    // It asks for a job again: back online, told once.
+    assert!(agent.next().unwrap().is_none());
+    look();
+    let hook = wait(2);
+    assert_eq!(hook.len(), 2, "{hook:?}");
+    assert_eq!(hook[1]["title"], "the runner mac mini is back online");
+    let text = hook[1]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("after ") && text.ends_with(" s offline"),
+        "{text}"
+    );
+    look();
+    std::thread::sleep(Duration::from_millis(300));
+    // Nothing new: nothing more told.
+    assert_eq!(got.lock().unwrap().len(), 2);
+    // The channel of failures only got nothing of it.
+    assert!(got.lock().unwrap().iter().all(|(c, _)| c == "hook"));
+}
