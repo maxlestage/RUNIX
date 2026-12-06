@@ -766,3 +766,40 @@ fn a_cached_result_is_not_reused_once_a_variable_changed() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn what_the_steps_of_a_job_consume_is_measured() {
+    let dir = project("usage");
+    let os = std::env::consts::OS;
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let hold = if python {
+        "python3 -c 'b = bytearray(100_000_000); print(len(b))'"
+    } else {
+        "echo no python3"
+    };
+    let workflow = format!(
+        "jobs:\n  heavy:\n    runner: {os}\n    steps:\n      - run: awk 'BEGIN {{ for (i = 0; i < 20000000; i++) x += i; print \"summed\" }}'\n      - run: \"{hold}\"\n      - run: head -c 3000000 /dev/zero > big.bin\n  skipped:\n    runner: {os}\n    if: branch == \"nowhere\"\n    steps:\n      - run: 'true'\n"
+    );
+    let (report, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:?}");
+    let heavy = report.jobs.iter().find(|j| j.id == "heavy").unwrap();
+    let usage = heavy.usage.expect("measured");
+    // Its loop took CPU time, its workspace holds what it wrote.
+    assert!(usage.cpu_ms >= 20, "{usage:?}");
+    assert_eq!(usage.disk, Some(3_000_000), "{usage:?}");
+    assert!(usage.memory > 0, "{usage:?}");
+    if python {
+        // The 100 MB it held, not more than a few MB over.
+        assert!(
+            (100_000_000..160_000_000).contains(&usage.memory),
+            "{usage:?}"
+        );
+    }
+    // A job that did not run consumed nothing.
+    let skipped = report.jobs.iter().find(|j| j.id == "skipped").unwrap();
+    assert_eq!(skipped.usage, None);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -55,6 +55,7 @@ fn job(state: JobState) -> JobRow {
         started_at: None,
         ended_at: None,
         cache: None,
+        usage: None,
     }
 }
 
@@ -133,6 +134,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         started_at: Some(1_764_000_004_567),
         ended_at: None,
         cache: None,
+        usage: None,
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![
@@ -166,6 +168,11 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             signature: None,
         }],
         ended_at: Some(1_764_000_065_890),
+        usage: Some(runix_executor::Usage {
+            cpu_ms: 61_250,
+            memory: 734_003_200,
+            disk: Some(12_582_912),
+        }),
         ..running
     };
     db.save_job(1, 0, "build", &failed).await.unwrap();

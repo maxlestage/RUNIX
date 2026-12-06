@@ -409,6 +409,10 @@ pub struct JobView {
     /// another), or what invalidated it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Note>,
+    /// What its steps consumed on their machine (CPU time, peak memory, workspace),
+    /// when it was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<runix_executor::Usage>,
     /// Its failure does not fail the pipeline, nor stop the jobs that depend on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_failure: bool,

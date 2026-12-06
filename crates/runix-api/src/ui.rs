@@ -752,6 +752,15 @@ fn stat(out: &mut String, class: &str, value: &str, what: &str) {
     );
 }
 
+/// CPU time read by people: `840 ms`, `12.4 s`, then as a duration.
+fn cpu_time(ms: u64) -> String {
+    match ms {
+        0..1000 => format!("{ms} ms"),
+        1000..60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        _ => took(Duration::from_millis(ms)),
+    }
+}
+
 /// A duration read by people: `42s`, `3m 05s`, `1h 02m`.
 fn took(d: Duration) -> String {
     let s = d.as_secs();
@@ -1621,6 +1630,31 @@ pub(crate) async fn job(
             body,
             "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/approve\"><button>Approve and run</button><p class=\"meta\">A manual job: it runs once approved, then the jobs that wait for it.</p></form>"
         );
+    }
+    // What its steps consumed on their machine.
+    if let Some(usage) = &job.usage {
+        body.push_str("<h2>Resources</h2><ul class=\"stats\">");
+        stat(&mut body, "", &cpu_time(usage.cpu_ms), "CPU time");
+        if let (Some(started), Some(ended)) = (job.started, job.ended) {
+            let wall = ended
+                .duration_since(started)
+                .unwrap_or_default()
+                .as_millis();
+            if wall > 0 {
+                let cpus = usage.cpu_ms as f64 / wall as f64;
+                stat(
+                    &mut body,
+                    "",
+                    &format!("{cpus:.2}"),
+                    "CPUs busy, on average",
+                );
+            }
+        }
+        stat(&mut body, "", &size(usage.memory), "peak memory");
+        if let Some(disk) = usage.disk {
+            stat(&mut body, "", &size(disk), "workspace at the end");
+        }
+        body.push_str("</ul>");
     }
     if !job.tests.is_empty() {
         let s = runix_tests::summary(&job.tests);
