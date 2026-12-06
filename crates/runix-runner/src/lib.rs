@@ -138,8 +138,25 @@ impl Client {
         running: Vec<Task>,
         machine: Option<protocol::MachineLoad>,
     ) -> Result<Vec<Task>, Error> {
-        self.post::<_, protocol::Beat>(protocol::HEARTBEAT, &Heartbeat { running, machine })
-            .map(|beat| beat.map(|b| b.cancel).unwrap_or_default())
+        self.heartbeat_with(running, machine, Vec::new())
+    }
+
+    /// A heartbeat that also gives the lines of its own log written since the last.
+    pub fn heartbeat_with(
+        &self,
+        running: Vec<Task>,
+        machine: Option<protocol::MachineLoad>,
+        log: Vec<Line>,
+    ) -> Result<Vec<Task>, Error> {
+        self.post::<_, protocol::Beat>(
+            protocol::HEARTBEAT,
+            &Heartbeat {
+                running,
+                machine,
+                log,
+            },
+        )
+        .map(|beat| beat.map(|b| b.cancel).unwrap_or_default())
     }
 
     /// The next job for this machine, if there is one.
@@ -427,6 +444,9 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
 /// answer.
 pub const REGISTER_WAIT: Duration = Duration::from_secs(30);
 
+/// The lines of its own log an agent keeps for the server while it cannot give them.
+const OUTBOX: usize = 500;
+
 /// Registers (waiting for its server while it does not answer), then works until `stop`
 /// is set; the jobs that are running then are
 /// finished and reported before it returns. `say` receives what the agent does.
@@ -465,6 +485,19 @@ pub fn serve_with(
     say: &dyn Fn(&str),
     play: Play,
 ) -> Result<(), Error> {
+    // What it says also goes to the server, with its heartbeats: its own log there.
+    let outbox: Mutex<Vec<Line>> = Mutex::new(Vec::new());
+    let told = say;
+    let say = |text: &str| {
+        told(text);
+        if let Ok(mut lines) = outbox.lock() {
+            if lines.len() >= OUTBOX {
+                lines.remove(0);
+            }
+            lines.push(Line::now(Stream::Stdout, text));
+        }
+    };
+    let say: &dyn Fn(&str) = &say;
     let mut client = Client::new(&config.server);
     let register = Register {
         token: config.token.clone(),
@@ -636,9 +669,31 @@ pub fn serve_with(
             } else {
                 beat.min(Duration::from_secs(1))
             };
-            if last_beat.is_none_or(|t| t.elapsed() >= every) {
+            // What it said reaches the server within a second or so.
+            let said = outbox.lock().is_ok_and(|l| !l.is_empty());
+            if last_beat.is_none_or(|t| {
+                t.elapsed() >= every || (said && t.elapsed() >= Duration::from_secs(1))
+            }) {
                 let machine = protocol::MachineLoad::measure(&config.work);
-                for task in client.heartbeat(running.keys().copied().collect(), Some(machine))? {
+                let log = outbox
+                    .lock()
+                    .map(|mut l| std::mem::take(&mut *l))
+                    .unwrap_or_default();
+                let beat = client.heartbeat_with(
+                    running.keys().copied().collect(),
+                    Some(machine),
+                    log.clone(),
+                );
+                // Not received: given again with the next one.
+                if beat.is_err()
+                    && let Ok(mut lines) = outbox.lock()
+                {
+                    let newer = std::mem::replace(&mut *lines, log);
+                    lines.extend(newer);
+                    let over = lines.len().saturating_sub(OUTBOX);
+                    lines.drain(..over);
+                }
+                for task in beat? {
                     if let Some(job) = running.get(&task)
                         && !job.cancel.swap(true, Ordering::Relaxed)
                     {

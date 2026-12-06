@@ -32,10 +32,14 @@ fn now() -> u64 {
 /// about their jobs, the webhooks of the forge) or that anyone may reach.
 pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     use Permission::*;
-    // Pausing, resuming or revoking an agent: managing the runners.
+    // Pausing, resuming or revoking an agent, reading its log: managing the runners.
     if matches!(
         route,
-        "/api/v1/agents/{agent}" | "/api/v1/agents/{agent}/pause" | "/api/v1/agents/{agent}/resume"
+        "/api/v1/agents/{agent}"
+            | "/api/v1/agents/{agent}/pause"
+            | "/api/v1/agents/{agent}/resume"
+            | "/api/v1/agents/{agent}/log"
+            | "/agents/{agent}"
     ) {
         return Some(Permission::Runners);
     }

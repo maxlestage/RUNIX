@@ -138,6 +138,7 @@ runix agent install --server https://ci.example.org --capacity 2 --start
 runix agent run --server http://ci.example.org:7878 --organisations acme
 runix agent list --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
+runix agent logs mac-mini --server http://ci.example.org:7878 --timestamps
 runix agent resume mac-mini --server http://ci.example.org:7878
 runix agent revoke agent-3 --server http://ci.example.org:7878
 runix agent uninstall

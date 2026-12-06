@@ -960,7 +960,8 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         for a in &inner.agents {
             let _ = write!(
                 body,
-                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+                "<li class=\"card\"><div class=\"row\"><a class=\"name\" href=\"/agents/{}\">{}</a>",
+                esc(&a.id),
                 esc(&a.name)
             );
             badge(
@@ -1574,6 +1575,87 @@ pub(crate) async fn log_text(
         crate::log_text(&job.log, 0, how),
     )
         .into_response()
+}
+
+/// An agent and its own log: what it said, and what the server noted about it.
+pub(crate) async fn agent(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let Some(a) = inner
+        .agents
+        .iter()
+        .find(|a| a.id == name)
+        .or_else(|| inner.agents.iter().find(|a| a.name == name))
+    else {
+        return not_found("No such agent");
+    };
+    let mut body = format!(
+        "<a class=\"back\" href=\"/\">← Pipelines</a><div class=\"row\"><h1>{}</h1>",
+        esc(&a.name)
+    );
+    badge(
+        &mut body,
+        if a.online {
+            ("ok", "online")
+        } else {
+            ("off", "offline")
+        },
+    );
+    if a.paused {
+        badge(&mut body, ("off", "paused"));
+    }
+    let m = &a.profile.machine;
+    let _ = write!(
+        body,
+        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running · seen {}s ago</p><h2>Log</h2>",
+        esc(&a.id),
+        esc(&m.platform),
+        esc(&m.architecture),
+        m.cpus,
+        a.running.len(),
+        a.capacity,
+        Instant::now().duration_since(a.last_seen).as_secs()
+    );
+    if a.log.is_empty() {
+        body.push_str("<p class=\"empty\">Nothing said yet.</p>");
+    } else {
+        let _ = write!(
+            body,
+            "<p class=\"pages\"><span>{} lines (the last {} are kept) · the agent's own on <em>out</em>, the server's on <em>runix</em></span></p><pre class=\"log\">",
+            a.log.len(),
+            crate::AGENT_LOG
+        );
+        for (i, line) in a.log.iter().enumerate() {
+            let number = i + 1;
+            let level = match crate::levels::level(line) {
+                Level::Error => " lv-error",
+                Level::Warning => " lv-warning",
+                Level::Debug => " lv-debug",
+                Level::Info => "",
+            };
+            let time = line.at.map_or_else(String::new, |at| {
+                let instant = crate::instant(at);
+                format!(
+                    "<time class=\"ts\" datetime=\"{instant}\" title=\"{instant}\">{}</time>",
+                    &instant[11..19]
+                )
+            });
+            let _ = write!(
+                body,
+                "<span id=\"L{number}\" class=\"{}{level}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{time}{}</span>",
+                crate::structured::stream_name(line.stream),
+                ansi(&line.text)
+            );
+        }
+        body.push_str("</pre>");
+    }
+    page(StatusCode::OK, &a.name, a.online, true, &body)
 }
 
 pub(crate) async fn job(

@@ -1554,6 +1554,26 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The log of an agent of a server: what it said (registered, the jobs it took and
+    /// how they ended, the server it could not reach…) and what the server noted about
+    /// it (offline, back online, paused), the last 500 lines.
+    Logs {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        /// Each line after when it was written.
+        #[arg(long)]
+        timestamps: bool,
+        /// Only the lines of this level or worse: error, warning, info or debug.
+        #[arg(long)]
+        level: Option<String>,
+        /// Each line as a JSON object, one a line (JSON Lines).
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Pause an agent of a server: it takes no new job, and finishes those it runs.
     Pause {
         /// Its id (agent-3), or its name.
@@ -3132,6 +3152,25 @@ fn main() -> ExitCode {
                 | AgentCommand::Resume { .. }
                 | AgentCommand::Revoke { .. }),
         } => remote::agents(command, &paint),
+        Command::Agent {
+            command:
+                AgentCommand::Logs {
+                    agent,
+                    timestamps,
+                    level,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::agent_log(
+            &agent,
+            timestamps,
+            level.as_deref(),
+            json,
+            &server,
+            token,
+            &paint,
+        ),
         Command::Agent {
             command:
                 AgentCommand::Install {

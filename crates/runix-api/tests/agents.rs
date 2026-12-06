@@ -767,3 +767,56 @@ pipeline:
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);
 }
+
+#[test]
+fn the_log_of_an_agent_says_what_it_said_and_what_became_of_it() {
+    let server = start(Duration::from_secs(1));
+    let edge = client(&server, "edge", profile("edge", "linux", &["git"]));
+    edge.heartbeat_with(
+        Vec::new(),
+        None,
+        vec![protocol::Line {
+            stream: runix_executor::Stream::Stdout,
+            text: "warning: the disk is almost full".into(),
+            at: None,
+        }],
+    )
+    .unwrap();
+    // Silent for longer than the server waits: offline; then heard again.
+    std::thread::sleep(Duration::from_millis(1600));
+    let other = client(&server, "other", profile("other", "linux", &["git"]));
+    assert!(other.next().unwrap().is_none());
+    edge.heartbeat(Vec::new(), None).unwrap();
+
+    let text = |query: &str| {
+        let mut r = http()
+            .get(format!("{server}{}/edge/log{query}", protocol::AGENTS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.body_mut().read_to_string().unwrap()
+    };
+    let log = text("");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 4, "{log}");
+    assert!(
+        lines[0].starts_with("runix | registered as agent-1: linux "),
+        "{log}"
+    );
+    assert_eq!(lines[1], "  out | warning: the disk is almost full");
+    assert!(
+        lines[2].starts_with("runix | offline: not heard from for "),
+        "{log}"
+    );
+    assert_eq!(lines[3], "runix | back online");
+    // Its warnings only; as JSON.
+    assert_eq!(
+        text("?level=warning"),
+        "  out | warning: the disk is almost full\n"
+    );
+    let entry: protocol::LogEntry =
+        serde_json::from_str(text("?format=jsonl").lines().nth(1).unwrap()).unwrap();
+    assert_eq!((entry.number, entry.level.as_str()), (2, "warning"));
+    assert!(entry.at.is_some(), "dated when received");
+}

@@ -260,6 +260,11 @@ and lets it finish those it runs, the jobs waiting saying so (`mac-mini: paused`
 is told `the agent … is revoked`, and stops, instead of registering again), and the jobs
 it ran go back to the queue, whatever their retry. Paused and revoked stay so over a
 restart of the server, and the audit trail keeps each of these actions.
+`runix agent logs mac-mini` (or its page, from the agents of the home page) gives its
+own log, the last 500 lines while the server runs: what the agent said, sent with its
+heartbeats (registered, each job it took and how it ended, a server it could not reach,
+a job cancelled), and what the server noted about it (registered, offline, back online,
+paused, resumed), each line dated, with `--level` and `--json` as for a job.
 A job that runs on the machine itself (not in a container) and declares `resources` is
 held to them by the sandbox, on Linux: a cgroup of its own, made under the cgroup of
 the agent (cgroup v2, where the agent's group hands down the controllers `memory`,
