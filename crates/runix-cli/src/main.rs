@@ -382,7 +382,8 @@ enum Command {
         #[arg(long)]
         against: Option<String>,
         /// Compared by branch, commit, project, organisation, runner (the agent that ran
-        /// each job) or platform (the system it ran on): each group's pipelines, their
+        /// each job), platform (the system it ran on), job (of the workflow) or
+        /// environment (the pipelines of its deployments): each group's pipelines, their
         /// share that passed and how long they took, and its jobs, their failure rate,
         /// how long they ran and waited for a machine.
         #[arg(long, conflicts_with = "against")]
