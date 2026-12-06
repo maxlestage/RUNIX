@@ -1157,4 +1157,8 @@ pub struct AgentView {
     /// What its machine used at its last heartbeat; none before the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineLoad>,
+    /// The periods it was online, [from, to) in milliseconds since 1970, of the last 400
+    /// days: the one going on ends now.
+    #[serde(default)]
+    pub presence: Vec<(u64, u64)>,
 }

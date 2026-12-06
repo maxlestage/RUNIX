@@ -273,7 +273,15 @@ struct Agent {
     /// Its own log: what it said (sent with its heartbeats) and what the server noted
     /// about it, the last [`AGENT_LOG`] lines.
     log: std::collections::VecDeque<Line>,
+    /// Since when it is online (milliseconds since 1970), while it is.
+    online_since: Option<u64>,
+    /// The periods it was online that ended, [from, to) in milliseconds since 1970, of
+    /// the last [`PRESENCE_DAYS`] days.
+    presence: Vec<(u64, u64)>,
 }
+
+/// How many days of the periods an agent was online a server keeps.
+const PRESENCE_DAYS: u64 = 400;
 
 /// The lines of the log of an agent a server keeps.
 pub(crate) const AGENT_LOG: usize = 500;
@@ -349,6 +357,26 @@ impl Agent {
             organisations: self.organisations.clone(),
             paused: self.paused,
             revoked_at: None,
+            presence: self.presence.clone(),
+        }
+    }
+
+    /// The periods it was online, the one going on to `now` included.
+    pub(crate) fn online_periods(&self, now: u64) -> Vec<(u64, u64)> {
+        let mut periods = self.presence.clone();
+        if let Some(since) = self.online_since {
+            periods.push((since, now.max(since)));
+        }
+        periods
+    }
+
+    /// It went offline at `at`: the period it was online ends (kept, and written).
+    fn gone(&mut self, at: u64) {
+        if let Some(since) = self.online_since.take() {
+            self.presence.push((since, at.max(since)));
+            let oldest = at.saturating_sub(PRESENCE_DAYS * 86_400_000);
+            self.presence.retain(|&(_, to)| to >= oldest);
+            self.stored = false;
         }
     }
 }
@@ -672,6 +700,9 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             paused: row.paused,
             machine: None,
             log: std::collections::VecDeque::new(),
+            // Online from now, as it is taken to be.
+            online_since: Some(epoch_millis(SystemTime::now())),
+            presence: row.presence,
         });
         if let Some(agent) = inner.agents.last_mut() {
             agent.note("known from the database by a server that started again");
@@ -1490,6 +1521,7 @@ impl Inner {
                     self.agents[i].last_seen = Instant::now();
                     if !self.agents[i].online {
                         self.agents[i].note("back online");
+                        self.agents[i].online_since = Some(epoch_millis(SystemTime::now()));
                     }
                     self.agents[i].online = true;
                 }
@@ -1518,6 +1550,10 @@ impl Inner {
         for agent in &mut self.agents {
             if agent.online && now.duration_since(agent.last_seen) > offline_after {
                 agent.online = false;
+                // Online until it was last heard from.
+                let silent = u64::try_from(now.duration_since(agent.last_seen).as_millis())
+                    .unwrap_or(u64::MAX);
+                agent.gone(epoch_millis(SystemTime::now()).saturating_sub(silent));
                 let running = agent.running.len();
                 agent.note(format!(
                     "offline: not heard from for {} s{}",
@@ -1924,6 +1960,8 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         paused: false,
         machine: None,
         log: std::collections::VecDeque::new(),
+        online_since: Some(epoch_millis(SystemTime::now())),
+        presence: Vec::new(),
     });
     if let Some(agent) = inner.agents.last_mut() {
         let m = &agent.profile.machine;
@@ -3413,5 +3451,6 @@ fn agent_view(a: &Agent, now: Instant) -> AgentView {
         organisations: a.organisations.clone(),
         paused: a.paused,
         machine: a.machine.clone(),
+        presence: a.online_periods(epoch_millis(SystemTime::now())),
     }
 }

@@ -25,12 +25,20 @@ fn start() -> String {
 
 /// A server on the database at `database` if any; it stops when the sender is dropped.
 fn start_at(database: Option<&str>) -> (String, std::sync::mpsc::Sender<()>) {
+    start_with(database, Duration::from_secs(30))
+}
+
+/// The same, an agent not heard from for `offline_after` taken to be offline.
+fn start_with(
+    database: Option<&str>,
+    offline_after: Duration,
+) -> (String, std::sync::mpsc::Sender<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
-        offline_after: Duration::from_secs(30),
+        offline_after,
         webhook_secret: None,
         data: std::env::temp_dir().join(format!("runix-runners-{}", std::process::id())),
         lab: false,
@@ -362,4 +370,58 @@ fn a_runner_paused_or_revoked_stays_so_over_a_restart() {
     let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
     assert_eq!(agents.last().map(|a| a.id.as_str()), Some("agent-4"));
     drop((a, b, c, d));
+}
+
+#[test]
+fn the_periods_a_runner_was_online_are_kept_over_a_restart() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_with(Some(&postgres.url), Duration::from_millis(500));
+    let server = format!("http://{address}");
+    let registered = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // Heard from for a second and a half, then silent.
+    let box_ = register(&server, "box", 1, &[]).unwrap();
+    for _ in 0..6 {
+        assert!(box_.next().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let online = |server: &str| -> AgentView {
+        get::<Vec<AgentView>>(server, protocol::AGENTS)
+            .into_iter()
+            .find(|a| a.name == "box")
+            .unwrap()
+    };
+    // While it is heard from: one period, going on.
+    let now = online(&server);
+    assert!(now.online);
+    assert_eq!(now.presence.len(), 1, "{:?}", now.presence);
+    std::thread::sleep(Duration::from_millis(1_000));
+    // Offline: the period ends when it was last heard from.
+    let gone = online(&server);
+    assert!(!gone.online);
+    assert_eq!(gone.presence.len(), 1, "{:?}", gone.presence);
+    let (from, to) = gone.presence[0];
+    assert!(
+        from >= registered && from < registered + 500,
+        "{from} {registered}"
+    );
+    assert!((1_200..2_200).contains(&(to - from)), "{}", to - from);
+    drop(first);
+
+    // Another server on the same database: the period it was online is still there, and
+    // the agent, taken to be online again, starts another.
+    let (address, _second) = start_with(Some(&postgres.url), Duration::from_millis(500));
+    let server = format!("http://{address}");
+    let back = online(&server);
+    assert_eq!(back.presence.len(), 2, "{:?}", back.presence);
+    assert_eq!(back.presence[0], (from, to));
+    assert!(back.presence[1].0 > to);
 }
