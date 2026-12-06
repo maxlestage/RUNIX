@@ -1833,6 +1833,91 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
     let (code, _, _) = get(&format!("{server}/analytics?since=forever"), Some(&session));
     assert_eq!(code, 400);
 
+    // A release of the pipeline that passed, published, and deployed.
+    let api = |method: &str, path: &str, body: serde_json::Value| -> String {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .unwrap();
+        browser()
+            .run(request)
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_default()
+    };
+    api(
+        "POST",
+        protocol::RELEASES,
+        serde_json::json!({ "version": "1.0.0", "pipeline": 1 }),
+    );
+    api(
+        "POST",
+        "/api/v1/releases/1.0.0/publish",
+        serde_json::json!(null),
+    );
+    api(
+        "PUT",
+        &protocol::environment("staging"),
+        serde_json::json!({ "name": "staging", "strategy": "rolling", "instances": 1, "deploy": "./deploy.sh", "runner": "linux" }),
+    );
+    let answer = api(
+        "POST",
+        &format!("{}/deploy", protocol::environment("staging")),
+        serde_json::json!({ "version": "1.0.0" }),
+    );
+    let deploying = agent.next().unwrap().unwrap_or_else(|| panic!("{answer}"));
+    let mut done = result(
+        runix_executor::Status::Passed,
+        runix_cache::Note {
+            reused: None,
+            saved_ms: 0,
+            miss: None,
+            shared: false,
+        },
+    );
+    done.cache = None;
+    done.id = deploying.job.id.clone();
+    agent.finish(deploying.task, done).unwrap();
+    let started = std::time::Instant::now();
+    let html = loop {
+        let (_, html, _) = get(&format!("{server}/analytics"), Some(&session));
+        if html.contains("1 deployed") || started.elapsed() > Duration::from_secs(10) {
+            break html;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(html.contains("<h2>Delivery</h2>"), "{html}");
+    for (value, what) in [
+        ("1 (1 published)", "releases made"),
+        ("1", "deployments"),
+        ("0%", "of the deployments failed"),
+        ("0%", "rollbacks for a deployment"),
+    ] {
+        assert!(
+            html.contains(&format!(
+                "<li><b class=\"\">{value}</b><span>{what}</span></li>"
+            )),
+            "{value} {what}"
+        );
+    }
+    assert!(
+        html.contains(&format!("<title>{today}: 1 made, 1 published</title>")),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<title>{today}: 1 deployed, 0 failed, 0 rolled back</title>"
+        )),
+        "{html}"
+    );
+    assert!(html.contains(&format!(
+        "<tr><td>{today}</td><td>1</td><td>1</td><td>1</td><td>0</td><td>0</td></tr>"
+    )));
+
     // A token of other projects counts none of these.
     let created: runix_auth::Created = browser()
         .post(format!("{server}{}", protocol::TOKENS))
@@ -1851,4 +1936,6 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         none.contains("No pipeline started in this period."),
         "{none}"
     );
+    // Nor the deliveries, which belong to every project.
+    assert!(!none.contains("<h2>Delivery</h2>"), "{none}");
 }
