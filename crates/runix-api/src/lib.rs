@@ -23,6 +23,7 @@ mod control;
 mod debug;
 mod deliverables;
 mod deploys;
+mod diagnose;
 mod forge;
 mod generic;
 mod guard;
@@ -867,6 +868,10 @@ fn routes(server: Server) -> Router {
         .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/history",
             get(job_history),
+        )
+        .route(
+            "/api/v1/pipelines/{pipeline}/jobs/{job}/diagnosis",
+            get(job_diagnosis),
         )
         .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/debug",
@@ -2983,6 +2988,37 @@ async fn job_history(
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
     Json(runs(&inner.pipelines, p, job)).into_response()
+}
+
+async fn job_diagnosis(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, job)): Path<(u64, usize)>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let inner = server.inner.lock().await;
+    let Some((p, j)) = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == id)
+        .and_then(|p| Some((p, p.jobs.get(job)?)))
+    else {
+        return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
+    };
+    let planned = &p.plan.jobs[job];
+    match diagnose::diagnose(planned, &j.state, &j.log, j.usage.as_ref()) {
+        Some(diagnosis) => Json(diagnosis).into_response(),
+        None => refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{} did not end badly: there is nothing to diagnose",
+                planned.id
+            ),
+        )
+        .into_response(),
+    }
 }
 
 /// How many runs of a job its history keeps.

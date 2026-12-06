@@ -29,6 +29,7 @@ runix job debug 12 test --server https://ci.example.org --time 45m
 runix job approve 12 deploy --server https://ci.example.org
 runix job retry 12 test --server https://ci.example.org
 runix job history 12 test --server https://ci.example.org
+runix job diagnose 12 test --server https://ci.example.org
 runix tests
 runix tests --runs 50
 runix affected --since main
