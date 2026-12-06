@@ -27,6 +27,21 @@ fn start_at(
     quotas: Vec<runix_api::Quota>,
     database: Option<&str>,
 ) -> (String, std::sync::mpsc::Sender<()>) {
+    start_notifying(
+        address,
+        quotas,
+        database,
+        runix_notifications::Settings::default(),
+    )
+}
+
+/// The same, telling the channels of `notify`.
+fn start_notifying(
+    address: &str,
+    quotas: Vec<runix_api::Quota>,
+    database: Option<&str>,
+    notify: runix_notifications::Settings,
+) -> (String, std::sync::mpsc::Sender<()>) {
     let listener = std::net::TcpListener::bind(address).unwrap();
     listener.set_nonblocking(true).unwrap();
     let bound = listener.local_addr().unwrap().to_string();
@@ -44,7 +59,7 @@ fn start_at(
             ..runix_api::Policy::default()
         },
         forge: runix_api::Forge::default(),
-        notify: runix_notifications::Settings::default(),
+        notify,
     };
     let database = database.map(str::to_owned);
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -341,4 +356,85 @@ fn a_quota_changed_while_the_server_runs_is_kept_over_a_restart() {
         quotas,
         [("acme", Some(5)), ("new", Some(2)), ("other", None)]
     );
+}
+
+#[test]
+fn a_pipeline_held_by_the_quota_of_its_organisation_is_told_once() {
+    use std::sync::{Arc, Mutex};
+    // A webhook that keeps what it gets.
+    let got: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let receiver = {
+        let got = got.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let got = got.clone();
+                async move {
+                    got.lock().unwrap().push(body);
+                    "ok"
+                }
+            }),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    axum::serve(listener, app).await
+                })
+        });
+        address
+    };
+    // Stuck at once, to see that a job held by the quota is not.
+    let notify = runix_notifications::Settings {
+        channels: runix_notifications::parse(&format!(
+            "channels:\n  - kind: webhook\n    url: {receiver}/hook\n    events: [quota, stuck]\n"
+        ))
+        .unwrap(),
+        stuck_after: Duration::ZERO,
+        ..runix_notifications::Settings::default()
+    };
+    let (address, stop) = start_notifying(
+        "127.0.0.1:0",
+        vec![runix_api::Quota::parse("acme=1").unwrap()],
+        None,
+        notify,
+    );
+    let server = format!("http://{address}");
+    let agent = agent(&server);
+    let first = submit(&server, "https://github.com/acme/api.git");
+    let second = submit(&server, "https://github.com/acme/web.git");
+    let a = agent.next().unwrap().expect("the job of the first");
+    assert_eq!(a.task.pipeline, first);
+    assert!(agent.next().unwrap().is_none());
+    for _ in 0..3 {
+        let _: PipelineView = get(&server, &format!("/api/v1/pipelines/{second}"));
+    }
+    let started = std::time::Instant::now();
+    while got.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let told = got.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["event"], "quota");
+    assert_eq!(
+        told[0]["title"],
+        format!("main #{second} waits for the quota of its organisation")
+    );
+    assert_eq!(
+        told[0]["text"],
+        "build: the quota of the organisation acme: 1 job at once, 1 running"
+    );
+    // Its job ends: the second goes, nothing more is told.
+    agent.finish(a.task, passed()).unwrap();
+    assert!(agent.next().unwrap().is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(got.lock().unwrap().len(), 1);
+    drop(stop);
 }
