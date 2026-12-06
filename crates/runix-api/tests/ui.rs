@@ -1310,3 +1310,140 @@ fn the_lines_of_a_log_have_a_level_to_show_or_keep() {
         "{refused}"
     );
 }
+
+#[test]
+fn a_structured_log_is_read_and_given_as_structured_data() {
+    let server = start("structured");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let task = agent.next().unwrap().unwrap();
+    use runix_executor::Stream::Stdout;
+    agent
+        .lines(
+            task.task,
+            &[
+                protocol::Line {
+                    stream: Stdout,
+                    text: "starting".into(),
+                    at: Some(1_764_000_000_123),
+                },
+                protocol::Line {
+                    stream: Stdout,
+                    text: r#"{"level":"warn","msg":"slow <query>","ms":812,"db":"main"}"#.into(),
+                    at: None,
+                },
+                protocol::Line {
+                    stream: Stdout,
+                    text: r#"{"level":50,"msg":"lost the connection"}"#.into(),
+                    at: None,
+                },
+            ],
+        )
+        .unwrap();
+
+    // The page: a structured line as its message and fields, of its level.
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(
+        html.contains("<span id=\"L2\" class=\"out lv-warning\">"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"msg\">slow &lt;query&gt;</span><wbr><span class=\"kv\"><span class=\"k\">db</span>=main</span><wbr><span class=\"kv\"><span class=\"k\">ms</span>=812</span></span>"),
+        "{html}"
+    );
+    assert!(html.contains("<span id=\"L3\" class=\"out lv-error\">"));
+    // Searched: the line as it was written.
+    let (_, html, _) = get(
+        &format!("{server}/pipelines/1/jobs/0?q=812"),
+        Some(&session),
+    );
+    assert!(html.contains("&quot;ms&quot;:<mark>812</mark>"), "{html}");
+
+    // The API: a JSON object a line, its number in the whole log kept.
+    let fetch = |path: &str| {
+        let mut answer = browser()
+            .get(format!("{server}{path}"))
+            .header("Cookie", &session)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        let kind = answer
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        (
+            answer.status().as_u16(),
+            kind,
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let log = protocol::log(protocol::Task {
+        pipeline: 1,
+        job: 0,
+    });
+    let (code, kind, body) = fetch(&format!("{log}?format=jsonl&level=warning"));
+    assert_eq!((code, kind.as_str()), (200, "application/x-ndjson"));
+    let entries: Vec<protocol::LogEntry> = body
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 2, "{body}");
+    assert_eq!(
+        (entries[0].number, entries[0].level.as_str()),
+        (2, "warning")
+    );
+    assert_eq!(entries[0].message.as_deref(), Some("slow <query>"));
+    let fields = entries[0].fields.as_ref().unwrap();
+    assert_eq!(fields["ms"], 812);
+    assert_eq!(fields["db"], "main");
+    assert!(entries[0].at.is_some(), "dated when received");
+    assert_eq!((entries[1].number, entries[1].level.as_str()), (3, "error"));
+    // A line of text: no message, no fields.
+    let (_, _, body) = fetch(&format!("{log}?format=jsonl"));
+    let first: protocol::LogEntry = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        first,
+        protocol::LogEntry {
+            number: 1,
+            stream: Stdout,
+            at: Some(1_764_000_000_123),
+            level: "info".into(),
+            text: "starting".into(),
+            message: None,
+            fields: None,
+        }
+    );
+    // The download, the same.
+    let (code, _, saved) = fetch("/pipelines/1/jobs/0/log.txt?format=jsonl");
+    assert_eq!((code, saved), (200, body));
+    let (code, _, refused) = fetch(&format!("{log}?format=xml"));
+    assert_eq!(code, 400);
+    assert!(refused.contains("text or jsonl"), "{refused}");
+}

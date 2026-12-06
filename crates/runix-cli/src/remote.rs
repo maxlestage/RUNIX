@@ -1171,11 +1171,13 @@ pub fn diagnose(
 
 /// `runix job follow PIPELINE JOB --server …`: the log of a job as it is written, then
 /// how the job ended.
+#[allow(clippy::too_many_arguments)]
 pub fn follow_log(
     pipeline: u64,
     job: &str,
     timestamps: bool,
     level: Option<&str>,
+    json: bool,
     server: &str,
     token: Option<String>,
     paint: &Paint,
@@ -1220,6 +1222,9 @@ pub fn follow_log(
     }
     if let Some(level) = level {
         request = request.query("level", level);
+    }
+    if json {
+        request = request.query("format", "jsonl");
     }
     let mut response = match request.call() {
         Ok(r) => r,

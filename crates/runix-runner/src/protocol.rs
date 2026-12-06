@@ -214,7 +214,8 @@ pub struct Typed {
 
 /// `GET`: the log of a job of a pipeline, as text (`?timestamps=true`: each line after
 /// when it was written; `?level=warning`: its lines of that level or worse;
-/// `?follow=true`: its lines as they come, until the job ends).
+/// `?format=jsonl`: a [`LogEntry`] a line; `?follow=true`: its lines as they come,
+/// until the job ends).
 pub fn log(task: Task) -> String {
     format!("{PIPELINES}/{}/jobs/{}/log", task.pipeline, task.job)
 }
@@ -329,6 +330,27 @@ pub struct Assignment {
     /// system and architecture, which it reuses when its steps and inputs are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Entry>,
+}
+
+/// A line of a log as structured data: what `GET` [`log`]`?format=jsonl` gives, one a
+/// line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    /// Its number in the whole log, from 1.
+    pub number: usize,
+    pub stream: Stream,
+    /// When it was written, in milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// `error`, `warning`, `info` or `debug`.
+    pub level: String,
+    pub text: String,
+    /// A line that is a JSON object (the log of a program that writes structured logs):
+    /// its message, and its fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

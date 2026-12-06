@@ -7,6 +7,7 @@
 //! `warning:`, `[warn]`, `fatal:`, `debug:`, or, in capitals, `ERROR`, `WARN`, `INFO`,
 //! `DEBUG`, `TRACE`, also after a timestamp (`2026-12-06T10:00:00Z  WARN …`). Any other
 //! line is information, whatever its stream: many tools write their progress on stderr.
+//! A line that is a JSON object has the level its `level` (or `severity`) field says.
 
 use runix_runner::protocol::Line;
 
@@ -49,6 +50,10 @@ pub(crate) fn level(line: &Line) -> Level {
 }
 
 fn of(text: &str) -> Level {
+    // A structured line: the level its fields say.
+    if let Some(fields) = crate::structured::object(text) {
+        return crate::structured::level(&fields).unwrap_or(Level::Info);
+    }
     let t = text.trim_start();
     // A workflow command: `::error::…`, `::warning file=…::…`.
     if let Some(rest) = t.strip_prefix("::") {
@@ -169,6 +174,10 @@ mod tests {
             ("test result: ok. 3 passed", Level::Info),
             ("", Level::Info),
             ("E", Level::Info),
+            // Structured.
+            (r#"{"level":"error","msg":"boom"}"#, Level::Error),
+            (r#"{"level":40,"msg":"pino"}"#, Level::Warning),
+            (r#"{"msg":"no level"}"#, Level::Info),
         ] {
             assert_eq!(of(&crate::ui::plain(text)), level, "{text:?}");
         }
