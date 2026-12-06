@@ -2793,3 +2793,139 @@ fn the_log_of_a_running_job_followed_from_the_command_line() {
         "{out:?}"
     );
 }
+
+#[test]
+fn the_log_of_an_agent_from_the_command_line() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const TOKEN: &str = "cli-agent-log-token-0123456789";
+    let dir = folder("agent-log");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("agent-log-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--name",
+        "builder",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join("pipeline.yml"),
+        format!("jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo built\n"),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "pipeline.yml"]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["pipeline", "submit", "pipeline.yml", "--wait"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run(&["agent", "pause", "builder"]);
+    assert!(out.status.success(), "{out:?}");
+
+    // What the agent said reaches the server with its heartbeats, within seconds.
+    let started = Instant::now();
+    let text = loop {
+        let out = run(&["agent", "logs", "builder"]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.contains("build: Passed") || started.elapsed() > Duration::from_secs(20) {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no `{needle}` in:\n{text}"))
+    };
+    // The server's notes, and the agent's own lines, in order.
+    let registered = at("runix | registered as agent-1: ");
+    let said = at("  out | registered with http://");
+    let took = at(" · build (attempt 1)");
+    let passed = at("  out | build: Passed");
+    let paused = at("runix | paused: it takes no new job");
+    assert!(registered < took && said < took && took < passed, "{text}");
+    // In the order they were written, whoever wrote them.
+    assert!(paused > passed, "{text}");
+
+    // Dated, as JSON, by level; by its id too.
+    let out = run(&["agent", "logs", "agent-1", "--timestamps"]);
+    let dated = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        dated
+            .lines()
+            .all(|l| l.starts_with("20") && l.as_bytes()[10] == b'T'),
+        "{dated}"
+    );
+    let out = run(&["agent", "logs", "builder", "--json"]);
+    let entries: Vec<runix_runner::protocol::LogEntry> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), lines.len());
+    assert_eq!(entries[0].number, 1);
+    let out = run(&["agent", "logs", "builder", "--level", "warning"]);
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let out = run(&["agent", "logs", "nobody"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no agent nobody"),
+        "{out:?}"
+    );
+}

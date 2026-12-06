@@ -42,7 +42,7 @@ everything but `/api/v1/nodes`.
 | Method | Path | Who | What |
 |---|---|---|---|
 | `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations it is reserved to if any (`organisations`); it gets its id and secret |
-| `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs; the answer names those of them cancelled, which it stops |
+| `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs, what its machine uses and the lines of its own log written since the last; the answer names those of them cancelled, which it stops |
 | `POST` | `/api/v1/agents/jobs/next` | agent | The next job this machine can run, if any (204 otherwise) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/lines` | agent | Lines of a job's log; `?attempt=A&from=N` numbers them, and a batch sent again is kept once |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/input` | agent | What was typed in the shell of a job run to be debugged since the agent last asked, and whether its input ended (`{"lines": [...], "end": false}`) |
@@ -52,6 +52,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/artifacts/collect` | token | Collect the artifacts now: what expired, the files deleted, the bytes freed |
 | `POST` | `/api/v1/agents/{agent}/pause` | token (runners) | The agent (its id or its name) takes no new job, and finishes those it runs |
 | `POST` | `/api/v1/agents/{agent}/resume` | token (runners) | It takes jobs again |
+| `GET` | `/api/v1/agents/{agent}/log` | token (runners) | The log of an agent, the last 500 lines: what it said (`  out | …`: registered, each job it took and how it ended, the server it could not reach) and what the server noted (`runix | …`: registered, offline, back online, paused, resumed); `?timestamps=`, `?level=`, `?format=jsonl` as for the log of a job |
 | `DELETE` | `/api/v1/agents/{agent}` | token (runners) | Revoked: its secret is refused from then on (403, `the agent … is revoked`), and the jobs it ran go back to the queue |
 | `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs, and the organisations each is reserved to (`organisations`, empty when shared) |
 | `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals |
@@ -160,6 +161,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/login` | none | The sign-in page |
 | `POST` | `/login` | none | Sign in with a token |
 | `POST` | `/logout` | web session | Sign out |
+| `GET` | `/agents/{agent}` | web session (runners) | An agent and its log, each line dated and of its level |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?level=error`, `warning` or `info` keeps its lines of that level or worse (each error and warning marked, how many of each counted; a line that is a JSON object shown as its message and its fields), `?page=` (500 lines each, the last by default); for a job that did not pass, its diagnosis (each line linked to its place in the log); what its steps consumed (CPU time, CPUs busy on average, peak memory, workspace); its variables and the names of its secrets; its history, when it ran before; on a server with a database, how much its log weighs and how small it is kept once the job ended |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save; `?timestamps=true` with when each line was written, `?level=` only the lines of that level or worse, `?format=jsonl` as JSON Lines |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/approve` | web session (`approve`) | Approve a manual job that waits, then show it |

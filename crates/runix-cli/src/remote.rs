@@ -2883,6 +2883,43 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
 }
 
 /// `runix agent list|pause|resume|revoke`.
+/// `runix agent logs AGENT --server …`: the log of an agent, as the server keeps it.
+pub fn agent_log(
+    agent: &str,
+    timestamps: bool,
+    level: Option<&str>,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let mut request = http()
+        .get(format!("{server}{}/{agent}/log", protocol::AGENTS))
+        .header("Authorization", &calls.auth);
+    if timestamps {
+        request = request.query("timestamps", "true");
+    }
+    if let Some(level) = level {
+        request = request.query("level", level);
+    }
+    if json {
+        request = request.query("format", "jsonl");
+    }
+    match calls.answer(request.call()) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
     use crate::AgentCommand as C;
     let (server, token, agent, action) = match command {

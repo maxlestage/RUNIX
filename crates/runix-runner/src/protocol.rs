@@ -251,6 +251,10 @@ pub struct Heartbeat {
     /// What its machine uses now, as it measured it; none for a machine of RUNIX LAB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineLoad>,
+    /// What the agent said since its last heartbeat (its own log: registered, the jobs
+    /// it took and how they ended, the server it could not reach…).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<Line>,
 }
 
 /// What the machine of an agent uses now, measured on the machine by the agent.

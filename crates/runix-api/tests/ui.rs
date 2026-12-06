@@ -1447,3 +1447,53 @@ fn a_structured_log_is_read_and_given_as_structured_data() {
     assert_eq!(code, 400);
     assert!(refused.contains("text or jsonl"), "{refused}");
 }
+
+#[test]
+fn an_agent_has_a_page_with_its_log() {
+    let server = start("agent-page");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    agent
+        .heartbeat_with(
+            Vec::new(),
+            None,
+            vec![protocol::Line {
+                stream: runix_executor::Stream::Stdout,
+                text: "error: cannot reach <the cache>".into(),
+                at: Some(protocol::now_millis() + 1),
+            }],
+        )
+        .unwrap();
+    let (_, home, _) = get(&format!("{server}/"), Some(&session));
+    assert!(
+        home.contains("<a class=\"name\" href=\"/agents/agent-1\">box</a>"),
+        "{home}"
+    );
+    let (code, html, _) = get(&format!("{server}/agents/agent-1"), Some(&session));
+    assert_eq!(code, 200);
+    assert!(html.contains("<h1>box</h1>"), "{html}");
+    assert!(html.contains("2 lines (the last 500 are kept)"), "{html}");
+    assert!(html.contains("<span id=\"L1\" class=\"runix\">"), "{html}");
+    assert!(html.contains("registered as agent-1: "));
+    assert!(
+        html.contains("<span id=\"L2\" class=\"out lv-error\">"),
+        "{html}"
+    );
+    assert!(html.contains("error: cannot reach &lt;the cache&gt;</span>"));
+    // By its name too; an agent it does not know.
+    assert_eq!(get(&format!("{server}/agents/box"), Some(&session)).0, 200);
+    assert_eq!(
+        get(&format!("{server}/agents/nobody"), Some(&session)).0,
+        404
+    );
+}

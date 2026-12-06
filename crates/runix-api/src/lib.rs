@@ -268,7 +268,13 @@ struct Agent {
     paused: bool,
     /// What its machine used at its last heartbeat.
     machine: Option<protocol::MachineLoad>,
+    /// Its own log: what it said (sent with its heartbeats) and what the server noted
+    /// about it, the last [`AGENT_LOG`] lines.
+    log: std::collections::VecDeque<Line>,
 }
+
+/// The lines of the log of an agent a server keeps.
+pub(crate) const AGENT_LOG: usize = 500;
 
 /// An agent revoked: refused, and told so.
 struct Revoked {
@@ -278,6 +284,30 @@ struct Revoked {
 }
 
 impl Agent {
+    /// Lines of its log, in the order they were written (what the agent said comes with
+    /// its next heartbeat, after what the server noted since): the oldest go past
+    /// [`AGENT_LOG`].
+    fn heard(&mut self, lines: impl IntoIterator<Item = Line>) {
+        for line in lines {
+            let mut at = self.log.len();
+            while at > 0
+                && let (Some(before), Some(this)) = (self.log[at - 1].at, line.at)
+                && before > this
+            {
+                at -= 1;
+            }
+            self.log.insert(at, line);
+            if self.log.len() > AGENT_LOG {
+                self.log.pop_front();
+            }
+        }
+    }
+
+    /// What the server notes about it, in its log.
+    fn note(&mut self, text: impl Into<String>) {
+        self.heard([Line::now(Stream::Runix, text)]);
+    }
+
     /// Why it may not take the jobs of `organisation`, if it may not: it is paused, or
     /// reserved to others.
     fn refusal(&self, organisation: &str) -> Option<String> {
@@ -639,7 +669,11 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             seq: row.seq,
             paused: row.paused,
             machine: None,
+            log: std::collections::VecDeque::new(),
         });
+        if let Some(agent) = inner.agents.last_mut() {
+            agent.note("known from the database by a server that started again");
+        }
     }
     inner.secrets = db.secrets().await?;
     inner.releases = db.releases().await?;
@@ -852,6 +886,7 @@ fn routes(server: Server) -> Router {
             axum::routing::delete(runners::revoke),
         )
         .route("/api/v1/agents/{agent}/pause", post(runners::pause))
+        .route("/api/v1/agents/{agent}/log", get(runners::log))
         .route("/api/v1/agents/{agent}/resume", post(runners::resume))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route(protocol::SIMULATE, post(simulate::simulate))
@@ -966,6 +1001,7 @@ fn routes(server: Server) -> Router {
         .route("/releases/{version}/SHA256SUMS", get(ui::release_sums))
         .route("/releases/{version}/{action}", post(ui::release_change))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
+        .route("/agents/{agent}", get(ui::agent))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/log.txt",
             get(ui::log_text),
@@ -1445,6 +1481,9 @@ impl Inner {
                 // A machine cut off by a fault of the lab: nothing it says is heard.
                 if !self.unheard(i) {
                     self.agents[i].last_seen = Instant::now();
+                    if !self.agents[i].online {
+                        self.agents[i].note("back online");
+                    }
                     self.agents[i].online = true;
                 }
                 Ok(i)
@@ -1472,6 +1511,16 @@ impl Inner {
         for agent in &mut self.agents {
             if agent.online && now.duration_since(agent.last_seen) > offline_after {
                 agent.online = false;
+                let running = agent.running.len();
+                agent.note(format!(
+                    "offline: not heard from for {} s{}",
+                    now.duration_since(agent.last_seen).as_secs(),
+                    match running {
+                        0 => String::new(),
+                        1 => ", its job given back".to_owned(),
+                        n => format!(", its {n} jobs given back"),
+                    }
+                ));
                 for task in agent.running.drain(..) {
                     lost.push((task, agent.name.clone()));
                 }
@@ -1867,7 +1916,16 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         seq,
         paused: false,
         machine: None,
+        log: std::collections::VecDeque::new(),
     });
+    if let Some(agent) = inner.agents.last_mut() {
+        let m = &agent.profile.machine;
+        let note = format!(
+            "registered as {id}: {} {} · {} CPUs · {} at once",
+            m.platform, m.architecture, m.cpus, agent.capacity
+        );
+        agent.note(note);
+    }
     server.persist(&mut inner).await;
     Json(Registered {
         agent: id,
@@ -1888,6 +1946,11 @@ async fn heartbeat(
             if beat.machine.is_some() {
                 inner.agents[me].machine = beat.machine;
             }
+            // What it said since: dated when received if it did not date it.
+            inner.agents[me].heard(beat.log.into_iter().map(|line| Line {
+                at: line.at.or_else(|| Some(protocol::now_millis())),
+                ..line
+            }));
             // The jobs it runs that were cancelled since: it stops them.
             let cancel: Vec<Task> = inner.agents[me]
                 .running

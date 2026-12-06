@@ -3,7 +3,7 @@
 //! stops), and the jobs it ran go back to the queue. Kept over a restart.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use runix_executor::Stream;
@@ -56,6 +56,13 @@ async fn set_paused(server: Shared, agent: String, paused: bool) -> Response {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
         }
     }
+    if inner.agents[i].paused != paused {
+        inner.agents[i].note(if paused {
+            "paused: it takes no new job"
+        } else {
+            "resumed: it takes jobs again"
+        });
+    }
     inner.agents[i].paused = paused;
     // The jobs waiting say so at once.
     inner.explain();
@@ -66,6 +73,31 @@ async fn set_paused(server: Shared, agent: String, paused: bool) -> Response {
 /// `POST /api/v1/agents/{agent}/pause`: it takes no new job; it finishes those it runs.
 pub(crate) async fn pause(State(server): State<Shared>, Path(agent): Path<String>) -> Response {
     set_paused(server, agent, true).await
+}
+
+/// `GET /api/v1/agents/{agent}/log`: the log of an agent, what it said and what the
+/// server noted about it, as a job's log is given (`?timestamps=`, `?level=`,
+/// `?format=jsonl`).
+pub(crate) async fn log(
+    State(server): State<Shared>,
+    Path(agent): Path<String>,
+    Query(asked): Query<crate::LogText>,
+) -> Response {
+    let how = match asked.rendering() {
+        Ok(how) => how,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let inner = server.inner.lock().await;
+    let i = match find(&inner, &agent) {
+        Ok(i) => i,
+        Err(r) => return r.into_response(),
+    };
+    let lines: Vec<_> = inner.agents[i].log.iter().cloned().collect();
+    (
+        [(axum::http::header::CONTENT_TYPE, crate::log_type(how))],
+        crate::log_text(&lines, 0, how),
+    )
+        .into_response()
 }
 
 /// `POST /api/v1/agents/{agent}/resume`: it takes jobs again.
