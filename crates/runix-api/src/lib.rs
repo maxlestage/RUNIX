@@ -1886,7 +1886,13 @@ async fn heartbeat(
     }
 }
 
-async fn next(State(server): State<Shared>, headers: HeaderMap) -> Response {
+// The body (`{}`) is read, unused: one left unread may make the server close the
+// connection the agent keeps open for its next request.
+async fn next(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    _body: axum::body::Bytes,
+) -> Response {
     let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
     inner.sweep(server.config.offline_after);
