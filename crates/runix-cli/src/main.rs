@@ -748,6 +748,24 @@ enum KubernetesCommand {
 
 #[derive(Subcommand)]
 enum ServerCommand {
+    /// The log of a running server, its own events (the database that fails, a forge
+    /// that refuses a status, a node that takes the lead…), the last 1000 it kept at its
+    /// `--log-level`. Needs the `admin` permission.
+    Logs {
+        /// Each line after when it was written.
+        #[arg(long)]
+        timestamps: bool,
+        /// Only the lines of this level or worse: error, warning, info or debug.
+        #[arg(long)]
+        level: Option<String>,
+        /// Each line as a JSON object, one a line (JSON Lines).
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Upgrade the database of a server to this version of RUNIX: say which migrations
     /// are missing, back the server up, apply them. Refused on a database a later RUNIX
     /// wrote, and while a server is connected to it.
@@ -3162,8 +3180,8 @@ fn main() -> ExitCode {
                     server,
                     token,
                 },
-        } => remote::agent_log(
-            &agent,
+        } => remote::print_log(
+            &format!("{}/{agent}/log", runix_runner::protocol::AGENTS),
             timestamps,
             level.as_deref(),
             json,
@@ -3512,6 +3530,21 @@ fn main() -> ExitCode {
             action: Some(action),
             ..
         } => match action {
+            ServerCommand::Logs {
+                timestamps,
+                level,
+                json,
+                server,
+                token,
+            } => remote::print_log(
+                "/api/v1/system/log",
+                timestamps,
+                level.as_deref(),
+                json,
+                &server,
+                token,
+                &paint,
+            ),
             ServerCommand::Upgrade {
                 database,
                 data,

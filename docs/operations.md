@@ -424,7 +424,10 @@ runix status --server http://127.0.0.1:7878
   leader and the expiry of artifacts are at `info`, what could not be sent (a status
   to a forge, a trace) at `warn`, what could not be written to the database at
   `error`. `--log-level` (or `RUNIX_LOG`) says what is kept: a level, or directives
-  (`info,runix::http=warn`).
+  (`info,runix::http=warn`). The server also keeps its last 1000 events, as they
+  were kept: `runix server logs` (`--level warning`, `--timestamps`, `--json`), the
+  page of the server linked from the home page, or `GET /api/v1/system/log`, for an
+  admin, with no access to the machine.
 - **Traces**: with `--otlp-endpoint http://collector:4318` (or the standard
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`), each pipeline
   that ends is sent to an OpenTelemetry collector over OTLP/HTTP (JSON): one trace, its

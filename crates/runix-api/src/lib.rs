@@ -49,6 +49,7 @@ pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
 mod structured;
+mod system;
 mod telemetry;
 mod tests;
 mod ui;
@@ -57,6 +58,7 @@ pub use cluster::{Node, node};
 pub use forge::Forge;
 pub use guard::{Addresses, Limits};
 pub use retention::Retention;
+pub use system::{SYSTEM_LOG, SystemLog};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -887,6 +889,7 @@ fn routes(server: Server) -> Router {
         )
         .route("/api/v1/agents/{agent}/pause", post(runners::pause))
         .route("/api/v1/agents/{agent}/log", get(runners::log))
+        .route("/api/v1/system/log", get(system::log))
         .route("/api/v1/agents/{agent}/resume", post(runners::resume))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route(protocol::SIMULATE, post(simulate::simulate))
@@ -1002,6 +1005,7 @@ fn routes(server: Server) -> Router {
         .route("/releases/{version}/{action}", post(ui::release_change))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route("/agents/{agent}", get(ui::agent))
+        .route("/system", get(ui::system))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/log.txt",
             get(ui::log_text),

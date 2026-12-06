@@ -1497,3 +1497,45 @@ fn an_agent_has_a_page_with_its_log() {
         404
     );
 }
+
+#[test]
+fn the_server_has_a_page_with_its_own_log() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    // What a server started from the command line does: its events are kept.
+    let _ = tracing_subscriber::registry()
+        .with(runix_api::SystemLog)
+        .try_init();
+    let server = start("system-page");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let (_, home, _) = get(&format!("{server}/"), Some(&session));
+    assert!(
+        home.contains("<a href=\"/system\">The log of the server</a>"),
+        "{home}"
+    );
+    let (code, html, _) = get(&format!("{server}/system"), Some(&session));
+    assert_eq!(code, 200);
+    assert!(html.contains("<h1>The server</h1>"), "{html}");
+    assert!(html.contains("(the last 1000 are kept)"), "{html}");
+    assert!(
+        html.contains("runix::http: request method=GET route=/ status=200"),
+        "{html}"
+    );
+
+    // Not for those who do not run it.
+    let created: runix_auth::Created = browser()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "name": "dev", "role": "developer" }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let (_, cookie) = sign_in(&server, &created.token);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let (_, home, _) = get(&format!("{server}/"), Some(&session));
+    assert!(!home.contains("href=\"/system\""), "{home}");
+    let (code, _, _) = get(&format!("{server}/system"), Some(&session));
+    assert_eq!(code, 403);
+}

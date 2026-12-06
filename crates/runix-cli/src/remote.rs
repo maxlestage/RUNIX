@@ -75,14 +75,19 @@ fn log(format: &str, level: &str) -> Result<(), String> {
     let filter = EnvFilter::builder()
         .parse(level)
         .map_err(|e| format!("--log-level {level}: {e}"))?;
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    // On the standard error, and kept by the server to be read from it (`runix server
+    // logs`), behind the same filter.
+    let written = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(runix_api::SystemLog);
     let set = match format {
-        "text" => builder
-            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        "text" => registry
+            .with(written.with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())))
             .try_init(),
-        "json" => builder.json().flatten_event(true).try_init(),
+        "json" => registry.with(written.json().flatten_event(true)).try_init(),
         other => return Err(format!("--log-format {other}: text or json")),
     };
     set.map_err(|e| e.to_string())
@@ -2883,9 +2888,10 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
 }
 
 /// `runix agent list|pause|resume|revoke`.
-/// `runix agent logs AGENT --server …`: the log of an agent, as the server keeps it.
-pub fn agent_log(
-    agent: &str,
+/// `runix agent logs AGENT --server …`, `runix server logs --server …`: a log the
+/// server keeps (of an agent, its own) at `path`.
+pub fn print_log(
+    path: &str,
     timestamps: bool,
     level: Option<&str>,
     json: bool,
@@ -2897,7 +2903,7 @@ pub fn agent_log(
         return ExitCode::FAILURE;
     };
     let mut request = http()
-        .get(format!("{server}{}/{agent}/log", protocol::AGENTS))
+        .get(format!("{server}{path}"))
         .header("Authorization", &calls.auth);
     if timestamps {
         request = request.query("timestamps", "true");

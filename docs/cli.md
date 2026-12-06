@@ -182,6 +182,7 @@ runix org quota acme 6 --server http://127.0.0.1:7878
 runix org quota acme --none --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org
 runix server --log-format json --log-level info,runix::http=warn
+runix server logs --server http://ci.example.org:7878 --level warning
 runix server --notify notify.yml
 runix server --peers /etc/runix/peers.yml
 runix server --git-credentials /etc/runix/git.yml
