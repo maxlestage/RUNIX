@@ -682,6 +682,40 @@ pub const FAULTS: &str = "/api/v1/lab/faults";
 /// references (a [`Collection`]).
 pub const COLLECT: &str = "/api/v1/artifacts/collect";
 
+/// `GET`: why a job did not pass, as RUNIX reads it from what it knows of the job (no
+/// assistant needed). Answer [`Diagnosis`]; 409 for a job that did not end badly.
+pub fn job_diagnosis(id: u64, job: usize) -> String {
+    format!("{PIPELINES}/{id}/jobs/{job}/diagnosis")
+}
+
+/// Why a job did not pass.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnosis {
+    /// In a sentence: `failed at step 2, exit code 127`.
+    pub summary: String,
+    /// The step it stopped at, from 1 (0: before its first step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    /// That step, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    /// What it most likely means, and what to change.
+    #[serde(default)]
+    pub hints: Vec<String>,
+    /// The lines of its log that show it, numbered as in the whole log (from 1).
+    #[serde(default)]
+    pub lines: Vec<NumberedLine>,
+}
+
+/// A line of a log, with its number in the whole log (from 1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NumberedLine {
+    pub number: usize,
+    pub text: String,
+}
+
 /// Why a job failed, as the assistant of the server explains it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Explanation {

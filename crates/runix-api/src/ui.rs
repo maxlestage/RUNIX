@@ -1609,6 +1609,38 @@ pub(crate) async fn job(
     if !sub.is_empty() {
         let _ = write!(body, "<p class=\"sub\">{}</p>", sub.join(" · "));
     }
+    // Why it did not pass, read from its state, its steps and its log.
+    if let Some(d) = crate::diagnose::diagnose(planned, &job.state, &job.log, job.usage.as_ref()) {
+        let _ = write!(
+            body,
+            "<h2>Diagnosis</h2><div class=\"card diagnosis\"><p class=\"name\">{}</p>",
+            esc(&d.summary)
+        );
+        if let Some(command) = &d.command {
+            let _ = write!(
+                body,
+                "<p class=\"meta\">step <code>{}</code></p>",
+                esc(command)
+            );
+        }
+        for hint in &d.hints {
+            let _ = write!(body, "<p class=\"why\">{}</p>", esc(hint));
+        }
+        if !d.lines.is_empty() {
+            body.push_str("<pre class=\"log\">");
+            for line in &d.lines {
+                let page = line.number.div_ceil(LOG_PAGE);
+                let _ = write!(
+                    body,
+                    "<span><a class=\"ln\" href=\"/pipelines/{id}/jobs/{index}?page={page}#L{0}\">{0}</a>{1}</span>",
+                    line.number,
+                    esc(&line.text)
+                );
+            }
+            body.push_str("</pre>");
+        }
+        body.push_str("</div>");
+    }
     // A job that ended without passing: run again from here.
     if matches!(
         job.state,

@@ -1,0 +1,383 @@
+//! Why a job did not pass, read from what RUNIX knows of it: the step it stopped at, what
+//! its exit code means, its limits, and the lines of its log that show it. No assistant
+//! needed (the optional one, in `assistant.rs`, can go further).
+
+use runix_executor::{Status, Stream, Usage};
+use runix_runner::protocol::{Diagnosis, JobState, Line, NumberedLine};
+use runix_workflow::PlannedJob;
+
+/// How many lines of the log a diagnosis quotes, at most.
+const QUOTED: usize = 12;
+
+/// Why a job that ended badly did: none for a job that did not.
+pub(crate) fn diagnose(
+    planned: &PlannedJob,
+    state: &JobState,
+    log: &[Line],
+    usage: Option<&Usage>,
+) -> Option<Diagnosis> {
+    let JobState::Done(status) = state else {
+        return None;
+    };
+    let mut hints = Vec::new();
+    let (summary, step, code) = match status {
+        Status::Failed { step, code } => {
+            let summary = match (*step, code) {
+                (0, _) => "failed before its first step".to_owned(),
+                (s, Some(c)) => format!("failed at step {s}, exit code {c}"),
+                (s, None) => format!("failed at step {s}"),
+            };
+            (summary, Some(*step), *code)
+        }
+        Status::TimedOut { step } => {
+            match planned.timeout {
+                Some(limit) => hints.push(format!(
+                    "Its limit is {}: make the step faster, or raise `timeout:`.",
+                    duration(limit)
+                )),
+                None => hints.push("It reached the longest time a job may run.".to_owned()),
+            }
+            (format!("ran out of time at step {step}"), Some(*step), None)
+        }
+        Status::Unavailable(why) => {
+            hints.push(
+                "No machine could run it: see where it asks to run (`runner:`, `machine:`, its `secrets:`), and the machines of the server.".to_owned(),
+            );
+            (format!("did not run: {why}"), None, None)
+        }
+        Status::Cancelled(why) => (format!("cancelled: {why}"), None, None),
+        Status::Skipped(why) if why.contains("did not pass") => {
+            hints.push("It did not run: look at the job it waited for.".to_owned());
+            (format!("skipped: {why}"), None, None)
+        }
+        _ => return None,
+    };
+    let command = step
+        .filter(|s| *s > 0)
+        .and_then(|s| planned.steps.get(s - 1))
+        .cloned();
+    // The lines of the step it stopped at: after its `$ command`, up to the next step.
+    let range = match &command {
+        Some(c) => {
+            let start = log
+                .iter()
+                .rposition(|l| l.stream == Stream::Runix && l.text == format!("$ {c}"))
+                .map_or(0, |i| i + 1);
+            let end = log[start..]
+                .iter()
+                .position(|l| l.stream == Stream::Runix && l.text.starts_with("$ "))
+                .map_or(log.len(), |i| start + i);
+            start..end
+        }
+        None => 0..log.len(),
+    };
+    let segment: Vec<(usize, String)> = log[range.clone()]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (range.start + i + 1, crate::ui::plain(&l.text), l.stream))
+        .filter(|(_, text, stream)| {
+            // What RUNIX said of the end of the step is in the summary already.
+            !(*stream == Stream::Runix
+                && (text.starts_with("exit code ") || text.starts_with("$ ")))
+        })
+        .map(|(n, text, _)| (n, text))
+        .collect();
+    let telling: Vec<&(usize, String)> = segment
+        .iter()
+        .filter(|(n, text)| {
+            log[n - 1].stream == Stream::Stderr || {
+                let lower = text.to_lowercase();
+                [
+                    "error",
+                    "failed",
+                    "failure",
+                    "fatal",
+                    "panicked",
+                    "exception",
+                    "traceback",
+                    "not found",
+                    "denied",
+                    "cannot ",
+                    "no such file",
+                ]
+                .iter()
+                .any(|w| lower.contains(w))
+            }
+        })
+        .collect();
+    let quoted: Vec<&(usize, String)> = if telling.is_empty() {
+        segment.iter().collect()
+    } else {
+        telling
+    };
+    let lines: Vec<NumberedLine> = quoted[quoted.len().saturating_sub(QUOTED)..]
+        .iter()
+        .map(|(number, text)| NumberedLine {
+            number: *number,
+            text: text.clone(),
+        })
+        .collect();
+    if let Some(code) = code {
+        hints.extend(meaning(code, &segment, planned, usage));
+    } else if matches!(status, Status::Failed { .. }) {
+        if let Some((_, why)) = segment
+            .iter()
+            .rev()
+            .find(|(_, t)| t.starts_with("cannot start: "))
+        {
+            hints.push(format!(
+                "Its command could not start ({}).",
+                why.trim_start_matches("cannot start: ")
+            ));
+        } else if segment.iter().any(|(_, t)| t == "stopped by a signal") {
+            hints.push("A signal stopped it: killed from outside, or out of memory.".to_owned());
+        }
+    }
+    if step == Some(0) && hints.is_empty() {
+        hints.push(
+            "Its preparation failed (its workspace, container, services or toolchains): the lines below say which.".to_owned(),
+        );
+    }
+    Some(Diagnosis {
+        summary,
+        step,
+        command,
+        code,
+        hints,
+        lines,
+    })
+}
+
+/// What an exit code most likely means.
+fn meaning(
+    code: i32,
+    segment: &[(usize, String)],
+    planned: &PlannedJob,
+    usage: Option<&Usage>,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    match code {
+        127 => {
+            let missing = segment.iter().rev().find_map(|(_, t)| missing_command(t));
+            hints.push(match missing {
+                Some(name) => format!(
+                    "Command not found: `{name}` is not on the machine that ran it. Install it there, declare it in `toolchains:`, or run the job in a `container:` that has it."
+                ),
+                None => "Command not found: a program it calls is not on the machine that ran it.".to_owned(),
+            });
+        }
+        126 => hints.push(
+            "Found but not executable: check its permissions (`chmod +x`) or its first line (`#!`)."
+                .to_owned(),
+        ),
+        137 => {
+            let mut hint =
+                "Killed (SIGKILL): most often out of memory, or stopped from outside.".to_owned();
+            if let Some(limit) = planned
+                .resources
+                .as_ref()
+                .and_then(|r| r.memory.as_deref())
+            {
+                hint.push_str(&format!(" Its memory is limited to {limit}."));
+            }
+            if let Some(u) = usage.filter(|u| u.memory > 0) {
+                hint.push_str(&format!(
+                    " It held up to {} MB.",
+                    u.memory.div_ceil(1 << 20)
+                ));
+            }
+            hints.push(hint);
+        }
+        139 => hints.push(
+            "Segmentation fault (SIGSEGV): the program read memory it does not own.".to_owned(),
+        ),
+        143 => hints.push("Stopped (SIGTERM): asked to end from outside.".to_owned()),
+        130 => hints.push("Interrupted (SIGINT).".to_owned()),
+        c if c > 128 && c < 160 => hints.push(format!("Stopped by signal {}.", c - 128)),
+        _ => {}
+    }
+    hints
+}
+
+/// The command a shell did not find, in a line such as `sh: 1: cargo: not found`,
+/// `bash: cargo: command not found` or `zsh: command not found: cargo`.
+fn missing_command(line: &str) -> Option<String> {
+    let line = line.trim();
+    if let Some(rest) = line.split("command not found: ").nth(1) {
+        return Some(rest.trim().to_owned()).filter(|s| !s.is_empty());
+    }
+    let head = line
+        .strip_suffix(": command not found")
+        .or_else(|| line.strip_suffix(": not found"))?;
+    let name = head.rsplit(": ").next()?.trim();
+    (!name.is_empty() && !name.contains(' ')).then(|| name.to_owned())
+}
+
+/// `90s`, `15m`, `2h 30m`.
+fn duration(seconds: u64) -> String {
+    match seconds {
+        s if s < 120 => format!("{s}s"),
+        s if s < 3600 || s % 3600 != 0 && s < 7200 => format!("{}m", s / 60),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(workflow: &str) -> PlannedJob {
+        runix_workflow::plan(
+            &runix_workflow::parse(workflow).unwrap(),
+            &runix_workflow::Context::default(),
+        )
+        .jobs
+        .remove(0)
+    }
+
+    fn line(stream: Stream, text: &str) -> Line {
+        Line {
+            stream,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_command_not_found_is_named_with_the_lines_of_its_step() {
+        let planned = job(
+            "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo first\n      - run: cargo build\n",
+        );
+        let log = vec![
+            line(Stream::Runix, "$ echo first"),
+            line(Stream::Stdout, "first"),
+            line(Stream::Stderr, "warning from the first step"),
+            line(Stream::Runix, "$ cargo build"),
+            line(Stream::Stdout, "\u{1b}[1mbuilding\u{1b}[0m"),
+            line(Stream::Stderr, "sh: 1: cargo: not found"),
+            line(Stream::Runix, "exit code 127"),
+        ];
+        let d = diagnose(
+            &planned,
+            &JobState::Done(Status::Failed {
+                step: 2,
+                code: Some(127),
+            }),
+            &log,
+            None,
+        )
+        .unwrap();
+        assert_eq!(d.summary, "failed at step 2, exit code 127");
+        assert_eq!(d.step, Some(2));
+        assert_eq!(d.command.as_deref(), Some("cargo build"));
+        assert!(
+            d.hints[0].contains("`cargo` is not on the machine"),
+            "{d:?}"
+        );
+        // Its error line, numbered as in the whole log; not those of the step before.
+        assert_eq!(
+            d.lines,
+            [NumberedLine {
+                number: 6,
+                text: "sh: 1: cargo: not found".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn without_an_error_line_the_last_lines_of_the_step_are_quoted() {
+        let planned = job("jobs:\n  t:\n    runner: linux\n    steps:\n      - run: ./check.sh\n");
+        let mut log = vec![line(Stream::Runix, "$ ./check.sh")];
+        log.extend((1..=20).map(|i| line(Stream::Stdout, &format!("\u{1b}[32mstep {i}\u{1b}[0m"))));
+        log.push(line(Stream::Runix, "exit code 3"));
+        let d = diagnose(
+            &planned,
+            &JobState::Done(Status::Failed {
+                step: 1,
+                code: Some(3),
+            }),
+            &log,
+            None,
+        )
+        .unwrap();
+        assert!(d.hints.is_empty());
+        assert_eq!(d.lines.len(), QUOTED);
+        assert_eq!(d.lines[0].text, "step 9");
+        assert_eq!(d.lines.last().unwrap().number, 21);
+    }
+
+    #[test]
+    fn exit_codes_limits_and_states_are_explained() {
+        let planned = job(
+            "jobs:\n  t:\n    runner: linux\n    timeout: 15m\n    resources:\n      memory: 512MB\n    steps:\n      - run: ./big\n",
+        );
+        let usage = Usage {
+            cpu_ms: 1,
+            memory: 530 << 20,
+            disk: None,
+        };
+        let killed = diagnose(
+            &planned,
+            &JobState::Done(Status::Failed {
+                step: 1,
+                code: Some(137),
+            }),
+            &[],
+            Some(&usage),
+        )
+        .unwrap();
+        assert_eq!(
+            killed.hints,
+            [
+                "Killed (SIGKILL): most often out of memory, or stopped from outside. Its memory is limited to 512MB. It held up to 530 MB."
+            ]
+        );
+        let late = diagnose(
+            &planned,
+            &JobState::Done(Status::TimedOut { step: 1 }),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(late.summary, "ran out of time at step 1");
+        assert_eq!(
+            late.hints,
+            ["Its limit is 15m: make the step faster, or raise `timeout:`."]
+        );
+        let gone = diagnose(
+            &planned,
+            &JobState::Done(Status::Unavailable("no linux machine".into())),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(gone.summary, "did not run: no linux machine");
+        // A job that passed, or still runs, has nothing to diagnose.
+        assert_eq!(
+            diagnose(&planned, &JobState::Done(Status::Passed), &[], None),
+            None
+        );
+        assert_eq!(diagnose(&planned, &JobState::Running, &[], None), None);
+    }
+
+    #[test]
+    fn the_missing_command_is_read_from_each_shell() {
+        assert_eq!(
+            missing_command("sh: 1: cargo: not found").as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            missing_command("bash: line 1: npm: command not found").as_deref(),
+            Some("npm")
+        );
+        assert_eq!(
+            missing_command("zsh: command not found: go").as_deref(),
+            Some("go")
+        );
+        assert_eq!(missing_command("file not found anywhere"), None);
+        assert_eq!(duration(90), "90s");
+        assert_eq!(duration(900), "15m");
+        assert_eq!(duration(7200), "2h");
+        assert_eq!(duration(9000), "2h 30m");
+    }
+}

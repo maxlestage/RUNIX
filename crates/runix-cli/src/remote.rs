@@ -1102,6 +1102,73 @@ pub fn explain(
     }
 }
 
+/// `runix job diagnose PIPELINE JOB --server …`: why a job did not pass.
+pub fn diagnose(
+    pipeline: u64,
+    job: &str,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<protocol::Diagnosis, String> {
+        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let index = view
+            .jobs
+            .iter()
+            .position(|j| j.id == job)
+            .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
+        parse(calls.get(&protocol::job_diagnosis(pipeline, index))?)
+    })();
+    let d = match result {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&d).expect("a diagnosis serializes")
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{} {job} of pipeline #{pipeline} {}",
+        paint.err("✗"),
+        d.summary
+    );
+    if let Some(command) = &d.command {
+        println!("  step: {command}");
+    }
+    for hint in &d.hints {
+        println!("  {hint}");
+    }
+    if !d.lines.is_empty() {
+        println!();
+        let width = d
+            .lines
+            .iter()
+            .map(|l| l.number)
+            .max()
+            .unwrap_or(0)
+            .to_string()
+            .len();
+        for line in &d.lines {
+            println!(
+                "  {} {}",
+                paint.dim(&format!("{:>width$} │", line.number)),
+                line.text
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `runix job history PIPELINE JOB --server …`: the runs of a job, newest first.
 pub fn history(
     pipeline: u64,

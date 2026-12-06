@@ -2521,3 +2521,113 @@ fn the_history_of_a_job_from_the_command_line() {
         "{out:?}"
     );
 }
+
+#[test]
+fn a_failed_job_diagnosed_from_the_command_line() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-diagnose-token-0123456789";
+    let dir = folder("job-diagnose");
+    let spawn = |args: &[&str]| {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(args)
+                .current_dir(&dir)
+                .env("NO_COLOR", "1")
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let data = dir.join("server-data");
+    let mut server = spawn(&[
+        "server",
+        "--listen",
+        "127.0.0.1:0",
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let work = folder("job-diagnose-work");
+    let _agent = spawn(&[
+        "agent",
+        "run",
+        "--server",
+        &address,
+        "--name",
+        "builder",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    let os = std::env::consts::OS;
+    std::fs::write(
+        dir.join("pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo ready\n      - run: runix-no-such-tool --version\n  lint:\n    runner: {os}\n    steps:\n      - run: 'true'\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "pipeline.yml"]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["pipeline", "submit", "pipeline.yml", "--wait"]);
+    assert!(!out.status.success(), "it fails: {out:?}");
+
+    let out = run(&["job", "diagnose", "1", "build"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.starts_with("✗ build of pipeline #1 failed at step 2, exit code 127\n  step: runix-no-such-tool --version\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Command not found: `runix-no-such-tool` is not on the machine that ran it."),
+        "{text}"
+    );
+    assert!(text.contains("runix-no-such-tool"), "{text}");
+    assert!(!text.contains("ready"), "{text}");
+
+    let out = run(&["job", "diagnose", "1", "build", "--json"]);
+    let d: runix_runner::protocol::Diagnosis = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((d.step, d.code), (Some(2), Some(127)));
+    assert!(!d.lines.is_empty(), "{d:?}");
+
+    // A job that passed: nothing to diagnose.
+    let out = run(&["job", "diagnose", "1", "lint"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("lint did not end badly: there is nothing to diagnose"),
+        "{out:?}"
+    );
+}

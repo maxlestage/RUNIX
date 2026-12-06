@@ -948,3 +948,120 @@ fn the_page_of_a_job_shows_what_it_consumed() {
         })
     );
 }
+
+#[test]
+fn the_page_of_a_job_that_failed_diagnoses_it() {
+    let server = start("diagnosis");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make prepare\n      - run: cargo build --release\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let task = agent.next().unwrap().unwrap();
+    let line = |stream, text: &str| protocol::Line {
+        stream,
+        text: text.into(),
+    };
+    agent
+        .lines(
+            task.task,
+            &[
+                line(runix_executor::Stream::Runix, "$ make prepare"),
+                line(runix_executor::Stream::Stdout, "prepared"),
+                line(runix_executor::Stream::Runix, "$ cargo build --release"),
+                line(runix_executor::Stream::Stderr, "sh: 1: cargo: not found"),
+                line(runix_executor::Stream::Runix, "exit code 127"),
+            ],
+        )
+        .unwrap();
+    // While it runs: nothing to diagnose.
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(!html.contains("<h2>Diagnosis</h2>"), "{html}");
+    let r = browser()
+        .get(format!("{server}{}", protocol::job_diagnosis(1, 0)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    agent
+        .finish(
+            task.task,
+            runix_executor::JobResult {
+                id: "build".into(),
+                status: runix_executor::Status::Failed {
+                    step: 2,
+                    code: Some(127),
+                },
+                attempts: 1,
+                duration: Duration::ZERO,
+                log: None,
+                artifacts: Vec::new(),
+                tests: Vec::new(),
+                coverage: None,
+                cache: None,
+                usage: None,
+            },
+        )
+        .unwrap();
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    let section = &html[html.find("<h2>Diagnosis</h2>").expect(&html)..];
+    let section = &section[..section.find("</pre></div>").expect(section)];
+    assert!(
+        section.contains("<p class=\"name\">failed at step 2, exit code 127</p><p class=\"meta\">step <code>cargo build --release</code></p>"),
+        "{section}"
+    );
+    assert!(
+        section.contains("Command not found: `cargo` is not on the machine that ran it."),
+        "{section}"
+    );
+    // Its line, linked to where it is in the log.
+    assert!(
+        section.contains(
+            "<a class=\"ln\" href=\"/pipelines/1/jobs/0?page=1#L4\">4</a>sh: 1: cargo: not found"
+        ),
+        "{section}"
+    );
+    assert!(!section.contains("prepared"), "{section}");
+    // The same from the API.
+    let mut r = browser()
+        .get(format!("{server}{}", protocol::job_diagnosis(1, 0)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let d: protocol::Diagnosis = r.body_mut().read_json().unwrap();
+    assert_eq!(
+        (d.step, d.code, d.command.as_deref()),
+        (Some(2), Some(127), Some("cargo build --release"))
+    );
+    assert_eq!(
+        d.lines,
+        [protocol::NumberedLine {
+            number: 4,
+            text: "sh: 1: cargo: not found".into()
+        }]
+    );
+}
