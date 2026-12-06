@@ -473,7 +473,7 @@ channels:
     digest: weekly
   - kind: webhook
     url: https://example.org/runix-events
-    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow]
+    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow, runner]
   - kind: plugin
     plugin: pager@1
     events: [failed, stuck]
@@ -485,7 +485,10 @@ Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a j
 for one), `deployment` (a deployment succeeded or failed, rollbacks included),
 `security` (a credential found in a log or an artifact), `stuck` (a job no online
 machine can run, for `stuck_after`, 10 minutes by default), `slow` (a job that runs for
-`slow_after`, an hour by default), both checked even when nobody asks anything; all but
+`slow_after`, an hour by default), both checked even when nobody asks anything,
+`runner` (an agent went offline, not heard from for `--offline-after`, with when it was
+last heard from and how long it had been online; or came back, with how long it was
+away; a link to its page); all but
 `passed` and `cancelled` when a channel does not say. A channel with `digest: daily` (or
 `weekly`) gets instead, once a day or a week, a summary of the period: the pipelines
 that ended (passed, failed, cancelled, and which failed), the deployments, the jobs
