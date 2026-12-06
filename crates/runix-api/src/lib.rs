@@ -30,6 +30,7 @@ mod guard;
 mod hooks;
 mod invitations;
 mod lab;
+mod levels;
 mod maven;
 mod notify;
 mod npm;
@@ -2955,14 +2956,28 @@ async fn pipeline(
     }
 }
 
-/// `?timestamps=true`: each line of a log after when it was written; `?follow=true`
-/// (the API): its lines as they come, until the job ends.
+/// `?timestamps=true`: each line of a log after when it was written; `?level=warning`:
+/// only its lines of that level or worse (`error`, `warning`, `info`, `debug`);
+/// `?follow=true` (the API): its lines as they come, until the job ends.
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct LogText {
     #[serde(default)]
     pub(crate) timestamps: bool,
     #[serde(default)]
     pub(crate) follow: bool,
+    #[serde(default)]
+    pub(crate) level: Option<String>,
+}
+
+impl LogText {
+    /// The level asked, if any; an unknown one is refused.
+    pub(crate) fn least(&self) -> Result<Option<levels::Level>, String> {
+        self.level
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .map(levels::Level::parse)
+            .transpose()
+    }
 }
 
 /// How often a followed log looks for new lines.
@@ -2970,7 +2985,13 @@ const FOLLOW_EVERY: Duration = Duration::from_millis(200);
 
 /// The log of a job as it is written: its lines so far, then each new one, until the
 /// job is done (or its pipeline is no more, or the one who follows it goes away).
-fn follow(server: Shared, id: u64, job: usize, timestamps: bool) -> Response {
+fn follow(
+    server: Shared,
+    id: u64,
+    job: usize,
+    timestamps: bool,
+    least: Option<levels::Level>,
+) -> Response {
     let (reader, mut writer) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
@@ -2989,7 +3010,7 @@ fn follow(server: Shared, id: u64, job: usize, timestamps: bool) -> Response {
                 let from = sent.min(j.log.len());
                 sent = j.log.len();
                 (
-                    log_text(&j.log[from..], timestamps),
+                    log_text(&j.log[from..], timestamps, least),
                     matches!(j.state, JobState::Done(_)),
                 )
             };
@@ -3037,11 +3058,15 @@ async fn log(
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
+    let least = match asked.least() {
+        Ok(least) => least,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, &e).into_response(),
+    };
     if asked.follow {
         drop(inner);
-        return follow(server.clone(), id, job, asked.timestamps);
+        return follow(server.clone(), id, job, asked.timestamps, least);
     }
-    log_text(&p.jobs[job].log, asked.timestamps).into_response()
+    log_text(&p.jobs[job].log, asked.timestamps, least).into_response()
 }
 
 async fn job_history(
@@ -3127,10 +3152,14 @@ pub(crate) fn runs(pipelines: &[Pipeline], of: &Pipeline, job: usize) -> Vec<pro
 
 /// A log as text: each line after the stream it came from (`  out | …`), and after
 /// when it was written with `timestamps` (`2026-12-06T08:40:01.123Z   out | …`; blank
-/// for a line kept before lines were dated).
-pub(crate) fn log_text(log: &[Line], timestamps: bool) -> String {
+/// for a line kept before lines were dated); with `least`, only the lines of that level
+/// or worse.
+pub(crate) fn log_text(log: &[Line], timestamps: bool, least: Option<levels::Level>) -> String {
     let mut text = String::new();
-    for line in log {
+    for line in log
+        .iter()
+        .filter(|l| least.is_none_or(|least| levels::level(l) >= least))
+    {
         let mark = match line.stream {
             Stream::Runix => "runix",
             Stream::Stdout => "out",

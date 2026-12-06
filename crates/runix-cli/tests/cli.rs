@@ -2685,7 +2685,7 @@ fn the_log_of_a_running_job_followed_from_the_command_line() {
     std::fs::write(
         dir.join("pipeline.yml"),
         format!(
-            "jobs:\n  slow:\n    runner: {os}\n    steps:\n      - run: echo first-line; sleep 3; echo second-line\n"
+            "jobs:\n  slow:\n    runner: {os}\n    steps:\n      - run: \"echo first-line; echo 'warning: slow'; sleep 3; echo second-line\"\n"
         ),
     )
     .unwrap();
@@ -2761,6 +2761,20 @@ fn the_log_of_a_running_job_followed_from_the_command_line() {
         .find(|l| l.ends_with("out | first-line"))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(dated.starts_with("20") && dated.contains('T'), "{dated}");
+
+    // Only its warnings and errors.
+    let out = run(&["job", "follow", "1", "slow", "--level", "warning"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "  out | warning: slow\n"
+    );
+    let out = run(&["job", "follow", "1", "slow", "--level", "loud"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refused (400)"),
+        "{out:?}"
+    );
 
     let out = run(&["job", "follow", "1", "nothing"]);
     assert!(!out.status.success());

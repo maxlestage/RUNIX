@@ -442,6 +442,28 @@ jobs:
           name: sbom
 ```
 
+### Levels of the lines of a log
+
+Each line a step writes has a level, read from the line: `error`, `warning`, `info` or
+`debug`. A step says it with a command at the start of a line, `::error::…`,
+`::warning::…` (`::warning file=src/a.rs,line=3::…` too), `::notice::…` (info) or
+`::debug::…`; otherwise the tools say it the way they do: a first word `error:`,
+`error[E0308]:`, `fatal:`, `warning:`, `[warn]`, `debug:`, or in capitals `ERROR`, `WARN`,
+`INFO`, `DEBUG`, `TRACE`, also after a timestamp. Any other line is `info`, on stdout or
+stderr. The page of a job marks the errors and warnings, counts them and narrows its log
+to them; the API and `runix job follow --level warning` keep only those lines.
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    steps:
+      - checkout
+      - run: |
+          cargo build
+          test -z "$(git status --porcelain)" || echo "::warning::the build changed tracked files"
+```
+
 ### Plugins
 
 A plugin is a step that a project, or a machine, provides: a folder named after it,

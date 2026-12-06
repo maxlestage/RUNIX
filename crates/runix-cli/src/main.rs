@@ -1649,6 +1649,10 @@ enum JobCommand {
         /// Each line after when it was written.
         #[arg(long)]
         timestamps: bool,
+        /// Only the lines of this level or worse: error, warning, info (all but the
+        /// details) or debug.
+        #[arg(long)]
+        level: Option<String>,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -3079,10 +3083,19 @@ fn main() -> ExitCode {
                     pipeline,
                     job,
                     timestamps,
+                    level,
                     server,
                     token,
                 },
-        } => remote::follow_log(pipeline, &job, timestamps, &server, token, &paint),
+        } => remote::follow_log(
+            pipeline,
+            &job,
+            timestamps,
+            level.as_deref(),
+            &server,
+            token,
+            &paint,
+        ),
         Command::Job {
             command:
                 JobCommand::History {
