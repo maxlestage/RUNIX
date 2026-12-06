@@ -1232,6 +1232,13 @@ pub(crate) async fn pipeline(
         body.push_str("</a></li>");
     }
     body.push_str("</ul>");
+    // The logs of its jobs together, as they were written.
+    if v.jobs.iter().any(|j| j.started_at.is_some()) {
+        let _ = write!(
+            body,
+            "<p class=\"pages\"><span>The logs of its jobs, together</span><a href=\"/pipelines/{id}/log.txt\" download>Download</a><a href=\"/pipelines/{id}/log.txt?timestamps=true\" download>with timestamps</a></p>"
+        );
+    }
     // A replay, compared with what it replays.
     let compared = v.replay_of.and_then(|o| {
         let original = inner.pipelines.iter().find(|p| p.id == o)?;
@@ -1581,6 +1588,40 @@ pub(crate) async fn log_text(
             ),
         ],
         crate::log_text(&job.log, 0, how),
+    )
+        .into_response()
+}
+
+/// The log of a pipeline, every job's lines in the order they were written, to save.
+pub(crate) async fn pipeline_log_text(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Query(asked): Query<crate::LogText>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
+        return not_found("No such pipeline");
+    };
+    let how = match asked.rendering() {
+        Ok(how) => how,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, crate::log_type(how).to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!(
+                    "attachment; filename=\"pipeline-{id}.{}\"",
+                    if how.json { "jsonl" } else { "log" }
+                ),
+            ),
+        ],
+        crate::pipeline_text(p, how),
     )
         .into_response()
 }

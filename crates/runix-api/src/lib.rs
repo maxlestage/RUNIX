@@ -912,6 +912,7 @@ fn routes(server: Server) -> Router {
         )
         .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
+        .route("/api/v1/pipelines/{pipeline}/log", get(pipeline_log))
         .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/history",
             get(job_history),
@@ -1010,6 +1011,7 @@ fn routes(server: Server) -> Router {
             "/pipelines/{pipeline}/jobs/{job}/log.txt",
             get(ui::log_text),
         )
+        .route("/pipelines/{pipeline}/log.txt", get(ui::pipeline_log_text))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/approve",
             post(ui::approve),
@@ -3172,6 +3174,82 @@ async fn log(
         log_text(&p.jobs[job].log, 0, how),
     )
         .into_response()
+}
+
+async fn pipeline_log(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Query(asked): Query<LogText>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().await;
+    let Some(p) = inner.pipeline(id) else {
+        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+    };
+    let how = match asked.rendering() {
+        Ok(how) => how,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, &e).into_response(),
+    };
+    (
+        [(axum::http::header::CONTENT_TYPE, log_type(how))],
+        pipeline_text(p, how),
+    )
+        .into_response()
+}
+
+/// The lines of the logs of the jobs of a pipeline, in the order they were written,
+/// whatever job wrote them: each with its job and its number in the log of that job.
+/// A line kept before lines were dated takes the time of the dated line before it in
+/// its job; the jobs keep their order between lines of the same time.
+pub(crate) fn merged(p: &Pipeline) -> Vec<(usize, usize, &Line)> {
+    let mut lines: Vec<(u64, usize, usize, &Line)> = Vec::new();
+    for (job, j) in p.jobs.iter().enumerate() {
+        let mut last = 0;
+        for (i, line) in j.log.iter().enumerate() {
+            last = line.at.unwrap_or(last);
+            lines.push((last, job, i + 1, line));
+        }
+    }
+    lines.sort_by_key(|&(at, job, number, _)| (at, job, number));
+    lines
+        .into_iter()
+        .map(|(_, job, number, line)| (job, number, line))
+        .collect()
+}
+
+/// The log of a pipeline as text: each line of [`merged`] after its job (`build   out |
+/// …`), as [`log_text`] gives the log of a job; as JSON, each entry names its job.
+pub(crate) fn pipeline_text(p: &Pipeline, how: Rendering) -> String {
+    let lines = merged(p);
+    let width = lines
+        .iter()
+        .map(|(job, _, _)| p.plan.jobs[*job].id.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut text = String::new();
+    for (job, number, line) in lines
+        .into_iter()
+        .filter(|(_, _, l)| how.least.is_none_or(|least| levels::level(l) >= least))
+    {
+        let id = &p.plan.jobs[job].id;
+        if how.json {
+            let mut entry = structured::entry(number, line);
+            entry.job = Some(id.clone());
+            text.push_str(&serde_json::to_string(&entry).expect("an entry serializes"));
+            text.push('\n');
+            continue;
+        }
+        if how.timestamps {
+            let at = line.at.map(instant).unwrap_or_default();
+            text.push_str(&format!("{at:<24} "));
+        }
+        let mark = structured::stream_name(line.stream);
+        text.push_str(&format!("{id:<width$}  {mark:>5} | {}\n", line.text));
+    }
+    text
 }
 
 async fn job_history(

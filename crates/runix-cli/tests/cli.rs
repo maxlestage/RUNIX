@@ -2922,6 +2922,19 @@ fn the_log_of_an_agent_from_the_command_line() {
     assert_eq!(entries[0].number, 1);
     let out = run(&["agent", "logs", "builder", "--level", "warning"]);
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    // The log of the pipeline: what its job wrote, after the job.
+    let out = run(&["pipeline", "logs", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    let all = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(all.lines().any(|l| l == "build    out | built"), "{all}");
+    let out = run(&["pipeline", "logs", "1", "--json"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str::<runix_runner::protocol::LogEntry>(l).unwrap())
+            .all(|e| e.job.as_deref() == Some("build")),
+        "{out:?}"
+    );
     let out = run(&["agent", "logs", "nobody"]);
     assert!(!out.status.success());
     assert!(

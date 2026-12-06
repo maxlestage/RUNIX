@@ -86,6 +86,7 @@ pub(crate) fn entry(number: usize, line: &runix_runner::protocol::Line) -> LogEn
         text: line.text.clone(),
         message,
         fields,
+        job: None,
     }
 }
 

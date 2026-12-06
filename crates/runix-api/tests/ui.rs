@@ -1438,6 +1438,7 @@ fn a_structured_log_is_read_and_given_as_structured_data() {
             text: "starting".into(),
             message: None,
             fields: None,
+            job: None,
         }
     );
     // The download, the same.
@@ -1538,4 +1539,143 @@ fn the_server_has_a_page_with_its_own_log() {
     assert!(!home.contains("href=\"/system\""), "{home}");
     let (code, _, _) = get(&format!("{server}/system"), Some(&session));
     assert_eq!(code, 403);
+}
+
+#[test]
+fn the_log_of_a_pipeline_is_the_lines_of_its_jobs_as_they_were_written() {
+    let server = start("pipeline-log");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 2,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n  lint:\n    runner: linux\n    steps:\n      - run: make lint\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let first = agent.next().unwrap().unwrap();
+    let second = agent.next().unwrap().unwrap();
+    let (build, lint) = if first.job.id == "build" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    // Written in turn by the two jobs, sent job by job.
+    let t = protocol::now_millis() + 1_000;
+    let line = |text: &str, at: u64| protocol::Line {
+        stream: Stream::Stdout,
+        text: text.into(),
+        at: Some(at),
+    };
+    agent
+        .lines(
+            build.task,
+            &[line("compiling", t + 1), line("error: boom", t + 3)],
+        )
+        .unwrap();
+    agent
+        .lines(
+            lint.task,
+            &[line("checking", t + 2), line("warning: style", t + 4)],
+        )
+        .unwrap();
+
+    let fetch = |path: &str| {
+        let mut answer = browser()
+            .get(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap_or_default(),
+        )
+    };
+    let (code, text) = fetch("/api/v1/pipelines/1/log");
+    assert_eq!(code, 200, "{text}");
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("no `{needle}` in:\n{text}"))
+    };
+    // Each line after its job, the jobs in turn as they wrote.
+    let order = [
+        at("build    out | compiling\n"),
+        at("lint     out | checking\n"),
+        at("build    out | error: boom\n"),
+        at("lint     out | warning: style\n"),
+    ];
+    assert!(order.is_sorted(), "{text}");
+    assert_eq!(text.lines().count(), 4, "{text}");
+
+    // By level, dated, as JSON with its job.
+    let (_, worse) = fetch("/api/v1/pipelines/1/log?level=warning");
+    assert_eq!(
+        worse,
+        "build    out | error: boom\nlint     out | warning: style\n"
+    );
+    let (_, dated) = fetch("/api/v1/pipelines/1/log?level=warning&timestamps=true");
+    assert!(
+        dated
+            .lines()
+            .all(|l| l.starts_with("20") && l.contains("Z ")),
+        "{dated}"
+    );
+    let (_, json) = fetch("/api/v1/pipelines/1/log?level=warning&format=jsonl");
+    let entries: Vec<protocol::LogEntry> = json
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.job.as_deref(), e.level.as_str(), e.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("build"), "error", "error: boom"),
+            (Some("lint"), "warning", "warning: style"),
+        ]
+    );
+    // Its number is its own in the log of its job.
+    let (_, job) = fetch("/api/v1/pipelines/1/jobs/0/log");
+    let own = job
+        .lines()
+        .position(|l| l.ends_with("error: boom"))
+        .unwrap()
+        + 1;
+    let build_entry = &entries[0];
+    assert_eq!(build_entry.number, own, "{job}");
+    assert_eq!(fetch("/api/v1/pipelines/1/log?format=xml").0, 400);
+    assert_eq!(fetch("/api/v1/pipelines/9/log").0, 404);
+
+    // The page of the pipeline gives it to save, the same.
+    let (_, html, _) = get(&format!("{server}/pipelines/1"), Some(&session));
+    assert!(
+        html.contains("<a href=\"/pipelines/1/log.txt\" download>Download</a>"),
+        "{html}"
+    );
+    let (code, saved, headers) = get(&format!("{server}/pipelines/1/log.txt"), Some(&session));
+    assert_eq!((code, saved), (200, text));
+    assert_eq!(
+        headers.get("content-disposition").unwrap(),
+        "attachment; filename=\"pipeline-1.log\""
+    );
 }
