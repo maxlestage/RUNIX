@@ -156,9 +156,10 @@ everything but `/api/v1/nodes`.
 | `GET` | `/login` | none | The sign-in page |
 | `POST` | `/login` | none | Sign in with a token |
 | `POST` | `/logout` | web session | Sign out |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default) |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save |
 | `GET` | `/pipelines/{pipeline}` | web session | A pipeline: the graph of its jobs (drawn by the server, in SVG), then its jobs with what each waits for |
 | `POST` | `/pipelines/{pipeline}/replay` | web session | Replay it |
-| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | web session | Download a file of an artifact |
 | `GET` | `/tests` | web session | The tests |
 | `GET` | `/environments` | web session | The environments |

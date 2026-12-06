@@ -937,6 +937,10 @@ fn routes(server: Server) -> Router {
         .route("/releases/{version}/{action}", post(ui::release_change))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route(
+            "/pipelines/{pipeline}/jobs/{job}/log.txt",
+            get(ui::log_text),
+        )
+        .route(
             "/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
             get(ui::download),
         )
@@ -2934,8 +2938,13 @@ async fn log(
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
+    log_text(&p.jobs[job].log).into_response()
+}
+
+/// A log as text: each line after the stream it came from (`  out | …`).
+pub(crate) fn log_text(log: &[Line]) -> String {
     let mut text = String::new();
-    for line in &p.jobs[job].log {
+    for line in log {
         let mark = match line.stream {
             Stream::Runix => "runix",
             Stream::Stdout => "out",
@@ -2943,7 +2952,7 @@ async fn log(
         };
         text.push_str(&format!("{mark:>5} | {}\n", line.text));
     }
-    text.into_response()
+    text
 }
 
 async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
