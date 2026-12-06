@@ -1834,9 +1834,9 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             "{value} {what}: {html}"
         );
     }
-    // A bar a day of the 30 days in each of the seven charts, today's in parts, its figures
+    // A bar a day of the 30 days in each of the eight charts, today's in parts, its figures
     // in its tooltip.
-    assert_eq!(html.matches("<rect class=\"hit\"").count(), 7 * 30);
+    assert_eq!(html.matches("<rect class=\"hit\"").count(), 8 * 30);
     assert!(
         html.contains(&format!(
             "<title>{today}: 1 passed, 1 failed, 1 other</title>"
@@ -1848,6 +1848,16 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
     assert!(html.contains("<rect class=\"other\""));
     assert!(
         html.contains(&format!("<title>{today}: 50% reused (1 of 2)</title>")),
+        "{html}"
+    );
+    // How long the two jobs that started waited for a machine: milliseconds.
+    assert!(
+        html.contains(" ms</b><span>median wait for a machine</span></li>"),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!("<title>{today}: "))
+            && html.contains(" ms (2 jobs started)</title>"),
         "{html}"
     );
     // The machine time, by what the steps did, from their log.
@@ -1918,7 +1928,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
     // Another period; one that is not.
     let (_, week, _) = get(&format!("{server}/analytics?since=7d"), Some(&session));
     assert!(week.contains("<b class=\"pill\">7 days</b>"));
-    assert_eq!(week.matches("<rect class=\"hit\"").count(), 7 * 7);
+    assert_eq!(week.matches("<rect class=\"hit\"").count(), 8 * 7);
     let (code, _, _) = get(&format!("{server}/analytics?since=forever"), Some(&session));
     assert_eq!(code, 400);
 

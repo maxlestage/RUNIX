@@ -74,7 +74,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
-.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .cpu{fill:var(--orange)}.chart .used{fill:var(--green)}.chart .memory{fill:var(--blue)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
+.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .cpu{fill:var(--orange)}.chart .used{fill:var(--green)}.chart .wait{fill:var(--amber)}.chart .memory{fill:var(--blue)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:no-preference){.dag .run rect{animation:pulse 1.2s infinite}.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
@@ -2255,6 +2255,18 @@ pub(crate) struct Period {
 /// The periods offered, in days.
 const PERIODS: [u64; 3] = [7, 30, 90];
 
+/// A wait, to the millisecond when it is short: `250 ms`, `1.8 s`, `3m 05s`.
+fn waited(d: Duration) -> String {
+    cpu_time(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The median of durations; none of none.
+fn middle(durations: &[Duration]) -> Option<Duration> {
+    let mut sorted = durations.to_vec();
+    sorted.sort();
+    sorted.get(sorted.len().saturating_sub(1) / 2).copied()
+}
+
 /// What the pipelines that started on a day did.
 #[derive(Default)]
 struct Day {
@@ -2267,6 +2279,9 @@ struct Day {
     /// Of the jobs with a cache: reused, or run because it changed.
     hits: usize,
     misses: usize,
+    /// How long their jobs that started waited for a machine once they could start
+    /// (queued, their dependencies done; a manual job waits for a person, left out).
+    waited: Vec<Duration>,
     /// How long their jobs ran on their machines, together.
     machine: Duration,
     /// Of that, the time of their steps that downloaded (a clone, a pull, the
@@ -2302,9 +2317,12 @@ impl Day {
     }
 
     fn median(&self) -> Option<Duration> {
-        let mut took = self.took.clone();
-        took.sort();
-        took.get(took.len().saturating_sub(1) / 2).copied()
+        middle(&self.took)
+    }
+
+    /// The median wait of its jobs for a machine.
+    fn wait(&self) -> Option<Duration> {
+        middle(&self.waited)
     }
 
     /// The machine time not spent downloading, building nor testing: the other
@@ -2376,12 +2394,18 @@ pub(crate) async fn analytics(
         else {
             continue;
         };
-        match view(p).outcome {
+        let seen = view(p);
+        match seen.outcome {
             Some(Outcome::Passed) => d.passed += 1,
             Some(Outcome::Failed) => d.failed += 1,
             _ => d.other += 1,
         }
-        if view(p).outcome.is_some_and(|o| o != Outcome::Waiting)
+        d.waited.extend(seen.jobs.iter().filter_map(|j| {
+            Some(Duration::from_millis(
+                j.started_at?.saturating_sub(j.ready_at?),
+            ))
+        }));
+        if seen.outcome.is_some_and(|o| o != Outcome::Waiting)
             && let Some(took) = crate::observe::took_time(p)
         {
             d.took.push(took);
@@ -2481,6 +2505,7 @@ pub(crate) async fn analytics(
         all.failed += d.failed;
         all.other += d.other;
         all.took.extend(&d.took);
+        all.waited.extend(&d.waited);
         all.hits += d.hits;
         all.misses += d.misses;
         all.machine += d.machine;
@@ -2528,6 +2553,12 @@ pub(crate) async fn analytics(
         "",
         &all.median().map_or_else(|| "–".to_owned(), took),
         "median time of a pipeline",
+    );
+    stat(
+        &mut body,
+        "",
+        &all.wait().map_or_else(|| "–".to_owned(), waited),
+        "median wait for a machine",
     );
     stat(
         &mut body,
@@ -2591,6 +2622,38 @@ pub(crate) async fn analytics(
                         median.map_or_else(|| "no pipeline ended".to_owned(), took)
                     ),
                     vec![("one", median.map_or(0.0, |m| m.as_secs_f64() / scale))],
+                )
+            })
+            .collect::<Vec<_>>(),
+        (&label(0), &label(by_day.len() - 1)),
+    );
+
+    body.push_str("<h2>Waiting for a machine</h2>");
+    let longest = by_day
+        .iter()
+        .filter_map(Day::wait)
+        .max()
+        .unwrap_or_default();
+    let scale = longest.as_secs_f64().max(0.001);
+    chart(
+        &mut body,
+        "Median time a job waited for a machine once it could start, a day",
+        &waited(longest),
+        &by_day
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let wait = d.wait();
+                (
+                    format!(
+                        "{}: {}",
+                        label(i),
+                        wait.map_or_else(
+                            || "no job started".to_owned(),
+                            |w| format!("{} ({} jobs started)", waited(w), d.waited.len())
+                        )
+                    ),
+                    vec![("wait", wait.map_or(0.0, |w| w.as_secs_f64() / scale))],
                 )
             })
             .collect::<Vec<_>>(),
@@ -2738,7 +2801,7 @@ pub(crate) async fn analytics(
     body.push_str(&delivery);
 
     // The same, as figures: the days that had pipelines, the latest first.
-    body.push_str("<h2>Day by day</h2><div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Day</th><th>Pipelines</th><th>Passed</th><th>Failed</th><th>Median</th><th>Cache reused</th><th>Machine time</th><th>Downloading</th><th>Building</th><th>Testing</th><th>CPU time</th><th>Peak memory</th></tr></thead><tbody>");
+    body.push_str("<h2>Day by day</h2><div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Day</th><th>Pipelines</th><th>Passed</th><th>Failed</th><th>Median</th><th>Waited</th><th>Cache reused</th><th>Machine time</th><th>Downloading</th><th>Building</th><th>Testing</th><th>CPU time</th><th>Peak memory</th></tr></thead><tbody>");
     for (i, d) in by_day
         .iter()
         .enumerate()
@@ -2747,12 +2810,13 @@ pub(crate) async fn analytics(
     {
         let _ = write!(
             body,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             label(i),
             d.pipelines(),
             d.passed,
             d.failed,
             d.median().map_or_else(|| "–".to_owned(), took),
+            d.wait().map_or_else(|| "–".to_owned(), waited),
             d.hit_rate()
                 .map_or_else(|| "–".to_owned(), |r| format!("{r:.0}%")),
             took(d.machine),
