@@ -1271,6 +1271,24 @@ pub(crate) async fn replay(
     }
 }
 
+/// Approves a manual job, for a signed-in person allowed to, then shows it.
+pub(crate) async fn approve(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, index)): Path<(u64, usize)>,
+) -> Response {
+    {
+        let mut inner = server.inner.lock().await;
+        if !signed_in(&mut inner, &headers) {
+            return to_login();
+        }
+    }
+    match crate::control::approved(&server, id, index).await {
+        Ok(_) => Redirect::to(&format!("/pipelines/{id}/jobs/{index}")).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 /// Lines of a log shown at once.
 const LOG_PAGE: usize = 500;
 
@@ -1557,6 +1575,13 @@ pub(crate) async fn job(
     }
     if !sub.is_empty() {
         let _ = write!(body, "<p class=\"sub\">{}</p>", sub.join(" · "));
+    }
+    // A manual job that waits: approved from here, it runs (and what waited for it).
+    if job.state == JobState::Done(Status::WaitingApproval) {
+        let _ = write!(
+            body,
+            "<form class=\"actions\" method=\"post\" action=\"/pipelines/{id}/jobs/{index}/approve\"><button>Approve and run</button><p class=\"meta\">A manual job: it runs once approved, then the jobs that wait for it.</p></form>"
+        );
     }
     if !job.tests.is_empty() {
         let s = runix_tests::summary(&job.tests);

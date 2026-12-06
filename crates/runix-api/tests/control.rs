@@ -291,3 +291,93 @@ fn a_paused_pipeline_hands_out_nothing_until_resumed() {
         404
     );
 }
+
+#[test]
+fn a_manual_job_approved_afterwards_runs_and_so_does_what_waited_for_it() {
+    let mut lab = Lab::start("approve");
+    let os = std::env::consts::OS;
+    // build → deploy (manual) → smoke → report; lint stands apart.
+    let id = lab.submit(&format!(
+        "  build:\n    runner: {os}\n    steps:\n      - run: echo build\n  deploy:\n    runner: {os}\n    manual: true\n    depends_on: [build]\n    steps:\n      - run: echo deployed\n  smoke:\n    runner: {os}\n    depends_on: [deploy]\n    steps:\n      - run: echo smoke\n  report:\n    runner: {os}\n    depends_on: [smoke]\n    steps:\n      - run: echo report\n  lint:\n    runner: {os}\n    if: branch == 'never'\n    steps:\n      - run: echo lint\n"
+    ));
+    lab.agent();
+    lab.wait("the pipeline waits for its approval", || {
+        lab.view(id).outcome == Some(Outcome::Waiting)
+    });
+    let v = lab.view(id);
+    assert_eq!(v.jobs[1].state, JobState::Done(Status::WaitingApproval));
+    assert_eq!(
+        v.jobs[2].state,
+        JobState::Done(Status::Skipped("deploy waits for an approval".into()))
+    );
+    assert_eq!(
+        v.jobs[3].state,
+        JobState::Done(Status::Skipped("smoke did not pass".into()))
+    );
+
+    // Only a job that waits for an approval is approved.
+    let (code, body) = lab.post(&format!("{}/jobs/0/approve", protocol::pipeline(id)));
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains("job build does not wait for an approval"),
+        "{body}"
+    );
+    assert_eq!(
+        lab.post(&format!("{}/jobs/9/approve", protocol::pipeline(id)))
+            .0,
+        404
+    );
+    assert_eq!(
+        lab.post(&format!("{}/jobs/1/approve", protocol::pipeline(99)))
+            .0,
+        404
+    );
+
+    // Approved: it is queued, with what was left out because it waited; not the job its
+    // own condition skips.
+    let (code, body) = lab.post(&format!("{}/jobs/1/approve", protocol::pipeline(id)));
+    assert_eq!(code, 200, "{body}");
+    let v: PipelineView = serde_json::from_str(&body).unwrap();
+    assert_eq!(v.outcome, None, "{v:?}");
+    assert!(matches!(
+        v.jobs[4].state,
+        JobState::Done(Status::Skipped(_))
+    ));
+    lab.wait("it passes once approved", || {
+        lab.view(id).outcome == Some(Outcome::Passed)
+    });
+    let v = lab.view(id);
+    for job in 0..4 {
+        assert_eq!(v.jobs[job].state, JobState::Done(Status::Passed), "{v:?}");
+    }
+    assert!(lab.log(id, 1).contains("approved: queued"));
+    assert!(lab.log(id, 1).contains("deployed"));
+    assert!(
+        lab.log(id, 3)
+            .contains("queued again: what it waited for was approved")
+    );
+    // Approved once: not again.
+    assert_eq!(
+        lab.post(&format!("{}/jobs/1/approve", protocol::pipeline(id)))
+            .0,
+        409
+    );
+
+    // The audit trail says who approved what.
+    let mut r = http()
+        .get(format!(
+            "{}{}?action=job.approve",
+            lab.server,
+            protocol::AUDIT
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let trail: Vec<protocol::AuditEntry> = r.body_mut().read_json().unwrap();
+    let ok: Vec<_> = trail.iter().filter(|e| e.status == 200).collect();
+    assert_eq!(ok.len(), 1, "{trail:?}");
+    assert_eq!(
+        ok[0].object.as_deref(),
+        Some(format!("job 1 of pipeline {id}").as_str())
+    );
+}

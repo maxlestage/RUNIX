@@ -1102,6 +1102,59 @@ pub fn explain(
     }
 }
 
+/// `runix job approve PIPELINE JOB --server …`: a manual job approved; it runs, then
+/// the jobs that waited for it.
+pub fn approve(
+    pipeline: u64,
+    job: &str,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(protocol::PipelineView, usize), String> {
+        let before: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let index = before
+            .jobs
+            .iter()
+            .position(|j| j.id == job)
+            .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
+        let after: protocol::PipelineView = parse(calls.post(
+            &format!("{}/jobs/{index}/approve", protocol::pipeline(pipeline)),
+            &serde_json::json!({}),
+        )?)?;
+        Ok((after, index))
+    })();
+    match result {
+        Ok((view, index)) => {
+            // The jobs queued again with it: those that waited for it.
+            let with: Vec<&str> = view
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(i, j)| *i != index && j.state == protocol::JobState::Queued)
+                .map(|(_, j)| j.id.as_str())
+                .collect();
+            println!(
+                "{} {job} of pipeline #{pipeline} approved: queued{}",
+                paint.ok("✓"),
+                if with.is_empty() {
+                    String::new()
+                } else {
+                    format!(", with {}", with.join(", "))
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `runix job debug PIPELINE JOB --server …`: the job run again, alone, to be debugged;
 /// what is typed here goes to its shell, line by line, and what it prints comes back.
 /// The end of the input (Ctrl-D) ends the shell; so does `exit`, or its time.

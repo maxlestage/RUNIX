@@ -463,6 +463,16 @@ impl Db {
     }
 
     /// A pipeline paused, or resumed.
+    /// The manual jobs of a pipeline approved (`all`, or their names), as they are now.
+    pub async fn set_approve(&self, pipeline: u64, approve: &[String]) -> Result<(), Error> {
+        sqlx::query("UPDATE pipelines SET approve = $2 WHERE id = $1")
+            .bind(int(pipeline))
+            .bind(Json(approve))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_paused(&self, pipeline: u64, paused: bool) -> Result<(), Error> {
         sqlx::query("UPDATE pipelines SET paused = $2 WHERE id = $1")
             .bind(int(pipeline))

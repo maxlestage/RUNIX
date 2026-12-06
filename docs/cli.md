@@ -26,6 +26,7 @@ runix job logs test
 runix job logs "test (linux, stable)" --run 3
 runix job explain 12 test --server https://ci.example.org
 runix job debug 12 test --server https://ci.example.org --time 45m
+runix job approve 12 deploy --server https://ci.example.org
 runix tests
 runix tests --runs 50
 runix affected --since main

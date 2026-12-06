@@ -542,3 +542,60 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
         303
     );
 }
+
+#[test]
+fn a_manual_job_is_approved_from_its_page() {
+    let server = start("approve");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  deploy:\n    runner: linux\n    manual: true\n    steps:\n      - run: deploy\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(html.contains("waiting for approval"), "{html}");
+    assert!(
+        html.contains("action=\"/pipelines/1/jobs/0/approve\"><button>Approve and run</button>"),
+        "{html}"
+    );
+    // Signed out, nothing is approved.
+    let r = browser()
+        .post(format!("{server}/pipelines/1/jobs/0/approve"))
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers().get("location").unwrap(), "/login");
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(html.contains("waiting for approval"));
+    // Signed in: approved, back on its page, queued, the button gone.
+    let r = browser()
+        .post(format!("{server}/pipelines/1/jobs/0/approve"))
+        .header("Cookie", &session)
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers().get("location").unwrap(), "/pipelines/1/jobs/0");
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(html.contains("badge off\">queued"), "{html}");
+    assert!(html.contains("approved: queued"), "{html}");
+    assert!(!html.contains("Approve and run"));
+    // Again: refused, it waits no more.
+    let r = browser()
+        .post(format!("{server}/pipelines/1/jobs/0/approve"))
+        .header("Cookie", &session)
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 409);
+}
