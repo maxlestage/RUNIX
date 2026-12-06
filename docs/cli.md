@@ -31,6 +31,7 @@ runix job retry 12 test --server https://ci.example.org
 runix job history 12 test --server https://ci.example.org
 runix job follow 12 test --server https://ci.example.org --timestamps
 runix job follow 12 test --server https://ci.example.org --level warning
+runix job follow 12 test --server https://ci.example.org --json
 runix job diagnose 12 test --server https://ci.example.org
 runix tests
 runix tests --runs 50

@@ -71,7 +71,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
 .log .ln{display:inline-block;min-width:5ch;margin-right:12px;color:var(--dim);text-align:right;text-decoration:none;user-select:none}.log>span{display:block;padding-left:calc(5ch + 12px);text-indent:calc(-5ch - 12px)}.log .ln{text-indent:0}.log>span:target{background:#15202a}.log .ts{margin-right:10px;color:var(--dim);font-size:.92em;user-select:none}.log mark{background:#5c4a00;color:inherit;border-radius:3px}
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
-form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
+form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
@@ -1556,19 +1556,22 @@ pub(crate) async fn log_text(
     else {
         return not_found("No such job");
     };
-    let least = match asked.least() {
-        Ok(least) => least,
+    let how = match asked.rendering() {
+        Ok(how) => how,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
     (
         [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
+            (header::CONTENT_TYPE, crate::log_type(how).to_owned()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"pipeline-{id}-job-{index}.log\""),
+                format!(
+                    "attachment; filename=\"pipeline-{id}-job-{index}.{}\"",
+                    if how.json { "jsonl" } else { "log" }
+                ),
             ),
         ],
-        crate::log_text(&job.log, asked.timestamps, least),
+        crate::log_text(&job.log, 0, how),
     )
         .into_response()
 }
@@ -1946,7 +1949,25 @@ pub(crate) async fn job(
             for (number, line) in kept.iter().skip((current - 1) * LOG_PAGE).take(LOG_PAGE) {
                 let text = match needle {
                     Some(n) => marked(&plain(&line.text), n),
-                    None => ansi(&line.text),
+                    None => match crate::structured::object(&plain(&line.text)) {
+                        // A structured line: its message, then its fields.
+                        Some(fields) => {
+                            let (message, rest) = crate::structured::split(&fields);
+                            let mut shown = message.map_or_else(String::new, |m| {
+                                format!("<span class=\"msg\">{}</span>", esc(&m))
+                            });
+                            for (key, value) in &rest {
+                                let _ = write!(
+                                    shown,
+                                    "<wbr><span class=\"kv\"><span class=\"k\">{}</span>={}</span>",
+                                    esc(key),
+                                    esc(&crate::structured::shown(value))
+                                );
+                            }
+                            shown
+                        }
+                        None => ansi(&line.text),
+                    },
                 };
                 // When it was written: its time of day (UTC), the whole instant on hover.
                 let time = line.at.map_or_else(String::new, |at| {

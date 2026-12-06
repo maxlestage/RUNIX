@@ -450,7 +450,9 @@ Each line a step writes has a level, read from the line: `error`, `warning`, `in
 `::debug::…`; otherwise the tools say it the way they do: a first word `error:`,
 `error[E0308]:`, `fatal:`, `warning:`, `[warn]`, `debug:`, or in capitals `ERROR`, `WARN`,
 `INFO`, `DEBUG`, `TRACE`, also after a timestamp. Any other line is `info`, on stdout or
-stderr. The page of a job marks the errors and warnings, counts them and narrows its log
+stderr. A line that is a JSON object, as a program that writes structured logs prints it
+(`tracing`, pino, logrus, zap, structlog…), has the level of its `level`, `severity` or
+`lvl` field, and is shown as its message (`msg`, `message` or `event`) then its fields. The page of a job marks the errors and warnings, counts them and narrows its log
 to them; the API and `runix job follow --level warning` keep only those lines.
 
 ```yaml

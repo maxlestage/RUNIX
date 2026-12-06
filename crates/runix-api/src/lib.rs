@@ -48,6 +48,7 @@ mod teams;
 pub use assistant::{Assistant, LINES as ASSISTANT_LINES};
 mod secrets;
 mod simulate;
+mod structured;
 mod telemetry;
 mod tests;
 mod ui;
@@ -2979,6 +2980,7 @@ async fn pipeline(
 /// `?timestamps=true`: each line of a log after when it was written; `?level=warning`:
 /// only its lines of that level or worse (`error`, `warning`, `info`, `debug`);
 /// `?follow=true` (the API): its lines as they come, until the job ends.
+/// `?format=jsonl`: each line as a JSON object ([`protocol::LogEntry`]).
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct LogText {
     #[serde(default)]
@@ -2987,16 +2989,37 @@ pub(crate) struct LogText {
     pub(crate) follow: bool,
     #[serde(default)]
     pub(crate) level: Option<String>,
+    #[serde(default)]
+    pub(crate) format: Option<String>,
+}
+
+/// How a log is given: its lines of which level, as text (dated or not) or as JSON.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Rendering {
+    pub(crate) timestamps: bool,
+    pub(crate) least: Option<levels::Level>,
+    pub(crate) json: bool,
 }
 
 impl LogText {
-    /// The level asked, if any; an unknown one is refused.
-    pub(crate) fn least(&self) -> Result<Option<levels::Level>, String> {
-        self.level
+    /// What it asks; an unknown level or format is refused.
+    pub(crate) fn rendering(&self) -> Result<Rendering, String> {
+        let least = self
+            .level
             .as_deref()
             .filter(|l| !l.is_empty())
             .map(levels::Level::parse)
-            .transpose()
+            .transpose()?;
+        let json = match self.format.as_deref().unwrap_or("") {
+            "" | "text" => false,
+            "jsonl" => true,
+            other => return Err(format!("format `{other}`: text or jsonl")),
+        };
+        Ok(Rendering {
+            timestamps: self.timestamps,
+            least,
+            json,
+        })
     }
 }
 
@@ -3005,13 +3028,7 @@ const FOLLOW_EVERY: Duration = Duration::from_millis(200);
 
 /// The log of a job as it is written: its lines so far, then each new one, until the
 /// job is done (or its pipeline is no more, or the one who follows it goes away).
-fn follow(
-    server: Shared,
-    id: u64,
-    job: usize,
-    timestamps: bool,
-    least: Option<levels::Level>,
-) -> Response {
+fn follow(server: Shared, id: u64, job: usize, how: Rendering) -> Response {
     let (reader, mut writer) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
@@ -3030,7 +3047,7 @@ fn follow(
                 let from = sent.min(j.log.len());
                 sent = j.log.len();
                 (
-                    log_text(&j.log[from..], timestamps, least),
+                    log_text(&j.log[from..], from, how),
                     matches!(j.state, JobState::Done(_)),
                 )
             };
@@ -3049,10 +3066,7 @@ fn follow(
     });
     (
         [
-            (
-                axum::http::header::CONTENT_TYPE,
-                "text/plain; charset=utf-8",
-            ),
+            (axum::http::header::CONTENT_TYPE, log_type(how)),
             (axum::http::header::CACHE_CONTROL, "no-cache"),
             // Not held back by a proxy that buffers (nginx).
             (
@@ -3078,15 +3092,19 @@ async fn log(
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
     };
-    let least = match asked.least() {
-        Ok(least) => least,
+    let how = match asked.rendering() {
+        Ok(how) => how,
         Err(e) => return refuse(StatusCode::BAD_REQUEST, &e).into_response(),
     };
     if asked.follow {
         drop(inner);
-        return follow(server.clone(), id, job, asked.timestamps, least);
+        return follow(server.clone(), id, job, how);
     }
-    log_text(&p.jobs[job].log, asked.timestamps, least).into_response()
+    (
+        [(axum::http::header::CONTENT_TYPE, log_type(how))],
+        log_text(&p.jobs[job].log, 0, how),
+    )
+        .into_response()
 }
 
 async fn job_history(
@@ -3173,25 +3191,39 @@ pub(crate) fn runs(pipelines: &[Pipeline], of: &Pipeline, job: usize) -> Vec<pro
 /// A log as text: each line after the stream it came from (`  out | …`), and after
 /// when it was written with `timestamps` (`2026-12-06T08:40:01.123Z   out | …`; blank
 /// for a line kept before lines were dated); with `least`, only the lines of that level
-/// or worse.
-pub(crate) fn log_text(log: &[Line], timestamps: bool, least: Option<levels::Level>) -> String {
+/// or worse; with `json`, a [`protocol::LogEntry`] a line. `log` starts after line
+/// `before` of the whole log.
+pub(crate) fn log_text(log: &[Line], before: usize, how: Rendering) -> String {
     let mut text = String::new();
-    for line in log
+    for (number, line) in log
         .iter()
-        .filter(|l| least.is_none_or(|least| levels::level(l) >= least))
+        .enumerate()
+        .map(|(i, l)| (before + i + 1, l))
+        .filter(|(_, l)| how.least.is_none_or(|least| levels::level(l) >= least))
     {
-        let mark = match line.stream {
-            Stream::Runix => "runix",
-            Stream::Stdout => "out",
-            Stream::Stderr => "err",
-        };
-        if timestamps {
+        if how.json {
+            let entry = structured::entry(number, line);
+            text.push_str(&serde_json::to_string(&entry).expect("an entry serializes"));
+            text.push('\n');
+            continue;
+        }
+        if how.timestamps {
             let at = line.at.map(instant).unwrap_or_default();
             text.push_str(&format!("{at:<24} "));
         }
+        let mark = structured::stream_name(line.stream);
         text.push_str(&format!("{mark:>5} | {}\n", line.text));
     }
     text
+}
+
+/// The type of a log as [`log_text`] gives it.
+pub(crate) fn log_type(how: Rendering) -> &'static str {
+    if how.json {
+        "application/x-ndjson"
+    } else {
+        "text/plain; charset=utf-8"
+    }
 }
 
 /// Milliseconds since 1970, as `2026-12-06T08:40:01.123Z`.

@@ -1653,6 +1653,11 @@ enum JobCommand {
         /// details) or debug.
         #[arg(long)]
         level: Option<String>,
+        /// Each line as a JSON object, one a line (JSON Lines): its number, stream,
+        /// time, level and text, and for a line that is itself JSON, its message and
+        /// fields.
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -3084,6 +3089,7 @@ fn main() -> ExitCode {
                     job,
                     timestamps,
                     level,
+                    json,
                     server,
                     token,
                 },
@@ -3092,6 +3098,7 @@ fn main() -> ExitCode {
             &job,
             timestamps,
             level.as_deref(),
+            json,
             &server,
             token,
             &paint,

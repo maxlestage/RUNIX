@@ -2762,6 +2762,16 @@ fn the_log_of_a_running_job_followed_from_the_command_line() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(dated.starts_with("20") && dated.contains('T'), "{dated}");
 
+    // As JSON Lines: a JSON object a line.
+    let out = run(&["job", "follow", "1", "slow", "--json", "--level", "warning"]);
+    assert!(out.status.success(), "{out:?}");
+    let entry: runix_runner::protocol::LogEntry = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(
+        (entry.level.as_str(), entry.text.as_str()),
+        ("warning", "warning: slow")
+    );
+
     // Only its warnings and errors.
     let out = run(&["job", "follow", "1", "slow", "--level", "warning"]);
     assert!(out.status.success(), "{out:?}");
