@@ -1920,10 +1920,23 @@ pub(crate) async fn job(
         let _ = write!(
             body,
             "<p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a><a href=\"/pipelines/{id}/jobs/{index}/log.txt?timestamps=true\" download>with timestamps</a></p>",
-            if kept.len() == job.log.len() {
-                format!("{} lines", job.log.len())
-            } else {
-                format!("{} of {} lines", kept.len(), job.log.len())
+            {
+                let mut count = if kept.len() == job.log.len() {
+                    format!("{} lines", job.log.len())
+                } else {
+                    format!("{} of {} lines", kept.len(), job.log.len())
+                };
+                // How the database keeps it, once the job ended.
+                if let Some(p) = job.packed.filter(|p| p.raw > 0) {
+                    let _ = write!(
+                        count,
+                        " · {}, kept compressed in {} ({}% saved)",
+                        size(p.raw),
+                        size(p.stored),
+                        100u64.saturating_sub(p.stored * 100 / p.raw)
+                    );
+                }
+                count
             }
         );
         if kept.is_empty() {

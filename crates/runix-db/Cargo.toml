@@ -20,6 +20,7 @@ runix-tests = { path = "../runix-tests" }
 runix-workflow = { path = "../runix-workflow" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = "1.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "json", "migrate", "macros"] }
 
 [dev-dependencies]

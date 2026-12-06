@@ -93,6 +93,47 @@ pub struct JobRow {
 pub struct Stored {
     pub pipeline: PipelineRow,
     pub jobs: Vec<(JobRow, Vec<Line>)>,
+    /// For each job, how much of its log is kept compressed.
+    pub packed: Vec<Option<Packed>>,
+}
+
+/// The part of the log of a job kept compressed: its first `lines` lines, `raw` bytes
+/// as JSON lines, `stored` once compressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Packed {
+    pub lines: usize,
+    pub raw: u64,
+    pub stored: u64,
+}
+
+/// Lines as JSON lines, compressed with gzip.
+fn compress(lines: &[Line]) -> Result<(u64, Vec<u8>), Error> {
+    use std::io::Write;
+    let mut raw = Vec::new();
+    for line in lines {
+        serde_json::to_writer(&mut raw, line)
+            .map_err(|e| Error::Decode(format!("a compressed log: {e}").into()))?;
+        raw.push(b'\n');
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&raw)
+        .and_then(|()| gz.finish())
+        .map(|data| (raw.len() as u64, data))
+        .map_err(|e| Error::Decode(format!("a compressed log: {e}").into()))
+}
+
+/// The lines [`compress`] packed.
+fn decompress(data: &[u8]) -> Result<Vec<Line>, Error> {
+    use std::io::BufRead;
+    let mut lines = Vec::new();
+    for line in std::io::BufReader::new(flate2::read::GzDecoder::new(data)).lines() {
+        let line = line.map_err(|e| Error::Decode(format!("a compressed log: {e}").into()))?;
+        lines.push(
+            serde_json::from_str(&line)
+                .map_err(|e| Error::Decode(format!("a compressed log: {e}").into()))?,
+        );
+    }
+    Ok(lines)
 }
 
 /// How long a job took on a machine, when it passed.
@@ -365,6 +406,65 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Keeps the log of job `index` compressed: its lines still kept one by one join
+    /// those already packed, then go. `None` when it had none to pack.
+    pub async fn pack_lines(&self, pipeline: u64, index: usize) -> Result<Option<Packed>, Error> {
+        let mut tx = self.pool.begin().await?;
+        let before =
+            sqlx::query("SELECT data FROM job_logs WHERE pipeline = $1 AND index = $2 FOR UPDATE")
+                .bind(int(pipeline))
+                .bind(int32(index))
+                .fetch_optional(&mut *tx)
+                .await?;
+        let mut log = match before {
+            Some(row) => decompress(&row.try_get::<Vec<u8>, _>("data")?)?,
+            None => Vec::new(),
+        };
+        let rows = sqlx::query(
+            "SELECT line, stream, text, at FROM job_lines
+             WHERE pipeline = $1 AND index = $2 AND line >= $3 ORDER BY line",
+        )
+        .bind(int(pipeline))
+        .bind(int32(index))
+        .bind(int32(log.len()))
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        for row in rows {
+            // In order, without a gap: a line missing ends what can be packed.
+            if usize::try_from(row.try_get::<i32, _>("line")?).ok() != Some(log.len()) {
+                break;
+            }
+            log.push(line_of(&row)?);
+        }
+        let (raw, data) = compress(&log)?;
+        sqlx::query(
+            "INSERT INTO job_logs (pipeline, index, lines, raw, data) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (pipeline, index) DO UPDATE SET lines = $3, raw = $4, data = $5",
+        )
+        .bind(int(pipeline))
+        .bind(int32(index))
+        .bind(int32(log.len()))
+        .bind(int(raw))
+        .bind(&data)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM job_lines WHERE pipeline = $1 AND index = $2 AND line < $3")
+            .bind(int(pipeline))
+            .bind(int32(index))
+            .bind(int32(log.len()))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(Packed {
+            lines: log.len(),
+            raw,
+            stored: data.len() as u64,
+        }))
     }
 
     /// Sets a secret, sealed; replaces it if it exists (rotation).
@@ -1185,11 +1285,16 @@ impl Db {
             .fetch_all(&self.pool)
             .await?;
             let lines = sqlx::query(
-                "SELECT index, stream, text, at FROM job_lines WHERE pipeline = $1 ORDER BY index, line",
+                "SELECT index, line, stream, text, at FROM job_lines WHERE pipeline = $1 ORDER BY index, line",
             )
             .bind(id)
             .fetch_all(&self.pool)
             .await?;
+            let logs =
+                sqlx::query("SELECT index, lines, raw, data FROM job_logs WHERE pipeline = $1")
+                    .bind(id)
+                    .fetch_all(&self.pool)
+                    .await?;
             let mut out: Vec<(JobRow, Vec<Line>)> = Vec::with_capacity(jobs.len());
             for job in jobs {
                 out.push((
@@ -1222,24 +1327,47 @@ impl Db {
                     Vec::new(),
                 ));
             }
+            // What is packed first, then the lines kept one by one after it.
+            let mut packed: Vec<Option<Packed>> = vec![None; out.len()];
+            for log in logs {
+                let index = usize::try_from(log.try_get::<i32, _>("index")?).unwrap_or(0);
+                if let Some((_, lines)) = out.get_mut(index) {
+                    let data: Vec<u8> = log.try_get("data")?;
+                    *lines = decompress(&data)?;
+                    packed[index] = Some(Packed {
+                        lines: lines.len(),
+                        raw: u64::try_from(log.try_get::<i64, _>("raw")?).unwrap_or(0),
+                        stored: data.len() as u64,
+                    });
+                }
+            }
             for line in lines {
                 let index = usize::try_from(line.try_get::<i32, _>("index")?).unwrap_or(0);
-                let stream: String = line.try_get("stream")?;
-                if let Some((_, log)) = out.get_mut(index) {
-                    log.push(Line {
-                        stream: decode("stream", serde_json::Value::String(stream))?,
-                        text: line.try_get("text")?,
-                        at: millis(line.try_get("at")?),
-                    });
+                let number = usize::try_from(line.try_get::<i32, _>("line")?).unwrap_or(0);
+                if let Some((_, log)) = out.get_mut(index)
+                    && number >= packed[index].map_or(0, |p| p.lines)
+                {
+                    log.push(line_of(&line)?);
                 }
             }
             stored.push(Stored {
                 pipeline,
                 jobs: out,
+                packed,
             });
         }
         Ok(stored)
     }
+}
+
+/// A line of a log, from its row in job_lines.
+fn line_of(row: &sqlx::postgres::PgRow) -> Result<Line, Error> {
+    let stream: String = row.try_get("stream")?;
+    Ok(Line {
+        stream: decode("stream", serde_json::Value::String(stream))?,
+        text: row.try_get("text")?,
+        at: millis(row.try_get("at")?),
+    })
 }
 
 /// Milliseconds since 1970, as kept.

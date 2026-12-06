@@ -10,7 +10,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
 ```
 
 - **Database** (`--database`, or `RUNIX_DATABASE_URL`): PostgreSQL keeps the agents
-  (and their secrets, as SHA-256), the pipelines, their jobs and logs, the secrets
+  (and their secrets, as SHA-256), the pipelines, their jobs and logs (the log of a job
+  that ended is kept compressed, gzip, in one row: often a tenth of its size or less;
+  the lines of a later attempt join it), the secrets
   (encrypted), the releases, the environments and their journal, the nodes of a
   cluster and the audit trail. Its schema is brought up to date when the server starts
   (migrations in `crates/runix-db/migrations`). A server that restarts on its database
