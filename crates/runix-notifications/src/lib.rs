@@ -32,7 +32,8 @@
 //! credential found in a log or an artifact), `stuck` (a job no online machine can run,
 //! for `stuck_after`), `slow` (a job that runs for `slow_after`), `runner` (an agent
 //! went offline, not heard from for the server's `--offline-after`, or came back
-//! online). A channel with
+//! online), `quota` (a pipeline whose jobs wait for the quota of its organisation: as
+//! many of its jobs run at once as it may). A channel with
 //! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets them in its own format,
 //! one after the other, in the order they happened.
 //!
@@ -54,7 +55,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     /// `failed`, `passed`, `cancelled`, `approval`, `deployment`, `security`, `stuck`,
-    /// `slow` or `runner`.
+    /// `slow`, `runner` or `quota`.
     pub event: &'static str,
     pub title: String,
     pub text: String,
@@ -76,7 +77,7 @@ pub const DEFAULT_EVENTS: [&str; 7] = [
     "runner",
 ];
 /// Every event there is.
-pub const EVENTS: [&str; 9] = [
+pub const EVENTS: [&str; 10] = [
     "failed",
     "passed",
     "cancelled",
@@ -86,6 +87,7 @@ pub const EVENTS: [&str; 9] = [
     "stuck",
     "slow",
     "runner",
+    "quota",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

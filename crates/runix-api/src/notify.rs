@@ -44,11 +44,45 @@ fn events(
                 ));
             }
         }
-        // A job no online machine can run (not one that waits for a busy one), for
-        // long enough.
+        // Jobs held by the quota of the organisation: told once for the pipeline.
+        if !p.done && !p.paused {
+            let held = p
+                .jobs
+                .iter()
+                .zip(&p.plan.jobs)
+                .filter(|(job, _)| job.state == JobState::Queued)
+                .filter_map(|(job, planned)| {
+                    let why = job.waiting.as_deref()?;
+                    why.starts_with(crate::QUOTA_WAIT).then_some((planned, why))
+                })
+                .collect::<Vec<_>>();
+            if let Some((_, why)) = held.first() {
+                let jobs: Vec<&str> = held
+                    .iter()
+                    .map(|(planned, _)| planned.id.as_str())
+                    .collect();
+                out.push((
+                    format!("quota:{}", p.id),
+                    base(
+                        "quota",
+                        format!(
+                            "{} #{} waits for the quota of its organisation",
+                            p.plan.name, p.id
+                        ),
+                        format!("{}: {why}", jobs.join(", ")),
+                    ),
+                ));
+            }
+        }
+        // A job no online machine can run (not one that waits for a busy one, nor for the
+        // quota of its organisation), for long enough.
         if !p.done && !p.paused {
             for (job, planned) in p.jobs.iter().zip(&p.plan.jobs) {
-                let Some(why) = job.waiting.as_deref() else {
+                let Some(why) = job
+                    .waiting
+                    .as_deref()
+                    .filter(|why| !why.starts_with(crate::QUOTA_WAIT))
+                else {
                     continue;
                 };
                 let long = job

@@ -212,6 +212,9 @@ fn running_by_organisation(pipelines: &[Pipeline]) -> std::collections::HashMap<
     running
 }
 
+/// How the reason a job waits for the quota of its organisation starts.
+const QUOTA_WAIT: &str = "the quota of the organisation ";
+
 /// Why a job of `repository` waits for its organisation, if its quota is reached.
 fn over_quota(
     quotas: &[Quota],
@@ -223,7 +226,7 @@ fn over_quota(
     let now = running.get(&organisation).copied().unwrap_or(0);
     (now >= quota.jobs).then(|| {
         format!(
-            "the quota of the organisation {organisation}: {} job{} at once, {now} running",
+            "{QUOTA_WAIT}{organisation}: {} job{} at once, {now} running",
             quota.jobs,
             if quota.jobs == 1 { "" } else { "s" }
         )
