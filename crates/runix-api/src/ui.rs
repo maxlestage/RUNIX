@@ -74,7 +74,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
 form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.log .kv{margin-left:12px;color:var(--muted);overflow-wrap:anywhere}.log .kv .k{color:var(--violet)}.log .ts+wbr+.kv{margin-left:0}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
-.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .cpu{fill:var(--orange)}.chart .memory{fill:var(--blue)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
+.chart{margin:10px 0 0;padding:10px 12px 8px;border:1px solid var(--line);border-radius:14px;background:#030506}.chart svg{display:block;width:100%;height:140px;margin:4px 0}.chart .axis{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:.8rem}.chart .hit{fill:transparent}.chart g:hover .hit{fill:#15202a}.chart .ok{fill:var(--green)}.chart .bad{fill:var(--red)}.chart .other{fill:var(--dim)}.chart .one{fill:var(--blue)}.chart .reused{fill:var(--teal)}.chart .machine{fill:var(--violet)}.chart .download{fill:var(--blue)}.chart .build{fill:var(--violet)}.chart .test{fill:var(--teal)}.chart .cpu{fill:var(--orange)}.chart .used{fill:var(--green)}.chart .memory{fill:var(--blue)}.chart .release{fill:var(--orange)}.chart .rollback{fill:var(--amber)}.chart line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.chart .base{stroke:#3a4a55}.legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:8px 0 0;color:var(--muted);font-size:.85rem}.legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px;white-space:nowrap}.legend .key{display:inline-block;width:10px;height:10px;border-radius:2px}.key.ok{background:var(--green)}.key.bad{background:var(--red)}.key.other{background:var(--dim)}.key.rollback{background:var(--amber)}.key.download{background:var(--blue)}.key.build{background:var(--violet)}.key.test{background:var(--teal)}.levels .pill{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none;color:var(--muted);border:1px solid var(--line)}.levels b.pill{color:var(--fg);border-color:var(--teal);font-weight:500}.scroll{overflow-x:auto;margin-top:12px}.chart figcaption{color:var(--muted);font-size:.85rem;margin-bottom:6px}.figs{border-collapse:collapse;width:100%;font-size:.85rem}.figs th,.figs td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}.figs th:first-child,.figs td:first-child{text-align:left}.figs th{color:var(--dim);font-weight:500}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
 @media (prefers-reduced-motion:no-preference){.dag .run rect{animation:pulse 1.2s infinite}.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
@@ -2333,6 +2333,8 @@ pub(crate) async fn analytics(
     if !signed_in(&mut inner, &headers) {
         return to_login();
     }
+    // The agents not heard from are offline from when they were last heard from.
+    inner.sweep(server.config.offline_after);
     let days = match asked.since.as_deref().filter(|s| !s.is_empty()) {
         None => 30,
         Some(text) => match runix_workflow::units::parse_duration(text) {
@@ -2451,7 +2453,6 @@ pub(crate) async fn analytics(
             }
         }
     }
-    drop(inner);
     let date = |day: u64| crate::guard::iso8601(day * 86_400)[..10].to_owned();
     let label = |i: usize| date(first + i as u64);
 
@@ -2503,8 +2504,16 @@ pub(crate) async fn analytics(
     } else {
         String::new()
     };
+    // The runners serve every project too.
+    let runners = if everything {
+        runners(&inner.agents, &inner.pipelines, first, now_ms(), &label)
+    } else {
+        String::new()
+    };
+    drop(inner);
     if all.pipelines() == 0 {
         body.push_str("<p class=\"empty\">No pipeline started in this period.</p>");
+        body.push_str(&runners);
         body.push_str(&delivery);
         return page(StatusCode::OK, "Analytics", false, true, &body);
     }
@@ -2725,6 +2734,7 @@ pub(crate) async fn analytics(
         );
     }
 
+    body.push_str(&runners);
     body.push_str(&delivery);
 
     // The same, as figures: the days that had pipelines, the latest first.
@@ -2763,6 +2773,125 @@ pub(crate) async fn analytics(
     }
     body.push_str("</tbody></table></div>");
     page(StatusCode::OK, "Analytics", false, true, &body)
+}
+
+/// How available the runners were over the period (the share of it they were online)
+/// and how much of their capacity their jobs used (the time their jobs ran, over the
+/// time they were online times how many jobs they run at once): day by day, then runner
+/// by runner.
+fn runners(
+    agents: &[crate::Agent],
+    pipelines: &[crate::Pipeline],
+    first: u64,
+    now: u64,
+    label: &dyn Fn(usize) -> String,
+) -> String {
+    use runix_runner::analytics::overlap;
+    let mut body = String::from("<h2>Runners</h2>");
+    if agents.is_empty() {
+        body.push_str("<p class=\"empty\">No runner registered.</p>");
+        return body;
+    }
+    let from = first * 86_400_000;
+    let days = (now / 86_400_000 + 1).saturating_sub(first) as usize;
+    // Runner by runner: the periods it was online, those its jobs ran.
+    type Periods = Vec<(u64, u64)>;
+    let runners: Vec<(&crate::Agent, Periods, Periods)> = agents
+        .iter()
+        .map(|a| {
+            let ran = pipelines
+                .iter()
+                .flat_map(|p| &p.jobs)
+                .filter(|j| j.agent_id.as_deref() == Some(a.id.as_str()))
+                .filter_map(|j| {
+                    let started = crate::epoch_millis(j.started?);
+                    Some((
+                        started,
+                        j.ended.map_or(now, crate::epoch_millis).max(started),
+                    ))
+                })
+                .collect();
+            (a, a.online_periods(now), ran)
+        })
+        .collect();
+    // In a window: the capacity online (milliseconds a job could run) and the time jobs ran.
+    let used = |from: u64, to: u64| {
+        runners
+            .iter()
+            .fold((0u64, 0u64), |(capacity, busy), (a, online, ran)| {
+                (
+                    capacity + overlap(online, from, to) * a.capacity as u64,
+                    busy + overlap(ran, from, to),
+                )
+            })
+    };
+    let share = |part: u64, whole: u64| {
+        (whole > 0).then(|| (part as f64 * 100.0 / whole as f64).min(100.0))
+    };
+    let percent = |p: Option<f64>| p.map_or_else(|| "–".to_owned(), |p| format!("{p:.0}%"));
+    let window = now.saturating_sub(from);
+    let online: u64 = runners.iter().map(|(_, o, _)| overlap(o, from, now)).sum();
+    let (capacity, busy) = used(from, now);
+    body.push_str("<ul class=\"stats\">");
+    stat(&mut body, "", &runners.len().to_string(), "runners");
+    stat(
+        &mut body,
+        "",
+        &percent(share(online, window * runners.len() as u64)),
+        "of the period they were online",
+    );
+    stat(
+        &mut body,
+        "",
+        &percent(share(busy, capacity)),
+        "of their capacity online their jobs used",
+    );
+    body.push_str("</ul>");
+    chart(
+        &mut body,
+        "Share of the capacity of the runners online their jobs used, a day",
+        "100%",
+        &(0..days)
+            .map(|i| {
+                let start = (first + i as u64) * 86_400_000;
+                let (capacity, busy) = used(start, (start + 86_400_000).min(now));
+                let used = share(busy, capacity);
+                (
+                    match used {
+                        None => format!("{}: no runner online", label(i)),
+                        Some(p) => format!(
+                            "{}: {p:.0}% used ({} of jobs for {} of capacity online)",
+                            label(i),
+                            took(Duration::from_millis(busy)),
+                            took(Duration::from_millis(capacity))
+                        ),
+                    },
+                    vec![("used", used.unwrap_or(0.0) / 100.0)],
+                )
+            })
+            .collect::<Vec<_>>(),
+        (&label(0), &label(days.saturating_sub(1))),
+    );
+    body.push_str("<div class=\"scroll\"><table class=\"figs\"><thead><tr><th>Runner</th><th>Machine</th><th>At once</th><th>Online</th><th>Capacity used</th><th>Jobs</th><th>Now</th></tr></thead><tbody>");
+    for (a, online, ran) in &runners {
+        let up = overlap(online, from, now);
+        let m = &a.profile.machine;
+        let _ = write!(
+            body,
+            "<tr><td>{}</td><td>{} {}</td><td>{}</td><td>{} · {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&a.name),
+            esc(&m.platform),
+            esc(&m.architecture),
+            a.capacity,
+            took(Duration::from_millis(up)),
+            percent(share(up, window)),
+            percent(share(overlap(ran, from, now), up * a.capacity as u64)),
+            ran.iter().filter(|&&(started, _)| started >= from).count(),
+            if a.online { "online" } else { "offline" }
+        );
+    }
+    body.push_str("</tbody></table></div>");
+    body
 }
 
 /// How often the team delivered, day by day: the releases made (and published), the

@@ -32,6 +32,8 @@ pub struct AgentRow {
     pub paused: bool,
     /// When it was revoked (seconds since the epoch): it is refused.
     pub revoked_at: Option<u64>,
+    /// The periods it was online that ended, [from, to) in milliseconds since 1970.
+    pub presence: Vec<(u64, u64)>,
 }
 
 /// A pipeline, as it is kept.
@@ -277,10 +279,10 @@ impl Db {
         sqlx::query(
             "INSERT INTO agents
                  (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                  revoked_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                  revoked_at, presence)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (id) DO UPDATE SET name = $3, profile = $5, capacity = $6,
-                 organisations = $7, paused = $8, revoked_at = $9",
+                 organisations = $7, paused = $8, revoked_at = $9, presence = $10",
         )
         .bind(&agent.id)
         .bind(int(agent.seq))
@@ -291,6 +293,7 @@ impl Db {
         .bind(Json(&agent.organisations))
         .bind(agent.paused)
         .bind(agent.revoked_at.map(int))
+        .bind(Json(&agent.presence))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -300,7 +303,7 @@ impl Db {
     pub async fn agents(&self) -> Result<Vec<AgentRow>, Error> {
         let rows = sqlx::query(
             "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                    revoked_at
+                    revoked_at, presence
              FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
@@ -322,6 +325,7 @@ impl Db {
                     revoked_at: row
                         .try_get::<Option<i64>, _>("revoked_at")?
                         .and_then(|t| u64::try_from(t).ok()),
+                    presence: decode("presence", row.try_get("presence")?)?,
                 })
             })
             .collect()

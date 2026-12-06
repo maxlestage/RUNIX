@@ -1834,9 +1834,9 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             "{value} {what}: {html}"
         );
     }
-    // A bar a day of the 30 days in each of the six charts, today's in parts, its figures
+    // A bar a day of the 30 days in each of the seven charts, today's in parts, its figures
     // in its tooltip.
-    assert_eq!(html.matches("<rect class=\"hit\"").count(), 6 * 30);
+    assert_eq!(html.matches("<rect class=\"hit\"").count(), 7 * 30);
     assert!(
         html.contains(&format!(
             "<title>{today}: 1 passed, 1 failed, 1 other</title>"
@@ -1870,6 +1870,27 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         html.contains("<td>2s</td><td>3s</td><td>4s</td><td>3.0 s</td><td>64.0 MB</td></tr>"),
         "{html}"
     );
+    // The runner: online since it registered, its two jobs run, how much of its
+    // capacity they used.
+    assert!(html.contains("<h2>Runners</h2>"), "{html}");
+    assert!(html.contains("<li><b class=\"\">1</b><span>runners</span></li>"));
+    let row = html
+        .split("<tr><td>box</td>")
+        .nth(1)
+        .and_then(|rest| rest.split("</tr>").next())
+        .unwrap_or_else(|| panic!("{html}"));
+    assert!(
+        row.starts_with("<td>linux x86_64</td><td>1</td><td>0s · 0%</td>"),
+        "{row}"
+    );
+    assert!(row.ends_with("<td>2</td><td>online</td>"), "{row}");
+    // Today, a share of its capacity online used, with what it is made of.
+    let used = html.split(&format!("<title>{today}: ")).any(|rest| {
+        rest.split("</title>")
+            .next()
+            .is_some_and(|t| t.contains("% used (") && t.contains(" of capacity online)"))
+    });
+    assert!(used, "{html}");
     // What the jobs consumed: their CPU time together, the most memory one held.
     for (value, what) in [
         ("3.0 s", "CPU time of the jobs"),
@@ -1897,7 +1918,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
     // Another period; one that is not.
     let (_, week, _) = get(&format!("{server}/analytics?since=7d"), Some(&session));
     assert!(week.contains("<b class=\"pill\">7 days</b>"));
-    assert_eq!(week.matches("<rect class=\"hit\"").count(), 6 * 7);
+    assert_eq!(week.matches("<rect class=\"hit\"").count(), 7 * 7);
     let (code, _, _) = get(&format!("{server}/analytics?since=forever"), Some(&session));
     assert_eq!(code, 400);
 

@@ -74,6 +74,10 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         organisations: vec!["acme".into()],
         paused: true,
         revoked_at: Some(1_700_000_000),
+        presence: vec![
+            (1_700_000_000_000, 1_700_000_360_000),
+            (1_700_000_900_000, 1_700_001_000_000),
+        ],
     };
     db.save_agent(&agent).await.unwrap();
     assert_eq!(db.agents().await.unwrap(), vec![agent.clone()]);
@@ -211,6 +215,7 @@ async fn the_database_refuses_what_makes_no_sense() {
         organisations: Vec::new(),
         paused: false,
         revoked_at: None,
+        presence: Vec::new(),
     };
     db.save_agent(&agent).await.unwrap();
     // The same secret for another agent.

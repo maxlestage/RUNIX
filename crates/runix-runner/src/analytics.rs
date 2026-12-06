@@ -514,9 +514,28 @@ pub fn compare(
         .collect()
 }
 
+/// How long periods (from, to), in milliseconds, that do not overlap, cover of the
+/// window [from, to): the time an agent was online in a period, the time a job ran in a day.
+pub fn overlap(spans: &[(u64, u64)], from: u64, to: u64) -> u64 {
+    spans
+        .iter()
+        .map(|&(start, end)| end.min(to).saturating_sub(start.max(from)))
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_periods_cover_of_a_window() {
+        let spans = [(0, 10), (20, 30), (40, 100)];
+        assert_eq!(overlap(&spans, 0, 100), 80);
+        assert_eq!(overlap(&spans, 5, 25), 10);
+        assert_eq!(overlap(&spans, 30, 40), 0);
+        assert_eq!(overlap(&spans, 90, 200), 10);
+        assert_eq!(overlap(&[], 0, 100), 0);
+    }
     use crate::protocol::{JobView, Source};
 
     fn job(id: &str, status: Status, times: [u64; 3]) -> JobView {

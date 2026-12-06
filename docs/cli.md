@@ -227,8 +227,9 @@ building (`cargo build`, `make`, `npm run build`, `go build`…), testing (`carg
 `pytest`, `npm test`, `make check`…) or something else, each step timed from its dated
 `$ command` line in the log to the next one and judged by its first command that says
 one; the resources the jobs consumed, as their agents measured them (their CPU time
-together, the most memory a job held, the largest workspace one left); then the
-deliveries: the releases made
+together, the most memory a job held, the largest workspace one left); the runners,
+how long each was online (the server keeps the periods, over a restart too) and how
+much of its capacity online its jobs used; then the deliveries: the releases made
 (and published), the deployments (the failed ones) and the rollbacks of each day.
 
 `runix analytics` reads the pipelines, the releases and the journals of the
