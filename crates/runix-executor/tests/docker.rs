@@ -331,3 +331,23 @@ fn a_restricted_container_reaches_only_its_hosts() {
     }
     assert_eq!(leftover_containers("fenced"), "");
 }
+
+#[test]
+fn the_variables_of_a_job_reach_its_container() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("variables");
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "env:\n  GREETING: hello\njobs:\n  vars:\n    runner: linux\n    container: {IMAGE}\n    env:\n      PLACE: 'a container'\n    steps:\n      - run: echo \"$GREETING from $PLACE\"\n"
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    assert!(
+        lines.contains(&"hello from a container".to_owned()),
+        "{lines:#?}"
+    );
+    assert_eq!(leftover_containers("vars"), "");
+}

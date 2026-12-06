@@ -107,38 +107,60 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
         },
     };
     let top_fast_finish = document.fast_finish;
-    let (name, trigger, concurrency, priority, fast_finish, jobs) =
-        match (document.pipeline, document.jobs) {
-            (Some(_), Some(_)) => {
-                return Err(Error::Invalid(vec![
-                    "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
-                ]));
-            }
-            (Some(pipeline), None) => (
-                pipeline.name.or(document.name),
-                pipeline.trigger,
-                pipeline.concurrency,
-                pipeline.priority.unwrap_or_default(),
-                pipeline.fast_finish.or(top_fast_finish).unwrap_or(false),
-                pipeline.jobs,
-            ),
-            (None, Some(jobs)) => (
-                document.name,
-                None,
-                None,
-                Default::default(),
-                top_fast_finish.unwrap_or(false),
-                jobs,
-            ),
-            (None, None) => (
-                document.name,
-                None,
-                None,
-                Default::default(),
-                false,
-                IndexMap::new(),
-            ),
-        };
+    let top_env = document.env;
+    let (name, trigger, concurrency, priority, fast_finish, env, mut jobs) = match (
+        document.pipeline,
+        document.jobs,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Invalid(vec![
+                "jobs are declared twice: under `pipeline:` and at the top of the file".into(),
+            ]));
+        }
+        (Some(pipeline), None) => (
+            pipeline.name.or(document.name),
+            pipeline.trigger,
+            pipeline.concurrency,
+            pipeline.priority.unwrap_or_default(),
+            pipeline.fast_finish.or(top_fast_finish).unwrap_or(false),
+            if pipeline.env.is_empty() {
+                top_env
+            } else {
+                if !top_env.is_empty() {
+                    problems.push(
+                            "variables are declared twice: under `pipeline:` and at the top of the file"
+                                .into(),
+                        );
+                }
+                pipeline.env
+            },
+            pipeline.jobs,
+        ),
+        (None, Some(jobs)) => (
+            document.name,
+            None,
+            None,
+            Default::default(),
+            top_fast_finish.unwrap_or(false),
+            top_env,
+            jobs,
+        ),
+        (None, None) => (
+            document.name,
+            None,
+            None,
+            Default::default(),
+            false,
+            top_env,
+            IndexMap::new(),
+        ),
+    };
+    // The variables of the workflow go to every job, under those it declares itself.
+    for job in jobs.values_mut() {
+        let own = std::mem::take(&mut job.env);
+        job.env = env.clone();
+        job.env.extend(own);
+    }
     let workflow = Workflow {
         version,
         project: document.project,
@@ -193,6 +215,10 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     if let Some(container) = &job.container {
         texts.push(container.image());
     }
+    texts.extend(job.env.values().filter_map(|v| match v {
+        model::Scalar::Text(t) => Some(t.as_str()),
+        _ => None,
+    }));
     texts.extend(job.toolchains.values().filter_map(|v| match v {
         model::Scalar::Text(t) => Some(t.as_str()),
         _ => None,
@@ -275,6 +301,24 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 say(format!(
                     "secret `{name}`: a name in capitals, digits and `_`, not starting with RUNIX"
                 ));
+            }
+        }
+        for name in job.env.keys() {
+            let mut chars = name.chars();
+            let ok = matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ok {
+                say(format!(
+                    "variable `{name}`: a name of letters, digits and `_`, not starting with a digit"
+                ));
+            } else if name.to_ascii_uppercase().starts_with("RUNIX") {
+                say(format!(
+                    "variable `{name}`: the names starting with RUNIX are those RUNIX gives"
+                ));
+            } else if name == "PATH" {
+                say("variable `PATH`: RUNIX sets it (its `toolchains:` come first in it)".into());
+            } else if job.secrets.contains(name) {
+                say(format!("`{name}` is both a variable and a secret"));
             }
         }
         if let Some(model::Cache::Spec(spec)) = &job.cache {

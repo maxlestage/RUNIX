@@ -159,7 +159,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/login` | none | The sign-in page |
 | `POST` | `/login` | none | Sign in with a token |
 | `POST` | `/logout` | web session | Sign out |
-| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default); its history under it, when it ran before |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default); its variables and the names of its secrets; its history, when it ran before |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/approve` | web session (`approve`) | Approve a manual job that waits, then show it |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/retry` | web session (`run`) | Run a job that did not pass again, then show it |

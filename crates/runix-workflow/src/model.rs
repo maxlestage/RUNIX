@@ -28,6 +28,9 @@ pub struct Document {
     /// The pipeline ends once its jobs that must pass are done (with `jobs:` at the top).
     #[serde(default)]
     pub fast_finish: Option<bool>,
+    /// Variables given to the steps of every job (with `jobs:` at the top).
+    #[serde(default)]
+    pub env: IndexMap<String, Scalar>,
 }
 
 /// `pipeline:`: the name, the triggers, the concurrency and the jobs.
@@ -47,6 +50,9 @@ pub struct PipelineSection {
     /// that still run are cancelled.
     #[serde(default)]
     pub fast_finish: Option<bool>,
+    /// Variables given to the steps of every job.
+    #[serde(default)]
+    pub env: IndexMap<String, Scalar>,
     #[serde(default)]
     pub jobs: IndexMap<String, Job>,
 }
@@ -144,6 +150,10 @@ pub struct Job {
     /// The secrets it is given, by name, as environment variables; masked in its log.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Variables given to its steps (`RUST_LOG: debug`), over those of the workflow;
+    /// `${{ matrix.NAME }}` is filled in.
+    #[serde(default)]
+    pub env: IndexMap<String, Scalar>,
     /// The toolchains its steps use, by language (`node: 22`, `go: "1.23"`): installed
     /// on its machine from their official site, kept there, first in its `PATH`.
     #[serde(default)]

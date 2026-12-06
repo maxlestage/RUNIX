@@ -130,6 +130,9 @@ pub struct PlannedJob {
     /// The containers started before its steps and removed after them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<PlannedService>,
+    /// The variables given to its steps, the matrix values filled in.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub env: IndexMap<String, String>,
     /// The toolchains its steps use, by language, their versions as asked (`22`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub toolchains: IndexMap<String, String>,
@@ -460,6 +463,11 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 }),
                 resources: job.resources.clone(),
                 secrets: job.secrets.clone(),
+                env: job
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), fill(&v.to_string(), &values)))
+                    .collect(),
                 toolchains: job
                     .toolchains
                     .iter()

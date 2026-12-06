@@ -819,3 +819,39 @@ fn the_page_of_a_job_shows_its_history() {
         .unwrap();
     assert_eq!(r.status(), 401);
 }
+
+#[test]
+fn the_page_of_a_job_shows_its_environment() {
+    let server = start("environment");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "env:\n  LEVEL: info\n  NOTE: '<b>x</b>'\njobs:\n  deploy:\n    runner: linux\n    matrix:\n      region: [eu]\n    secrets: [DEPLOY_TOKEN]\n    env:\n      LEVEL: debug\n      REGION: 'in ${{ matrix.region }}'\n    steps:\n      - run: make deploy\n  plain:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let (code, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert_eq!(code, 200);
+    assert!(
+        html.contains("<h2>Environment</h2><div class=\"card\"><dl class=\"env\"><dt>LEVEL</dt><dd>debug</dd><dt>NOTE</dt><dd>&lt;b&gt;x&lt;/b&gt;</dd><dt>REGION</dt><dd>in eu</dd><dt>DEPLOY_TOKEN</dt><dd class=\"meta\">secret, masked in the log</dd></dl></div>"),
+        "{html}"
+    );
+    // The variables of the workflow alone, for a job that declares none.
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/1"), Some(&session));
+    assert!(
+        html.contains("<dl class=\"env\"><dt>LEVEL</dt><dd>info</dd><dt>NOTE</dt>"),
+        "{html}"
+    );
+    assert!(!html.contains("DEPLOY_TOKEN"), "{html}");
+}

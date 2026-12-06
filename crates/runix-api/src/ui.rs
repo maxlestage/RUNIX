@@ -58,6 +58,8 @@ a.card:hover{border-color:#27353e}
 form.filters{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.filters{grid-template-columns:repeat(3,1fr) auto;align-items:end}}
 .actions{margin-top:24px;display:grid;gap:8px;justify-items:start}
 .files{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:6px}.files a{color:var(--teal)}
+.env{margin:0;display:grid;grid-template-columns:minmax(0,1fr);gap:2px 14px;font-family:var(--mono);font-size:.85rem}.env dt{color:var(--teal);overflow-wrap:anywhere}.env dd{margin:0 0 8px;overflow-wrap:anywhere;white-space:pre-wrap}
+@media(min-width:640px){.env{grid-template-columns:minmax(0,16rem) minmax(0,1fr);gap:6px 14px}.env dd{margin:0}}
 .log .runix{color:var(--teal)}.log .err{color:var(--red)}
 form.login{display:grid;gap:12px;max-width:420px;margin:12vh auto 0}
 label{color:var(--muted);font-size:.9rem}
@@ -1647,6 +1649,21 @@ pub(crate) async fn job(
             body.push_str("</li>");
         }
         body.push_str("</ul></div>");
+    }
+    // What its steps are given: its variables, then its secrets (their values kept back).
+    if !planned.env.is_empty() || !planned.secrets.is_empty() {
+        body.push_str("<h2>Environment</h2><div class=\"card\"><dl class=\"env\">");
+        for (name, value) in &planned.env {
+            let _ = write!(body, "<dt>{}</dt><dd>{}</dd>", esc(name), esc(value));
+        }
+        for name in &planned.secrets {
+            let _ = write!(
+                body,
+                "<dt>{}</dt><dd class=\"meta\">secret, masked in the log</dd>",
+                esc(name)
+            );
+        }
+        body.push_str("</dl></div>");
     }
     // The runs of this job in the pipelines of the same name of the repository.
     let runs = crate::runs(&inner.pipelines, p, index);

@@ -671,3 +671,98 @@ fn fast_finish_ends_the_pipeline_once_the_jobs_that_must_pass_are_done() {
     assert_eq!(report.outcome, Outcome::Passed);
     assert_eq!(*status(&report, "after"), Status::Passed);
 }
+
+#[test]
+fn the_variables_of_the_workflow_and_of_a_job_reach_its_steps() {
+    let dir = project("variables");
+    let os = std::env::consts::OS;
+    let workflow = format!(
+        r#"env:
+  GREETING: hello
+  LEVEL: info
+  RETRIES: 3
+jobs:
+  test:
+    runner: {os}
+    matrix:
+      channel: [stable, beta]
+    env:
+      LEVEL: debug
+      CHANNEL: 'on ${{{{ matrix.channel }}}}'
+    steps:
+      - run: echo "$GREETING $LEVEL $RETRIES $CHANNEL"
+  plain:
+    runner: {os}
+    steps:
+      - run: echo "$GREETING $LEVEL ${{CHANNEL:-none}}"
+"#
+    );
+    let (report, lines) = go(&dir, &workflow, |_| {});
+    assert_eq!(report.outcome, Outcome::Passed, "{:#?}", report.jobs);
+    for (job, line) in [
+        ("test (stable)", "hello debug 3 on stable"),
+        ("test (beta)", "hello debug 3 on beta"),
+        ("plain", "hello info none"),
+    ] {
+        assert!(
+            lines.contains(&(job.into(), line.into())),
+            "{job}: {lines:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn wrong_variables_are_refused_when_the_workflow_is_read() {
+    let error = parse(
+        "env:\n  9LIVES: x\njobs:\n  a:\n    runner: linux\n    secrets: [TOKEN]\n    env:\n      RUNIX_JOB: x\n      PATH: /bin\n      TOKEN: x\n      ok_name: fine\n    steps:\n      - run: 'true'\n",
+    )
+    .unwrap_err()
+    .to_string();
+    for said in [
+        "job `a`: variable `9LIVES`: a name of letters, digits and `_`, not starting with a digit",
+        "job `a`: variable `RUNIX_JOB`: the names starting with RUNIX are those RUNIX gives",
+        "job `a`: variable `PATH`: RUNIX sets it",
+        "job `a`: `TOKEN` is both a variable and a secret",
+    ] {
+        assert!(error.contains(said), "{said}\n{error}");
+    }
+    assert!(!error.contains("ok_name"), "{error}");
+    let error = parse(
+        "env:\n  A: x\npipeline:\n  env:\n    B: y\n  jobs:\n    a:\n      runner: linux\n      steps:\n        - run: 'true'\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error
+            .contains("variables are declared twice: under `pipeline:` and at the top of the file"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_cached_result_is_not_reused_once_a_variable_changed() {
+    let dir = project("cache-variables");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/a.txt"), "one\n").unwrap();
+    let os = std::env::consts::OS;
+    let workflow = |level: &str| {
+        format!(
+            "env:\n  LEVEL: {level}\njobs:\n  build:\n    runner: {os}\n    cache:\n      inputs: ['src/**']\n    steps:\n      - run: echo \"built at $LEVEL\"\n"
+        )
+    };
+    let (first, _) = go(&dir, &workflow("info"), |_| {});
+    assert_eq!(status(&first, "build"), &Status::Passed);
+    let (second, _) = go(&dir, &workflow("info"), |_| {});
+    assert_eq!(status(&second, "build"), &Status::Reused(first.run));
+    // The same steps, another value: it runs again.
+    let (third, lines) = go(&dir, &workflow("debug"), |_| {});
+    assert_eq!(status(&third, "build"), &Status::Passed);
+    assert!(lines.contains(&("build".into(), "built at debug".into())));
+    assert!(
+        notes(&third, "build").contains("its steps changed since run"),
+        "{}",
+        notes(&third, "build")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
