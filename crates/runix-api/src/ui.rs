@@ -65,10 +65,11 @@ input{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;b
 button{padding:10px 16px;border:0;border-radius:12px;background:var(--green);color:#02130c;font:inherit;font-weight:600;cursor:pointer}
 button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1px solid var(--line)}
 .error{color:var(--red)}
+.dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
-@media (prefers-reduced-motion:no-preference){.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
+@media (prefers-reduced-motion:no-preference){.dag .run rect{animation:pulse 1.2s infinite}.run::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle;animation:pulse 1.2s infinite}@keyframes pulse{50%{opacity:.25}}}
 "#;
 
 const ICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2306090b'/%3E%3Cpath d='M9 23V9h8a4 4 0 0 1 0 8h-8m8 0 6 6' stroke='%2300ff9d' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
@@ -1002,6 +1003,113 @@ fn not_found(what: &str) -> Response {
     )
 }
 
+/// Milliseconds since 1970, now.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The jobs of a pipeline as a graph, drawn by the server: a column per stage (a job
+/// stands one column after the last job it needs), an arrow from each job it needs, its
+/// state by its colour and in words, how long it ran (or runs), and a link to it. A job
+/// allowed to fail is dashed; a running one pulses.
+fn graph(id: u64, v: &PipelineView, plan: &runix_workflow::Plan) -> String {
+    const W: usize = 184;
+    const H: usize = 52;
+    const GAP_X: usize = 56;
+    const GAP_Y: usize = 14;
+    const PAD: usize = 12;
+    let at = |stage: usize, row: usize| (PAD + stage * (W + GAP_X), PAD + row * (H + GAP_Y));
+    let mut place = vec![(0, 0); plan.jobs.len()];
+    let mut rows = 0;
+    for (stage, members) in plan.stages.iter().enumerate() {
+        for (row, &job) in members.iter().enumerate() {
+            if let Some(p) = place.get_mut(job) {
+                *p = at(stage, row);
+            }
+        }
+        rows = rows.max(members.len());
+    }
+    let width = 2 * PAD + (plan.stages.len() * (W + GAP_X)).saturating_sub(GAP_X);
+    let mut height = 2 * PAD + (rows * (H + GAP_Y)).saturating_sub(GAP_Y);
+    // The arrows: to the next column, a curve; past a column, under the jobs of the
+    // columns it passes, not through them.
+    let mut edges = String::new();
+    for (job, planned) in plan.jobs.iter().enumerate() {
+        let (x2, y2) = place[job];
+        for &need in &planned.needs {
+            let (Some(&(x1, y1)), Some(from)) = (place.get(need), plan.jobs.get(need)) else {
+                continue;
+            };
+            let (sx, sy, ex, ey) = (x1 + W, y1 + H / 2, x2, y2 + H / 2);
+            let passed = plan
+                .stages
+                .get(from.stage + 1..planned.stage)
+                .unwrap_or_default();
+            if passed.is_empty() {
+                let mid = (sx + ex) / 2;
+                let _ = write!(
+                    edges,
+                    "<path class=\"e\" d=\"M{sx} {sy}C{mid} {sy} {mid} {ey} {ex} {ey}\" marker-end=\"url(#head)\"/>"
+                );
+            } else {
+                let under = passed.iter().map(Vec::len).max().unwrap_or(0);
+                let cy = PAD + under * (H + GAP_Y) - GAP_Y / 2;
+                height = height.max(cy + PAD);
+                let (a, b) = (sx + GAP_X / 2, ex - GAP_X / 2);
+                let _ = write!(
+                    edges,
+                    "<path class=\"e\" d=\"M{sx} {sy}C{a} {sy} {a} {cy} {} {cy}L{} {cy}C{b} {cy} {b} {ey} {ex} {ey}\" marker-end=\"url(#head)\"/>",
+                    sx + GAP_X,
+                    ex - GAP_X
+                );
+            }
+        }
+    }
+    let mut svg = format!(
+        "<div class=\"dag\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"The jobs of the pipeline and what each needs\"><defs><marker id=\"head\" viewBox=\"0 0 8 8\" refX=\"8\" refY=\"4\" markerWidth=\"8\" markerHeight=\"8\" orient=\"auto\"><path class=\"head\" d=\"M0 0L8 4L0 8z\"/></marker></defs>"
+    );
+    svg.push_str(&edges);
+    let now = now_ms();
+    for (index, (job, planned)) in v.jobs.iter().zip(&plan.jobs).enumerate() {
+        let (x, y) = place[index];
+        let (class, word) = state_badge(&job.state);
+        let ran = job.started_at.map(|start| {
+            let end = job.ended_at.unwrap_or(now);
+            took(Duration::from_millis(end.saturating_sub(start)))
+        });
+        let mut name: String = job.id.chars().take(22).collect();
+        if job.id.chars().count() > 22 {
+            name.push('…');
+        }
+        let detail = match ran {
+            Some(ran) => format!("{word} · {ran}"),
+            None => word.to_owned(),
+        };
+        let _ = write!(
+            svg,
+            "<a href=\"/pipelines/{id}/jobs/{index}\" class=\"{class}{}\"><title>{}: {}{}</title><rect x=\"{x}\" y=\"{y}\" width=\"{W}\" height=\"{H}\" rx=\"10\"/><text x=\"{}\" y=\"{}\">{}</text><text class=\"t2\" x=\"{}\" y=\"{}\">{}</text></a>",
+            if planned.allow_failure { " opt" } else { "" },
+            esc(&job.id),
+            esc(&detail),
+            if planned.allow_failure {
+                " (allowed to fail)"
+            } else {
+                ""
+            },
+            x + 12,
+            y + 22,
+            esc(&name),
+            x + 12,
+            y + 40,
+            esc(&detail)
+        );
+    }
+    svg.push_str("</svg></div>");
+    svg
+}
+
 pub(crate) async fn pipeline(
     State(server): State<Shared>,
     headers: HeaderMap,
@@ -1014,7 +1122,12 @@ pub(crate) async fn pipeline(
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist(&mut inner).await;
-    let Some(v) = inner.pipelines.iter().find(|p| p.id == id).map(view) else {
+    let Some((v, plan)) = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| (view(p), p.plan.clone()))
+    else {
         return not_found("No such pipeline");
     };
     let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a>");
@@ -1027,7 +1140,7 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}</p><h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}</p><h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
         // Said only when it is not the usual one.
@@ -1035,7 +1148,8 @@ pub(crate) async fn pipeline(
             String::new()
         } else {
             format!(" · {} priority", v.priority)
-        }
+        },
+        graph(id, &v, &plan)
     );
     for (index, job) in v.jobs.iter().enumerate() {
         let _ = write!(
@@ -1051,6 +1165,26 @@ pub(crate) async fn pipeline(
         }
         if job.attempts > 1 {
             meta.push(format!("{} attempts", job.attempts));
+        }
+        // What it waits for, by name.
+        let needs: Vec<&str> = plan
+            .jobs
+            .get(index)
+            .map(|p| {
+                p.needs
+                    .iter()
+                    .filter_map(|&n| v.jobs.get(n))
+                    .map(|j| j.id.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !needs.is_empty() {
+            meta.push(format!("after {}", esc(&needs.join(", "))));
+        }
+        if let (Some(start), end) = (job.started_at, job.ended_at) {
+            meta.push(took(Duration::from_millis(
+                end.unwrap_or_else(now_ms).saturating_sub(start),
+            )));
         }
         if !meta.is_empty() {
             let _ = write!(body, "<p class=\"meta\">{}</p>", meta.join(" · "));

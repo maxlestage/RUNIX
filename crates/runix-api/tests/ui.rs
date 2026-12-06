@@ -322,3 +322,86 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
     assert!(html.contains("badge warn\">warning"), "{html}");
     assert!(!html.contains("No alert"), "{html}");
 }
+
+#[test]
+fn the_pipeline_page_draws_its_jobs_as_a_graph() {
+    let server = start("graph");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let workflow = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n  lint:\n    runner: linux\n    allow_failure: true\n    steps:\n      - run: lint\n  test:\n    runner: linux\n    needs: [build]\n    steps:\n      - run: make test\n  a-deployment-with-a-very-long-name:\n    runner: linux\n    needs: [test, lint]\n    steps:\n      - run: deploy\n";
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: workflow.into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // The first job is taken and runs.
+    let build = agent.next().unwrap().unwrap();
+    assert_eq!(build.job.id, "build");
+
+    let (code, html, _) = get(&format!("{server}/pipelines/1"), Some(&session));
+    assert_eq!(code, 200);
+    let svg = &html[html.find("<svg").expect("a graph")..html.find("</svg>").unwrap()];
+    // Three columns: build and lint, then test, then the deployment.
+    assert!(svg.contains("width=\"688\""), "{svg}");
+    assert!(svg.contains("height=\"142\""), "{svg}");
+    // Each job a node linking to it, at its place, with its state.
+    for (index, class, x, y, word) in [
+        (0, "run", 12, 12, "running"),
+        (1, "off opt", 12, 78, "queued"),
+        (2, "off", 252, 12, "queued"),
+        (3, "off", 492, 12, "queued"),
+    ] {
+        assert!(
+            svg.contains(&format!(
+                "<a href=\"/pipelines/1/jobs/{index}\" class=\"{class}\">"
+            )),
+            "job {index}: {svg}"
+        );
+        assert!(
+            svg.contains(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"184\"")),
+            "job {index}: {svg}"
+        );
+        assert!(svg.contains(word), "{svg}");
+    }
+    // The running job says for how long; the long name is cut, whole in its title.
+    assert!(
+        svg.contains("running · 0s") || svg.contains("running · 1s"),
+        "{svg}"
+    );
+    assert!(svg.contains(">a-deployment-with-a-ve…</text>"), "{svg}");
+    assert!(svg.contains("<title>a-deployment-with-a-very-long-name: queued</title>"));
+    assert!(svg.contains("<title>lint: queued (allowed to fail)</title>"));
+    // An arrow for each job a job needs: build → test, test → deploy, lint → deploy.
+    assert_eq!(svg.matches("<path class=\"e\"").count(), 3, "{svg}");
+    assert!(svg.contains("d=\"M196 38C224 38 224 38 252 38\""), "{svg}");
+    assert!(svg.contains("d=\"M436 38C464 38 464 38 492 38\""), "{svg}");
+    // lint → deploy passes a column: under its job, not through it.
+    assert!(
+        svg.contains("d=\"M196 104C224 104 224 71 252 71L436 71C464 71 464 38 492 38\""),
+        "{svg}"
+    );
+    // The list says what each waits for, by name.
+    assert!(html.contains("after test, lint"), "{html}");
+    assert!(html.contains("after build"), "{html}");
+}
