@@ -212,7 +212,9 @@ pub struct Typed {
     pub end: bool,
 }
 
-/// `GET`: the log of a job of a pipeline, as text.
+/// `GET`: the log of a job of a pipeline, as text (`?timestamps=true`: each line after
+/// when it was written; `?level=warning`: its lines of that level or worse;
+/// `?follow=true`: its lines as they come, until the job ends).
 pub fn log(task: Task) -> String {
     format!("{PIPELINES}/{}/jobs/{}/log", task.pipeline, task.job)
 }
@@ -703,12 +705,6 @@ pub const FAULTS: &str = "/api/v1/lab/faults";
 /// `POST`: collect the artifacts now: expire what is due, delete the files nothing
 /// references (a [`Collection`]).
 pub const COLLECT: &str = "/api/v1/artifacts/collect";
-
-/// `GET`: the log of a job as plain text (`?timestamps=true`: each line after when it
-/// was written; `?follow=true`: its lines as they come, until the job ends).
-pub fn job_log(id: u64, job: usize) -> String {
-    format!("{PIPELINES}/{id}/jobs/{job}/log")
-}
 
 /// `GET`: why a job did not pass, as RUNIX reads it from what it knows of the job (no
 /// assistant needed). Answer [`Diagnosis`]; 409 for a job that did not end badly.

@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use runix_executor::{Outcome, Status, Stream};
 use runix_runner::protocol::{JobState, PipelineView};
 
+use crate::levels::Level;
 use crate::{Inner, Shared, hash, same, secret, view};
 
 /// How long a session lasts.
@@ -70,7 +71,7 @@ button.quiet{padding:6px 12px;background:transparent;color:var(--muted);border:1
 .dag{margin:0;padding:8px;border:1px solid var(--line);border-radius:14px;background:#030506;overflow-x:auto}.dag svg{display:block}.dag rect{fill:var(--panel);stroke:currentColor;stroke-width:1.5}.dag .opt rect{stroke-dasharray:5 4}.dag text{fill:var(--fg);font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}.dag text.t2{fill:var(--dim);font-weight:400;font-size:11px}.dag .e{fill:none;stroke:#3a4a55;stroke-width:1.5}.dag .head{fill:#3a4a55}.dag a:hover rect,.dag a:focus rect{fill:#15202a}
 .log .ln{display:inline-block;min-width:5ch;margin-right:12px;color:var(--dim);text-align:right;text-decoration:none;user-select:none}.log>span{display:block;padding-left:calc(5ch + 12px);text-indent:calc(-5ch - 12px)}.log .ln{text-indent:0}.log>span:target{background:#15202a}.log .ts{margin-right:10px;color:var(--dim);font-size:.92em;user-select:none}.log mark{background:#5c4a00;color:inherit;border-radius:3px}
 .a-b{font-weight:700}.a-d{opacity:.7}.a-i{font-style:italic}.a-u{text-decoration:underline}.f0{color:#5c6a72}.f1{color:#ff5468}.f2{color:#00e08a}.f3{color:#ffc24b}.f4{color:#5aa9ff}.f5{color:#d07cff}.f6{color:#19e3d2}.f7{color:#cfd8dc}.f8{color:#7a8c96}.f9{color:#ff8a98}.f10{color:#5dffb8}.f11{color:#ffd98a}.f12{color:#93c5ff}.f13{color:#e2a8ff}.f14{color:#7ff3e8}.f15{color:#fff}.g0{background:#1a252c}.g1{background:#5a1420}.g2{background:#0b4a30}.g3{background:#5c4a00}.g4{background:#123a66}.g5{background:#4a1f66}.g6{background:#0b4a46}.g7{background:#55626a}
-form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 12rem auto;align-items:end}}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
+form.logs{display:grid;gap:10px;margin:8px 0 0}@media (min-width:720px){form.logs{grid-template-columns:1fr 11rem 12rem auto;align-items:end}}.log .lv-error{box-shadow:inset 3px 0 var(--red)}.log .lv-warning{box-shadow:inset 3px 0 var(--amber)}.log .lv-debug{opacity:.7}.levels{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.levels a{padding:2px 10px;border-radius:999px;font-size:.85rem;text-decoration:none}.levels .lv-error{color:var(--red);border:1px solid var(--red)}.levels .lv-warning{color:var(--amber);border:1px solid var(--amber)}select{width:100%;padding:12px 14px;border:1px solid #27353e;border-radius:12px;background:var(--panel);color:var(--fg);font:inherit}.pages{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px;color:var(--dim);font-size:.85rem}.pages a{color:var(--teal)}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:0;list-style:none}.stats li{min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}.stats b{display:block;font-size:1.35rem;line-height:1.2}.stats span{color:var(--dim);font-size:.8rem}
 @media (min-width:720px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:720px){main{padding:32px 24px 64px}h1{font-size:1.8rem}.list.two{grid-template-columns:1fr 1fr}}
@@ -1523,13 +1524,15 @@ fn marked(text: &str, needle: &str) -> String {
     out
 }
 
-/// What the log of a job is narrowed to: a text, a stream, a page.
+/// What the log of a job is narrowed to: a text, a stream, a level, a page.
 #[derive(serde::Deserialize)]
 pub(crate) struct LogQuery {
     #[serde(default)]
     q: Option<String>,
     #[serde(default)]
     stream: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
     #[serde(default)]
     page: Option<usize>,
 }
@@ -1553,6 +1556,10 @@ pub(crate) async fn log_text(
     else {
         return not_found("No such job");
     };
+    let least = match asked.least() {
+        Ok(least) => least,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
     (
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
@@ -1561,7 +1568,7 @@ pub(crate) async fn log_text(
                 format!("attachment; filename=\"pipeline-{id}-job-{index}.log\""),
             ),
         ],
-        crate::log_text(&job.log, asked.timestamps),
+        crate::log_text(&job.log, asked.timestamps, least),
     )
         .into_response()
 }
@@ -1821,17 +1828,23 @@ pub(crate) async fn job(
             .stream
             .as_deref()
             .filter(|s| ["out", "err", "runix"].contains(s));
+        // An unknown level is no level: the whole log.
+        let least = query.level.as_deref().and_then(|l| Level::parse(l).ok());
+        let levels: Vec<Level> = job.log.iter().map(crate::levels::level).collect();
         // The lines kept, numbered as in the whole log, so that a line keeps its address.
         let kept: Vec<(usize, &runix_runner::protocol::Line)> = job
             .log
             .iter()
             .enumerate()
+            .filter(|(i, _)| least.is_none_or(|least| levels[*i] >= least))
             .filter(|(_, l)| stream.is_none_or(|s| s == name(l.stream)))
             .filter(|(_, l)| {
                 needle.is_none_or(|n| plain(&l.text).to_lowercase().contains(&n.to_lowercase()))
             })
             .map(|(i, l)| (i + 1, l))
             .collect();
+        let errors = levels.iter().filter(|&&l| l == Level::Error).count();
+        let warnings = levels.iter().filter(|&&l| l == Level::Warning).count();
         let pages = kept.len().div_ceil(LOG_PAGE).max(1);
         // The last page when none is asked: the newest lines of a job that runs.
         let current = query.page.unwrap_or(pages).clamp(1, pages);
@@ -1843,6 +1856,9 @@ pub(crate) async fn job(
             if let Some(s) = stream {
                 params.push(format!("stream={s}"));
             }
+            if let Some(l) = least {
+                params.push(format!("level={}", l.name()));
+            }
             format!("/pipelines/{id}/jobs/{index}?{}", params.join("&amp;"))
         };
         let _ = write!(
@@ -1852,8 +1868,8 @@ pub(crate) async fn job(
         );
         for (value, label) in [
             ("", "all"),
-            ("out", "output"),
-            ("err", "errors"),
+            ("out", "stdout"),
+            ("err", "stderr"),
             ("runix", "RUNIX"),
         ] {
             let _ = write!(
@@ -1866,9 +1882,44 @@ pub(crate) async fn job(
                 }
             );
         }
+        body.push_str("</select></div><div><label for=\"level\">Level</label><select id=\"level\" name=\"level\">");
+        for (value, label) in [
+            ("", "all"),
+            ("info", "no details"),
+            ("warning", "warnings and errors"),
+            ("error", "errors"),
+        ] {
+            let _ = write!(
+                body,
+                "<option value=\"{value}\"{}>{label}</option>",
+                if least.map_or("", Level::name) == value {
+                    " selected"
+                } else {
+                    ""
+                }
+            );
+        }
+        body.push_str("</select></div><button>Show</button></form>");
+        // What the log holds, each a link to those lines alone.
+        if errors + warnings > 0 {
+            body.push_str("<p class=\"levels\">");
+            for (count, level, one, many) in [
+                (errors, "error", "error", "errors"),
+                (warnings, "warning", "warning", "warnings"),
+            ] {
+                if count > 0 {
+                    let _ = write!(
+                        body,
+                        "<a class=\"lv-{level}\" href=\"/pipelines/{id}/jobs/{index}?level={level}\">{count} {}</a>",
+                        if count == 1 { one } else { many }
+                    );
+                }
+            }
+            body.push_str("</p>");
+        }
         let _ = write!(
             body,
-            "</select></div><button>Show</button></form><p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a><a href=\"/pipelines/{id}/jobs/{index}/log.txt?timestamps=true\" download>with timestamps</a></p>",
+            "<p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a><a href=\"/pipelines/{id}/jobs/{index}/log.txt?timestamps=true\" download>with timestamps</a></p>",
             if kept.len() == job.log.len() {
                 format!("{} lines", job.log.len())
             } else {
@@ -1892,9 +1943,15 @@ pub(crate) async fn job(
                         &instant[11..19]
                     )
                 });
+                let level = match levels[number - 1] {
+                    Level::Error => " lv-error",
+                    Level::Warning => " lv-warning",
+                    Level::Debug => " lv-debug",
+                    Level::Info => "",
+                };
                 let _ = write!(
                     body,
-                    "<span id=\"L{number}\" class=\"{}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{time}{text}</span>",
+                    "<span id=\"L{number}\" class=\"{}{level}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{time}{text}</span>",
                     name(line.stream)
                 );
             }

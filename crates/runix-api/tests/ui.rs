@@ -488,9 +488,9 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
     assert!(html.contains("exit code 2"), "{html}");
     assert!(html.contains("1201 lines"), "{html}");
     assert!(html.contains("page 3 of 3 · lines 1001–1201"), "{html}");
-    // Dated by the server when received (this agent does not date its lines).
+    // Dated by the server when received (this agent does not date its lines); an error.
     assert!(html.contains(
-        "<span id=\"L1201\" class=\"err\"><a class=\"ln\" href=\"#L1201\">1201</a><time class=\"ts\" datetime=\""
+        "<span id=\"L1201\" class=\"err lv-error\"><a class=\"ln\" href=\"#L1201\">1201</a><time class=\"ts\" datetime=\""
     ), "{html}");
     assert!(
         html.contains("</time><span class=\"f1 a-b\">error</span>: unit 77 &lt;broke&gt;</span>"),
@@ -1178,4 +1178,135 @@ fn each_line_of_a_log_says_when_it_was_written() {
     assert!(stamp.ends_with('Z') && stamp.starts_with("20"), "{line}");
     assert!(stamp.as_bytes()[10] == b'T', "{line}");
     assert!(html.contains("undated</span>"));
+}
+
+#[test]
+fn the_lines_of_a_log_have_a_level_to_show_or_keep() {
+    let server = start("levels");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let task = agent.next().unwrap().unwrap();
+    let line = |stream, text: &str| protocol::Line {
+        stream,
+        text: text.into(),
+        at: None,
+    };
+    use runix_executor::Stream::{Stderr, Stdout};
+    agent
+        .lines(
+            task.task,
+            &[
+                line(Stdout, "Compiling app v0.1.0"),
+                line(Stderr, "warning: unused variable: `x`"),
+                line(Stdout, "::debug::cache key 4f2a"),
+                line(Stderr, "error[E0308]: mismatched types"),
+                line(Stdout, "2026-12-06T10:00:00Z  WARN app: slow"),
+                line(Stderr, "Error handling is tested"),
+            ],
+        )
+        .unwrap();
+    let page = |query: &str| {
+        get(
+            &format!("{server}/pipelines/1/jobs/0{query}"),
+            Some(&session),
+        )
+        .1
+    };
+
+    // The whole log, each error and warning marked, what it holds counted.
+    let html = page("");
+    assert!(
+        html.contains("<span id=\"L2\" class=\"err lv-warning\">"),
+        "{html}"
+    );
+    assert!(html.contains("<span id=\"L3\" class=\"out lv-debug\">"));
+    assert!(html.contains("<span id=\"L4\" class=\"err lv-error\">"));
+    assert!(html.contains("<span id=\"L5\" class=\"out lv-warning\">"));
+    assert!(
+        html.contains("<span id=\"L6\" class=\"err\">"),
+        "a sentence is no error"
+    );
+    assert!(
+        html.contains("<a class=\"lv-error\" href=\"/pipelines/1/jobs/0?level=error\">1 error</a>")
+    );
+    assert!(html.contains(
+        "<a class=\"lv-warning\" href=\"/pipelines/1/jobs/0?level=warning\">2 warnings</a>"
+    ));
+    assert!(html.contains("<label for=\"level\">Level</label>"));
+
+    // Only the errors, then the warnings too: each line keeps its number.
+    let html = page("?level=error");
+    assert!(html.contains("1 of 6 lines"), "{html}");
+    assert!(html.contains("<span id=\"L4\" class=\"err lv-error\">"));
+    assert!(!html.contains("id=\"L2\""));
+    assert!(html.contains("<option value=\"error\" selected>errors</option>"));
+    let html = page("?level=warning&stream=err");
+    assert!(html.contains("2 of 6 lines"), "{html}");
+    assert!(html.contains("id=\"L2\"") && html.contains("id=\"L4\""));
+    assert!(!html.contains("id=\"L5\""), "a warning on stdout");
+    // Without the details.
+    let html = page("?level=info");
+    assert!(
+        html.contains("5 of 6 lines") && !html.contains("id=\"L3\""),
+        "{html}"
+    );
+    // A level it does not know: the whole log.
+    assert!(page("?level=loud").contains("6 lines"));
+
+    // The same for the API and the download.
+    let text = |path: &str| {
+        let mut answer = browser()
+            .get(format!("{server}{path}"))
+            .header("Cookie", &session)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let log = protocol::log(protocol::Task {
+        pipeline: 1,
+        job: 0,
+    });
+    let (code, errors) = text(&format!("{log}?level=error"));
+    assert_eq!(code, 200);
+    assert_eq!(errors, "  err | error[E0308]: mismatched types\n");
+    let (_, warnings) = text(&format!("{log}?level=warning"));
+    assert_eq!(warnings.lines().count(), 3, "{warnings}");
+    let (_, saved) = text("/pipelines/1/jobs/0/log.txt?level=warning");
+    assert_eq!(saved, warnings);
+    let (code, refused) = text(&format!("{log}?level=loud"));
+    assert_eq!(code, 400);
+    assert!(
+        refused.contains("one of error, warning, info, debug"),
+        "{refused}"
+    );
 }

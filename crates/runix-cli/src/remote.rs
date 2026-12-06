@@ -1175,6 +1175,7 @@ pub fn follow_log(
     pipeline: u64,
     job: &str,
     timestamps: bool,
+    level: Option<&str>,
     server: &str,
     token: Option<String>,
     paint: &Paint,
@@ -1204,12 +1205,23 @@ pub fn follow_log(
         .http_status_as_error(false)
         .build()
         .into();
-    let url = format!(
-        "{server}{}?follow=true{}",
-        protocol::job_log(pipeline, index),
-        if timestamps { "&timestamps=true" } else { "" }
-    );
-    let mut response = match agent.get(&url).header("Authorization", &calls.auth).call() {
+    let mut request = agent
+        .get(format!(
+            "{server}{}",
+            protocol::log(protocol::Task {
+                pipeline,
+                job: index
+            })
+        ))
+        .header("Authorization", &calls.auth)
+        .query("follow", "true");
+    if timestamps {
+        request = request.query("timestamps", "true");
+    }
+    if let Some(level) = level {
+        request = request.query("level", level);
+    }
+    let mut response = match request.call() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
