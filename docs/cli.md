@@ -151,6 +151,7 @@ runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=
 runix cache --server http://127.0.0.1:7878 --since 7d
 runix analytics --server http://127.0.0.1:7878 --since 7d --against previous
 runix analytics --server http://127.0.0.1:7878 --since 30d --branch main --against branch:develop --json
+runix analytics --server http://127.0.0.1:7878 --since 30d --by runner
 runix cache --server http://127.0.0.1:7878 --since 2026-11-01 --json
 runix audit --server http://127.0.0.1:7878 --limit 20
 runix audit --server http://127.0.0.1:7878 --since 7d --actor token:ci-bot
@@ -232,8 +233,13 @@ durations; and the deliveries: releases made and published, deployments that end
 deliveries, not as pipelines; previews are left out. `--branch` keeps the pipelines of
 one branch; `--against previous` compares with the period before, of the same length,
 and `--against branch:NAME` with another branch over the same period (the change of
-the share that passed, in points, and of the median duration). `--json` gives the
-report, or `current` and `against`.
+the share that passed, in points, and of the median duration). `--by` compares groups
+over the period instead: `branch`, `commit`, `project`, `organisation` (the pipelines
+of each: how many, the share that passed, their median time; and their jobs), or
+`runner` (the agent that ran each job) and `platform` (the system it ran on: their jobs
+only): the jobs that ran, their failure rate, how long they ran and how long they
+waited for a machine once they could start (median). `--json` gives the report, or
+`current` and `against`, or `report`, `by` and `groups`.
 
 `runix cache` reads the pipelines of the server and reports, over the period, how the
 cache of each job that keeps one (`cache:` in its workflow) did: its runs, how many

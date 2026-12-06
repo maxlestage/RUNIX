@@ -154,12 +154,9 @@ pub fn report(
             continue;
         }
         for job in &p.jobs {
-            let (JobState::Done(status), Some(ended)) = (&job.state, job.ended_at) else {
+            let Some(run) = run_of(job, &within) else {
                 continue;
             };
-            if !within(ended) {
-                continue;
-            }
             let (stats, times) =
                 jobs.entry((p.name.clone(), job.id.clone()))
                     .or_insert_with(|| {
@@ -172,46 +169,30 @@ pub fn report(
                             Vec::new(),
                         )
                     });
-            let ran = match status {
-                Status::Passed => {
-                    stats.passed += 1;
-                    true
+            match run {
+                Run::Ran { failed, took, .. } => {
+                    stats.runs += 1;
+                    if failed {
+                        stats.failed += 1;
+                    } else {
+                        stats.passed += 1;
+                    }
+                    times.extend(took);
                 }
-                Status::Failed { .. } | Status::TimedOut { .. } => {
-                    stats.failed += 1;
-                    true
-                }
-                Status::Reused(_) => {
-                    stats.reused += 1;
-                    false
-                }
-                _ => false,
-            };
-            if ran {
-                stats.runs += 1;
-                if let Some(started) = job.started_at {
-                    times.push(ended.saturating_sub(started));
-                }
+                Run::Reused => stats.reused += 1,
+                Run::Other => {}
             }
         }
-        // A pipeline counts once it is over, in the period it ended.
-        let Some(outcome) = p.outcome else {
-            continue;
-        };
-        let ended = p.jobs.iter().filter_map(|j| j.ended_at).max();
-        let Some(ended) = ended.filter(|&e| within(e)) else {
+        let Some((outcome, took)) = over(p, &within) else {
             continue;
         };
         match outcome {
             Outcome::Passed | Outcome::Hybrid => out.passed += 1,
             Outcome::Failed => out.failed += 1,
-            Outcome::Cancelled => out.cancelled += 1,
-            Outcome::Waiting => continue,
+            _ => out.cancelled += 1,
         }
         out.pipelines += 1;
-        if let Some(start) = p.jobs.iter().filter_map(|j| j.queued_at).min() {
-            durations.push(ended.saturating_sub(start));
-        }
+        durations.extend(took);
     }
     out.durations = Durations::of(durations);
     out.jobs = jobs
@@ -282,6 +263,255 @@ pub fn report(
     d.by_environment
         .sort_by(|a, b| b.deployments.cmp(&a.deployments).then(a.name.cmp(&b.name)));
     out
+}
+
+/// How a job that ended in the period ended.
+enum Run {
+    /// It ran: passed, or failed (out of time included); how long it ran, and how long
+    /// it waited for a machine once it could start.
+    Ran {
+        failed: bool,
+        took: Option<u64>,
+        waited: Option<u64>,
+    },
+    /// Its result reused from an earlier run or from its cache.
+    Reused,
+    /// Skipped, cancelled, simulated…
+    Other,
+}
+
+/// A job that ended in the period, and how; none otherwise.
+fn run_of(job: &crate::protocol::JobView, within: &impl Fn(u64) -> bool) -> Option<Run> {
+    let (JobState::Done(status), Some(ended)) = (&job.state, job.ended_at) else {
+        return None;
+    };
+    if !within(ended) {
+        return None;
+    }
+    let failed = match status {
+        Status::Passed => false,
+        Status::Failed { .. } | Status::TimedOut { .. } => true,
+        Status::Reused(_) => return Some(Run::Reused),
+        _ => return Some(Run::Other),
+    };
+    Some(Run::Ran {
+        failed,
+        took: job.started_at.map(|s| ended.saturating_sub(s)),
+        waited: job
+            .started_at
+            .zip(job.ready_at.or(job.queued_at))
+            .map(|(started, ready)| started.saturating_sub(ready)),
+    })
+}
+
+/// A pipeline over in the period (in the period it ended): its outcome, and how long it
+/// took from its first job queued to its last job done; none otherwise.
+fn over(p: &PipelineView, within: &impl Fn(u64) -> bool) -> Option<(Outcome, Option<u64>)> {
+    let outcome = p.outcome.filter(|o| *o != Outcome::Waiting)?;
+    let ended = p
+        .jobs
+        .iter()
+        .filter_map(|j| j.ended_at)
+        .max()
+        .filter(|&e| within(e))?;
+    let took = p
+        .jobs
+        .iter()
+        .filter_map(|j| j.queued_at)
+        .min()
+        .map(|start| ended.saturating_sub(start));
+    Some((outcome, took))
+}
+
+/// What the groups of a comparison gather.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Branch,
+    Commit,
+    Project,
+    Organisation,
+    /// The machine that ran each job, by its agent's name.
+    Runner,
+    /// The system each job ran on: `linux`, `macos`, `windows`…
+    Platform,
+}
+
+impl By {
+    pub fn parse(text: &str) -> Result<By, String> {
+        Ok(match text {
+            "branch" => By::Branch,
+            "commit" => By::Commit,
+            "project" => By::Project,
+            "organisation" => By::Organisation,
+            "runner" => By::Runner,
+            "platform" => By::Platform,
+            other => {
+                return Err(format!(
+                    "`{other}`: branch, commit, project, organisation, runner or platform"
+                ));
+            }
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            By::Branch => "branch",
+            By::Commit => "commit",
+            By::Project => "project",
+            By::Organisation => "organisation",
+            By::Runner => "runner",
+            By::Platform => "platform",
+        }
+    }
+
+    /// Its groups are of jobs, which a pipeline does not belong to as a whole.
+    pub fn of_jobs(self) -> bool {
+        matches!(self, By::Runner | By::Platform)
+    }
+}
+
+/// The pipelines of a group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pipelines {
+    pub pipelines: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub durations: Durations,
+}
+
+impl Pipelines {
+    pub fn success(&self) -> Option<f64> {
+        rate(self.passed, self.passed + self.failed)
+    }
+}
+
+/// How a group did over the period: a branch, a commit, a project, an organisation, a
+/// runner or a platform.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub key: String,
+    /// Its pipelines over in the period; none for a group of jobs (runner, platform).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipelines: Option<Pipelines>,
+    /// Its jobs that ran and ended in the period: passed, or failed (out of time
+    /// included); those reused apart.
+    pub runs: usize,
+    pub failed: usize,
+    pub reused: usize,
+    /// How long they ran.
+    pub durations: Durations,
+    /// How long they waited for a machine once they could start.
+    pub waited: Durations,
+}
+
+impl Group {
+    /// The failure rate of its jobs, in percent.
+    pub fn failure(&self) -> Option<f64> {
+        rate(self.failed, self.runs)
+    }
+}
+
+/// The pipelines and jobs of `[since, until)` (of `branch`, when given) compared by
+/// `by`; the pipelines of deployments left out, as in [`report`]. `project` names the
+/// project of a repository (`acme/app`), its organisation its first part.
+pub fn compare(
+    pipelines: &[PipelineView],
+    deployments: &[Deployment],
+    since: u64,
+    until: u64,
+    branch: Option<&str>,
+    by: By,
+    project: impl Fn(&str) -> String,
+) -> Vec<Group> {
+    let within = |at: u64| (since..until).contains(&at);
+    let deploying: std::collections::BTreeSet<u64> =
+        deployments.iter().filter_map(|d| d.pipeline).collect();
+    #[derive(Default)]
+    struct Tally {
+        pipelines: Pipelines,
+        took: Vec<u64>,
+        group: Group,
+        ran: Vec<u64>,
+        waited: Vec<u64>,
+    }
+    let mut groups: BTreeMap<String, Tally> = BTreeMap::new();
+    for p in pipelines {
+        if deploying.contains(&p.id) || branch.is_some_and(|b| p.branch.as_deref() != Some(b)) {
+            continue;
+        }
+        let whole = match by {
+            By::Branch => Some(p.branch.clone().unwrap_or_else(|| "(none)".into())),
+            By::Commit => Some(p.source.revision.chars().take(12).collect()),
+            By::Project => Some(project(&p.source.repository)),
+            By::Organisation => Some(
+                project(&p.source.repository)
+                    .split('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            By::Runner | By::Platform => None,
+        };
+        if let Some(key) = &whole
+            && let Some((outcome, took)) = over(p, &within)
+        {
+            let t = groups.entry(key.clone()).or_default();
+            match outcome {
+                Outcome::Passed | Outcome::Hybrid => t.pipelines.passed += 1,
+                Outcome::Failed => t.pipelines.failed += 1,
+                _ => t.pipelines.cancelled += 1,
+            }
+            t.pipelines.pipelines += 1;
+            t.took.extend(took);
+        }
+        for job in &p.jobs {
+            let Some(run) = run_of(job, &within) else {
+                continue;
+            };
+            let key = match by {
+                By::Runner => match &job.agent {
+                    Some(agent) => agent.clone(),
+                    None => continue,
+                },
+                By::Platform => job
+                    .runner
+                    .as_deref()
+                    .and_then(|r| r.split_whitespace().next())
+                    .unwrap_or("(none)")
+                    .to_owned(),
+                _ => whole.clone().unwrap_or_default(),
+            };
+            let t = groups.entry(key).or_default();
+            match run {
+                Run::Ran {
+                    failed,
+                    took,
+                    waited,
+                } => {
+                    t.group.runs += 1;
+                    t.group.failed += usize::from(failed);
+                    t.ran.extend(took);
+                    t.waited.extend(waited);
+                }
+                Run::Reused => t.group.reused += 1,
+                Run::Other => {}
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(key, t)| Group {
+            key,
+            pipelines: (!by.of_jobs()).then(|| Pipelines {
+                durations: Durations::of(t.took),
+                ..t.pipelines
+            }),
+            durations: Durations::of(t.ran),
+            waited: Durations::of(t.waited),
+            ..t.group
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -355,6 +585,126 @@ mod tests {
         Status::Failed {
             step: 1,
             code: Some(1),
+        }
+    }
+
+    #[test]
+    fn pipelines_and_jobs_compared_by_branch_runner_and_platform() {
+        let mut linux = job("lint", failed(), [3000, 4000, 4500]);
+        linux.agent = Some("box".into());
+        linux.runner = Some("linux · docker".into());
+        let mut other = pipeline(
+            3,
+            "feature",
+            Outcome::Passed,
+            vec![job("build", Status::Passed, [20_000, 26_000, 27_000])],
+        );
+        other.source.repository = "https://git.example.org/acme/web.git".into();
+        other.source.revision = "0123456789abcdef".into();
+        let pipelines = vec![
+            pipeline(
+                1,
+                "main",
+                Outcome::Passed,
+                vec![
+                    job("build", Status::Passed, [1000, 2000, 5000]),
+                    job("test", Status::Passed, [1000, 5000, 9000]),
+                ],
+            ),
+            pipeline(
+                2,
+                "main",
+                Outcome::Failed,
+                vec![
+                    job("build", Status::Reused(1), [10_000, 10_000, 10_100]),
+                    job("test", failed(), [10_000, 10_100, 12_000]),
+                    linux,
+                ],
+            ),
+            other,
+            // Out of the period.
+            pipeline(
+                4,
+                "main",
+                Outcome::Failed,
+                vec![job("build", failed(), [90_000, 91_000, 99_000])],
+            ),
+        ];
+        let project = |repository: &str| {
+            repository
+                .trim_start_matches("https://git.example.org/")
+                .trim_end_matches(".git")
+                .to_owned()
+        };
+        let of = |by| compare(&pipelines, &[], 0, 50_000, None, by, project);
+
+        let branches = of(By::Branch);
+        assert_eq!(
+            branches.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(),
+            ["feature", "main"]
+        );
+        let main = &branches[1];
+        let p = main.pipelines.as_ref().unwrap();
+        assert_eq!((p.pipelines, p.passed, p.failed), (2, 1, 1));
+        assert_eq!(p.success(), Some(50.0));
+        // From the first job queued to the last done: 8 s and 9 s.
+        assert_eq!((p.durations.median_ms, p.durations.max_ms), (8000, 9000));
+        // Its jobs: 4 ran (the reused one apart), 2 failed; they waited 1, 4, 0.1 and
+        // 1 s for a machine.
+        assert_eq!((main.runs, main.failed, main.reused), (4, 2, 1));
+        assert_eq!(main.failure(), Some(50.0));
+        assert_eq!((main.waited.median_ms, main.waited.max_ms), (1000, 4000));
+
+        let commits = of(By::Commit);
+        assert_eq!(commits[0].key, "0123456789ab");
+        let projects = of(By::Project);
+        assert_eq!(
+            projects.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(),
+            ["acme/web", "app"]
+        );
+        assert_eq!(of(By::Organisation)[0].key, "acme");
+
+        // By runner and platform: jobs, no pipeline.
+        let runners = of(By::Runner);
+        assert_eq!(
+            runners
+                .iter()
+                .map(|g| (g.key.as_str(), g.runs, g.failed, g.pipelines.is_some()))
+                .collect::<Vec<_>>(),
+            [("box", 1, 1, false), ("mac-mini", 4, 1, false)]
+        );
+        let platforms = of(By::Platform);
+        assert_eq!(
+            platforms
+                .iter()
+                .map(|g| (g.key.as_str(), g.runs))
+                .collect::<Vec<_>>(),
+            [("linux", 1), ("macos", 4)]
+        );
+        assert_eq!(platforms[1].durations.max_ms, 4000);
+
+        // One branch only.
+        let main_only = compare(
+            &pipelines,
+            &[],
+            0,
+            50_000,
+            Some("main"),
+            By::Runner,
+            project,
+        );
+        assert_eq!(main_only[1].runs, 3);
+        assert_eq!(By::parse("platform"), Ok(By::Platform));
+        assert!(By::parse("colour").unwrap_err().contains("branch, commit"));
+        for by in [
+            By::Branch,
+            By::Commit,
+            By::Project,
+            By::Organisation,
+            By::Runner,
+            By::Platform,
+        ] {
+            assert_eq!(By::parse(by.name()), Ok(by));
         }
     }
 

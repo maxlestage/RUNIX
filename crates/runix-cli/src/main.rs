@@ -381,7 +381,14 @@ enum Command {
         /// `branch:NAME` (the same period, on that branch).
         #[arg(long)]
         against: Option<String>,
-        /// As JSON (with --against: `current` and `against`).
+        /// Compared by branch, commit, project, organisation, runner (the agent that ran
+        /// each job) or platform (the system it ran on): each group's pipelines, their
+        /// share that passed and how long they took, and its jobs, their failure rate,
+        /// how long they ran and waited for a machine.
+        #[arg(long, conflicts_with = "against")]
+        by: Option<String>,
+        /// As JSON (with --against: `current` and `against`; with --by: `report`, `by`
+        /// and `groups`).
         #[arg(long)]
         json: bool,
     },
@@ -3482,6 +3489,7 @@ fn main() -> ExitCode {
             until,
             branch,
             against,
+            by,
             json,
         } => remote::analytics(
             &server,
@@ -3490,6 +3498,7 @@ fn main() -> ExitCode {
             until.as_deref(),
             branch.as_deref(),
             against.as_deref(),
+            by.as_deref(),
             json,
             &paint,
         ),
