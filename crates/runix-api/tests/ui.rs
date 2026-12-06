@@ -162,6 +162,7 @@ fn signing_in_then_following_a_pipeline_down_to_its_log() {
             &[Line {
                 stream: Stream::Stderr,
                 text: "<script>alert(1)</script>".into(),
+                at: None,
             }],
         )
         .unwrap();
@@ -444,11 +445,13 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
         .map(|n| Line {
             stream: Stream::Stdout,
             text: format!("compiling unit {n}"),
+            at: None,
         })
         .collect();
     lines.push(Line {
         stream: Stream::Stderr,
         text: "\u{1b}[1;31merror\u{1b}[0m: unit 77 <broke>".into(),
+        at: None,
     });
     agent.lines(build.task, &lines).unwrap();
     agent
@@ -485,9 +488,14 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
     assert!(html.contains("exit code 2"), "{html}");
     assert!(html.contains("1201 lines"), "{html}");
     assert!(html.contains("page 3 of 3 · lines 1001–1201"), "{html}");
+    // Dated by the server when received (this agent does not date its lines).
     assert!(html.contains(
-        "<span id=\"L1201\" class=\"err\"><a class=\"ln\" href=\"#L1201\">1201</a><span class=\"f1 a-b\">error</span>: unit 77 &lt;broke&gt;</span>"
+        "<span id=\"L1201\" class=\"err\"><a class=\"ln\" href=\"#L1201\">1201</a><time class=\"ts\" datetime=\""
     ), "{html}");
+    assert!(
+        html.contains("</time><span class=\"f1 a-b\">error</span>: unit 77 &lt;broke&gt;</span>"),
+        "{html}"
+    );
     assert!(!html.contains("\u{1b}"));
     assert!(!html.contains("id=\"L1000\""));
     assert!(html.contains("href=\"/pipelines/1/jobs/0?page=2\">← earlier</a>"));
@@ -503,7 +511,16 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
     // A search, any case: the lines that hold it, with their own numbers, marked.
     let html = page("?q=UNIT+77");
     assert!(html.contains("2 of 1201 lines"), "{html}");
-    assert!(html.contains("<span id=\"L77\" class=\"out\"><a class=\"ln\" href=\"#L77\">77</a>compiling <mark>unit 77</mark></span>"), "{html}");
+    assert!(
+        html.contains(
+            "<span id=\"L77\" class=\"out\"><a class=\"ln\" href=\"#L77\">77</a><time class=\"ts\""
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("</time>compiling <mark>unit 77</mark></span>"),
+        "{html}"
+    );
     assert!(
         html.contains("<mark>unit 77</mark> &lt;broke&gt;"),
         "{html}"
@@ -984,6 +1001,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
     let line = |stream, text: &str| protocol::Line {
         stream,
         text: text.into(),
+        at: None,
     };
     agent
         .lines(
@@ -1064,4 +1082,100 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
             text: "sh: 1: cargo: not found".into()
         }]
     );
+}
+
+#[test]
+fn each_line_of_a_log_says_when_it_was_written() {
+    let server = start("timestamps");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let task = agent.next().unwrap().unwrap();
+    agent
+        .lines(
+            task.task,
+            &[
+                protocol::Line {
+                    stream: runix_executor::Stream::Stdout,
+                    text: "compiling".into(),
+                    at: Some(1_764_000_000_123),
+                },
+                // From an agent that does not date its lines: dated when received.
+                protocol::Line {
+                    stream: runix_executor::Stream::Stderr,
+                    text: "undated".into(),
+                    at: None,
+                },
+            ],
+        )
+        .unwrap();
+    let (_, html, _) = get(&format!("{server}/pipelines/1/jobs/0"), Some(&session));
+    assert!(
+        html.contains("<span id=\"L1\" class=\"out\"><a class=\"ln\" href=\"#L1\">1</a><time class=\"ts\" datetime=\"2025-11-24T16:00:00.123Z\" title=\"2025-11-24T16:00:00.123Z\">16:00:00</time>compiling</span>"),
+        "{html}"
+    );
+    assert!(html.contains("log.txt?timestamps=true\" download>with timestamps</a>"));
+    let text = |path: &str| {
+        browser()
+            .get(format!("{server}{path}"))
+            .header("Cookie", &session)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+    };
+    // The log as it was by default; with its times when asked.
+    let plain = text("/pipelines/1/jobs/0/log.txt");
+    assert!(plain.lines().any(|l| l == "  out | compiling"), "{plain}");
+    let dated = text("/pipelines/1/jobs/0/log.txt?timestamps=true");
+    assert!(
+        dated
+            .lines()
+            .any(|l| l == "2025-11-24T16:00:00.123Z   out | compiling"),
+        "{dated}"
+    );
+    let api = text(&format!(
+        "{}?timestamps=true",
+        protocol::log(protocol::Task {
+            pipeline: 1,
+            job: 0
+        })
+    ));
+    assert_eq!(api, dated);
+    // The undated line got the time it was received.
+    let line = dated
+        .lines()
+        .find(|l| l.ends_with("err | undated"))
+        .unwrap();
+    let stamp = &line[..24];
+    assert!(stamp.ends_with('Z') && stamp.starts_with("20"), "{line}");
+    assert!(stamp.as_bytes()[10] == b'T', "{line}");
+    assert!(html.contains("undated</span>"));
 }

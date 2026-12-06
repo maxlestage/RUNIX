@@ -141,10 +141,12 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         Line {
             stream: Stream::Runix,
             text: "$ cargo build".into(),
+            at: Some(1_764_000_004_600),
         },
         Line {
             stream: Stream::Stderr,
             text: "error[E0308]: mismatched types".into(),
+            at: None,
         },
     ];
     db.add_lines(1, 0, 0, &lines).await.unwrap();
@@ -222,6 +224,7 @@ async fn the_database_refuses_what_makes_no_sense() {
     let orphan = [Line {
         stream: Stream::Stdout,
         text: "?".into(),
+        at: None,
     }];
     assert!(db.add_lines(42, 0, 0, &orphan).await.is_err());
 }

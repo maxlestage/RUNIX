@@ -122,15 +122,15 @@ pub(crate) fn accept(
             if missing.is_empty() {
                 true
             } else {
-                log.push(Line {
-                    stream: Stream::Runix,
-                    text: format!(
+                log.push(Line::now(
+                    Stream::Runix,
+                    format!(
                         "artifact {} dropped: {} files were not received ({})",
                         artifact.name,
                         missing.len(),
                         missing[0].path
                     ),
-                });
+                ));
                 false
             }
         })
@@ -139,15 +139,15 @@ pub(crate) fn accept(
         .map(|mut artifact| {
             artifact.leaks = leaks(server, &artifact);
             if !artifact.leaks.is_empty() {
-                log.push(Line {
-                    stream: Stream::Runix,
-                    text: format!(
+                log.push(Line::now(
+                    Stream::Runix,
+                    format!(
                         "{} in artifact {}: {}",
                         crate::LEAKED,
                         artifact.name,
                         artifact.leaks.join(", ")
                     ),
-                });
+                ));
             }
             artifact
         })

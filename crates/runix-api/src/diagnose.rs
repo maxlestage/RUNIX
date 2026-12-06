@@ -240,6 +240,7 @@ mod tests {
         Line {
             stream,
             text: text.into(),
+            at: None,
         }
     }
 

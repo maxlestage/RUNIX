@@ -106,13 +106,13 @@ pub(crate) async fn revoke(State(server): State<Shared>, Path(agent): Path<Strin
         job.queued_at = Some(std::time::Instant::now());
         job.queued = Some(std::time::SystemTime::now());
         job.started = None;
-        job.log.push(Line {
-            stream: Stream::Runix,
-            text: format!(
+        job.log.push(Line::now(
+            Stream::Runix,
+            format!(
                 "agent {} was revoked: the job goes back to the queue",
                 gone.name
             ),
-        });
+        ));
         settle(pipeline);
     }
     inner.revoked.push(Revoked {

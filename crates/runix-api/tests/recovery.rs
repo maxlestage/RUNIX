@@ -133,6 +133,7 @@ fn line(text: &str) -> Line {
     Line {
         stream: Stream::Stdout,
         text: text.into(),
+        at: None,
     }
 }
 

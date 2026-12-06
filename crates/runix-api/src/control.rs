@@ -30,14 +30,14 @@ fn cancel_job(pipeline: &mut Pipeline, job: usize, why: &str) -> bool {
         let job = &mut pipeline.jobs[job];
         job.state = JobState::Done(Status::Cancelled(why.to_owned()));
         job.waiting = None;
-        job.log.push(Line {
-            stream: Stream::Runix,
-            text: if running {
+        job.log.push(Line::now(
+            Stream::Runix,
+            if running {
                 format!("{why}: its agent stops it")
             } else {
                 why.to_owned()
             },
-        });
+        ));
     }
     open
 }
@@ -169,14 +169,14 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
         j.usage = None;
         j.cache = None;
         j.tools.clear();
-        j.log.push(Line {
-            stream: Stream::Runix,
-            text: if i == job {
+        j.log.push(Line::now(
+            Stream::Runix,
+            if i == job {
                 first.clone()
             } else {
                 others.to_owned()
             },
-        });
+        ));
     }
 }
 

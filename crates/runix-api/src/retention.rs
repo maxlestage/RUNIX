@@ -103,10 +103,10 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             .collect();
         let mut expire = |pipeline: &mut crate::Pipeline, job: usize, index: usize, why: &str| {
             let artifact = pipeline.jobs[job].artifacts.remove(index);
-            pipeline.jobs[job].log.push(Line {
-                stream: Stream::Runix,
-                text: format!("artifact {} {why}: its files are deleted", artifact.name),
-            });
+            pipeline.jobs[job].log.push(Line::now(
+                Stream::Runix,
+                format!("artifact {} {why}: its files are deleted", artifact.name),
+            ));
             expired.push(format!(
                 "#{} {}/{}",
                 pipeline.id, pipeline.plan.jobs[job].id, artifact.name

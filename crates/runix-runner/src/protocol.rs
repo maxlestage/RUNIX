@@ -333,6 +333,28 @@ pub struct Assignment {
 pub struct Line {
     pub stream: Stream,
     pub text: String,
+    /// When it was written, in milliseconds since 1970: by the machine that ran the job
+    /// for its own lines, by the server for those it adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+}
+
+impl Line {
+    /// A line written now.
+    pub fn now(stream: Stream, text: impl Into<String>) -> Line {
+        Line {
+            stream,
+            text: text.into(),
+            at: Some(now_millis()),
+        }
+    }
+}
+
+/// Milliseconds since 1970, now.
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
