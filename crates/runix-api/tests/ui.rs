@@ -1501,11 +1501,15 @@ fn an_agent_has_a_page_with_its_log() {
 
 #[test]
 fn the_server_has_a_page_with_its_own_log() {
+    use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    // What a server started from the command line does: its events are kept.
+    // What a server started from the command line does: its events are kept, at its
+    // level (the other tests of this process, and their clients, write too).
     let _ = tracing_subscriber::registry()
-        .with(runix_api::SystemLog)
+        .with(runix_api::SystemLog.with_filter(
+            tracing_subscriber::filter::Targets::new().with_target("runix", tracing::Level::INFO),
+        ))
         .try_init();
     let server = start("system-page");
     let (_, cookie) = sign_in(&server, TOKEN);
