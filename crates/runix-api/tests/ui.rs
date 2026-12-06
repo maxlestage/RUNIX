@@ -684,3 +684,138 @@ fn a_failed_job_runs_again_from_its_page() {
     assert!(html.contains("badge ok\">passed"), "{html}");
     assert!(html.contains("attempt 2"), "{html}");
 }
+
+#[test]
+fn the_page_of_a_job_shows_its_history() {
+    let server = start("history");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let submit = |workflow: &str, branch: &str| {
+        let response = browser()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: workflow.into(),
+                source: Source {
+                    repository: "https://example.org/app.git".into(),
+                    revision: "0123456789abcdef".into(),
+                },
+                branch: Some(branch.into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    };
+    let job =
+        |id: &str| format!("  {id}:\n    runner: linux\n    steps:\n      - run: make {id}\n");
+    // #1: test alone, it fails; #2: lint then test, it passes; #3: another pipeline.
+    submit(&format!("jobs:\n{}", job("test")), "main");
+    submit(&format!("jobs:\n{}{}", job("lint"), job("test")), "fix");
+    submit(&format!("name: nightly\njobs:\n{}", job("test")), "main");
+    for _ in 0..4 {
+        let task = agent.next().unwrap().unwrap();
+        let status = if task.task.pipeline == 1 {
+            runix_executor::Status::Failed {
+                step: 1,
+                code: Some(2),
+            }
+        } else {
+            runix_executor::Status::Passed
+        };
+        agent
+            .finish(
+                task.task,
+                runix_executor::JobResult {
+                    id: task.job.id.clone(),
+                    status,
+                    attempts: 1,
+                    duration: Duration::ZERO,
+                    log: None,
+                    artifacts: Vec::new(),
+                    tests: Vec::new(),
+                    coverage: None,
+                    cache: None,
+                },
+            )
+            .unwrap();
+    }
+
+    // The job test of #2 (its second job): its run, then that of #1 (its first job).
+    let (code, html, _) = get(&format!("{server}/pipelines/2/jobs/1"), Some(&session));
+    assert_eq!(code, 200);
+    let history = &html[html.find("<h2>History</h2>").expect(&html)..];
+    let history = &history[..history.find("</ul>").unwrap()];
+    let this = history
+        .find("<span class=\"name\">#2</span>")
+        .expect(history);
+    let before = history
+        .find("<a class=\"card\" href=\"/pipelines/1/jobs/0\"><div class=\"row\"><span class=\"name\">#1</span><span class=\"badge bad\">failed</span>")
+        .expect(history);
+    assert!(this < before, "{history}");
+    assert!(history.contains("this run · branch fix"), "{history}");
+    assert!(history.contains("branch main"), "{history}");
+    assert!(history.contains("on box"), "{history}");
+    // Another pipeline, another job.
+    assert!(!history.contains("#3"), "{history}");
+    // A job with no other run has no history.
+    let (_, html, _) = get(&format!("{server}/pipelines/3/jobs/0"), Some(&session));
+    assert!(!html.contains("<h2>History</h2>"), "{html}");
+
+    // The same from the API.
+    let mut r = browser()
+        .get(format!("{server}{}", protocol::job_history(1, 0)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let runs: Vec<protocol::JobRun> = r.body_mut().read_json().unwrap();
+    assert_eq!(
+        runs.iter()
+            .map(|r| (r.pipeline, r.job, r.branch.as_deref(), r.state.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                2,
+                1,
+                Some("fix"),
+                protocol::JobState::Done(runix_executor::Status::Passed)
+            ),
+            (
+                1,
+                0,
+                Some("main"),
+                protocol::JobState::Done(runix_executor::Status::Failed {
+                    step: 1,
+                    code: Some(2)
+                })
+            ),
+        ]
+    );
+    assert!(
+        runs.iter()
+            .all(|r| r.started_at.is_some() && r.ended_at >= r.started_at)
+    );
+    let r = browser()
+        .get(format!("{server}{}", protocol::job_history(1, 5)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let r = browser()
+        .get(format!("{server}{}", protocol::job_history(1, 0)))
+        .call()
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}

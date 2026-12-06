@@ -1102,6 +1102,85 @@ pub fn explain(
     }
 }
 
+/// `runix job history PIPELINE JOB --server …`: the runs of a job, newest first.
+pub fn history(
+    pipeline: u64,
+    job: &str,
+    json: bool,
+    server: &str,
+    token: Option<String>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<Vec<protocol::JobRun>, String> {
+        let view: protocol::PipelineView = parse(calls.get(&protocol::pipeline(pipeline))?)?;
+        let index = view
+            .jobs
+            .iter()
+            .position(|j| j.id == job)
+            .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
+        parse(calls.get(&protocol::job_history(pipeline, index))?)
+    })();
+    let runs = match result {
+        Ok(runs) => runs,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&runs).expect("runs serialize")
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!("{job}: {} runs", runs.len());
+    for run in &runs {
+        let mut line = format!("  #{:<6} {:<10}", run.pipeline, state_word(&run.state));
+        if let (Some(started), Some(ended)) = (run.started_at, run.ended_at) {
+            line.push_str(&format!(
+                " {:>8}",
+                format!("{:.1}s", ended.saturating_sub(started) as f64 / 1000.0)
+            ));
+        }
+        if run.attempts > 1 {
+            line.push_str(&format!(" · {} attempts", run.attempts));
+        }
+        if let Some(branch) = &run.branch {
+            line.push_str(&format!(" · {branch}"));
+        }
+        if let Some(agent) = &run.agent {
+            line.push_str(&format!(" · on {agent}"));
+        }
+        if run.pipeline == pipeline {
+            line.push_str(" ← this one");
+        }
+        println!("{}", line.trim_end());
+    }
+    ExitCode::SUCCESS
+}
+
+/// A job state in a word.
+fn state_word(state: &protocol::JobState) -> &'static str {
+    use protocol::JobState;
+    match state {
+        JobState::Queued => "queued",
+        JobState::Running => "running",
+        JobState::Done(Status::Passed) => "passed",
+        JobState::Done(Status::Failed { .. }) => "failed",
+        JobState::Done(Status::TimedOut { .. }) => "timed out",
+        JobState::Done(Status::Simulated) => "simulated",
+        JobState::Done(Status::Skipped(_)) => "skipped",
+        JobState::Done(Status::Unavailable(_)) => "no machine",
+        JobState::Done(Status::WaitingApproval) => "waiting",
+        JobState::Done(Status::Reused(_)) => "reused",
+        JobState::Done(Status::Cancelled(_)) => "cancelled",
+    }
+}
+
 /// `runix job approve PIPELINE JOB --server …`: a manual job approved; it runs, then
 /// the jobs that waited for it.
 pub fn approve(

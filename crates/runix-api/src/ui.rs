@@ -1648,6 +1648,50 @@ pub(crate) async fn job(
         }
         body.push_str("</ul></div>");
     }
+    // The runs of this job in the pipelines of the same name of the repository.
+    let runs = crate::runs(&inner.pipelines, p, index);
+    if runs.len() > 1 {
+        body.push_str("<h2>History</h2><ul class=\"list\">");
+        for run in &runs {
+            let mut meta = Vec::new();
+            if let Some(branch) = &run.branch {
+                meta.push(format!("branch {}", esc(branch)));
+            }
+            if let (Some(started), Some(ended)) = (run.started_at, run.ended_at) {
+                meta.push(took(Duration::from_millis(ended.saturating_sub(started))));
+            }
+            if run.attempts > 1 {
+                meta.push(format!("{} attempts", run.attempts));
+            }
+            if let Some(agent) = &run.agent {
+                meta.push(format!("on {}", esc(agent)));
+            }
+            let (open, close) = if run.pipeline == id {
+                meta.insert(0, "this run".to_owned());
+                ("<li class=\"card\">".to_owned(), "</li>")
+            } else {
+                (
+                    format!(
+                        "<li><a class=\"card\" href=\"/pipelines/{}/jobs/{}\">",
+                        run.pipeline, run.job
+                    ),
+                    "</a></li>",
+                )
+            };
+            let _ = write!(
+                body,
+                "{open}<div class=\"row\"><span class=\"name\">#{}</span>",
+                run.pipeline
+            );
+            badge(&mut body, state_badge(&run.state));
+            let _ = write!(
+                body,
+                "</div><p class=\"meta\">{}</p>{close}",
+                meta.join(" · ")
+            );
+        }
+        body.push_str("</ul>");
+    }
     if !job.artifacts.is_empty() {
         body.push_str("<h2>Artifacts</h2><ul class=\"list\">");
         for artifact in &job.artifacts {

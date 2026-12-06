@@ -67,6 +67,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/pipelines/{pipeline}/pause` | token | Pause it: none of its jobs is handed out |
 | `POST` | `/api/v1/pipelines/{pipeline}/resume` | token | Resume it |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/log` | token | The log of a job, as text |
+| `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/history` | token | The history of a job: its runs in the pipelines of the same name of the same repository (the job of the same id, wherever it is in each), newest first, 30 at most; each with its pipeline, its place there, its branch, how it ended, its attempts, its machine, its start and end |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/debug` | token (`debug`) | Run the job again, alone, to be debugged (`{"time": "30m"}`, 2h at most): a new pipeline (201), whose job opens a shell once its checkouts are done |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/input` | token (`debug`) | Lines typed in the shell of a job run to be debugged (`{"lines": ["ls"], "end": false}`; `end`: its input ends); 409 for any other job, or once it ended |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/explain` | token | Why a failed job failed, from the assistant of the server when it has one (404 otherwise): the explanation, the model, the lines of the log it was sent |
@@ -158,7 +159,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/login` | none | The sign-in page |
 | `POST` | `/login` | none | Sign in with a token |
 | `POST` | `/logout` | web session | Sign out |
-| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default) |
+| `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?page=` (500 lines each, the last by default); its history under it, when it ran before |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/approve` | web session (`approve`) | Approve a manual job that waits, then show it |
 | `POST` | `/pipelines/{pipeline}/jobs/{job}/retry` | web session (`run`) | Run a job that did not pass again, then show it |
