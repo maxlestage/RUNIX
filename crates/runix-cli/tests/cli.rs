@@ -2929,3 +2929,88 @@ fn the_log_of_an_agent_from_the_command_line() {
         "{out:?}"
     );
 }
+
+#[test]
+fn the_log_of_the_server_from_the_command_line() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-server-log-token-0123456789";
+    let dir = folder("server-log");
+    let data = dir.join("server-data");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(&data)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let run = |args: &[&str], token: &str| {
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", token)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["agent", "list"], TOKEN);
+    assert!(out.status.success(), "{out:?}");
+
+    // What the server did, at the level of its events, as it wrote them on stderr.
+    let out = run(&["server", "logs"], TOKEN);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("INFO  runix::http: request")
+                && l.contains("method=GET")
+                && l.contains("route=/api/v1/agents")
+                && l.contains("status=200")),
+        "{text}"
+    );
+
+    // Dated, as JSON, by level.
+    let out = run(&["server", "logs", "--timestamps"], TOKEN);
+    let dated = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        !dated.is_empty()
+            && dated
+                .lines()
+                .all(|l| l.starts_with("20") && l.as_bytes()[10] == b'T'),
+        "{dated}"
+    );
+    let out = run(&["server", "logs", "--json"], TOKEN);
+    let entries: Vec<runix_runner::protocol::LogEntry> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.text.contains("route=/api/v1/agents") && e.level == "info"),
+        "{entries:?}"
+    );
+    let out = run(&["server", "logs", "--level", "warning"], TOKEN);
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+
+    // Only for those who run the server.
+    let out = run(&["token", "create", "dev", "--role", "developer"], TOKEN);
+    assert!(out.status.success(), "{out:?}");
+    let made = String::from_utf8_lossy(&out.stdout).into_owned();
+    let out = run(&["server", "logs"], made.trim());
+    assert!(!out.status.success(), "{out:?}");
+}

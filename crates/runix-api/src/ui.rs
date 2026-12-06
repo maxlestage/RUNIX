@@ -955,7 +955,8 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             "<p class=\"empty\">No agent yet: <code>runix agent run --server …</code></p>",
         );
     } else if everything {
-        body.push_str("<h2>Agents</h2><ul class=\"list two\">");
+        body.push_str("<h2>Agents</h2>");
+        body.push_str("<ul class=\"list two\">");
         let now = Instant::now();
         for a in &inner.agents {
             let _ = write!(
@@ -1001,6 +1002,13 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             );
         }
         body.push_str("</ul>");
+    }
+    // Its own log, for those who run it.
+    if who
+        .as_ref()
+        .is_none_or(|w| w.role.can(runix_auth::Permission::Admin))
+    {
+        body.push_str("<p class=\"sub\"><a href=\"/system\">The log of the server</a></p>");
     }
     let running = views.iter().any(|v| v.outcome.is_none());
     page(StatusCode::OK, "Pipelines", running, true, &body)
@@ -1577,6 +1585,68 @@ pub(crate) async fn log_text(
         .into_response()
 }
 
+/// Lines of a log kept by the server (of an agent, its own), each numbered, dated and
+/// of its level, inside a `<pre class="log">`.
+fn numbered(body: &mut String, lines: &[runix_runner::protocol::Line]) {
+    for (i, line) in lines.iter().enumerate() {
+        let number = i + 1;
+        let level = match crate::levels::level(line) {
+            Level::Error => " lv-error",
+            Level::Warning => " lv-warning",
+            Level::Debug => " lv-debug",
+            Level::Info => "",
+        };
+        let time = line.at.map_or_else(String::new, |at| {
+            let instant = crate::instant(at);
+            format!(
+                "<time class=\"ts\" datetime=\"{instant}\" title=\"{instant}\">{}</time>",
+                &instant[11..19]
+            )
+        });
+        let _ = write!(
+            body,
+            "<span id=\"L{number}\" class=\"{}{level}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{time}{}</span>",
+            crate::structured::stream_name(line.stream),
+            ansi(&line.text)
+        );
+    }
+}
+
+/// The log of the server itself: its own events, the newest last.
+pub(crate) async fn system(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    drop(inner);
+    let lines = crate::system::lines();
+    let mut body =
+        String::from("<a class=\"back\" href=\"/\">← Pipelines</a><h1>The server</h1><h2>Log</h2>");
+    if lines.is_empty() {
+        body.push_str("<p class=\"empty\">Nothing reported yet.</p>");
+    } else {
+        let errors = lines
+            .iter()
+            .filter(|l| crate::levels::level(l) == Level::Error)
+            .count();
+        let warnings = lines
+            .iter()
+            .filter(|l| crate::levels::level(l) == Level::Warning)
+            .count();
+        let _ = write!(
+            body,
+            "<p class=\"pages\"><span>{} events (the last {} are kept) · {errors} error{} · {warnings} warning{}</span></p><pre class=\"log\">",
+            lines.len(),
+            crate::SYSTEM_LOG,
+            if errors == 1 { "" } else { "s" },
+            if warnings == 1 { "" } else { "s" }
+        );
+        numbered(&mut body, &lines);
+        body.push_str("</pre>");
+    }
+    page(StatusCode::OK, "The server", false, true, &body)
+}
+
 /// An agent and its own log: what it said, and what the server noted about it.
 pub(crate) async fn agent(
     State(server): State<Shared>,
@@ -1631,28 +1701,8 @@ pub(crate) async fn agent(
             a.log.len(),
             crate::AGENT_LOG
         );
-        for (i, line) in a.log.iter().enumerate() {
-            let number = i + 1;
-            let level = match crate::levels::level(line) {
-                Level::Error => " lv-error",
-                Level::Warning => " lv-warning",
-                Level::Debug => " lv-debug",
-                Level::Info => "",
-            };
-            let time = line.at.map_or_else(String::new, |at| {
-                let instant = crate::instant(at);
-                format!(
-                    "<time class=\"ts\" datetime=\"{instant}\" title=\"{instant}\">{}</time>",
-                    &instant[11..19]
-                )
-            });
-            let _ = write!(
-                body,
-                "<span id=\"L{number}\" class=\"{}{level}\"><a class=\"ln\" href=\"#L{number}\">{number}</a>{time}{}</span>",
-                crate::structured::stream_name(line.stream),
-                ansi(&line.text)
-            );
-        }
+        let lines: Vec<_> = a.log.iter().cloned().collect();
+        numbered(&mut body, &lines);
         body.push_str("</pre>");
     }
     page(StatusCode::OK, &a.name, a.online, true, &body)
