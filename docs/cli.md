@@ -221,7 +221,12 @@ and survive a restart.
 
 The page `/analytics` of the web interface draws the pipelines of the last 7, 30 or 90
 days day by day: how many passed and failed, their median time, the share of the cached
-jobs reused and the machine time of their jobs; then the deliveries: the releases made
+jobs reused and the machine time of their jobs, split by what their steps did:
+downloading (`git clone`, `docker pull`, `cargo fetch`, `npm ci`, `pip install`…),
+building (`cargo build`, `make`, `npm run build`, `go build`…), testing (`cargo test`,
+`pytest`, `npm test`, `make check`…) or something else, each step timed from its dated
+`$ command` line in the log to the next one and judged by its first command that says
+one; then the deliveries: the releases made
 (and published), the deployments (the failed ones) and the rollbacks of each day.
 
 `runix analytics` reads the pipelines, the releases and the journals of the
