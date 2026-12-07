@@ -183,6 +183,10 @@ runix server --database postgres://runix@db/runix --node a --advertise http://10
 runix agent run --server http://ci.example.org:7878 --capacity 2
 runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mini
 runix agent install --server https://ci.example.org --capacity 2 --start
+runix runner register --server https://ci.example.org --name mac-mini --capacity 2 --work /var/lib/runix-agent
+runix runner run --server https://ci.example.org --name mac-mini --capacity 2 --work /var/lib/runix-agent
+runix runner list --server https://ci.example.org
+runix agent register --server http://ci.example.org:7878 --organisations acme --work /var/lib/runix-acme
 runix agent run --server http://ci.example.org:7878 --organisations acme
 runix agent list --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
@@ -248,6 +252,15 @@ runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pu
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
 runix artifact download --pipeline 12 --job build --artifact dist --to downloads --json --server http://127.0.0.1:7878
 ```
+
+`runix runner` is another name of `runix agent`. `runix runner register` registers this
+machine once, with a registration token (`RUNIX_TOKEN`): the agent it is and its
+credential are kept in `agent.json` in its working folder (`--work`), readable by its
+owner only, without the token. `runix agent run` with that folder then needs no token,
+and every restart is the same agent: paused or not, its history, never a new one. An
+agent that ran with a token keeps its identity the same way. When its name, capacity,
+organisations or machine change, it registers again if it has the token (else it says
+so and stays as it was); revoked, it stops and does not come back.
 
 `runix artifacts download` (or `runix artifact download`) fetches the artifacts a job
 kept, or the one `--artifact` names: each file goes to `DIR/ARTIFACT/PATH` (`--to`, the

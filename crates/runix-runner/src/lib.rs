@@ -25,6 +25,7 @@ use protocol::{Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
 use protocol::{StoredArtifact, StoredFile};
 use runix_executor::{Artifact, Event, JobResult, Single, Status, Stream};
 use runix_runner_agent::Profile;
+use serde::{Deserialize, Serialize};
 
 /// How the agent connects and works.
 #[derive(Clone, Debug)]
@@ -486,6 +487,122 @@ pub fn serve_with(
     say: &dyn Fn(&str),
     play: Play,
 ) -> Result<(), Error> {
+    serve_as(config, profile, None, stop, say, play)
+}
+
+/// The identity of an agent registered with a server, kept by its machine (readable by
+/// its owner only): its restarts are the same agent (its state, paused or not, its
+/// history), and need no registration token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    /// The server it registered with.
+    pub server: String,
+    pub agent: String,
+    /// Its credential.
+    pub secret: String,
+    pub offline_after: u64,
+    /// What it registered as (its name, capacity, organisations and machine, without the
+    /// token), as SHA-256: when that changes, it registers again.
+    pub registered_as: String,
+}
+
+/// The file of the identity of an agent, in its working folder.
+pub const IDENTITY: &str = "agent.json";
+
+impl Identity {
+    /// The identity in a file, if it holds one.
+    pub fn load(path: &Path) -> Option<Identity> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// Kept in a file only its owner reads, written whole then put in its place.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let partial = path.with_extension("json.partial");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&partial)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        drop(file);
+        std::fs::rename(&partial, path)
+    }
+
+    /// What a registration says of the agent, as SHA-256: its machine without what
+    /// changes from one minute to the next (the free disk).
+    pub fn fingerprint(register: &Register) -> String {
+        let mut profile = register.profile.clone();
+        profile.machine.disk_free = 0;
+        let what = serde_json::json!({
+            "name": register.name,
+            "capacity": register.capacity,
+            "organisations": register.organisations,
+            "profile": profile,
+        });
+        runix_cache::sha256(what.to_string().as_bytes())
+    }
+}
+
+/// Registers this machine with the server of `config` and keeps its identity in
+/// `path`: `runix agent register`.
+pub fn register_kept(config: &Config, profile: &Profile, path: &Path) -> Result<Identity, Error> {
+    let register = registration(config, profile);
+    let mut client = Client::new(&config.server);
+    let registered = client.register(&register)?;
+    let identity = Identity {
+        server: client.server().to_owned(),
+        agent: registered.agent,
+        secret: registered.secret,
+        offline_after: registered.offline_after,
+        registered_as: Identity::fingerprint(&register),
+    };
+    identity
+        .save(path)
+        .map_err(|e| Error::Refused(0, format!("{}: {e}", path.display())))?;
+    Ok(identity)
+}
+
+fn registration(config: &Config, profile: &Profile) -> Register {
+    Register {
+        token: config.token.clone(),
+        name: config.name.clone(),
+        capacity: config.capacity.max(1),
+        profile: profile.clone(),
+        organisations: config.organisations.clone(),
+    }
+}
+
+/// [`serve`], as the agent of the identity kept in `identity`: see [`serve_as`].
+pub fn serve_kept(
+    config: &Config,
+    profile: &Profile,
+    identity: &Path,
+    stop: &AtomicBool,
+    say: &dyn Fn(&str),
+) -> Result<(), Error> {
+    serve_as(
+        config,
+        profile,
+        Some(identity),
+        stop,
+        say,
+        Arc::new(execute),
+    )
+}
+
+/// [`serve_with`], as the agent of an identity kept in `identity` when there is one
+/// (registered with `runix agent register`, or by an earlier run): resumed without
+/// registering, unless what it is changed or the server no longer knows it, and then
+/// registered again with the token of `config`, if it has one. Its new identity is kept.
+pub fn serve_as(
+    config: &Config,
+    profile: &Profile,
+    identity: Option<&Path>,
+    stop: &AtomicBool,
+    say: &dyn Fn(&str),
+    play: Play,
+) -> Result<(), Error> {
     // What it says also goes to the server, with its heartbeats: its own log there.
     let outbox: Mutex<Vec<Line>> = Mutex::new(Vec::new());
     let told = say;
@@ -500,20 +617,70 @@ pub fn serve_with(
     };
     let say: &dyn Fn(&str) = &say;
     let mut client = Client::new(&config.server);
-    let register = Register {
-        token: config.token.clone(),
-        name: config.name.clone(),
-        capacity: config.capacity.max(1),
-        profile: profile.clone(),
-        organisations: config.organisations.clone(),
+    let register = registration(config, profile);
+    let fingerprint = Identity::fingerprint(&register);
+    // Its identity is kept again whenever it registers.
+    let keep = |client: &Client, registered: &Registered| {
+        if let Some(path) = identity {
+            let kept = Identity {
+                server: client.server().to_owned(),
+                agent: registered.agent.clone(),
+                secret: registered.secret.clone(),
+                offline_after: registered.offline_after,
+                registered_as: fingerprint.clone(),
+            };
+            if let Err(e) = kept.save(path) {
+                say(&format!(
+                    "its identity is not kept in {}: {e}",
+                    path.display()
+                ));
+            }
+        }
     };
+    let known = identity.and_then(Identity::load).filter(|kept| {
+        config
+            .server
+            .split(',')
+            .any(|s| s.trim().trim_end_matches('/') == kept.server.trim_end_matches('/'))
+    });
+    let resumed = match known {
+        Some(kept) if kept.registered_as == fingerprint || config.token.is_empty() => {
+            if kept.registered_as != fingerprint {
+                say(
+                    "this machine changed since it registered: runix agent register updates what the server knows of it",
+                );
+            }
+            client = Client::new(&config.server);
+            client.base = kept.server.clone();
+            client.secret = Some(kept.secret.clone());
+            say(&format!("resumed as {} with {}", kept.agent, kept.server));
+            Some(Registered {
+                agent: kept.agent,
+                secret: kept.secret,
+                offline_after: kept.offline_after,
+            })
+        }
+        _ => None,
+    };
+    if resumed.is_none() && config.token.is_empty() {
+        return Err(Error::Refused(
+            401,
+            "no registration token and no identity of this agent: runix agent register first, or give RUNIX_TOKEN".into(),
+        ));
+    }
     // With several nodes, the one that answers (the others stand by). Its only server
     // not answering yet (started after it, or coming back): again, less and less often.
     let mut tries = 0usize;
     let mut wait = Duration::from_secs(1);
     let registered = loop {
+        if let Some(r) = &resumed {
+            break r.clone();
+        }
         match client.register(&register) {
-            Ok(r) => break r,
+            Ok(r) => {
+                keep(&client, &r);
+                break r;
+            }
             Err(e @ Error::Unreachable(_)) if !stop.load(Ordering::Relaxed) => {
                 if client.next_server() {
                     say(&format!("{e}: trying {}", client.server()));
@@ -533,11 +700,13 @@ pub fn serve_with(
             Err(e) => return Err(e),
         }
     };
-    say(&format!(
-        "registered with {} as {}",
-        client.server(),
-        registered.agent
-    ));
+    if resumed.is_none() {
+        say(&format!(
+            "registered with {} as {}",
+            client.server(),
+            registered.agent
+        ));
+    }
     // A heartbeat well within the time after which the server counts the agent as lost.
     let beat = Duration::from_secs(registered.offline_after.max(3) / 3);
     // The first right away, so that the server knows what the machine uses.
@@ -781,9 +950,16 @@ pub fn serve_with(
             Err(Error::Unknown) => {
                 // The server forgot this agent: register again. The jobs it was running
                 // were given back to the queue by the server; they are reported anyway.
+                if config.token.is_empty() {
+                    return Err(Error::Refused(
+                        401,
+                        "the server does not know this agent any more, and it has no registration token: runix agent register again".into(),
+                    ));
+                }
                 say("the server does not know this agent any more: registering again");
                 client.secret = None;
-                client.register(&register)?;
+                let registered = client.register(&register)?;
+                keep(&client, &registered);
             }
             Err(e @ Error::Unreachable(_)) => {
                 failures += 1;
@@ -977,4 +1153,54 @@ fn clone(
         &["checkout", "--quiet", "--detach", &source.revision],
         Some(into),
     )
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn an_identity_is_kept_for_its_owner_and_knows_what_it_registered_as() {
+        let dir = std::env::temp_dir().join(format!("runix-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = runix_runner_agent::detect(&dir);
+        let config = Config {
+            server: "http://127.0.0.1:1".into(),
+            token: "t".into(),
+            name: "box".into(),
+            capacity: 2,
+            work: dir.clone(),
+            poll: Duration::from_secs(1),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let register = registration(&config, &profile);
+        let same = Identity::fingerprint(&register);
+        // The free disk changes all the time: not what it registered as.
+        let mut moved = register.clone();
+        moved.profile.machine.disk_free += 4096;
+        assert_eq!(Identity::fingerprint(&moved), same);
+        let mut more = register.clone();
+        more.capacity = 3;
+        assert_ne!(Identity::fingerprint(&more), same);
+
+        let identity = Identity {
+            server: config.server.clone(),
+            agent: "agent-1".into(),
+            secret: "s".into(),
+            offline_after: 30,
+            registered_as: same,
+        };
+        let path = dir.join(IDENTITY);
+        identity.save(&path).unwrap();
+        assert_eq!(Identity::load(&path), Some(identity));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
