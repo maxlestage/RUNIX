@@ -3425,6 +3425,66 @@ fn a_login_keeps_the_server_and_its_token_as_a_profile() {
     let (ok, out, _) = run(&["profile", "list"], None, None);
     assert!(ok && out.starts_with("* default"), "{out}");
 
+    // A project chooses its own: written in its .runix/config.toml (no token in it),
+    // used from its folders whatever the current one; RUNIX_PROFILE still first.
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    let run_in = |cwd: &Path, args: &[&str], profile: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_CONFIG", &config)
+            .env_remove("RUNIX_TOKEN")
+            .env_remove("RUNIX_PROFILE");
+        if let Some(profile) = profile {
+            command.env("RUNIX_PROFILE", profile);
+        }
+        let out = command.output().unwrap();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let (ok, out, err) = run_in(&project, &["profile", "use", "local", "--here"], None);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("profile local is that of this project"),
+        "{out}"
+    );
+    let written = std::fs::read_to_string(project.join(".runix/config.toml")).unwrap();
+    assert_eq!(written.trim(), "profile = \"local\"");
+    let (ok, out, _) = run_in(&project.join("src"), &["token", "whoami", "--help"], None);
+    assert!(ok && out.contains(&format!("[default: {other}]")), "{out}");
+    let (ok, out, _) = run_in(&project.join("src"), &["profile", "list"], None);
+    assert!(ok);
+    assert!(out.contains(&format!("* local · {other}")), "{out}");
+    assert!(
+        out.contains(&format!(
+            "local: chosen by {}",
+            project.join(".runix/config.toml").display()
+        )),
+        "{out}"
+    );
+    let (ok, out, _) = run_in(
+        &project.join("src"),
+        &["token", "whoami", "--help"],
+        Some("default"),
+    );
+    assert!(
+        ok && out.contains(&format!("[default: {address}]")),
+        "{out}"
+    );
+    // Outside of it, the current one.
+    let (ok, out, _) = run(&["profile", "list"], None, None);
+    assert!(ok && out.starts_with("* default"), "{out}");
+    // A key it does not know is said, not ignored.
+    std::fs::write(project.join(".runix/config.toml"), "profil = \"local\"\n").unwrap();
+    let (_, _, err) = run_in(&project, &["profile", "list"], None);
+    assert!(
+        err.contains("config.toml") && err.contains("profil"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&project).unwrap();
+
     // Forgotten: the current one, then --server is needed again.
     let (ok, out, err) = run(&["logout"], None, None);
     assert!(ok, "{err}");

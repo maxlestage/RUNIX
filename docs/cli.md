@@ -20,8 +20,21 @@ runix login --server http://127.0.0.1:7878 --profile local
 runix profile list
 runix profile list --json
 runix profile use local
+runix profile use staging --here
 runix logout
 runix logout --profile local
+```
+
+A project can choose its own profile: `runix profile use NAME --here` writes it to the
+project's `.runix/config.toml`, which holds only its name (never a token) and can be
+committed. Its commands, from any of its folders, then use that profile whatever the
+current one; `RUNIX_PROFILE` still comes first. `runix profile list` says what chose the
+profile when it is not the current one, and a key the file does not know is reported, not
+ignored.
+
+```toml
+# .runix/config.toml
+profile = "staging"
 ```
 
 `runix logout` forgets the profile here; its token works on the server until it is

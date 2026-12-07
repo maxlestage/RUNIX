@@ -4546,7 +4546,8 @@ pub fn profiles(command: crate::ProfileCommand, paint: &Paint) -> ExitCode {
         let mut config = crate::profile::load()?;
         match command {
             crate::ProfileCommand::List { json } => {
-                let chosen = crate::profile::chosen(&config);
+                let choice = crate::profile::choice(&config);
+                let chosen = choice.as_ref().map(|(name, _)| name.clone());
                 if json {
                     let list: Vec<serde_json::Value> = config
                         .profiles
@@ -4558,6 +4559,10 @@ pub fn profiles(command: crate::ProfileCommand, paint: &Paint) -> ExitCode {
                                 "user": p.user,
                                 "role": p.role,
                                 "current": chosen.as_deref() == Some(name.as_str()),
+                                "chosen_by": choice
+                                    .as_ref()
+                                    .filter(|(n, _)| n == name)
+                                    .map(|(_, why)| why.said()),
                             })
                         })
                         .collect();
@@ -4576,22 +4581,57 @@ pub fn profiles(command: crate::ProfileCommand, paint: &Paint) -> ExitCode {
                         };
                         println!("{mark} {name} · {} · {} ({})", p.server, p.user, p.role);
                     }
+                    match &choice {
+                        Some((name, why)) if *why != crate::profile::Why::Current => {
+                            println!("{name}: chosen by {}", why.said());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((name, why)) = &choice
+                    && !config.profiles.contains_key(name)
+                {
+                    eprintln!(
+                        "{} {} names profile {name}, which is not one of these",
+                        paint.wrap("33", "!"),
+                        why.said()
+                    );
                 }
             }
-            crate::ProfileCommand::Use { name } => {
+            crate::ProfileCommand::Use { name, here } => {
                 let profile = config
                     .profiles
                     .get(&name)
                     .cloned()
                     .ok_or_else(|| format!("no profile {name}: runix profile list"))?;
-                config.current = Some(name.clone());
-                crate::profile::save(&config)?;
-                println!(
-                    "{} profile {name} is the current one: {} as {}",
-                    paint.ok("✓"),
-                    profile.server,
-                    profile.user
-                );
+                if here {
+                    // The project here: its file holds the name only, never a token.
+                    let path = Path::new(crate::profile::LOCAL);
+                    let text = toml::to_string(&crate::profile::Local {
+                        profile: Some(name.clone()),
+                    })
+                    .map_err(|e| e.to_string())?;
+                    if let Some(folder) = path.parent() {
+                        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                    println!(
+                        "{} profile {name} is that of this project ({}): {} as {}",
+                        paint.ok("✓"),
+                        path.display(),
+                        profile.server,
+                        profile.user
+                    );
+                } else {
+                    config.current = Some(name.clone());
+                    crate::profile::save(&config)?;
+                    println!(
+                        "{} profile {name} is the current one: {} as {}",
+                        paint.ok("✓"),
+                        profile.server,
+                        profile.user
+                    );
+                }
             }
         }
         Ok(())
