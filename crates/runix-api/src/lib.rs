@@ -37,6 +37,7 @@ mod notify;
 mod npm;
 mod observe;
 mod oci;
+mod openapi;
 mod pages;
 mod policies;
 mod projects;
@@ -1078,6 +1079,7 @@ fn routes(server: Server) -> Router {
         .route(protocol::TOKENS, get(access::list).post(access::create))
         .route(protocol::TEAMS, get(teams::list))
         .route(protocol::EVENTS, get(events::events))
+        .route(protocol::OPENAPI, get(openapi::serve))
         .route(
             protocol::PROJECTS,
             get(projects::list).post(projects::create),

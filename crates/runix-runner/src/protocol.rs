@@ -898,6 +898,9 @@ pub struct OrganisationView {
     pub quota: Option<usize>,
 }
 
+/// The API described as an OpenAPI 3.1 document (JSON); anyone may read it.
+pub const OPENAPI: &str = "/api/v1/openapi.json";
+
 /// The events of a server as they happen, over a WebSocket (`ws://`, `wss://`): each a
 /// text message, an [`Event`] as JSON. `?pipeline=ID` narrows them to one pipeline;
 /// `?logs=true` adds the lines of the logs of the jobs.
