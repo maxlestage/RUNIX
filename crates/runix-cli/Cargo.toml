@@ -17,6 +17,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 runix-auth = { path = "../runix-auth" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4.6.12"
 runix-api = { path = "../runix-api" }
 runix-db = { path = "../runix-db" }
 runix-artifacts = { path = "../runix-artifacts" }

@@ -38,7 +38,7 @@ mod kubernetes;
 mod remote;
 mod service;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use runix_executor::{Event, Options, Outcome, Status, Stream};
 use runix_workflow::{Context, Execution, Plan, Skip, Workflow};
 
@@ -106,6 +106,12 @@ enum Command {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
+    },
+    /// Print the completion script of a shell, to complete runix commands, their
+    /// options and their values with Tab: `source <(runix completion bash)`.
+    Completion {
+        /// The shell: bash, zsh, fish, powershell or elvish.
+        shell: clap_complete::Shell,
     },
     /// Pipelines.
     Pipeline {
@@ -2995,6 +3001,18 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Init { force } => init(force, &paint),
         Command::Validate { file } => validate(&file, &paint),
+        Command::Completion { shell } => {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "runix", &mut script);
+            // Read by a shell, or by `head`: a pipe closed early is not an error.
+            match std::io::Write::write_all(&mut std::io::stdout(), &script) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    ExitCode::FAILURE
+                }
+                _ => ExitCode::SUCCESS,
+            }
+        }
         Command::Pipeline {
             command:
                 PipelineCommand::Inspect {

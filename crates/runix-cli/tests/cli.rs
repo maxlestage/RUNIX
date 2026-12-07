@@ -3114,3 +3114,71 @@ fn the_log_of_the_server_from_the_command_line() {
     let out = run(&["server", "logs"], made.trim());
     assert!(!out.status.success(), "{out:?}");
 }
+
+#[test]
+fn the_completion_scripts_complete_the_commands_of_runix() {
+    let dir = folder("completion");
+    // Loaded by a real bash, asked as Tab asks it.
+    let out = runix(&dir, &["completion", "bash"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    std::fs::write(dir.join("runix.bash"), &out.stdout).unwrap();
+    let complete = |words: &[&str]| {
+        let line = words.join(" ");
+        let current = words.last().unwrap();
+        let previous = words[words.len() - 2];
+        let script = format!(
+            "source ./runix.bash; COMP_WORDS=({}); COMP_CWORD={}; \
+             _runix runix '{current}' '{previous}'; printf '%s\\n' \"${{COMPREPLY[@]}}\"",
+            words
+                .iter()
+                .map(|w| format!("'{w}'"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            words.len() - 1,
+        );
+        let out = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{line}: {}", text(&out.stderr));
+        text(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(complete(&["runix", "pipe"]), ["pipeline"]);
+    let pipeline = complete(&["runix", "pipeline", ""]);
+    for sub in [
+        "inspect", "run", "submit", "cancel", "logs", "list", "retry",
+    ] {
+        assert!(pipeline.iter().any(|w| w == sub), "{sub}: {pipeline:?}");
+    }
+    let options = complete(&["runix", "pipeline", "inspect", "--"]);
+    for option in ["--branch", "--event", "--json", "--since"] {
+        assert!(options.iter().any(|w| w == option), "{option}: {options:?}");
+    }
+    let shells = complete(&["runix", "completion", ""]);
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        assert!(shells.iter().any(|w| w == shell), "{shell}: {shells:?}");
+    }
+
+    // The other shells: a script that knows the same commands.
+    for (shell, mark) in [
+        ("zsh", "#compdef runix"),
+        ("fish", "complete -c runix"),
+        ("powershell", "Register-ArgumentCompleter"),
+        ("elvish", "edit:completion:arg-completer[runix]"),
+    ] {
+        let out = runix(&dir, &["completion", shell]);
+        assert!(out.status.success(), "{shell}: {}", text(&out.stderr));
+        let script = text(&out.stdout);
+        assert!(script.contains(mark), "{shell}");
+        assert!(
+            script.contains("pipeline") && script.contains("validate"),
+            "{shell}"
+        );
+    }
+    let out = runix(&dir, &["completion", "tcsh"]);
+    assert!(!out.status.success());
+}
