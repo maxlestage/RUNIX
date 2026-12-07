@@ -5,6 +5,28 @@ agent, and the commands that talk to a server. The commands that talk to a serve
 `--server URL` and read the token from `RUNIX_TOKEN` (`--token` works, but shows the
 token in the list of processes). `runix COMMAND --help` describes every option.
 
+`runix login` signs in once instead: the server checks the token (from `RUNIX_TOKEN`,
+typed when asked and not shown, or read from the standard input), then the server and
+its token are kept as a profile in `~/.config/runix/config.toml` (`$XDG_CONFIG_HOME`,
+`%APPDATA%` on Windows, or the file named by `RUNIX_CONFIG`), readable by this user only.
+The commands that talk to a server then need neither `--server` nor a token: they take
+those of the current profile, or of the one `RUNIX_PROFILE` names for one command. A
+profile's token is only ever sent to its own server; `--server`, `--token` and
+`RUNIX_TOKEN` still come first.
+
+```sh
+runix login --server https://ci.example.org
+runix login --server http://127.0.0.1:7878 --profile local
+runix profile list
+runix profile list --json
+runix profile use local
+runix logout
+runix logout --profile local
+```
+
+`runix logout` forgets the profile here; its token works on the server until it is
+revoked there (`runix token revoke`).
+
 Tab completes the commands, their options and their values once the shell has the
 script of `runix completion` (bash, zsh, fish, powershell or elvish):
 

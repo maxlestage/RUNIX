@@ -35,6 +35,7 @@ mod bench;
 mod docs;
 mod doctor;
 mod kubernetes;
+mod profile;
 mod remote;
 mod service;
 
@@ -106,6 +107,30 @@ enum Command {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
+    },
+    /// Sign in to a server: its token is checked, then kept with the server as a profile
+    /// (readable by this user only) that the commands which talk to a server use when not
+    /// given --server, and its token when not given one. The token: RUNIX_TOKEN, else
+    /// typed when asked (not shown), else read from the standard input.
+    Login {
+        /// The server, e.g. https://ci.example.org.
+        #[arg(long)]
+        server: String,
+        /// The name of the profile; it becomes the current one.
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Forget a profile of runix login, the current one by default. Its token still
+    /// works on the server until it is revoked there.
+    Logout {
+        /// The profile.
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// The profiles of runix login: one per server, or per token.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
     },
     /// Print the completion script of a shell, to complete runix commands, their
     /// options and their values with Tab: `source <(runix completion bash)`.
@@ -306,7 +331,7 @@ enum Command {
     /// and the answer; narrowed by time, actor and action, or exported.
     Audit {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -341,7 +366,7 @@ enum Command {
     /// --rate, the estimated cost: RUNIX knows no price, the rates are yours.
     Efficiency {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -368,7 +393,7 @@ enum Command {
     /// period before or with another branch.
     Analytics {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -407,7 +432,7 @@ enum Command {
     /// is rarely reused from being reused.
     Cache {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -433,7 +458,7 @@ enum Command {
     /// alert is critical.
     Status {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -527,7 +552,7 @@ enum Command {
         /// The environment.
         #[arg(long)]
         to: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -775,7 +800,7 @@ enum ServerCommand {
         /// Each line as a JSON object, one a line (JSON Lines).
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -851,7 +876,7 @@ pub(crate) enum ArtifactsCommand {
     /// files nothing references any more.
     Collect {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -876,7 +901,7 @@ pub(crate) enum ArtifactsCommand {
         key: Option<String>,
         /// Files to check against those of the artifact.
         files: Vec<PathBuf>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -888,7 +913,7 @@ pub(crate) enum SimulatorCommand {
     /// Join a server as a simulated machine.
     Run {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// A built-in profile (mac-mini, mac-pro, arm) or a machine profile file.
         #[arg(long, default_value = "mac-mini")]
@@ -915,7 +940,7 @@ pub(crate) enum SimulatorCommand {
 pub(crate) enum ReleaseCommand {
     /// Make a release (a draft) from a pipeline of a server.
     Create {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         pipeline: u64,
@@ -934,7 +959,7 @@ pub(crate) enum ReleaseCommand {
     /// Publish a draft (or an unpublished release).
     Publish {
         version: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -942,14 +967,14 @@ pub(crate) enum ReleaseCommand {
     /// Unpublish a published release: it stays, with its history.
     Unpublish {
         version: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
     },
     /// The releases of a server.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -957,7 +982,7 @@ pub(crate) enum ReleaseCommand {
     /// A release: its notes, its checksums (SHA256SUMS) and its provenance.
     Show {
         version: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -965,7 +990,7 @@ pub(crate) enum ReleaseCommand {
     /// The public key the server signs its releases with (Ed25519): keep it, to check
     /// the releases with it later.
     Key {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -980,7 +1005,7 @@ pub(crate) enum ReleaseCommand {
         key: Option<String>,
         /// Files to check against the checksums of the release.
         files: Vec<PathBuf>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1001,7 +1026,7 @@ pub(crate) enum ReleaseCommand {
         /// As JSON.
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1040,7 +1065,7 @@ pub(crate) enum EnvCommand {
     /// Create an environment, or change how it deploys.
     Set {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The command that deploys one instance (it gets RUNIX_WITH_VERSION,
         /// RUNIX_WITH_INSTANCE, RUNIX_WITH_ENVIRONMENT, RUNIX_WITH_SLOT).
@@ -1087,14 +1112,14 @@ pub(crate) enum EnvCommand {
     },
     /// The preview environments of the pull requests, and their addresses.
     Previews {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
     },
     /// The environments and the version each runs.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1102,7 +1127,7 @@ pub(crate) enum EnvCommand {
     /// An environment and its journal.
     Show {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1110,14 +1135,14 @@ pub(crate) enum EnvCommand {
     /// No deployment while locked.
     Lock {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
     },
     Unlock {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1125,7 +1150,7 @@ pub(crate) enum EnvCommand {
     /// Back to the version before the one that runs.
     Rollback {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1133,7 +1158,7 @@ pub(crate) enum EnvCommand {
     /// Approve a deployment that waits for an approval.
     Approve {
         deployment: u64,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1141,7 +1166,7 @@ pub(crate) enum EnvCommand {
     /// Cancel a deployment that waits for an approval.
     Cancel {
         deployment: u64,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1188,7 +1213,7 @@ pub(crate) enum LabCommand {
         /// How long it lasts (30s, 5m); until cleared otherwise.
         #[arg(long)]
         duration: Option<String>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1224,7 +1249,7 @@ pub(crate) enum PackageCommand {
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1238,7 +1263,7 @@ pub(crate) enum PackageCommand {
         /// Where to write it: its name in the current folder otherwise.
         #[arg(long, short)]
         output: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1246,7 +1271,7 @@ pub(crate) enum PackageCommand {
     /// The generic packages of a server, or the versions and files of one.
     List {
         package: Option<String>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1275,7 +1300,7 @@ pub(crate) enum TokenCommand {
         /// repositories (`acme/app,acme/*`); for every project otherwise.
         #[arg(long, value_delimiter = ',', value_name = "PROJECTS")]
         projects: Vec<String>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token that makes it: an owner's or an admin's (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1283,7 +1308,7 @@ pub(crate) enum TokenCommand {
     },
     /// The named tokens, their roles, who made them, and whether they still work.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1291,14 +1316,14 @@ pub(crate) enum TokenCommand {
     /// Revoke a named token: refused from now on, and its web sessions end.
     Revoke {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
     },
     /// The name, role and permissions of the token used.
     Whoami {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1318,7 +1343,7 @@ fn switch(text: &str) -> Result<bool, String> {
 pub(crate) enum PolicyCommand {
     /// The security policies, as they are now.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1344,7 +1369,7 @@ pub(crate) enum PolicyCommand {
         /// The badges of the branches are served to everybody.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         public_badges: Option<bool>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1355,7 +1380,7 @@ pub(crate) enum PolicyCommand {
 pub(crate) enum OrgCommand {
     /// The organisations: their projects, pipelines, jobs running, held, and quota.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1372,7 +1397,7 @@ pub(crate) enum OrgCommand {
         /// No quota of its own (that of `*`, if there is one).
         #[arg(long)]
         none: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1391,7 +1416,7 @@ pub(crate) enum TeamCommand {
         /// Its role holds only for the pipelines of these projects (`acme/app,acme/*`).
         #[arg(long, value_delimiter = ',', value_name = "PROJECTS")]
         projects: Vec<String>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// An owner's or an admin's token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1399,7 +1424,7 @@ pub(crate) enum TeamCommand {
     },
     /// The teams, their roles, projects and members.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1407,7 +1432,7 @@ pub(crate) enum TeamCommand {
     /// Remove a team: the tokens of its members are refused from then on.
     Delete {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1430,7 +1455,7 @@ pub(crate) enum InviteCommand {
         /// It can no longer be taken after this long (7d when not said).
         #[arg(long)]
         expires: Option<String>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token that invites: an owner's or an admin's (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1438,7 +1463,7 @@ pub(crate) enum InviteCommand {
     },
     /// The invitations, what they give, who made them, and who took them.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1446,7 +1471,7 @@ pub(crate) enum InviteCommand {
     /// Revoke an invitation not taken yet.
     Revoke {
         id: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1459,7 +1484,7 @@ pub(crate) enum InviteCommand {
         /// The name of your token: lowercase letters, digits, `-`, `_` and `.`.
         #[arg(long)]
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
     },
 }
@@ -1472,7 +1497,7 @@ pub(crate) enum SecretCommand {
         /// Its name, as the jobs ask for it: capitals, digits and `_`.
         name: String,
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The repository whose pipelines get it, as their source says.
         #[arg(long)]
@@ -1486,7 +1511,7 @@ pub(crate) enum SecretCommand {
     },
     /// The secrets of the server, without their values.
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1494,7 +1519,7 @@ pub(crate) enum SecretCommand {
     /// Remove a secret (revocation).
     Delete {
         name: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         repository: String,
@@ -1516,7 +1541,7 @@ pub(crate) enum AgentCommand {
     /// it can run, run them for real (a fresh clone of the source for each) and report.
     Run {
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The registration token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1544,7 +1569,7 @@ pub(crate) enum AgentCommand {
     /// simulators are). The token goes in a file only you read (RUNIX_TOKEN).
     Install {
         /// The server, e.g. https://ci.example.org.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The registration token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1581,7 +1606,7 @@ pub(crate) enum AgentCommand {
     /// The agents of a server: online or not, paused, reserved, their jobs, and what their
     /// machine uses (memory, load, disk).
     List {
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1601,7 +1626,7 @@ pub(crate) enum AgentCommand {
         /// Each line as a JSON object, one a line (JSON Lines).
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1610,7 +1635,7 @@ pub(crate) enum AgentCommand {
     Pause {
         /// Its id (agent-3), or its name.
         agent: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1619,7 +1644,7 @@ pub(crate) enum AgentCommand {
     Resume {
         /// Its id (agent-3), or its name.
         agent: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1629,7 +1654,7 @@ pub(crate) enum AgentCommand {
     Revoke {
         /// Its id (agent-3), or its name.
         agent: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1660,7 +1685,7 @@ enum JobCommand {
         /// How long its shell may stay open: 30m when not said, 2h at most.
         #[arg(long)]
         time: Option<String>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1672,7 +1697,7 @@ enum JobCommand {
         pipeline: u64,
         /// The job: its name, or its full id for a job of a matrix.
         job: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1687,7 +1712,7 @@ enum JobCommand {
         /// As JSON.
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1710,7 +1735,7 @@ enum JobCommand {
         /// fields.
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1725,7 +1750,7 @@ enum JobCommand {
         /// As JSON.
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1736,7 +1761,7 @@ enum JobCommand {
         pipeline: u64,
         /// The job: its name, or its full id for a job of a matrix.
         job: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1747,10 +1772,24 @@ enum JobCommand {
         pipeline: u64,
         /// The job: its name, or its full id for a job of a matrix.
         job: String,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// The profiles, the current one marked with *, never their tokens.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a profile the current one.
+    Use {
+        /// The profile.
+        name: String,
     },
 }
 
@@ -1822,7 +1861,7 @@ enum PipelineCommand {
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1860,7 +1899,7 @@ enum PipelineCommand {
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
         /// The server, e.g. http://127.0.0.1:7878.
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
@@ -1893,7 +1932,7 @@ enum PipelineCommand {
     Replay {
         /// The pipeline to replay.
         pipeline: u64,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1908,7 +1947,7 @@ enum PipelineCommand {
         /// Only this job (its name, or its full id for a job of a matrix).
         #[arg(long)]
         job: Option<String>,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1926,7 +1965,7 @@ enum PipelineCommand {
         /// Each line as a JSON object, one a line (JSON Lines), with its job.
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1935,7 +1974,7 @@ enum PipelineCommand {
     /// resumed (those running go on).
     Pause {
         pipeline: u64,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -1943,7 +1982,7 @@ enum PipelineCommand {
     /// Resume a paused pipeline.
     Resume {
         pipeline: u64,
-        #[arg(long)]
+        #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
         token: Option<String>,
@@ -3001,6 +3040,9 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Init { force } => init(force, &paint),
         Command::Validate { file } => validate(&file, &paint),
+        Command::Login { server, profile } => remote::login(&server, &profile, &paint),
+        Command::Logout { profile } => remote::logout(profile, &paint),
+        Command::Profile { command } => remote::profiles(command, &paint),
         Command::Completion { shell } => {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "runix", &mut script);
@@ -3441,7 +3483,8 @@ fn main() -> ExitCode {
             if let Some(server) = server {
                 let token = token
                     .or_else(|| std::env::var("RUNIX_TOKEN").ok())
-                    .filter(|t| !t.is_empty());
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| profile::token_for(&server));
                 doctor::server(&server, token.as_deref(), &mut checks);
             }
             if let Some(url) = database

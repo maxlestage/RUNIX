@@ -12,15 +12,22 @@ use runix_runner::protocol::{self, JobState, PipelineView, Source, Submit, Submi
 use crate::Paint;
 
 /// The token, from the option or from `RUNIX_TOKEN` (better: it stays out of the list
-/// of processes).
-fn token(given: Option<String>, paint: &Paint) -> Option<String> {
+/// of processes); to talk to a server, else that of the profile of `runix login` when it
+/// is of that server.
+fn token(given: Option<String>, server: Option<&str>, paint: &Paint) -> Option<String> {
     let token = given
         .or_else(|| std::env::var("RUNIX_TOKEN").ok())
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty())
+        .or_else(|| server.and_then(crate::profile::token_for));
     if token.is_none() {
         eprintln!(
-            "{} a token is needed: set RUNIX_TOKEN (or pass --token)",
-            paint.err("✗")
+            "{} a token is needed: set RUNIX_TOKEN (or pass --token){}",
+            paint.err("✗"),
+            if server.is_some() {
+                ", or sign in with runix login"
+            } else {
+                ""
+            }
         );
     }
     token
@@ -281,7 +288,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
     let database = database
         .or_else(|| std::env::var("RUNIX_DATABASE_URL").ok())
         .filter(|d| !d.is_empty());
-    let Some(token) = token(given, paint) else {
+    let Some(token) = token(given, None, paint) else {
         return ExitCode::FAILURE;
     };
     if token.len() < 16 {
@@ -371,7 +378,7 @@ pub struct AgentRun {
 }
 
 pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
-    let Some(token) = token(options.token, paint) else {
+    let Some(token) = token(options.token, Some(&options.server), paint) else {
         return ExitCode::FAILURE;
     };
     let work = options
@@ -472,7 +479,7 @@ fn remote_log(server: &str, token: &str, task: Task) -> String {
 }
 
 pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
-    let Some(token) = token(options.token, paint) else {
+    let Some(token) = token(options.token, Some(&options.server), paint) else {
         return ExitCode::FAILURE;
     };
     let workflow = match std::fs::read_to_string(&options.file) {
@@ -679,7 +686,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
         | SecretCommand::List { server, token }
         | SecretCommand::Delete { server, token, .. } => (server.clone(), token.clone()),
     };
-    let Some(token) = self::token(token, paint) else {
+    let Some(token) = self::token(token, Some(&server), paint) else {
         return ExitCode::FAILURE;
     };
     let server = server.trim_end_matches('/').to_owned();
@@ -788,7 +795,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
 
 /// `runix pipeline replay`.
 pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &Paint) -> ExitCode {
-    let Some(token) = self::token(token, paint) else {
+    let Some(token) = self::token(token, Some(server), paint) else {
         return ExitCode::FAILURE;
     };
     let server = server.trim_end_matches('/');
@@ -887,7 +894,7 @@ pub fn simulator(command: crate::SimulatorCommand, paint: &Paint) -> ExitCode {
         failure_rate,
         seed,
     } = command;
-    let Some(token) = self::token(token, paint) else {
+    let Some(token) = self::token(token, Some(&server), paint) else {
         return ExitCode::FAILURE;
     };
     let machine = match runix_simulator::built_in(&profile) {
@@ -966,7 +973,7 @@ pub fn tests(
     platform: Option<String>,
     paint: &Paint,
 ) -> ExitCode {
-    let Some(token) = self::token(token, paint) else {
+    let Some(token) = self::token(token, Some(server), paint) else {
         return ExitCode::FAILURE;
     };
     let mut query = vec![format!("runs={runs}")];
@@ -2090,7 +2097,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         }
         C::Simulate { .. } => unreachable!(),
     };
-    let Some(token) = self::token(token, paint) else {
+    let Some(token) = self::token(token, Some(&server), paint) else {
         return ExitCode::FAILURE;
     };
     let auth = format!("Bearer {token}");
@@ -3206,7 +3213,7 @@ pub fn verify_artifact(
 }
 
 fn calls(server: &str, token: Option<String>, paint: &Paint) -> Option<Calls> {
-    let token = self::token(token, paint)?;
+    let token = self::token(token, Some(server), paint)?;
     Some(Calls {
         server: server.trim_end_matches('/').to_owned(),
         auth: format!("Bearer {token}"),
@@ -4442,4 +4449,152 @@ mod fork_network_tests {
                 .contains("not a host")
         );
     }
+}
+
+/// `runix login`: the token checked by the server, then kept as a profile.
+pub fn login(server: &str, name: &str, paint: &Paint) -> ExitCode {
+    let result = (|| {
+        let server = server.trim_end_matches('/');
+        if !(server.starts_with("http://") || server.starts_with("https://")) {
+            return Err(format!("{server} is not an http:// or https:// address"));
+        }
+        if !runix_auth::valid_name(name) {
+            return Err(format!(
+                "{name} is not a name of profile: lowercase letters, digits, -, _ and ."
+            ));
+        }
+        // Read first: a file that cannot be read is not written over.
+        let mut config = crate::profile::load()?;
+        let token = match std::env::var("RUNIX_TOKEN").ok().filter(|t| !t.is_empty()) {
+            Some(token) => token,
+            None if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+                rpassword::prompt_password(format!("Token of {server}: "))
+                    .map_err(|e| e.to_string())?
+            }
+            None => {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|e| e.to_string())?;
+                text
+            }
+        };
+        let token = token.trim().to_owned();
+        if token.is_empty() {
+            return Err(
+                "no token: set RUNIX_TOKEN, type it, or give it on the standard input".into(),
+            );
+        }
+        let calls = Calls {
+            server: server.to_owned(),
+            auth: format!("Bearer {token}"),
+        };
+        let who = calls
+            .get(protocol::WHOAMI)
+            .and_then(parse::<runix_auth::WhoAmI>)
+            .map_err(|e| format!("{server} does not take this token: {e}"))?;
+        config.profiles.insert(
+            name.to_owned(),
+            crate::profile::Profile {
+                server: server.to_owned(),
+                token,
+                user: who.name.clone(),
+                role: who.role.to_string(),
+            },
+        );
+        config.current = Some(name.to_owned());
+        crate::profile::save(&config)?;
+        println!(
+            "{} signed in to {server} as {} ({}) · profile {name}, the current one",
+            paint.ok("✓"),
+            who.name,
+            who.role
+        );
+        Ok(())
+    })();
+    done(result, paint)
+}
+
+/// `runix logout`: a profile forgotten.
+pub fn logout(name: Option<String>, paint: &Paint) -> ExitCode {
+    let result = (|| {
+        let mut config = crate::profile::load()?;
+        let name = name
+            .or_else(|| crate::profile::chosen(&config))
+            .ok_or("no current profile: runix profile list")?;
+        let profile = config
+            .profiles
+            .remove(&name)
+            .ok_or_else(|| format!("no profile {name}: runix profile list"))?;
+        if config.current.as_deref() == Some(name.as_str()) {
+            config.current = None;
+        }
+        crate::profile::save(&config)?;
+        println!(
+            "{} profile {name} forgotten ({} on {}); its token works on the server until it is revoked there",
+            paint.ok("✓"),
+            profile.user,
+            profile.server
+        );
+        Ok(())
+    })();
+    done(result, paint)
+}
+
+/// `runix profile …`.
+pub fn profiles(command: crate::ProfileCommand, paint: &Paint) -> ExitCode {
+    let result = (|| {
+        let mut config = crate::profile::load()?;
+        match command {
+            crate::ProfileCommand::List { json } => {
+                let chosen = crate::profile::chosen(&config);
+                if json {
+                    let list: Vec<serde_json::Value> = config
+                        .profiles
+                        .iter()
+                        .map(|(name, p)| {
+                            serde_json::json!({
+                                "name": name,
+                                "server": p.server,
+                                "user": p.user,
+                                "role": p.role,
+                                "current": chosen.as_deref() == Some(name.as_str()),
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?
+                    );
+                } else if config.profiles.is_empty() {
+                    println!("no profile: runix login --server URL");
+                } else {
+                    for (name, p) in &config.profiles {
+                        let mark = if chosen.as_deref() == Some(name.as_str()) {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        println!("{mark} {name} · {} · {} ({})", p.server, p.user, p.role);
+                    }
+                }
+            }
+            crate::ProfileCommand::Use { name } => {
+                let profile = config
+                    .profiles
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| format!("no profile {name}: runix profile list"))?;
+                config.current = Some(name.clone());
+                crate::profile::save(&config)?;
+                println!(
+                    "{} profile {name} is the current one: {} as {}",
+                    paint.ok("✓"),
+                    profile.server,
+                    profile.user
+                );
+            }
+        }
+        Ok(())
+    })();
+    done(result, paint)
 }
