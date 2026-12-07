@@ -147,6 +147,7 @@ fn a_release_is_published_only_as_the_policies_say() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let server = serve(runix_api::router(config));
 

@@ -31,6 +31,7 @@ fn start(offline_after: Duration) -> String {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -480,6 +481,7 @@ fn start_on(url: &str) -> String {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let url = url.to_owned();
     let (ready, started) = std::sync::mpsc::channel();

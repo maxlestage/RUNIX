@@ -69,6 +69,8 @@ pub struct ServerOptions {
     pub oidc: Option<runix_api::Oidc>,
     /// `--github-client-id` and the rest.
     pub github: Option<runix_api::GitHubLogin>,
+    /// `--bucket`: where the artifacts are also kept.
+    pub bucket: Option<runix_artifacts::Bucket>,
     pub assistant: Option<runix_api::Assistant>,
     /// The file of the peers (`--peers`).
     pub peers: Option<std::path::PathBuf>,
@@ -136,6 +138,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         notify,
         oidc,
         github,
+        bucket,
         assistant,
         peers,
         git_credentials,
@@ -319,7 +322,14 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         notify,
         oidc,
         github,
+        bucket,
     };
+    if let Some(bucket) = &config.bucket
+        && let Err(e) = bucket.check()
+    {
+        eprintln!("{} --bucket {}: {e}", paint.err("✗"), bucket.url());
+        return ExitCode::FAILURE;
+    }
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {
         use std::io::Write;

@@ -156,6 +156,7 @@ fn a_stuck_job_and_a_failure_arrive_by_email() {
         notify: settings,
         oidc: None,
         github: None,
+        bucket: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

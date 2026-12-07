@@ -188,6 +188,7 @@ fn setup(name: &str, expires: Option<u64>) -> Setup {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let server = serve(runix_api::router(config));
     let os = std::env::consts::OS;

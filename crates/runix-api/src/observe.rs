@@ -900,6 +900,21 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
             detail: e.to_string(),
         },
     });
+    // The bucket where the artifacts are also kept: it exists and the keys may use it
+    // (the file just written went there too).
+    if let Some(bucket) = server.store.bucket().cloned() {
+        let url = bucket.url();
+        let answered = tokio::task::spawn_blocking(move || bucket.check()).await;
+        checks.push(Check {
+            service: "object storage".into(),
+            ok: matches!(answered, Ok(Ok(()))),
+            detail: match answered {
+                Ok(Ok(())) => format!("bucket {url} answers"),
+                Ok(Err(e)) => format!("bucket {url}: {e}"),
+                Err(e) => e.to_string(),
+            },
+        });
+    }
     // The disk of the data of the server: room left to write.
     let data = server.config.data.clone();
     let disk = tokio::task::spawn_blocking(move || runix_runner_agent::system::disk(&data))

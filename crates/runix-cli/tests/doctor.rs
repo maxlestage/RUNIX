@@ -30,6 +30,7 @@ fn server() -> String {
         forge: runix_api::Forge::default(),
         oidc: None,
         github: None,
+        bucket: None,
         notify: Default::default(),
     };
     std::thread::spawn(move || {

@@ -120,6 +120,9 @@ pub struct Config {
     pub oidc: Option<Oidc>,
     /// Signing in to the web interface with GitHub (OAuth2).
     pub github: Option<GitHubLogin>,
+    /// A bucket of an S3-compatible object store where the artifacts are also kept:
+    /// the `data` folder is then their cache, refilled from the bucket.
+    pub bucket: Option<runix_artifacts::Bucket>,
 }
 
 /// The security policies of the releases.
@@ -665,6 +668,15 @@ struct Server {
 
 type Shared = Arc<Server>;
 
+/// The artifact store of a server: its `data` folder, and its bucket if it has one.
+fn store(config: &Config) -> runix_artifacts::Store {
+    let store = runix_artifacts::Store::new(config.data.join("artifacts"));
+    match &config.bucket {
+        Some(bucket) => store.with_bucket(bucket.clone()),
+        None => store,
+    }
+}
+
 /// The routes of the API, with the state in memory only.
 pub fn router(config: Config) -> Router {
     let inner = Inner {
@@ -672,7 +684,7 @@ pub fn router(config: Config) -> Router {
         ..Inner::default()
     };
     routes(Server {
-        store: runix_artifacts::Store::new(config.data.join("artifacts")),
+        store: store(&config),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
@@ -909,7 +921,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         });
     }
     Ok(routes(Server {
-        store: runix_artifacts::Store::new(config.data.join("artifacts")),
+        store: store(&config),
         vault,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),

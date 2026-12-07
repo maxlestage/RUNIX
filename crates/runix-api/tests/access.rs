@@ -142,6 +142,7 @@ fn each_role_does_what_it_may_and_no_more() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let api = Api(serve(runix_api::router(config)));
 
@@ -356,6 +357,7 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let api = Api(serve(runix_api::router(config)));
     let submit = |token: &str, repository: &str| {
@@ -599,6 +601,7 @@ fn an_invitation_gives_one_token_once() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let api = Api(serve(runix_api::router(config)));
     let invite = |by: &str, body: Value| api.send("POST", by, protocol::INVITATIONS, &body);
@@ -725,6 +728,7 @@ fn the_members_of_a_team_take_its_role_and_projects() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let api = Api(serve(runix_api::router(config)));
     let pipeline = |repository: &str| -> u64 {
@@ -924,6 +928,7 @@ fn the_members_of_an_organisation_are_who_reaches_its_projects() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let api = Api(serve(runix_api::router(config)));
     let make = |body: Value| -> String {

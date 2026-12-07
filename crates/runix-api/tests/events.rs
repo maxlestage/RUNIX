@@ -44,6 +44,7 @@ fn start(name: &str) -> String {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

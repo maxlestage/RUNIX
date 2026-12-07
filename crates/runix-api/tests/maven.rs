@@ -36,6 +36,7 @@ fn config(data: PathBuf) -> runix_api::Config {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     }
 }
 

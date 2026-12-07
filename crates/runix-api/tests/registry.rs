@@ -129,6 +129,7 @@ fn cargo_publishes_builds_yanks_and_searches_with_the_registry() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let server = serve(runix_api::router(config));
     let made = http()
@@ -366,6 +367,7 @@ fn published_crates_outlive_their_server() {
                         notify: runix_notifications::Settings::default(),
                         oidc: None,
                         github: None,
+                        bucket: None,
                     };
                     let app = runix_api::open(config, db).await.unwrap();
                     ready.send(()).unwrap();

@@ -33,6 +33,7 @@ fn start(database: Option<&str>) -> (String, std::sync::mpsc::Sender<()>) {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let database = database.map(str::to_owned);
     let (stop, stopped) = std::sync::mpsc::channel::<()>();

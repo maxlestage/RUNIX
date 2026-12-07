@@ -53,6 +53,7 @@ fn start(name: &str, assistant: Option<runix_api::Assistant>) -> String {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     serve(runix_api::router(config))
 }

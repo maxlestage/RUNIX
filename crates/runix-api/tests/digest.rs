@@ -97,6 +97,7 @@ fn a_digest_sums_up_and_a_slow_job_is_said() {
         notify: settings,
         oidc: None,
         github: None,
+        bucket: None,
     };
     let server = serve(runix_api::router(config));
     let repo = temp("repo");

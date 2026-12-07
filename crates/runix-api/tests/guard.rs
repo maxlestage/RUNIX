@@ -25,6 +25,7 @@ fn config(name: &str, limits: runix_api::Limits) -> runix_api::Config {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     }
 }
 

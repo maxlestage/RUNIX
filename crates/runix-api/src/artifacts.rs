@@ -27,7 +27,12 @@ pub(crate) async fn missing(
     if let Some(bad) = wanted.iter().find(|s| !runix_artifacts::valid(s)) {
         return refuse(StatusCode::BAD_REQUEST, format!("not a SHA-256: {bad}")).into_response();
     }
-    Json(server.store.missing(&wanted)).into_response()
+    // With a bucket, asking it is a request on the network: not on this thread.
+    let store = server.store.clone();
+    match tokio::task::spawn_blocking(move || store.missing(&wanted)).await {
+        Ok(missing) => Json(missing).into_response(),
+        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 /// `PUT /api/v1/agents/blobs/{sha256}`: a file, received as it comes, kept only if its

@@ -43,6 +43,7 @@ fn node(
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let node = runix_api::Node {
         name: name.to_owned(),

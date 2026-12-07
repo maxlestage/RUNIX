@@ -195,6 +195,7 @@ fn server(token: &str) -> String {
             notify: runix_notifications::Settings::default(),
             oidc: None,
             github: None,
+            bucket: None,
         };
         let _ = runix_api::run("127.0.0.1:0", config, None, None, move |address| {
             let _ = tx.send(address);
