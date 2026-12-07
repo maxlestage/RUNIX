@@ -479,6 +479,7 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
         (&last["type"], &last["outcome"]),
         (&"pipeline".into(), &"Passed".into())
     );
+    assert_eq!((&last["done"], &last["jobs"]), (&2.into(), &2.into()));
 
     // Followed as it runs: a pipeline that fails says so, exit code 1.
     std::fs::write(
@@ -497,6 +498,8 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let (code, out, err) = events(&["--pipeline", "2"]);
     assert_eq!(code, Some(1), "{out}{err}");
+    // Its progress: none of its one job done yet.
+    assert!(out.contains(" · running 0/1\n"), "{out}");
     assert!(out.contains("#2 test running on "), "{out}");
     assert!(out.contains("#2 test failed\n"), "{out}");
     assert!(out.lines().last().unwrap().ends_with(" · failed"), "{out}");

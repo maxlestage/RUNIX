@@ -1,14 +1,17 @@
 //! `GET /api/v1/events`: what changes on the server, as it happens, over a WebSocket
 //! (spec §18): pipelines made and their outcomes, jobs and their states, the agents
-//! (registered, online or not, paused, their load) and, with `?logs=true`, the lines of
-//! the logs. Each change once, an [`Event`] as JSON a message, to the tokens that may
-//! read it: a token limited to some projects gets the events of their pipelines only,
-//! and no agent (they belong to every project).
+//! (registered, online or not, paused, their load and what their machine uses), the
+//! events noticed (what the channels of `--notify` are told) and, with `?logs=true`,
+//! the lines of the logs. Each change once, an [`Event`] as JSON a message, to the
+//! tokens that may read it: a token limited to some projects gets the events of their
+//! pipelines and what was noticed of them only, and no agent (they belong to every
+//! project). A pipeline says its progress: how many of its jobs are done, of how many.
 //!
 //! It looks at the server as it is, every [`EVERY`], and sends what changed since it
 //! last looked: whatever changed it (an agent, a retry, a cancellation, a restart), it
 //! is seen. At first it sends the pipelines that are not done (all of one pipeline when
-//! `?pipeline=` names it, with its log so far), and every agent.
+//! `?pipeline=` names it, with its log so far), and every agent; then what is noticed
+//! from then on (not with `?pipeline=`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -45,6 +48,8 @@ struct Sent {
     /// Pipelines done whose last events were sent: not looked at again until they are
     /// not done any more (a retry).
     finished: HashSet<u64>,
+    /// The number of the last event noticed that was looked at.
+    noticed: u64,
 }
 
 pub(crate) async fn events(
@@ -76,7 +81,10 @@ pub(crate) async fn events(
 }
 
 async fn stream(server: Shared, who: Identity, asked: Asked, mut socket: WebSocket) {
-    let mut sent = Sent::default();
+    let mut sent = Sent {
+        noticed: crate::notify::last_noticed(&server),
+        ..Sent::default()
+    };
     // Unless one pipeline is asked for: those already done are not news.
     if asked.pipeline.is_none() {
         let inner = server.inner.lock().await;
@@ -117,7 +125,7 @@ async fn stream(server: Shared, who: Identity, asked: Asked, mut socket: WebSock
 }
 
 /// What changed since `sent`, in order: pipelines, then their jobs and lines, then the
-/// agents.
+/// agents, then what was noticed.
 async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent) -> Vec<Event> {
     let mut news = Vec::new();
     let mut inner = server.inner.lock().await;
@@ -138,6 +146,12 @@ async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent
             branch: p.branch.clone(),
             outcome: view.outcome,
             paused: p.paused,
+            done: p
+                .jobs
+                .iter()
+                .filter(|j| matches!(j.state, JobState::Done(_)))
+                .count(),
+            jobs: p.jobs.len(),
         };
         // Its outcome once its jobs said how they ended: who waits for it has them all.
         let mut last = None;
@@ -194,12 +208,19 @@ async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent
                 paused: view.paused,
                 running: view.running,
                 capacity: view.capacity,
+                machine: view.machine,
             };
             if sent.runners.get(&view.id) != Some(&event) {
                 sent.runners.insert(view.id, event.clone());
                 news.push(event);
             }
         }
+    }
+    // What was noticed since.
+    if asked.pipeline.is_none() {
+        let (new, last) = crate::notify::noticed_after(server, who, sent.noticed);
+        sent.noticed = last;
+        news.extend(new.into_iter().map(|notice| Event::Notification { notice }));
     }
     news
 }

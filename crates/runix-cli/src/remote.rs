@@ -1543,10 +1543,12 @@ pub fn events(
                     branch,
                     outcome,
                     paused,
+                    done,
+                    jobs,
                 } => {
                     let state = match outcome {
-                        None if *paused => paint.wrap("33", "paused"),
-                        None => "running".to_owned(),
+                        None if *paused => paint.wrap("33", &format!("paused {done}/{jobs}")),
+                        None => format!("running {done}/{jobs}"),
                         Some(Outcome::Passed) => paint.ok("passed"),
                         Some(Outcome::Hybrid) => paint.wrap("35", "hybrid"),
                         Some(Outcome::Failed) => paint.err("failed"),
@@ -1597,12 +1599,37 @@ pub fn events(
                     paused,
                     running,
                     capacity,
+                    machine,
                     ..
-                } => println!(
-                    "runner {name} · {}{} · {running}/{capacity} running",
-                    if *online { "online" } else { "offline" },
-                    if *paused { ", paused" } else { "" }
-                ),
+                } => {
+                    let mut line = format!(
+                        "runner {name} · {}{} · {running}/{capacity} running",
+                        if *online { "online" } else { "offline" },
+                        if *paused { ", paused" } else { "" }
+                    );
+                    if let Some(m) = machine {
+                        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                        line.push_str(&format!(
+                            " · memory {:.1}/{:.1} GiB free · disk {:.1}/{:.1} GiB free",
+                            gib(m.memory_available),
+                            gib(m.memory_total),
+                            gib(m.disk_available),
+                            gib(m.disk_total)
+                        ));
+                        if let Some([one, ..]) = m.load {
+                            line.push_str(&format!(" · load {one:.2}"));
+                        }
+                    }
+                    println!("{line}");
+                }
+                protocol::Event::Notification { notice } => {
+                    let word = match notice.event.as_str() {
+                        "failed" | "security" | "runner" | "quota" => paint.err(&notice.event),
+                        "passed" => paint.ok(&notice.event),
+                        _ => paint.wrap("33", &notice.event),
+                    };
+                    println!("{word} · {}", notice.title);
+                }
             }
         }
         if let protocol::Event::Pipeline {

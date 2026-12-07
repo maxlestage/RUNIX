@@ -291,6 +291,8 @@ pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> H
 /// An event the server noticed, for its web interface and its API.
 #[derive(Clone, Debug)]
 pub(crate) struct Notice {
+    /// Its number, from 1: each one noticed after the one before.
+    pub(crate) seq: u64,
     /// When, in milliseconds since 1970.
     pub(crate) at: u64,
     /// The repository of its pipeline; none for what belongs to every project (a
@@ -315,23 +317,61 @@ pub(crate) fn noticed(
     notices
         .iter()
         .rev()
-        .filter(|n| match (who, &n.repository) {
-            (None, _) => true,
-            (Some(w), Some(repository)) => w.covers(repository),
-            (Some(w), None) => w.projects.is_empty(),
-        })
+        .filter(|n| who.is_none_or(|w| may_see(w, n)))
         .filter(|n| event.is_none_or(|e| n.notification.event == e))
-        .map(|n| runix_runner::protocol::NoticeView {
-            at: n.at,
-            event: n.notification.event.to_owned(),
-            title: n.notification.title.clone(),
-            text: n.notification.text.clone(),
-            path: n.path.clone(),
-            pipeline: n.notification.pipeline.clone(),
-            branch: n.notification.branch.clone(),
-            environment: n.notification.environment.clone(),
-        })
+        .map(notice_view)
         .collect()
+}
+
+/// Whether `who` may see it: one of its projects, or what belongs to every project
+/// when it is not limited to some.
+fn may_see(who: &runix_auth::Identity, n: &Notice) -> bool {
+    match &n.repository {
+        Some(repository) => who.covers(repository),
+        None => who.projects.is_empty(),
+    }
+}
+
+fn notice_view(n: &Notice) -> runix_runner::protocol::NoticeView {
+    runix_runner::protocol::NoticeView {
+        at: n.at,
+        event: n.notification.event.to_owned(),
+        title: n.notification.title.clone(),
+        text: n.notification.text.clone(),
+        path: n.path.clone(),
+        pipeline: n.notification.pipeline.clone(),
+        branch: n.notification.branch.clone(),
+        environment: n.notification.environment.clone(),
+    }
+}
+
+/// The number of the last event noticed; 0 before any.
+pub(crate) fn last_noticed(server: &Server) -> u64 {
+    server
+        .notices
+        .lock()
+        .ok()
+        .and_then(|n| n.back().map(|n| n.seq))
+        .unwrap_or(0)
+}
+
+/// The events noticed after the one numbered `after` that `who` may see, the oldest
+/// first, and the number of the last one noticed.
+pub(crate) fn noticed_after(
+    server: &Server,
+    who: &runix_auth::Identity,
+    after: u64,
+) -> (Vec<runix_runner::protocol::NoticeView>, u64) {
+    let Ok(notices) = server.notices.lock() else {
+        return (Vec::new(), after);
+    };
+    let last = notices.back().map_or(after, |n| n.seq);
+    let new = notices
+        .iter()
+        .filter(|n| n.seq > after && may_see(who, n))
+        .map(notice_view)
+        .collect();
+    (new, last)
 }
 
 /// How many of the events noticed a server keeps.
@@ -387,7 +427,9 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
             if !server.notifier.is_empty() {
                 server.notifier.send(&n);
             }
+            let seq = notices.back().map_or(1, |n| n.seq + 1);
             notices.push_back(Notice {
+                seq,
                 at,
                 repository: pipeline.map(|p| p.source.repository.clone()),
                 path,
