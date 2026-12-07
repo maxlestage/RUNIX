@@ -422,6 +422,65 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
     assert_eq!(code, Some(1));
     assert!(err.contains("refused (404): no such pipeline"), "{err}");
 
+    // The pipelines of the server, narrowed and a page at a time.
+    let list = |args: &[&str]| {
+        let out = bin()
+            .args(["pipeline", "list"])
+            .args(args)
+            .args(["--server", &address])
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let (code, out, err) = list(&[]);
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(
+        lines[0].starts_with("#1 ") && lines[0].ends_with(" · passed · 2 jobs"),
+        "{out}"
+    );
+    assert!(
+        lines[1].starts_with("#2 ") && lines[1].ends_with(" · failed · 1 job"),
+        "{out}"
+    );
+    assert_eq!(lines[2], "2 pipelines");
+    let (code, out, _) = list(&["--state", "failed"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        out.starts_with("#2 ") && out.ends_with("\n1 pipeline\n"),
+        "{out}"
+    );
+    let (_, out, _) = list(&["--per-page", "1", "--page", "2"]);
+    assert!(
+        out.starts_with("#2 ") && out.ends_with("\npage 2 of 2 · 2 pipelines\n"),
+        "{out}"
+    );
+    let (_, out, _) = list(&["--branch", "no-such-branch"]);
+    assert_eq!(out, "no pipeline\n");
+    let (_, out, _) = list(&["--state", "passed", "--json"]);
+    let answer: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0]["id"], 1);
+    // What the server cannot be asked is refused before it is.
+    let (code, _, err) = list(&["--state", "green"]);
+    assert_eq!(code, Some(2), "{err}");
+    let (code, _, err) = list(&["--per-page", "101"]);
+    assert_eq!(code, Some(2), "{err}");
+    let out = bin()
+        .args(["pipeline", "list", "--branch", "main"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).contains("--server"),
+        "{}",
+        text(&out.stderr)
+    );
+
     // A wrong token is refused.
     let out = bin()
         .args(["pipeline", "submit", "--server", &address])

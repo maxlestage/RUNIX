@@ -357,7 +357,15 @@ runix pipeline resume 12 --server http://127.0.0.1:7878
 runix pipeline cancel 12 --server http://127.0.0.1:7878
 runix pipeline cancel 12 --job test --server http://127.0.0.1:7878
 runix tests --server http://127.0.0.1:7878 --branch main --platform macos
+runix pipeline list --server http://127.0.0.1:7878 --project acme/app --branch main --state failed
+runix pipeline list --server http://127.0.0.1:7878 --per-page 20 --page 2 --json
 ```
+
+`pipeline list --server` lists the pipelines of the server, the oldest first, each with
+its project, branch, state and jobs, then how many there are: narrowed by `--project`,
+`--branch`, `--name` and `--state` (`running`, `paused`, `passed`, `failed`, `hybrid`,
+`waiting`, `cancelled`), a page at a time with `--page` and `--per-page` (30 by
+default, 100 at most). Without `--server`, it lists the runs of this machine.
 
 ### Live events
 

@@ -2183,9 +2183,34 @@ enum PipelineCommand {
     },
     /// The runs of the project, the latest first.
     List {
-        /// As JSON: the report of each run.
+        /// As JSON: the report of each run (with --server: the answer of the server as
+        /// it is).
         #[arg(long)]
         json: bool,
+        /// The pipelines of a RUNIX server instead of the runs of this machine.
+        #[arg(long)]
+        server: Option<String>,
+        /// With --server: only those of this project (`owner/name`).
+        #[arg(long, requires = "server")]
+        project: Option<String>,
+        /// With --server: only those of this branch.
+        #[arg(long, requires = "server")]
+        branch: Option<String>,
+        /// With --server: only the pipelines of this name.
+        #[arg(long, requires = "server")]
+        name: Option<String>,
+        /// With --server: only those in this state.
+        #[arg(long, requires = "server", value_parser = ["running", "paused", "passed", "failed", "hybrid", "waiting", "cancelled"])]
+        state: Option<String>,
+        /// With --server: this page of the list, from 1.
+        #[arg(long, requires = "server", value_parser = clap::value_parser!(u32).range(1..))]
+        page: Option<u32>,
+        /// With --server: how many a page holds (100 at most; 30 by default).
+        #[arg(long, requires = "server", value_parser = clap::value_parser!(u32).range(1..=100))]
+        per_page: Option<u32>,
+        /// With --server: the token (better: RUNIX_TOKEN).
+        #[arg(long, requires = "server")]
+        token: Option<String>,
     },
     /// Run again what did not pass in a run (the last one, by default), with the workflow
     /// as it was then: the jobs that passed are reused, not run again.
@@ -3541,8 +3566,37 @@ fn main() -> ExitCode {
             run_pipeline(&workflow, start, approve, jobs, keep, &paint)
         }
         Command::Pipeline {
-            command: PipelineCommand::List { json },
+            command: PipelineCommand::List {
+                json, server: None, ..
+            },
         } => list_runs(json, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::List {
+                    json,
+                    server: Some(server),
+                    project,
+                    branch,
+                    name,
+                    state,
+                    page,
+                    per_page,
+                    token,
+                },
+        } => remote::pipelines(
+            &server,
+            token,
+            remote::Filters {
+                project,
+                branch,
+                name,
+                state,
+                page,
+                per_page,
+            },
+            json,
+            &paint,
+        ),
         Command::Pipeline {
             command:
                 PipelineCommand::Retry {

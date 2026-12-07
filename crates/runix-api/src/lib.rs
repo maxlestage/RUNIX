@@ -37,6 +37,7 @@ mod notify;
 mod npm;
 mod observe;
 mod oci;
+mod pages;
 mod policies;
 mod projects;
 mod pypi;
@@ -2907,6 +2908,7 @@ fn view(p: &Pipeline) -> PipelineView {
         id: p.id,
         name: p.plan.name.clone(),
         priority: p.plan.priority,
+        paused: p.paused,
         source: p.source.clone(),
         branch: p.branch.clone(),
         outcome: done.map(|jobs| runix_executor::outcome_of(&p.plan, &jobs)),
@@ -3126,25 +3128,39 @@ async fn notifications(
     Json(notify::noticed(&server, Some(&who), asked.event.as_deref())).into_response()
 }
 
-async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response {
+async fn pipelines(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Query(listed): Query<pages::Listed>,
+) -> Response {
     let who = match access::caller(&server, &headers) {
         Ok(who) => who,
         Err(refusal) => return refusal.into_response(),
     };
+    if let Err(refusal) = listed.check() {
+        return refusal.into_response();
+    }
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist(&mut inner).await;
-    // A token limited to some projects sees their pipelines only.
-    Json(
-        inner
-            .pipelines
-            .iter()
-            .filter(|p| who.covers(&p.source.repository))
-            .map(view)
-            .collect::<Vec<_>>(),
-    )
-    .into_response()
+    // A token limited to some projects sees their pipelines only; then the filters.
+    let kept: Vec<PipelineView> = inner
+        .pipelines
+        .iter()
+        .filter(|p| who.covers(&p.source.repository))
+        .map(view)
+        .filter(|v| {
+            listed.keeps(
+                &v.source.repository,
+                v.branch.as_deref(),
+                &v.name,
+                pages::state(v.outcome, v.paused),
+            )
+        })
+        .collect();
+    let (page, headers) = listed.page(protocol::PIPELINES, kept);
+    (headers, Json(page)).into_response()
 }
 
 async fn pipeline(

@@ -1618,6 +1618,137 @@ pub fn events(
     }
 }
 
+/// What `runix pipeline list --server` asks the server for.
+pub struct Filters {
+    pub project: Option<String>,
+    pub branch: Option<String>,
+    pub name: Option<String>,
+    pub state: Option<String>,
+    pub page: Option<u32>,
+    pub per_page: Option<u32>,
+}
+
+/// A value in a query: what is not a letter, a digit or `-._~` percent-encoded.
+fn query_value(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// `runix pipeline list --server …`: the pipelines of a server, narrowed by project,
+/// branch, name and state, a page at a time; how many there are, and which page.
+pub fn pipelines(
+    server: &str,
+    token: Option<String>,
+    filters: Filters,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let server = server.trim_end_matches('/');
+    let Some(token) = self::token(token, Some(server), paint) else {
+        return ExitCode::FAILURE;
+    };
+    let mut query = Vec::new();
+    for (key, value) in [
+        ("project", &filters.project),
+        ("branch", &filters.branch),
+        ("name", &filters.name),
+        ("state", &filters.state),
+    ] {
+        if let Some(v) = value {
+            query.push(format!("{key}={}", query_value(v)));
+        }
+    }
+    let paged = filters.page.is_some() || filters.per_page.is_some();
+    let per_page = filters.per_page.unwrap_or(30) as usize;
+    let page = filters.page.unwrap_or(1) as usize;
+    if paged {
+        query.push(format!("page={page}"));
+        query.push(format!("per_page={per_page}"));
+    }
+    let url = if query.is_empty() {
+        format!("{server}{}", protocol::PIPELINES)
+    } else {
+        format!("{server}{}?{}", protocol::PIPELINES, query.join("&"))
+    };
+    let answer = http()
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .call();
+    let mut response = match answer {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = response.status().as_u16();
+    let total: Option<usize> = response
+        .headers()
+        .get("x-total-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&code) {
+        eprintln!("{} refused ({code}): {text}", paint.err("✗"));
+        return ExitCode::FAILURE;
+    }
+    if json {
+        return done(print_json(text), paint);
+    }
+    let list: Vec<PipelineView> = match serde_json::from_str(&text) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!(
+                "{} the server answered no list of pipelines: {e}",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    for p in &list {
+        let state = match p.outcome {
+            None if p.paused => paint.wrap("33", "paused"),
+            None => "running".to_owned(),
+            Some(Outcome::Passed) => paint.ok("passed"),
+            Some(Outcome::Hybrid) => paint.wrap("35", "hybrid"),
+            Some(Outcome::Failed) => paint.err("failed"),
+            Some(Outcome::Waiting) => paint.wrap("33", "waiting for an approval"),
+            Some(Outcome::Cancelled) => paint.dim("cancelled"),
+        };
+        let jobs = match p.jobs.len() {
+            1 => "1 job".to_owned(),
+            n => format!("{n} jobs"),
+        };
+        println!(
+            "#{} {} · {} · {} · {state} · {jobs}",
+            p.id,
+            p.name,
+            runix_auth::project_of(&p.source.repository),
+            p.branch.as_deref().unwrap_or("-")
+        );
+    }
+    let total = total.unwrap_or(list.len());
+    let count = match total {
+        0 => "no pipeline".to_owned(),
+        1 => "1 pipeline".to_owned(),
+        n => format!("{n} pipelines"),
+    };
+    if paged {
+        let last = total.div_ceil(per_page).max(1);
+        println!("{}", paint.dim(&format!("page {page} of {last} · {count}")));
+    } else {
+        println!("{}", paint.dim(&count));
+    }
+    ExitCode::SUCCESS
+}
+
 /// A job state in a word.
 fn state_word(state: &protocol::JobState) -> &'static str {
     use protocol::JobState;
