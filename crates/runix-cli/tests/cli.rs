@@ -4344,6 +4344,27 @@ fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline
         "{err}"
     );
 
+    // Who reaches the organisation: the server's tokens, and that token for its project;
+    // the limited token may not ask (it belongs to every project).
+    let (ok, out, err) = run(&["org", "members", "acme"], TOKEN);
+    assert!(ok, "{err}");
+    assert_eq!(
+        out,
+        "server · owner · every project\napp-maintainer · admin · acme/app\n2 members of acme\n"
+    );
+    let (ok, out, err) = run(&["org", "members", "other", "--json"], TOKEN);
+    assert!(ok, "{err}");
+    let members: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        members,
+        serde_json::json!([{ "name": "server", "role": "owner" }])
+    );
+    let (ok, _, err) = run(&["org", "members", "acme"], &limited);
+    assert!(
+        !ok && err.contains("limited to the projects acme/app"),
+        "{err}"
+    );
+
     // Removed, then listed no more; a project it does not know is an error.
     let (ok, out, err) = run(&["project", "delete", "acme/tools/cli"], TOKEN);
     assert!(

@@ -233,6 +233,7 @@ runix server --isolate-forks
 runix server --fork-network restricted --fork-hosts github.com,*.crates.io
 runix server --quota acme=4 --quota '*=8'
 runix org list --server http://127.0.0.1:7878
+runix org members acme --server http://127.0.0.1:7878
 runix policy list --server http://127.0.0.1:7878
 runix policy set --require-sbom on --block-vulnerabilities high --server http://127.0.0.1:7878
 runix org quota acme 6 --server http://127.0.0.1:7878
@@ -288,6 +289,12 @@ the verified addresses of a domain (`@acme.com`) that `--github-allow` names get
 session, of the role `--github-role` (`viewer` by default), named `github:LOGIN`. A
 GitHub Enterprise Server: `--github-url https://github.acme.com` (its API at
 `/api/v3`, or `--github-api-url`).
+
+`runix org members ORGANISATION` (an admin token) lists who reaches the projects of an
+organisation: the tokens the server started with, and each named token that works whose
+projects, its own or those of its team now, include some of the organisation's or are
+every project, with the role it holds there, its projects of the organisation (`every
+project` otherwise), its team and when it expires; never the values of the tokens.
 
 `runix kubernetes manifests` writes the manifests of a server and its agents for a
 Kubernetes cluster (see [operations](operations.md#on-kubernetes)): the server on a

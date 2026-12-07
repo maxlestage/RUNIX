@@ -179,3 +179,66 @@ pub(crate) async fn remove(
     sign_out(&server, &members).await;
     Json(Team { members, ..team }).into_response()
 }
+
+/// Whether `name` can be an organisation: the owner of projects, as their paths begin.
+fn valid_organisation(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// `GET /api/v1/organisations/{name}/members`: who reaches its projects, with the role it
+/// holds there and how: the tokens the server started with, and every named token that
+/// works whose projects (its own, or its team's now) include some of the organisation's
+/// or are every project. Never their values.
+pub(crate) async fn organisation_members(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(r) = caller(&server, &headers) {
+        return r.into_response();
+    }
+    if !valid_organisation(&name) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "an organisation is a name of letters, digits, `-`, `_` and `.`",
+        )
+        .into_response();
+    }
+    let now = now();
+    let mut members = vec![runix_auth::Member {
+        name: runix_auth::SERVER.to_owned(),
+        role: runix_auth::Role::Owner,
+        team: None,
+        projects: Vec::new(),
+        expires_at: None,
+    }];
+    let named: Vec<runix_auth::TokenInfo> = server
+        .named
+        .read()
+        .map(|n| n.iter().map(|t| t.info.clone()).collect())
+        .unwrap_or_default();
+    let mut found: Vec<runix_auth::Member> = named
+        .into_iter()
+        .filter(|info| info.active(now))
+        .filter_map(|info| {
+            // A member of a team that is gone holds nothing.
+            let (role, projects) = server.held(&info)?;
+            let projects = runix_auth::within_organisation(&projects, &name)?;
+            Some(runix_auth::Member {
+                name: info.name,
+                role,
+                team: info.team,
+                projects,
+                expires_at: info.expires_at,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    members.extend(found);
+    Json(members).into_response()
+}

@@ -73,6 +73,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         return Some(match route {
             protocol::AUDIT => Audit,
             protocol::TOKENS | protocol::INVITATIONS | protocol::TEAMS => Admin,
+            // Who reaches an organisation: the names of the tokens, as their list.
+            "/api/v1/organisations/{name}/members" => Admin,
             // The log of the server: its own events, for those who run it.
             "/api/v1/system/log" | "/system" => Admin,
             _ => Read,
