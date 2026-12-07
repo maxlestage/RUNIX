@@ -766,7 +766,8 @@ enum Command {
         /// The API of GitHub, when it is not where it usually is.
         #[arg(long, requires = "github_client_id")]
         github_api_url: Option<String>,
-        /// Keep the artifacts in a bucket of an S3-compatible object store too
+        /// Keep the artifacts and the crates of the Cargo registry in a bucket of an
+        /// S3-compatible object store too
         /// (`https://HOST[:PORT]/BUCKET`): --data is then their cache, and the nodes of a
         /// cluster need not share their artifacts. Its keys: RUNIX_BUCKET_ACCESS_KEY and
         /// RUNIX_BUCKET_SECRET_KEY.

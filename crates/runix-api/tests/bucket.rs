@@ -290,7 +290,89 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
         "{store}"
     );
 
-    for dir in [data, repo, work, temp("other")] {
+    // A crate published to the registry of the server: in the bucket too, and served
+    // again once the folder of the registries is emptied, checked on the way.
+    let package = temp("crate");
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = \"hello-bucket\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         description = \"a crate\"\nlicense = \"MIT\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(package.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+    let packaged = Command::new("cargo")
+        .args([
+            "package",
+            "--no-verify",
+            "--allow-dirty",
+            "--offline",
+            "--quiet",
+        ])
+        .current_dir(&package)
+        .output()
+        .unwrap();
+    assert!(packaged.status.success(), "{packaged:?}");
+    let crate_file =
+        std::fs::read(package.join("target/package/hello-bucket-0.1.0.crate")).unwrap();
+    let meta = serde_json::to_vec(&serde_json::json!({ "name": "hello-bucket", "vers": "0.1.0" }))
+        .unwrap();
+    let mut body = (meta.len() as u32).to_le_bytes().to_vec();
+    body.extend(meta);
+    body.extend((crate_file.len() as u32).to_le_bytes());
+    body.extend(&crate_file);
+    let mut published = http()
+        .put(format!("{server}/registry/cargo/api/v1/crates/new"))
+        .header("Authorization", TOKEN)
+        .send(&body[..])
+        .unwrap();
+    assert_eq!(
+        published.status(),
+        200,
+        "{}",
+        published.body_mut().read_to_string().unwrap()
+    );
+    let key = "registry/cargo/hello-bucket/0.1.0.crate";
+    assert_eq!(
+        bucket.object_size(key).unwrap(),
+        Some(crate_file.len() as u64)
+    );
+    let crate_url = format!("{server}/registry/cargo/api/v1/crates/hello-bucket/0.1.0/download");
+    let fetch = || {
+        let mut response = http()
+            .get(&crate_url)
+            .header("Authorization", TOKEN)
+            .call()
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(1 << 24)
+            .read_to_vec()
+            .unwrap();
+        (status, bytes)
+    };
+    std::fs::remove_dir_all(data.join("registry")).unwrap();
+    assert_eq!(fetch(), (200, crate_file.clone()));
+    let local = data.join("registry/cargo/hello-bucket/0.1.0.crate");
+    assert_eq!(std::fs::read(&local).unwrap(), crate_file);
+    std::fs::write(&local, b"tampered").unwrap();
+    assert_eq!(fetch(), (200, crate_file.clone()));
+    // Damaged in the bucket and gone from the folder: refused, never served.
+    let damaged = package.join("damaged");
+    std::fs::write(&damaged, b"not the crate").unwrap();
+    bucket.put_object(key, &damaged).unwrap();
+    std::fs::remove_file(&local).unwrap();
+    let (status, said) = fetch();
+    assert_eq!(status, 500);
+    assert!(
+        String::from_utf8_lossy(&said).contains("damaged in the bucket"),
+        "{}",
+        String::from_utf8_lossy(&said)
+    );
+
+    for dir in [data, repo, work, package, temp("other")] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
