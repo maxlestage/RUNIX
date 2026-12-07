@@ -1440,6 +1440,184 @@ pub fn history(
     ExitCode::SUCCESS
 }
 
+/// `runix events`: what changes on a server, read from its WebSocket as it happens.
+pub fn events(
+    server: &str,
+    token: Option<String>,
+    pipeline: Option<u64>,
+    logs: bool,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use tungstenite::client::IntoClientRequest;
+    let server = server.trim_end_matches('/');
+    let Some(token) = self::token(token, Some(server), paint) else {
+        return ExitCode::FAILURE;
+    };
+    let base = if let Some(rest) = server.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = server.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        eprintln!(
+            "{} {server}: an address in http:// or https://",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut query = vec![];
+    if let Some(id) = pipeline {
+        query.push(format!("pipeline={id}"));
+    }
+    if logs {
+        query.push("logs=true".into());
+    }
+    let url = if query.is_empty() {
+        format!("{base}{}", protocol::EVENTS)
+    } else {
+        format!("{base}{}?{}", protocol::EVENTS, query.join("&"))
+    };
+    let request = url.as_str().into_client_request().and_then(|mut r| {
+        let value = format!("Bearer {token}")
+            .parse()
+            .map_err(|_| tungstenite::Error::Url(tungstenite::error::UrlError::NoHostName))?;
+        r.headers_mut().insert("Authorization", value);
+        Ok(r)
+    });
+    let mut socket = match request.and_then(tungstenite::connect) {
+        Ok((socket, _)) => socket,
+        Err(tungstenite::Error::Http(response)) => {
+            let body = response
+                .body()
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
+            eprintln!(
+                "{} refused ({}): {body}",
+                paint.err("✗"),
+                response.status().as_u16()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let width = 12;
+    loop {
+        let text = match socket.read() {
+            Ok(tungstenite::Message::Text(text)) => text,
+            Ok(tungstenite::Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed) => {
+                eprintln!("{} the server closed the connection", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            Ok(_) => continue,
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        };
+        let event: protocol::Event = match serde_json::from_str(&text) {
+            Ok(event) => event,
+            // An event this version does not know: said as it is with --json only.
+            Err(_) => {
+                if json {
+                    println!("{text}");
+                }
+                continue;
+            }
+        };
+        if json {
+            println!("{text}");
+        } else {
+            match &event {
+                protocol::Event::Pipeline {
+                    pipeline,
+                    name,
+                    repository,
+                    branch,
+                    outcome,
+                    paused,
+                } => {
+                    let state = match outcome {
+                        None if *paused => paint.wrap("33", "paused"),
+                        None => "running".to_owned(),
+                        Some(Outcome::Passed) => paint.ok("passed"),
+                        Some(Outcome::Hybrid) => paint.wrap("35", "hybrid"),
+                        Some(Outcome::Failed) => paint.err("failed"),
+                        Some(Outcome::Waiting) => paint.wrap("33", "waiting for an approval"),
+                        Some(Outcome::Cancelled) => paint.dim("cancelled"),
+                    };
+                    println!(
+                        "#{pipeline} {name} · {} · {} · {state}",
+                        runix_auth::project_of(repository),
+                        branch.as_deref().unwrap_or("-")
+                    );
+                }
+                protocol::Event::Job {
+                    pipeline,
+                    job,
+                    state,
+                    agent,
+                    waiting,
+                    ..
+                } => {
+                    let word = state_word(state);
+                    let word = match state {
+                        protocol::JobState::Done(s) if s.is_failure() => paint.err(word),
+                        protocol::JobState::Done(Status::Passed) => paint.ok(word),
+                        _ => word.to_owned(),
+                    };
+                    let mut line = format!("#{pipeline} {job} {word}");
+                    if let (protocol::JobState::Running, Some(agent)) = (state, agent) {
+                        line.push_str(&format!(" on {agent}"));
+                    }
+                    if let (protocol::JobState::Queued, Some(why)) = (state, waiting) {
+                        line.push_str(&format!(": {why}"));
+                    }
+                    println!("{line}");
+                }
+                protocol::Event::Line {
+                    pipeline,
+                    job,
+                    text,
+                    ..
+                } => println!(
+                    "{} {text}",
+                    paint.dim(&format!("#{pipeline} {job:<width$} │"))
+                ),
+                protocol::Event::Runner {
+                    name,
+                    online,
+                    paused,
+                    running,
+                    capacity,
+                    ..
+                } => println!(
+                    "runner {name} · {}{} · {running}/{capacity} running",
+                    if *online { "online" } else { "offline" },
+                    if *paused { ", paused" } else { "" }
+                ),
+            }
+        }
+        if let protocol::Event::Pipeline {
+            pipeline: id,
+            outcome: Some(outcome),
+            ..
+        } = event
+            && pipeline == Some(id)
+        {
+            let _ = socket.close(None);
+            return match outcome {
+                Outcome::Passed | Outcome::Hybrid => ExitCode::SUCCESS,
+                Outcome::Waiting => ExitCode::from(3),
+                Outcome::Failed | Outcome::Cancelled => ExitCode::FAILURE,
+            };
+        }
+    }
+}
+
 /// A job state in a word.
 fn state_word(state: &protocol::JobState) -> &'static str {
     use protocol::JobState;

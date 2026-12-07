@@ -359,6 +359,22 @@ runix pipeline cancel 12 --job test --server http://127.0.0.1:7878
 runix tests --server http://127.0.0.1:7878 --branch main --platform macos
 ```
 
+### Live events
+
+```sh
+runix events --server http://127.0.0.1:7878
+runix events --pipeline 12 --logs --server http://127.0.0.1:7878
+runix events --json --server http://127.0.0.1:7878
+```
+
+`runix events` follows the server over a WebSocket as it changes: the pipelines made and
+their outcome, each job queued, running on its agent, then done, the agents online or
+not, paused, and their load; `--logs` adds the lines of the logs as they are written.
+With `--pipeline` it follows that one pipeline from its start (its log so far) and ends
+with it: exit code 0 when it passed, 1 when it failed or was cancelled, 3 when it waits
+for an approval. `--json` prints each event as the server sends it, a line of JSON each
+([`GET /api/v1/events`](api.md)).
+
 A paused pipeline hands out none of its jobs until it is resumed (those running go on).
 A cancelled pipeline (or job) ends what had not ended as cancelled: a job that runs is
 stopped on its machine (its agent learns it within a second, and stops its commands),

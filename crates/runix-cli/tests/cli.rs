@@ -365,6 +365,63 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
     assert!(stdout.contains("✓ test passed on"), "{stdout}");
     assert!(stdout.ends_with("✓ pipeline #1 passed\n"), "{stdout}");
 
+    // Its events, over a WebSocket: its jobs, their lines, its outcome last; the exit
+    // code says it.
+    let events = |args: &[&str]| {
+        let out = bin()
+            .arg("events")
+            .args(args)
+            .args(["--server", &address])
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let (code, out, err) = events(&["--pipeline", "1", "--logs"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("#1 build passed\n"), "{out}");
+    assert!(out.contains("#1 test passed\n"), "{out}");
+    assert!(out.contains("#1 test         │ ok\n"), "{out}");
+    assert!(out.contains("│ jobs:"), "{out}");
+    assert!(out.lines().last().unwrap().ends_with(" · passed"), "{out}");
+    let (code, out, _) = events(&["--pipeline", "1", "--json"]);
+    assert_eq!(code, Some(0));
+    let lines: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(lines.iter().all(|l| l["type"] != "line"), "{out}");
+    let last = lines.last().unwrap();
+    assert_eq!(
+        (&last["type"], &last["outcome"]),
+        (&"pipeline".into(), &"Passed".into())
+    );
+
+    // Followed as it runs: a pipeline that fails says so, exit code 1.
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!("jobs:\n  test:\n    runner: {os}\n    steps:\n      - run: sleep 1 && exit 4\n"),
+    )
+    .unwrap();
+    git(&["commit", "--quiet", "-am", "broken"]);
+    let out = bin()
+        .args(["pipeline", "submit", "--server", &address])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (code, out, err) = events(&["--pipeline", "2"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(out.contains("#2 test running on "), "{out}");
+    assert!(out.contains("#2 test failed\n"), "{out}");
+    assert!(out.lines().last().unwrap().ends_with(" · failed"), "{out}");
+    let (code, _, err) = events(&["--pipeline", "99"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("refused (404): no such pipeline"), "{err}");
+
     // A wrong token is refused.
     let out = bin()
         .args(["pipeline", "submit", "--server", &address])

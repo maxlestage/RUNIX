@@ -24,6 +24,7 @@ mod debug;
 mod deliverables;
 mod deploys;
 mod diagnose;
+mod events;
 mod forge;
 mod generic;
 mod guard;
@@ -1075,6 +1076,7 @@ fn routes(server: Server) -> Router {
         .route(protocol::WHOAMI, get(access::whoami))
         .route(protocol::TOKENS, get(access::list).post(access::create))
         .route(protocol::TEAMS, get(teams::list))
+        .route(protocol::EVENTS, get(events::events))
         .route(
             protocol::PROJECTS,
             get(projects::list).post(projects::create),
