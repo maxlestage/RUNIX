@@ -137,13 +137,17 @@ impl Bucket {
 
     /// The size of the copy of that file, if the bucket has one.
     pub fn size(&self, sha256: &str) -> io::Result<Option<u64>> {
-        let key = Bucket::key(sha256);
+        self.object_size(&Bucket::key(sha256))
+    }
+
+    /// The size of an object, if the bucket has it.
+    pub fn object_size(&self, key: &str) -> io::Result<Option<u64>> {
         let url = self
             .bucket
-            .head_object(Some(&self.credentials), &key)
+            .head_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
         let mut response = self.agent.head(url.as_str()).call().map_err(other)?;
-        if status(&mut response, &key)? == 404 {
+        if status(&mut response, key)? == 404 {
             return Ok(None);
         }
         Ok(response
@@ -154,11 +158,15 @@ impl Bucket {
 
     /// Sends a file to the bucket.
     pub fn put(&self, sha256: &str, file: &Path) -> io::Result<()> {
-        let key = Bucket::key(sha256);
+        self.put_object(&Bucket::key(sha256), file)
+    }
+
+    /// Sends a file to the bucket, as the object `key`.
+    pub fn put_object(&self, key: &str, file: &Path) -> io::Result<()> {
         let size = std::fs::metadata(file)?.len();
         let url = self
             .bucket
-            .put_object(Some(&self.credentials), &key)
+            .put_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
         let mut reader = File::open(file)?;
         let mut response = self
@@ -168,7 +176,7 @@ impl Bucket {
             .header("content-type", "application/octet-stream")
             .send(ureq::SendBody::from_reader(&mut reader))
             .map_err(other)?;
-        match status(&mut response, &key)? {
+        match status(&mut response, key)? {
             404 => Err(other(format!("{key}: no bucket {}", self.url()))),
             _ => Ok(()),
         }
@@ -176,13 +184,17 @@ impl Bucket {
 
     /// The content of a file, if the bucket has a copy (unchecked: the store checks it).
     pub fn get(&self, sha256: &str) -> io::Result<Option<impl Read + use<>>> {
-        let key = Bucket::key(sha256);
+        self.get_object(&Bucket::key(sha256))
+    }
+
+    /// The content of an object, if the bucket has it.
+    pub fn get_object(&self, key: &str) -> io::Result<Option<impl Read + use<>>> {
         let url = self
             .bucket
-            .get_object(Some(&self.credentials), &key)
+            .get_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
         let mut response = self.agent.get(url.as_str()).call().map_err(other)?;
-        if status(&mut response, &key)? == 404 {
+        if status(&mut response, key)? == 404 {
             return Ok(None);
         }
         Ok(Some(response.into_body().into_reader()))
@@ -190,13 +202,17 @@ impl Bucket {
 
     /// Deletes the copy of a file (none is not an error).
     pub fn delete(&self, sha256: &str) -> io::Result<()> {
-        let key = Bucket::key(sha256);
+        self.delete_object(&Bucket::key(sha256))
+    }
+
+    /// Deletes an object (none is not an error).
+    pub fn delete_object(&self, key: &str) -> io::Result<()> {
         let url = self
             .bucket
-            .delete_object(Some(&self.credentials), &key)
+            .delete_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
         let mut response = self.agent.delete(url.as_str()).call().map_err(other)?;
-        status(&mut response, &key).map(|_| ())
+        status(&mut response, key).map(|_| ())
     }
 
     /// Every file of the bucket: its SHA-256, its size, and when it was written there.

@@ -120,7 +120,7 @@ pub struct Config {
     pub oidc: Option<Oidc>,
     /// Signing in to the web interface with GitHub (OAuth2).
     pub github: Option<GitHubLogin>,
-    /// A bucket of an S3-compatible object store where the artifacts are also kept:
+    /// A bucket of an S3-compatible object store where the artifacts and the crates are also kept:
     /// the `data` folder is then their cache, refilled from the bucket.
     pub bucket: Option<runix_artifacts::Bucket>,
 }
@@ -638,6 +638,9 @@ struct Server {
     inner: Mutex<Inner>,
     db: Option<Db>,
     store: runix_artifacts::Store,
+    /// The files of the registries (`data/registry`), in the bucket too when there is
+    /// one.
+    registry_files: runix_artifacts::Mirror,
     /// What is counted as it happens, for `/metrics`.
     metrics: Arc<std::sync::Mutex<observe::Metrics>>,
     /// The limits per address, and the audit trail when there is no database.
@@ -685,6 +688,11 @@ pub fn router(config: Config) -> Router {
     };
     routes(Server {
         store: store(&config),
+        registry_files: runix_artifacts::Mirror::new(
+            config.data.join("registry"),
+            "registry",
+            config.bucket.clone(),
+        ),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
@@ -922,6 +930,11 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     }
     Ok(routes(Server {
         store: store(&config),
+        registry_files: runix_artifacts::Mirror::new(
+            config.data.join("registry"),
+            "registry",
+            config.bucket.clone(),
+        ),
         vault,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),

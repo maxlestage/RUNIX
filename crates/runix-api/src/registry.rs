@@ -54,14 +54,9 @@ fn base(headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-fn folder(server: &Shared) -> std::path::PathBuf {
-    server.config.data.join("registry").join("cargo")
-}
-
-fn file(server: &Shared, name: &str, version: &str) -> std::path::PathBuf {
-    folder(server)
-        .join(name.to_ascii_lowercase())
-        .join(format!("{version}.crate"))
+/// Where the file of a crate is kept, under `data/registry` (and in the bucket).
+fn file(name: &str, version: &str) -> String {
+    format!("cargo/{}/{version}.crate", name.to_ascii_lowercase())
 }
 
 /// `GET /registry/cargo/index/config.json`.
@@ -166,14 +161,13 @@ pub(crate) async fn publish(
                 ),
             );
         }
-        let path = file(&server, &entry.name, &entry.vers);
-        let written = (|| -> std::io::Result<()> {
-            let dir = path.parent().unwrap_or(&path);
-            std::fs::create_dir_all(dir)?;
-            let part = path.with_extension("crate.part");
-            std::fs::write(&part, crate_file)?;
-            std::fs::rename(&part, &path)
-        })();
+        let kept = file(&entry.name, &entry.vers);
+        let files = server.registry_files.clone();
+        let (name, bytes) = (kept.clone(), crate_file.to_vec());
+        let written = tokio::task::spawn_blocking(move || files.keep(&name, &bytes))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|r| r);
         if let Err(e) = written {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -192,7 +186,7 @@ pub(crate) async fn publish(
         if let Some(db) = &server.db
             && let Err(e) = db.save_crate(&published).await
         {
-            let _ = std::fs::remove_file(&path);
+            let _ = server.registry_files.remove(&kept);
             return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         inner.crates.push(published.clone());
@@ -283,14 +277,21 @@ pub(crate) async fn download(
         .crates
         .iter()
         .find(|p| p.entry.name.eq_ignore_ascii_case(&name) && p.entry.vers == version)
-        .map(|p| p.entry.name.clone());
-    let Some(name) = found else {
+        .map(|p| (p.entry.name.clone(), p.entry.cksum.clone()));
+    let Some((name, cksum)) = found else {
         return error(
             StatusCode::NOT_FOUND,
             format!("no crate {name}@{version} here"),
         );
     };
-    match tokio::fs::read(file(&server, &name, &version)).await {
+    // Checked against the checksum of the index: from the folder, or else the bucket.
+    let files = server.registry_files.clone();
+    let kept = file(&name, &version);
+    let read = tokio::task::spawn_blocking(move || files.read(&kept, Some(&cksum)))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    match read {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response(),
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
