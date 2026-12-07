@@ -230,7 +230,17 @@ runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
 runix artifacts collect --server http://127.0.0.1:7878
 runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
+runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
+runix artifact download --pipeline 12 --job build --artifact dist --to downloads --json --server http://127.0.0.1:7878
 ```
+
+`runix artifacts download` (or `runix artifact download`) fetches the artifacts a job
+kept, or the one `--artifact` names: each file goes to `DIR/ARTIFACT/PATH` (`--to`, the
+current folder by default), written beside it first and moved into place only once its
+SHA-256 is the one the server recorded when it received it. A path that would leave the
+folder (`..`, a root) is refused, whatever the server says. `--json` lists each file
+with its artifact, size, SHA-256 and where it went. `runix artifacts verify` then checks
+the files against the signature of the server.
 
 `runix kubernetes manifests` writes the manifests of a server and its agents for a
 Kubernetes cluster (see [operations](operations.md#on-kubernetes)): the server on a

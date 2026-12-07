@@ -1188,6 +1188,81 @@ fn an_artifact_signed_by_the_server_is_verified() {
             &commit[..12]
         )
     );
+    // Downloaded, then checked by verify: the commands go together.
+    let out = run(&[
+        "artifacts",
+        "download",
+        "--pipeline",
+        "1",
+        "--job",
+        "build",
+        "--to",
+        "got",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "✓ dist · 2 files · 0.0 MB → {}\n",
+            Path::new("got").join("dist").display()
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("got/dist/app")).unwrap(),
+        "binary\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("got/dist/NOTES")).unwrap(),
+        "notes\n"
+    );
+    let out = verify("server.pub", &["got/dist"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stdout).contains("✓ got/dist/app is dist/app"),
+        "{out:?}"
+    );
+    // As the specification names it, one artifact, as JSON.
+    let out = run(&[
+        "artifact",
+        "download",
+        "--pipeline",
+        "1",
+        "--job",
+        "build",
+        "--artifact",
+        "dist",
+        "--to",
+        "again",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+    let app = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "app")
+        .unwrap();
+    assert_eq!(app["artifact"], "dist");
+    assert_eq!(app["size"], 7);
+    // The SHA-256 of "binary\n", as `sha256sum` gives it.
+    let sha = Command::new("sha256sum")
+        .arg(dir.join("again/dist/app"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        app["sha256"].as_str(),
+        text(&sha.stdout).split_whitespace().next()
+    );
+    assert!(dir.join("again/dist/app").exists());
+    let out = run(&["artifacts", "download", "--pipeline", "1", "--job", "nope"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("pipeline #1 has no job nope"),
+        "{out:?}"
+    );
+
     // A file it does not hold.
     std::fs::write(dir.join("app"), "binary, changed\n").unwrap();
     let out = verify("server.pub", &["app"]);
@@ -1219,6 +1294,45 @@ fn an_artifact_signed_by_the_server_is_verified() {
     assert!(
         text(&out.stderr).contains("job build of pipeline #1 kept no artifact nope"),
         "{out:?}"
+    );
+
+    // Its file changed on the disk of the server: refused, and nothing written here.
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut stored = Vec::new();
+    files(&data, &mut stored);
+    let kept = stored
+        .iter()
+        .find(|p| std::fs::read(p).is_ok_and(|b| b == b"binary\n"))
+        .unwrap_or_else(|| panic!("{stored:?}"));
+    std::fs::write(kept, "binary, swapped\n").unwrap();
+    let out = run(&[
+        "artifacts",
+        "download",
+        "--pipeline",
+        "1",
+        "--job",
+        "build",
+        "--to",
+        "swapped",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("refused"), "{out:?}");
+    let mut left = Vec::new();
+    files(&dir.join("swapped"), &mut left);
+    assert!(
+        !left
+            .iter()
+            .any(|p| p.ends_with("app") || p.to_string_lossy().ends_with(".part")),
+        "{left:?}"
     );
 }
 

@@ -162,6 +162,7 @@ enum Command {
     /// The artifacts of a RUNIX server: each one expires (its `expire_in:`, or the
     /// retention of the server), the oldest go first beyond its quota, the files of the
     /// releases are kept.
+    #[command(visible_alias = "artifact")]
     Artifacts {
         #[command(subcommand)]
         command: ArtifactsCommand,
@@ -879,6 +880,30 @@ pub(crate) enum ArtifactsCommand {
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Download the artifacts a job kept, or one of them: each file into
+    /// DIR/ARTIFACT/PATH, checked against the SHA-256 the server recorded when it
+    /// received it, never written outside DIR.
+    Download {
+        /// The pipeline.
+        #[arg(long)]
+        pipeline: u64,
+        /// The job that kept them.
+        #[arg(long)]
+        job: String,
+        /// Only this artifact.
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Where to put them.
+        #[arg(long, default_value = ".")]
+        to: PathBuf,
+        /// What was downloaded, as JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
         #[arg(long)]
         token: Option<String>,
     },
@@ -3422,6 +3447,29 @@ fn main() -> ExitCode {
         } => remote::collect(&server, token, &paint),
         Command::Artifacts {
             command:
+                ArtifactsCommand::Download {
+                    pipeline,
+                    job,
+                    artifact,
+                    to,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::download_artifacts(
+            &server,
+            token,
+            remote::Wanted {
+                pipeline,
+                job,
+                artifact,
+                to,
+                json,
+            },
+            &paint,
+        ),
+        Command::Artifacts {
+            command:
                 ArtifactsCommand::Verify {
                     pipeline,
                     job,
@@ -3848,7 +3896,7 @@ fn main() -> ExitCode {
 }
 
 /// `8.0 GB`, `512.0 MB`.
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     let gb = bytes as f64 / f64::from(1u32 << 30);
     if gb >= 1.0 {
         format!("{gb:.1} GB")
