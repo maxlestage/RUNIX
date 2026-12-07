@@ -997,6 +997,9 @@ pub(crate) enum ReleaseCommand {
     },
     /// The releases of a server.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1005,6 +1008,9 @@ pub(crate) enum ReleaseCommand {
     /// A release: its notes, its checksums (SHA256SUMS) and its provenance.
     Show {
         version: String,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1135,6 +1141,9 @@ pub(crate) enum EnvCommand {
     },
     /// The preview environments of the pull requests, and their addresses.
     Previews {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1142,6 +1151,9 @@ pub(crate) enum EnvCommand {
     },
     /// The environments and the version each runs.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1150,6 +1162,9 @@ pub(crate) enum EnvCommand {
     /// An environment and its journal.
     Show {
         name: String,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1331,6 +1346,9 @@ pub(crate) enum TokenCommand {
     },
     /// The named tokens, their roles, who made them, and whether they still work.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1346,6 +1364,9 @@ pub(crate) enum TokenCommand {
     },
     /// The name, role and permissions of the token used.
     Whoami {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1366,6 +1387,9 @@ fn switch(text: &str) -> Result<bool, String> {
 pub(crate) enum PolicyCommand {
     /// The security policies, as they are now.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1403,6 +1427,9 @@ pub(crate) enum PolicyCommand {
 pub(crate) enum OrgCommand {
     /// The organisations: their projects, pipelines, jobs running, held, and quota.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1447,6 +1474,9 @@ pub(crate) enum TeamCommand {
     },
     /// The teams, their roles, projects and members.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1525,6 +1555,9 @@ pub(crate) enum InviteCommand {
     },
     /// The invitations, what they give, who made them, and who took them.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1573,6 +1606,9 @@ pub(crate) enum SecretCommand {
     },
     /// The secrets of the server, without their values.
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1692,6 +1728,9 @@ pub(crate) enum AgentCommand {
     /// The agents of a server: online or not, paused, reserved, their jobs, and what their
     /// machine uses (memory, load, disk).
     List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -2104,7 +2143,11 @@ enum PipelineCommand {
         token: Option<String>,
     },
     /// The runs of the project, the latest first.
-    List,
+    List {
+        /// As JSON: the report of each run.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run again what did not pass in a run (the last one, by default), with the workflow
     /// as it was then: the jobs that passed are reused, not run again.
     Retry {
@@ -3379,8 +3422,8 @@ fn main() -> ExitCode {
             run_pipeline(&workflow, start, approve, jobs, keep, &paint)
         }
         Command::Pipeline {
-            command: PipelineCommand::List,
-        } => list_runs(&paint),
+            command: PipelineCommand::List { json },
+        } => list_runs(json, &paint),
         Command::Pipeline {
             command:
                 PipelineCommand::Retry {
@@ -4569,8 +4612,15 @@ fn affected_report(since: &str, graph_only: bool, json: bool, paint: &Paint) -> 
     ExitCode::SUCCESS
 }
 
-fn list_runs(paint: &Paint) -> ExitCode {
+fn list_runs(json: bool, paint: &Paint) -> ExitCode {
     let runs = runix_executor::history(&project());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&runs).expect("a report serializes")
+        );
+        return ExitCode::SUCCESS;
+    }
     if runs.is_empty() {
         println!("no run yet: start one with `runix pipeline run`");
         return ExitCode::SUCCESS;
@@ -4752,6 +4802,29 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_that_reads_can_say_it_as_json() {
+        fn walk(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            for sub in command.get_subcommands() {
+                let path = format!("{path} {}", sub.get_name());
+                if sub.has_subcommands() {
+                    walk(sub, &path, missing);
+                }
+                let reads = ["list", "show", "whoami", "previews"].contains(&sub.get_name());
+                let json = sub
+                    .get_arguments()
+                    .any(|a| matches!(a.get_long(), Some("json" | "format")));
+                if reads && !json {
+                    missing.push(path);
+                }
+            }
+        }
+        use clap::CommandFactory;
+        let mut missing = Vec::new();
+        walk(&Cli::command(), "runix", &mut missing);
+        assert!(missing.is_empty(), "no --json: {missing:?}");
+    }
 
     #[test]
     fn the_command_line_is_well_formed() {

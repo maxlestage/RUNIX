@@ -4150,3 +4150,119 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-json-token-0123456789";
+    let dir = folder("json");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .env("RUNIX_CONFIG", dir.join("no-profile.toml"))
+            .env_remove("RUNIX_PROFILE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}{}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        text(&out.stdout)
+    };
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = run(args);
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}\n{out}"))
+    };
+
+    run(&["token", "create", "ci-bot", "--role", "developer"]);
+    run(&["team", "set", "backend", "--role", "viewer"]);
+    run(&["invite", "create", "--role", "viewer"]);
+    run(&["project", "create", "https://github.com/acme/app.git"]);
+
+    // What the server answers, as it is: what another command, or jq, reads.
+    let tokens = json(&["token", "list", "--json"]);
+    assert!(
+        tokens
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "ci-bot" && t["role"] == "developer"),
+        "{tokens}"
+    );
+    assert_eq!(json(&["token", "whoami", "--json"])["name"], "server");
+    assert_eq!(json(&["team", "list", "--json"])[0]["name"], "backend");
+    assert_eq!(
+        json(&["invite", "list", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let orgs = json(&["org", "list", "--json"]);
+    assert_eq!(orgs[0]["name"], "acme", "{orgs}");
+    assert_eq!(orgs[0]["projects"][0], "acme/app", "{orgs}");
+    assert!(json(&["policy", "list", "--json"]).is_object());
+    for empty in [
+        &["agent", "list", "--json"][..],
+        &["secret", "list", "--json"],
+        &["env", "list", "--json"],
+        &["env", "previews", "--json"],
+        &["release", "list", "--json"],
+    ] {
+        assert_eq!(json(empty), serde_json::json!([]), "{empty:?}");
+    }
+    // Composed: the name read from one command given to another.
+    let name = tokens
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|t| t["name"].as_str().filter(|n| *n == "ci-bot"))
+        .unwrap()
+        .to_owned();
+    run(&["token", "revoke", &name]);
+    let tokens = json(&["token", "list", "--json"]);
+    let revoked = tokens
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ci-bot")
+        .unwrap();
+    assert!(revoked["revoked_at"].is_u64(), "{tokens}");
+    drop(server);
+
+    // The runs of this machine too.
+    let local = folder("json-local");
+    assert!(runix(&local, &["init"]).status.success());
+    let out = runix(&local, &["pipeline", "list", "--json"]);
+    assert_eq!(text(&out.stdout).trim(), "[]");
+    let _ = std::fs::remove_dir_all(&local);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -745,7 +745,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
     use crate::SecretCommand;
     let (server, token) = match &command {
         SecretCommand::Set { server, token, .. }
-        | SecretCommand::List { server, token }
+        | SecretCommand::List { server, token, .. }
         | SecretCommand::Delete { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(token) = self::token(token, Some(&server), paint) else {
@@ -791,7 +791,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     _ => Err(format!("refused ({code}): {text}")),
                 })
         }
-        SecretCommand::List { .. } => http()
+        SecretCommand::List { json, .. } => http()
             .get(format!("{server}{}", protocol::SECRETS))
             .header("Authorization", &auth)
             .call()
@@ -803,8 +803,14 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                         r.body_mut().read_to_string().unwrap_or_default()
                     ));
                 }
+                let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                let value: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                if json {
+                    return Ok(serde_json::to_string_pretty(&value).expect("JSON serializes"));
+                }
                 let list: Vec<protocol::SecretView> =
-                    r.body_mut().read_json().map_err(|e| e.to_string())?;
+                    serde_json::from_value(value).map_err(|e| e.to_string())?;
                 if list.is_empty() {
                     return Ok("no secret".to_owned());
                 }
@@ -2150,7 +2156,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         C::Create { server, token, .. }
         | C::Publish { server, token, .. }
         | C::Unpublish { server, token, .. }
-        | C::List { server, token }
+        | C::List { server, token, .. }
         | C::Show { server, token, .. }
         | C::Key { server, token }
         | C::Lineage { server, token, .. }
@@ -2218,6 +2224,13 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             .and_then(|t| serde_json::from_str::<protocol::Release>(&t).map_err(|e| e.to_string()))
             .map(|r| print_release(&r, paint))
         }
+        C::List { json: true, .. } => answer(
+            http()
+                .get(format!("{server}{}", protocol::RELEASES))
+                .header("Authorization", &auth)
+                .call(),
+        )
+        .and_then(print_json),
         C::List { .. } => answer(
             http()
                 .get(format!("{server}{}", protocol::RELEASES))
@@ -2406,6 +2419,17 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 ))
             }
         })(),
+        C::Show {
+            version,
+            json: true,
+            ..
+        } => answer(
+            http()
+                .get(format!("{server}{}", protocol::release(&version)))
+                .header("Authorization", &auth)
+                .call(),
+        )
+        .and_then(print_json),
         C::Show { version, .. } => answer(
             http()
                 .get(format!("{server}{}", protocol::release(&version)))
@@ -2522,9 +2546,9 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
     use crate::TokenCommand as C;
     let (server, token) = match &command {
         C::Create { server, token, .. }
-        | C::List { server, token }
+        | C::List { server, token, .. }
         | C::Revoke { server, token, .. }
-        | C::Whoami { server, token } => (server.clone(), token.clone()),
+        | C::Whoami { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
@@ -2604,6 +2628,7 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
                 println!("{}", c.token);
             })
         }
+        C::List { json: true, .. } => api.get(protocol::TOKENS).and_then(print_json),
         C::List { .. } => api
             .get(protocol::TOKENS)
             .and_then(parse::<Vec<runix_auth::TokenInfo>>)
@@ -2636,6 +2661,7 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
         C::Revoke { name, .. } => api
             .delete(&format!("{}/{name}", protocol::TOKENS))
             .map(|_| println!("{} {name} revoked", paint.ok("✓"))),
+        C::Whoami { json: true, .. } => api.get(protocol::WHOAMI).and_then(print_json),
         C::Whoami { .. } => api
             .get(protocol::WHOAMI)
             .and_then(parse::<runix_auth::WhoAmI>)
@@ -2706,7 +2732,7 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
     }
     let (server, token) = match &command {
         C::Create { server, token, .. }
-        | C::List { server, token }
+        | C::List { server, token, .. }
         | C::Revoke { server, token, .. } => (server.clone(), token.clone()),
         C::Accept { .. } => unreachable!("taken above"),
     };
@@ -2773,6 +2799,7 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                 println!("{}", i.code);
             })
         }
+        C::List { json: true, .. } => api.get(protocol::INVITATIONS).and_then(print_json),
         C::List { .. } => api
             .get(protocol::INVITATIONS)
             .and_then(parse::<Vec<runix_auth::InvitationInfo>>)
@@ -2822,8 +2849,9 @@ fn scope(projects: &[String], team: Option<&String>) -> String {
 
 /// `runix org …`.
 pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
+    let json = matches!(command, crate::OrgCommand::List { json: true, .. });
     let (server, token) = match &command {
-        crate::OrgCommand::List { server, token }
+        crate::OrgCommand::List { server, token, .. }
         | crate::OrgCommand::Quota { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(api) = calls(&server, token, paint) else {
@@ -2858,6 +2886,9 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
                 (None, None) => println!("{} {} · no quota", paint.ok("✓"), q.organisation),
             });
         return done(result, paint);
+    }
+    if json {
+        return done(api.get(protocol::ORGANISATIONS).and_then(print_json), paint);
     }
     let result = api
         .get(protocol::ORGANISATIONS)
@@ -2896,7 +2927,9 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
 pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
     use crate::PolicyCommand as C;
     let (server, token) = match &command {
-        C::List { server, token } | C::Set { server, token, .. } => (server.clone(), token.clone()),
+        C::List { server, token, .. } | C::Set { server, token, .. } => {
+            (server.clone(), token.clone())
+        }
     };
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
@@ -2917,6 +2950,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
         println!("public-badges             {}", on(p.public_badges));
     };
     let result = match command {
+        C::List { json: true, .. } => api.get(protocol::POLICIES).and_then(print_json),
         C::List { .. } => api
             .get(protocol::POLICIES)
             .and_then(parse::<protocol::Policies>)
@@ -2997,8 +3031,9 @@ pub fn print_log(
 
 pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
     use crate::AgentCommand as C;
+    let json = matches!(command, C::List { json: true, .. });
     let (server, token, agent, action) = match command {
-        C::List { server, token } => (server, token, None, ""),
+        C::List { server, token, .. } => (server, token, None, ""),
         C::Pause {
             agent,
             server,
@@ -3051,6 +3086,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         )
     };
     let result = match (agent, action) {
+        (None, _) if json => api.get(protocol::AGENTS).and_then(print_json),
         (None, _) => api
             .get(protocol::AGENTS)
             .and_then(parse::<Vec<protocol::AgentView>>)
@@ -3092,7 +3128,7 @@ pub fn teams(command: crate::TeamCommand, paint: &Paint) -> ExitCode {
     use crate::TeamCommand as C;
     let (server, token) = match &command {
         C::Set { server, token, .. }
-        | C::List { server, token }
+        | C::List { server, token, .. }
         | C::Delete { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(api) = calls(&server, token, paint) else {
@@ -3143,6 +3179,7 @@ pub fn teams(command: crate::TeamCommand, paint: &Paint) -> ExitCode {
                 );
             })
         }
+        C::List { json: true, .. } => api.get(protocol::TEAMS).and_then(print_json),
         C::List { .. } => api
             .get(protocol::TEAMS)
             .and_then(parse::<Vec<runix_auth::Team>>)
@@ -3373,6 +3410,18 @@ fn calls(server: &str, token: Option<String>, paint: &Paint) -> Option<Calls> {
     })
 }
 
+/// `--json`: the answer of the server as it is, indented, for `jq` and the commands that
+/// read it.
+fn print_json(text: String) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("the server answered no JSON: {e}"))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value).expect("a JSON value serializes")
+    );
+    Ok(())
+}
+
 fn done(result: Result<(), String>, paint: &Paint) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -3392,8 +3441,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
     use crate::EnvCommand as C;
     let (server, token) = match &command {
         C::Set { server, token, .. }
-        | C::List { server, token }
-        | C::Previews { server, token }
+        | C::List { server, token, .. }
+        | C::Previews { server, token, .. }
         | C::Show { server, token, .. }
         | C::Lock { server, token, .. }
         | C::Unlock { server, token, .. }
@@ -3487,6 +3536,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 );
             })
         }
+        C::List { json: true, .. } => api.get(protocol::ENVIRONMENTS).and_then(print_json),
         C::List { .. } => api
             .get(protocol::ENVIRONMENTS)
             .and_then(parse::<Vec<runix_deploy::Environment>>)
@@ -3509,6 +3559,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     );
                 }
             }),
+        C::Previews { json: true, .. } => api.get(protocol::PREVIEWS).and_then(print_json),
         C::Previews { .. } => api
             .get(protocol::PREVIEWS)
             .and_then(parse::<Vec<runix_deploy::PreviewView>>)
@@ -3540,6 +3591,9 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     );
                 }
             }),
+        C::Show {
+            name, json: true, ..
+        } => api.get(&protocol::environment(&name)).and_then(print_json),
         C::Show { name, .. } => api
             .get(&protocol::environment(&name))
             .and_then(parse::<runix_deploy::EnvironmentView>)
