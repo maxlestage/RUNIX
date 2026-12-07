@@ -461,6 +461,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// What changes on a server, as it happens (a WebSocket): pipelines made and their
+    /// outcomes, jobs and their states, the agents, and with --logs the lines of the
+    /// logs. With --pipeline, until that pipeline ends; its exit code is then that of
+    /// the pipeline (0 passed, 1 failed, 3 waiting for an approval).
+    Events {
+        /// Only this pipeline.
+        #[arg(long)]
+        pipeline: Option<u64>,
+        /// The lines of the logs of the jobs too.
+        #[arg(long)]
+        logs: bool,
+        /// Each event as a line of JSON, as the server sends it.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// The tests of the last run that had test reports, and their memory across runs:
     /// failed tests, the slowest, flaky tests (passed and failed on the same commit),
     /// duration regressions.
@@ -3751,6 +3770,13 @@ fn main() -> ExitCode {
         Command::Invite { command } => remote::invitations(command, &paint),
         Command::Team { command } => remote::teams(command, &paint),
         Command::Project { command } => remote::projects(command, &paint),
+        Command::Events {
+            pipeline,
+            logs,
+            json,
+            server,
+            token,
+        } => remote::events(&server, token, pipeline, logs, json, &paint),
         Command::Org { command } => remote::organisations(command, &paint),
         Command::Policy { command } => remote::policies(command, &paint),
         Command::Package { command } => remote::package(command, &paint),

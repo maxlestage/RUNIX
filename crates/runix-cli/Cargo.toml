@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6.12"
 rpassword = "7.5.5"
 toml = "1.2.3"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 runix-api = { path = "../runix-api" }
 runix-db = { path = "../runix-db" }
 runix-artifacts = { path = "../runix-artifacts" }

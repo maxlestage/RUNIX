@@ -898,6 +898,60 @@ pub struct OrganisationView {
     pub quota: Option<usize>,
 }
 
+/// The events of a server as they happen, over a WebSocket (`ws://`, `wss://`): each a
+/// text message, an [`Event`] as JSON. `?pipeline=ID` narrows them to one pipeline;
+/// `?logs=true` adds the lines of the logs of the jobs.
+pub const EVENTS: &str = "/api/v1/events";
+
+/// What changed on a server, as [`EVENTS`] sends it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// A pipeline made, or one whose outcome changed.
+    Pipeline {
+        pipeline: u64,
+        name: String,
+        repository: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// Once every job is done.
+        outcome: Option<Outcome>,
+        paused: bool,
+    },
+    /// A job whose state changed (queued, running, done), its agent, or why it waits.
+    Job {
+        pipeline: u64,
+        job: String,
+        #[serde(flatten)]
+        state: JobState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        attempts: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting: Option<String>,
+    },
+    /// A line of the log of a job (with `?logs=true`), its secrets masked.
+    Line {
+        pipeline: u64,
+        job: String,
+        /// Its number in the log of the job, from 1.
+        number: usize,
+        stream: Stream,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
+    /// An agent registered, or whose presence, pause or load changed.
+    Runner {
+        agent: String,
+        name: String,
+        online: bool,
+        paused: bool,
+        running: usize,
+        capacity: usize,
+    },
+}
+
 /// The projects: listed, made, removed (`/{owner}/{name}`).
 pub const PROJECTS: &str = "/api/v1/projects";
 /// The teams: listed, made or changed and removed (`/{name}`).
