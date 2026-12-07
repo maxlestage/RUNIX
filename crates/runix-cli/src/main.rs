@@ -161,7 +161,8 @@ enum Command {
         #[command(subcommand)]
         command: JobCommand,
     },
-    /// The agent of this machine.
+    /// The agent of this machine (also: runner).
+    #[command(visible_alias = "runner")]
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -1602,6 +1603,30 @@ pub(crate) enum AgentCommand {
         keep: bool,
         /// Reserve it to these organisations (the owners of the projects, `acme` for
         /// `acme/api`): it takes their jobs only. By default, it is shared.
+        #[arg(long, value_delimiter = ',')]
+        organisations: Vec<String>,
+    },
+    /// Register this machine with a server once, with a registration token: its
+    /// identity (the agent it is, and its credential) is kept in its working folder,
+    /// readable by its owner only. `runix agent run` with that folder then needs no
+    /// token, and its restarts are the same agent (paused or not, its history).
+    Register {
+        /// The server, e.g. https://ci.example.org.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The registration token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// The name of this agent (by default, the name of the machine).
+        #[arg(long)]
+        name: Option<String>,
+        /// Jobs it runs at the same time.
+        #[arg(long, default_value_t = 1)]
+        capacity: usize,
+        /// Its working folder, where its identity is kept.
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// Reserve it to these organisations: it takes their jobs only.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
     },
@@ -3514,6 +3539,28 @@ fn main() -> ExitCode {
                 capacity,
                 work,
                 keep,
+                organisations,
+            },
+            &paint,
+        ),
+        Command::Agent {
+            command:
+                AgentCommand::Register {
+                    server,
+                    token,
+                    name,
+                    capacity,
+                    work,
+                    organisations,
+                },
+        } => remote::agent_register(
+            remote::AgentRun {
+                server,
+                token,
+                name,
+                capacity,
+                work,
+                keep: false,
                 organisations,
             },
             &paint,

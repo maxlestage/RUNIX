@@ -378,16 +378,27 @@ pub struct AgentRun {
 }
 
 pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
-    let Some(token) = token(options.token, Some(&options.server), paint) else {
-        return ExitCode::FAILURE;
-    };
     let work = options
         .work
+        .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("runix-agent"));
     if let Err(e) = std::fs::create_dir_all(&work) {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
     }
+    // Its identity, kept in its folder: registered before, it needs no token.
+    let identity = work.join(runix_runner::IDENTITY);
+    let token = if options.token.is_none()
+        && std::env::var("RUNIX_TOKEN").map_or(true, |t| t.is_empty())
+        && runix_runner::Identity::load(&identity).is_some()
+    {
+        String::new()
+    } else {
+        match token(options.token, Some(&options.server), paint) {
+            Some(token) => token,
+            None => return ExitCode::FAILURE,
+        }
+    };
     let profile = runix_runner_agent::detect(&work);
     let config = runix_runner::Config {
         server: options.server,
@@ -418,8 +429,59 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
     };
-    match runix_runner::serve(&config, &profile, &stop, &say) {
+    match runix_runner::serve_kept(&config, &profile, &identity, &stop, &say) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix agent register`: this machine registered with a server, its identity kept in
+/// its working folder for `runix agent run`.
+pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
+    let Some(token) = token(options.token, Some(&options.server), paint) else {
+        return ExitCode::FAILURE;
+    };
+    let work = options
+        .work
+        .unwrap_or_else(|| std::env::temp_dir().join("runix-agent"));
+    if let Err(e) = std::fs::create_dir_all(&work) {
+        eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
+        return ExitCode::FAILURE;
+    }
+    let profile = runix_runner_agent::detect(&work);
+    let config = runix_runner::Config {
+        server: options.server,
+        token,
+        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
+        capacity: options.capacity.max(1),
+        work: work.clone(),
+        poll: Duration::from_secs(1),
+        keep: false,
+        organisations: options.organisations,
+    };
+    let path = work.join(runix_runner::IDENTITY);
+    match runix_runner::register_kept(&config, &profile, &path) {
+        Ok(identity) => {
+            println!(
+                "{} {} registered with {} as {} · {} {} · {} at a time · its identity in {}",
+                paint.ok("✓"),
+                config.name,
+                identity.server,
+                identity.agent,
+                profile.machine.platform,
+                profile.machine.architecture,
+                config.capacity,
+                path.display()
+            );
+            println!(
+                "  runix agent run --work {} needs no token now",
+                work.display()
+            );
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             ExitCode::FAILURE

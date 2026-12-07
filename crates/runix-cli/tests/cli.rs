@@ -3731,3 +3731,178 @@ fn runix_updates_itself_from_its_server_and_comes_back_if_the_new_one_does_not_r
     assert_eq!(left, 1);
     drop(server);
 }
+
+#[test]
+fn a_runner_registered_once_runs_without_a_token_and_stays_the_same_agent() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-register-token-0123456789";
+    let dir = folder("register");
+    let work = dir.join("agent-work");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    // The agent, without any token.
+    let agent = || {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args([
+                    "runner",
+                    "run",
+                    "--name",
+                    "box",
+                    "--capacity",
+                    "2",
+                    "--server",
+                    &address,
+                ])
+                .arg("--work")
+                .arg(&work)
+                .env("NO_COLOR", "1")
+                .env_remove("RUNIX_TOKEN")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let agents = || {
+        let (code, out, err) = with_token(&["runner", "list"]);
+        assert_eq!(code, Some(0), "{err}");
+        out
+    };
+    let until = |what: &dyn Fn(&str) -> bool| {
+        for _ in 0..100 {
+            let list = agents();
+            if what(&list) {
+                return list;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("{}", agents());
+    };
+
+    // Without an identity nor a token: refused.
+    let mut lone = agent();
+    let status = lone.0.wait().unwrap();
+    assert!(!status.success());
+
+    // Registered once, with the token.
+    let (code, out, err) = with_token(&[
+        "runner",
+        "register",
+        "--name",
+        "box",
+        "--capacity",
+        "2",
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!("✓ box registered with {address} as agent-1")),
+        "{out}"
+    );
+    let kept = std::fs::read_to_string(work.join("agent.json")).unwrap();
+    assert!(!kept.contains(TOKEN), "the registration token is not kept");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(work.join("agent.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Run without a token: the same agent, which takes jobs.
+    let running = agent();
+    let list = until(&|l| l.contains("online"));
+    assert!(list.starts_with("agent-1 box ·"), "{list}");
+    assert_eq!(list.lines().count(), 1, "{list}");
+    // It takes jobs: a pipeline of a repository here passes on it.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  hello:\n    runner: {}\n    steps:\n      - run: echo hello from the runner\n",
+            std::env::consts::OS
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["pipeline", "submit", "--wait", "--server", &address])
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let (code, log, err) = with_token(&["pipeline", "logs", "1"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(log.contains("hello from the runner"), "{log}");
+    drop(running);
+
+    // Paused while it was away: it comes back paused, still agent-1.
+    let (code, _, err) = with_token(&["runner", "pause", "box"]);
+    assert_eq!(code, Some(0), "{err}");
+    let running = agent();
+    let list = until(&|l| l.contains("online, paused"));
+    assert!(list.starts_with("agent-1 box ·"), "{list}");
+    assert_eq!(list.lines().count(), 1, "{list}");
+    drop(running);
+
+    // Revoked: it stops, and does not register again.
+    let (code, _, err) = with_token(&["runner", "revoke", "box"]);
+    assert_eq!(code, Some(0), "{err}");
+    let mut revoked = agent();
+    let status = revoked.0.wait().unwrap();
+    assert!(!status.success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut revoked.0.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(err.contains("the agent box is revoked"), "{err}");
+    assert!(!agents().contains("agent-2"), "{}", agents());
+    drop(server);
+}
