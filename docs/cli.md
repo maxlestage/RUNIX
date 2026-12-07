@@ -488,6 +488,23 @@ The file is written beside the binary, checked against its SHA-256, given its
 permissions, then put in its place; if it does not run (`--version`), the old one comes
 back and the exit code is 1. `--check` only says whether a newer version is there.
 
+## Machine-readable output
+
+What a command reads it says as JSON with `--json`: `list`, `show`, `whoami` and
+`previews` of every kind (tokens, teams, invitations, projects, organisations, policies,
+agents, secrets, environments, releases), the runs of this machine (`runix pipeline list
+--json`, each report whole), and the others that read (`status`, `doctor`, `analytics`,
+`audit`…). From a server, it is its answer as it is, indented, so that `jq` or another
+command reads it; the exit code says whether the server answered.
+
+```sh
+runix token list --json --server http://127.0.0.1:7878 | jq -r '.[] | select(.revoked_at == null) | .name'
+runix org list --json --server http://127.0.0.1:7878 | jq '.[] | {name, held}'
+runix pipeline list --json | jq '.[0].outcome'
+runix env show production --json --server http://127.0.0.1:7878
+runix release show 1.4.0 --json --server http://127.0.0.1:7878
+```
+
 ## RUNIX LAB
 
 ```sh
