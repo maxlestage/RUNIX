@@ -2038,3 +2038,131 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
     // Nor the deliveries, which belong to every project.
     assert!(!none.contains("<h2>Delivery</h2>"), "{none}");
 }
+
+#[test]
+fn the_server_shows_what_it_noticed_without_any_channel() {
+    let server = start("notices");
+    let (_, cookie) = sign_in(&server, TOKEN);
+    let session = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let (code, html, _) = get(&format!("{server}/notifications"), Some(&session));
+    assert_eq!(code, 200);
+    assert!(html.contains("Nothing noticed yet"), "{html}");
+    let (_, home, _) = get(&format!("{server}/"), Some(&session));
+    assert!(home.contains("<a href=\"/notifications\">Notifications</a>"));
+
+    // A pipeline of acme fails.
+    let mut agent = Client::new(&server);
+    agent
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "box".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let response = browser()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n".into(),
+            source: Source {
+                repository: "https://example.org/acme/app.git".into(),
+                revision: "0123456789abcdef".into(),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let job = agent.next().unwrap().unwrap();
+    agent
+        .finish(
+            job.task,
+            runix_executor::JobResult {
+                id: "build".into(),
+                status: runix_executor::Status::Failed {
+                    step: 0,
+                    code: Some(2),
+                },
+                attempts: 1,
+                duration: Duration::ZERO,
+                log: None,
+                artifacts: Vec::new(),
+                tests: Vec::new(),
+                coverage: None,
+                cache: None,
+                usage: None,
+            },
+        )
+        .unwrap();
+
+    // Told on the page, with where to look, though the server has no channel.
+    let (_, html, _) = get(&format!("{server}/notifications"), Some(&session));
+    assert!(
+        html.contains("<li><a class=\"card\" href=\"/pipelines/1\"><div class=\"row\"><span class=\"name\">main #1 failed</span><span class=\"badge bad\">failed</span></div><p class=\"meta\">build: "),
+        "{html}"
+    );
+    assert!(html.contains("<b class=\"pill\">all 1</b>"), "{html}");
+    assert!(html.contains("<a class=\"pill\" href=\"/notifications?event=failed\">failed 1</a>"));
+    let (_, only, _) = get(
+        &format!("{server}/notifications?event=passed"),
+        Some(&session),
+    );
+    assert!(!only.contains("main #1 failed"), "{only}");
+
+    // The same from the API.
+    let notices = |token: &str, query: &str| {
+        let mut response = browser()
+            .get(format!("{server}{}{query}", protocol::NOTIFICATIONS))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap();
+        (
+            response.status().as_u16(),
+            response.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let (code, body) = notices(TOKEN, "");
+    assert_eq!(code, 200, "{body}");
+    let seen: Vec<protocol::NoticeView> = serde_json::from_str(&body).unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        (
+            seen[0].event.as_str(),
+            seen[0].title.as_str(),
+            seen[0].path.as_deref(),
+            seen[0].branch.as_deref()
+        ),
+        (
+            "failed",
+            "main #1 failed",
+            Some("/pipelines/1"),
+            Some("main")
+        )
+    );
+    assert_eq!(notices(TOKEN, "?event=passed").1, "[]");
+    let (code, why) = notices(TOKEN, "?event=colour");
+    assert_eq!(code, 400);
+    assert!(why.contains("`colour` is not an event"), "{why}");
+
+    // A token of other projects sees none of it.
+    let created: runix_auth::Created = browser()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(
+            serde_json::json!({ "name": "other", "role": "viewer", "projects": ["other/*"] }),
+        )
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(notices(&created.token, ""), (200, "[]".to_owned()));
+    let (_, cookie) = sign_in(&server, &created.token);
+    let other = cookie.unwrap().split(';').next().unwrap().to_owned();
+    let (code, none, _) = get(&format!("{server}/notifications"), Some(&other));
+    assert_eq!(code, 200);
+    assert!(none.contains("Nothing noticed yet"), "{none}");
+}

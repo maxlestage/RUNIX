@@ -12,17 +12,19 @@ use runix_runner::protocol::JobState;
 
 use crate::{Inner, Server, view};
 
-/// The events of the state as it is, each with its key.
+/// The events of the state as it is, each with its key; a pipeline over for which
+/// `known` says its end was told already is not looked at again (its log scanned).
 fn events(
     public_url: Option<&str>,
     stuck_after: std::time::Duration,
     slow_after: std::time::Duration,
     inner: &Inner,
+    known: &dyn Fn(u64) -> bool,
 ) -> Vec<(String, Notification)> {
     let now = std::time::SystemTime::now();
     let link = |path: String| public_url.map(|u| format!("{}{path}", u.trim_end_matches('/')));
     let mut out = Vec::new();
-    for p in &inner.pipelines {
+    for p in inner.pipelines.iter().filter(|p| !(p.done && known(p.id))) {
         let base = |event: &'static str, title: String, text: String| Notification {
             event,
             title,
@@ -274,32 +276,131 @@ fn span(ms: u64) -> String {
 
 /// What was there already: not told.
 pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> HashSet<String> {
-    events(None, settings.stuck_after, settings.slow_after, inner)
-        .into_iter()
-        .map(|(k, _)| k)
+    events(
+        None,
+        settings.stuck_after,
+        settings.slow_after,
+        inner,
+        &|_| false,
+    )
+    .into_iter()
+    .map(|(k, _)| k)
+    .collect()
+}
+
+/// An event the server noticed, for its web interface and its API.
+#[derive(Clone, Debug)]
+pub(crate) struct Notice {
+    /// When, in milliseconds since 1970.
+    pub(crate) at: u64,
+    /// The repository of its pipeline; none for what belongs to every project (a
+    /// deployment, a runner).
+    pub(crate) repository: Option<String>,
+    /// Where to look on the server.
+    pub(crate) path: Option<String>,
+    pub(crate) notification: Notification,
+}
+
+/// The events noticed that `who` may see (those of its projects; what belongs to every
+/// project only when it is not limited to some), of kind `event` if given, the newest
+/// first.
+pub(crate) fn noticed(
+    server: &Server,
+    who: Option<&runix_auth::Identity>,
+    event: Option<&str>,
+) -> Vec<runix_runner::protocol::NoticeView> {
+    let Ok(notices) = server.notices.lock() else {
+        return Vec::new();
+    };
+    notices
+        .iter()
+        .rev()
+        .filter(|n| match (who, &n.repository) {
+            (None, _) => true,
+            (Some(w), Some(repository)) => w.covers(repository),
+            (Some(w), None) => w.projects.is_empty(),
+        })
+        .filter(|n| event.is_none_or(|e| n.notification.event == e))
+        .map(|n| runix_runner::protocol::NoticeView {
+            at: n.at,
+            event: n.notification.event.to_owned(),
+            title: n.notification.title.clone(),
+            text: n.notification.text.clone(),
+            path: n.path.clone(),
+            pipeline: n.notification.pipeline.clone(),
+            branch: n.notification.branch.clone(),
+            environment: n.notification.environment.clone(),
+        })
         .collect()
 }
 
-/// Tells what is new.
+/// How many of the events noticed a server keeps.
+pub(crate) const NOTICES: usize = 200;
+
+/// The pipeline an event is about, from its key (`failed:12`, `stuck:12:build`…).
+fn pipeline_of(key: &str) -> Option<u64> {
+    let (kind, rest) = key.split_once(':')?;
+    matches!(
+        kind,
+        "pipeline" | "approval" | "stuck" | "slow" | "quota" | "security"
+    )
+    .then(|| rest.split(':').next()?.parse().ok())
+    .flatten()
+}
+
+/// Tells what is new: kept for the web interface, sent to the channels.
 pub(crate) fn notify(server: &Server, inner: &Inner) {
-    if server.notifier.is_empty() {
-        return;
-    }
     let Ok(mut told) = server.notified.lock() else {
         return;
     };
-    for (key, n) in events(
+    let new: Vec<(String, Notification)> = events(
         server.config.forge.public_url.as_deref(),
         server.config.notify.stuck_after,
         server.config.notify.slow_after,
         inner,
-    ) {
-        if told.insert(key) {
-            server.notifier.send(&n);
-        }
+        &|id| told.contains(&format!("pipeline:{id}")),
+    )
+    .into_iter()
+    .filter(|(key, _)| !told.contains(key))
+    .collect();
+    for (key, _) in &new {
+        told.insert(key.clone());
     }
     drop(told);
-    digests(server, inner);
+    if !new.is_empty()
+        && let Ok(mut notices) = server.notices.lock()
+    {
+        let at = crate::epoch_millis(std::time::SystemTime::now());
+        for (key, n) in new {
+            let pipeline =
+                pipeline_of(&key).and_then(|id| inner.pipelines.iter().find(|p| p.id == id));
+            let path = match pipeline {
+                Some(p) => Some(format!("/pipelines/{}", p.id)),
+                None if key.starts_with("deployment:") => Some("/environments".to_owned()),
+                None => key
+                    .strip_prefix("runner-offline:")
+                    .or_else(|| key.strip_prefix("runner-online:"))
+                    .and_then(|rest| rest.split(':').next())
+                    .and_then(|id| inner.agents.iter().find(|a| a.id == id))
+                    .map(|a| format!("/agents/{}", runix_runner::protocol::encode(&a.name))),
+            };
+            if !server.notifier.is_empty() {
+                server.notifier.send(&n);
+            }
+            notices.push_back(Notice {
+                at,
+                repository: pipeline.map(|p| p.source.repository.clone()),
+                path,
+                notification: n,
+            });
+            while notices.len() > NOTICES {
+                notices.pop_front();
+            }
+        }
+    }
+    if !server.notifier.is_empty() {
+        digests(server, inner);
+    }
 }
 
 /// When its pipeline ended: its last job.
