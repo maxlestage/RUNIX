@@ -744,6 +744,25 @@ enum Command {
         /// The role of those who sign in with the identity provider.
         #[arg(long, default_value = "viewer", requires = "oidc_issuer")]
         oidc_role: String,
+        /// Sign in to the web interface with GitHub too (OAuth2): the client ID of an
+        /// OAuth App whose callback is PUBLIC_URL/login/github/callback. Needs
+        /// --github-allow, --public-url and its secret in RUNIX_GITHUB_CLIENT_SECRET.
+        #[arg(long, requires_all = ["github_allow", "public_url"])]
+        github_client_id: Option<String>,
+        /// Who may sign in with GitHub: a GitHub login, an address GitHub verified, or
+        /// every verified address of a domain (`@acme.com`). Repeatable.
+        #[arg(long, requires = "github_client_id")]
+        github_allow: Vec<String>,
+        /// The role of those who sign in with GitHub.
+        #[arg(long, default_value = "viewer", requires = "github_client_id")]
+        github_role: String,
+        /// A GitHub Enterprise Server instead of github.com: its address
+        /// (`https://github.acme.com`); its API is URL/api/v3 unless --github-api-url.
+        #[arg(long, requires = "github_client_id")]
+        github_url: Option<String>,
+        /// The API of GitHub, when it is not where it usually is.
+        #[arg(long, requires = "github_client_id")]
+        github_api_url: Option<String>,
         /// An assistant that explains failed jobs (optional): the base of a chat
         /// completions API, such as a local model server
         /// (`http://127.0.0.1:11434/v1`). Its key, if it needs one: RUNIX_ASSISTANT_KEY.
@@ -4292,6 +4311,11 @@ fn main() -> ExitCode {
             oidc_client_id,
             oidc_allow,
             oidc_role,
+            github_client_id,
+            github_allow,
+            github_role,
+            github_url,
+            github_api_url,
             assistant_url,
             assistant_model,
             assistant_lines,
@@ -4353,6 +4377,48 @@ fn main() -> ExitCode {
                         })
                     }
                     _ => None,
+                },
+                github: match github_client_id {
+                    Some(client_id) => {
+                        let Some(role) = runix_auth::Role::parse(&github_role) else {
+                            eprintln!(
+                                "{} --github-role: owner, admin, maintainer, developer, viewer, runner-admin or security-admin",
+                                paint.err("✗")
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        let Some(client_secret) = std::env::var("RUNIX_GITHUB_CLIENT_SECRET")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                        else {
+                            eprintln!(
+                                "{} --github-client-id: the secret of the OAuth App goes in RUNIX_GITHUB_CLIENT_SECRET",
+                                paint.err("✗")
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        let url = github_url
+                            .unwrap_or_else(|| "https://github.com".into())
+                            .trim_end_matches('/')
+                            .to_owned();
+                        let api = github_api_url.unwrap_or_else(|| {
+                            if url == "https://github.com" {
+                                "https://api.github.com".into()
+                            } else {
+                                format!("{url}/api/v3")
+                            }
+                        });
+                        Some(runix_api::GitHubLogin {
+                            url,
+                            api,
+                            client_id,
+                            client_secret,
+                            public_url: public_url.clone().unwrap_or_default(),
+                            allow: github_allow,
+                            role,
+                        })
+                    }
+                    None => None,
                 },
                 public_url,
                 notify,

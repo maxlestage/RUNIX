@@ -39,6 +39,8 @@ mod observe;
 mod oci;
 mod oidc;
 pub use oidc::Oidc;
+mod github;
+pub use github::GitHubLogin;
 mod openapi;
 mod pages;
 mod policies;
@@ -116,6 +118,8 @@ pub struct Config {
     pub notify: runix_notifications::Settings,
     /// Signing in to the web interface with an identity provider (OpenID Connect).
     pub oidc: Option<Oidc>,
+    /// Signing in to the web interface with GitHub (OAuth2).
+    pub github: Option<GitHubLogin>,
 }
 
 /// The security policies of the releases.
@@ -655,6 +659,8 @@ struct Server {
     rules: std::sync::RwLock<policies::Rules>,
     /// The sign-ins begun at the identity provider.
     oidc: std::sync::Mutex<Vec<oidc::Pending>>,
+    /// The sign-ins begun at GitHub.
+    github: std::sync::Mutex<Vec<github::Pending>>,
 }
 
 type Shared = Arc<Server>;
@@ -683,6 +689,7 @@ pub fn router(config: Config) -> Router {
         projects: Default::default(),
         rules: std::sync::RwLock::new(policies::Rules::of(&config.policy)),
         oidc: Default::default(),
+        github: Default::default(),
         config,
     })
 }
@@ -920,6 +927,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         projects: std::sync::RwLock::new(projects),
         rules: std::sync::RwLock::new(rules),
         oidc: Default::default(),
+        github: Default::default(),
     }))
 }
 
@@ -1051,6 +1059,8 @@ fn routes(server: Server) -> Router {
         .route("/login", get(ui::login_form).post(ui::login))
         .route("/login/oidc", get(oidc::begin))
         .route("/login/oidc/callback", get(oidc::callback))
+        .route("/login/github", get(github::begin))
+        .route("/login/github/callback", get(github::callback))
         .route("/logout", post(ui::logout))
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))

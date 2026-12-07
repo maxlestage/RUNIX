@@ -29,6 +29,7 @@ fn server() -> String {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         oidc: None,
+        github: None,
         notify: Default::default(),
     };
     std::thread::spawn(move || {

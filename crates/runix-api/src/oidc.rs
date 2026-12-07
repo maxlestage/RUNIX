@@ -91,14 +91,14 @@ struct Claims {
 }
 
 /// Random bytes, as URL-safe text.
-fn random() -> Option<String> {
+pub(crate) fn random() -> Option<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).ok()?;
     Some(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// A value in a query or a form: what is not a letter, a digit or `-._~` percent-encoded.
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut out = String::new();
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -110,7 +110,7 @@ fn encode(value: &str) -> String {
     out
 }
 
-fn http() -> ureq::Agent {
+pub(crate) fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(15)))
@@ -205,16 +205,17 @@ fn verify(
     Ok(email)
 }
 
-fn binding(headers: &HeaderMap) -> Option<&str> {
+/// The value of the cookie `name` the browser sent.
+pub(crate) fn binding<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
-fn secure(headers: &HeaderMap) -> &'static str {
+pub(crate) fn secure(headers: &HeaderMap) -> &'static str {
     if headers
         .get("x-forwarded-proto")
         .is_some_and(|v| v.as_bytes() == b"https")
@@ -341,7 +342,7 @@ pub(crate) async fn callback(
             "This sign-in is unknown or expired: sign in again.",
         );
     };
-    if binding(&headers) != Some(pending.state.as_str()) {
+    if binding(&headers, COOKIE) != Some(pending.state.as_str()) {
         return crate::ui::login_refused(
             &server,
             StatusCode::BAD_REQUEST,

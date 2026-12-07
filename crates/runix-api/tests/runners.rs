@@ -49,6 +49,7 @@ fn start_with(
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     let database = database.map(str::to_owned);
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
