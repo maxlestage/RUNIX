@@ -1224,6 +1224,28 @@ pub struct PipelineView {
     pub paused: bool,
 }
 
+/// `GET`: the artifacts of every pipeline the token reaches, newest first, answer
+/// `Vec<ArtifactEntry>`; `?project=`, `branch=`, `name=` (of the pipeline), `artifact=`,
+/// `page=`, `per_page=`.
+pub const ARTIFACTS: &str = "/api/v1/artifacts";
+
+/// An artifact a job kept, with where it comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactEntry {
+    pub pipeline: u64,
+    /// The name of the pipeline.
+    pub pipeline_name: String,
+    /// Where the job is in its pipeline.
+    pub job: usize,
+    /// The id of the job.
+    pub job_id: String,
+    pub repository: String,
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub artifact: StoredArtifact,
+}
+
 /// `GET`: the history of a job of a pipeline, newest first, answer `Vec<JobRun>`.
 pub fn job_history(id: u64, job: usize) -> String {
     format!("{PIPELINES}/{id}/jobs/{job}/history")

@@ -1568,6 +1568,28 @@ fn an_artifact_signed_by_the_server_is_verified() {
             &commit[..12]
         )
     );
+    // Listed, the newest pipeline first, with where each comes from.
+    let out = run(&["artifacts", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = text(&out.stdout);
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "{listed}");
+    assert!(lines[0].starts_with("#1 "), "{listed}");
+    assert!(
+        lines[0].contains(" · job build · dist · 2 files · ")
+            && lines[0].contains(&commit[..12])
+            && lines[0].ends_with(" · signed"),
+        "{listed}"
+    );
+    assert_eq!(lines[1], "1 artifact");
+    let out = run(&["artifacts", "list", "--name", "other", "--per-page", "5"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "page 1 of 1 · no artifact\n");
+    let out = run(&["artifacts", "list", "--pipeline", "release", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.as_array().is_some(), "{json}");
+
     // Downloaded, then checked by verify: the commands go together.
     let out = run(&[
         "artifacts",

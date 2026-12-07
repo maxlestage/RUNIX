@@ -967,6 +967,7 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/system/log", get(system::log))
         .route("/api/v1/agents/{agent}/resume", post(runners::resume))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
+        .route(protocol::ARTIFACTS, get(artifacts))
         .route(protocol::SIMULATE, post(simulate::simulate))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/replay", post(replay::replay))
@@ -3204,6 +3205,59 @@ async fn pipelines(
         })
         .collect();
     let (page, headers) = listed.page(protocol::PIPELINES, kept);
+    (headers, Json(page)).into_response()
+}
+
+/// `GET /api/v1/artifacts`: the artifacts of the pipelines the token reaches, the
+/// newest first, narrowed and cut into pages as the pipelines are.
+async fn artifacts(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Query(listed): Query<pages::Listed>,
+) -> Response {
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Err(refusal) = listed.check() {
+        return refusal.into_response();
+    }
+    let inner = server.inner.lock().await;
+    let mut kept: Vec<protocol::ArtifactEntry> = Vec::new();
+    for p in inner.pipelines.iter().rev() {
+        if !who.covers(&p.source.repository) {
+            continue;
+        }
+        let v = view(p);
+        if !listed.keeps(
+            &v.source.repository,
+            v.branch.as_deref(),
+            &v.name,
+            pages::state(v.outcome, v.paused),
+        ) {
+            continue;
+        }
+        for (index, job) in v.jobs.iter().enumerate() {
+            for artifact in job
+                .artifacts
+                .iter()
+                .filter(|a| listed.keeps_artifact(&a.name))
+            {
+                kept.push(protocol::ArtifactEntry {
+                    pipeline: v.id,
+                    pipeline_name: v.name.clone(),
+                    job: index,
+                    job_id: job.id.clone(),
+                    repository: v.source.repository.clone(),
+                    commit: v.source.revision.clone(),
+                    branch: v.branch.clone(),
+                    artifact: artifact.clone(),
+                });
+            }
+        }
+    }
+    drop(inner);
+    let (page, headers) = listed.page(protocol::ARTIFACTS, kept);
     (headers, Json(page)).into_response()
 }
 

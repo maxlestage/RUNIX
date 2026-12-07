@@ -1,5 +1,6 @@
 //! Filtering and pagination of a list of the API (spec §18): `GET /api/v1/pipelines`
-//! narrowed by `?project=`, `branch=`, `name=`, `state=`, and cut into pages by
+//! narrowed by `?project=`, `branch=`, `name=`, `state=` (and `GET /api/v1/artifacts`,
+//! by `artifact=` too), and cut into pages by
 //! `?page=` and `per_page=`. The number of what the filters keep is said in
 //! `X-Total-Count`, and the pages around in a `Link` header (`first`, `prev`, `next`,
 //! `last`, RFC 8288), the filters kept. Without `page` nor `per_page`, the whole list, as
@@ -36,6 +37,8 @@ pub(crate) struct Listed {
     name: Option<String>,
     /// One of [`STATES`].
     state: Option<String>,
+    /// The name of an artifact (`GET /api/v1/artifacts`).
+    artifact: Option<String>,
     /// From 1.
     page: Option<usize>,
     per_page: Option<usize>,
@@ -91,6 +94,11 @@ impl Listed {
             && self.state.as_deref().is_none_or(|s| s == state)
     }
 
+    /// Whether an artifact of that name is kept by `?artifact=`.
+    pub(crate) fn keeps_artifact(&self, name: &str) -> bool {
+        self.artifact.as_deref().is_none_or(|a| a == name)
+    }
+
     /// The page asked for of `all` (what the filters kept), and the headers that say how
     /// many there are and where the other pages are.
     pub(crate) fn page<T>(&self, path: &str, mut all: Vec<T>) -> (Vec<T>, HeaderMap) {
@@ -112,6 +120,7 @@ impl Listed {
                 ("branch", &self.branch),
                 ("name", &self.name),
                 ("state", &self.state),
+                ("artifact", &self.artifact),
             ] {
                 if let Some(v) = value {
                     query.push(format!("{key}={}", encode(v)));
