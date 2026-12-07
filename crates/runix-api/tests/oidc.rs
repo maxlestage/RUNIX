@@ -224,6 +224,7 @@ fn runix(name: &str, oidc: Option<(&str, &[&str])>) -> String {
             role: runix_auth::Role::Viewer,
         }),
         github: None,
+        bucket: None,
     };
     serve(runix_api::router(config), listener);
     url

@@ -51,6 +51,7 @@ fn start_with(name: &str, policy: runix_api::Policy) -> String {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

@@ -175,6 +175,7 @@ fn the_trace_of_a_pipeline_reaches_a_real_collector() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

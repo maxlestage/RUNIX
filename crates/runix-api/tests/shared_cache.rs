@@ -37,6 +37,7 @@ fn start(address: &str, database: &str, data: &Path) -> (String, std::sync::mpsc
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let started = Instant::now();
     let listener = loop {

@@ -129,6 +129,7 @@ fn a_pipeline_reports_its_state_on_its_commit() {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let server = serve(runix_api::router(config));
 

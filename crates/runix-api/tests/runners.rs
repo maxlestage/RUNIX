@@ -50,6 +50,7 @@ fn start_with(
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
+        bucket: None,
     };
     let database = database.map(str::to_owned);
     let (stop, stopped) = std::sync::mpsc::channel::<()>();

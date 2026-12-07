@@ -283,6 +283,12 @@ with `RUNIX_OIDC_CLIENT_SECRET`), the provider sends them back to
 names (an address, or `@domain`; repeatable) get a session, of the role `--oidc-role`
 (`viewer` by default). Tokens still sign in as before.
 
+With `--bucket https://HOST[:PORT]/BUCKET` (and its keys in `RUNIX_BUCKET_ACCESS_KEY`
+and `RUNIX_BUCKET_SECRET_KEY`; `--bucket-region`, `us-east-1` by default), the artifacts
+are also kept in a bucket of an S3-compatible object store, and `--data` is their cache:
+see [Object storage](operations.md#object-storage). The server does not start when the
+bucket does not answer.
+
 With `--github-client-id`, people sign in with GitHub too (OAuth2): the client ID of an
 OAuth App whose callback is `PUBLIC_URL/login/github/callback`, its secret in
 `RUNIX_GITHUB_CLIENT_SECRET`. Only the GitHub logins, the addresses GitHub verified, or

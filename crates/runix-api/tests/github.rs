@@ -202,6 +202,7 @@ fn runix(name: &str, hub: Option<(&str, &[&str])>) -> String {
             allow: allow.iter().map(|a| a.to_string()).collect(),
             role: runix_auth::Role::Developer,
         }),
+        bucket: None,
     };
     serve(runix_api::router(config), listener);
     url

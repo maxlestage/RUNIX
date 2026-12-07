@@ -10,3 +10,7 @@ repository = "https://github.com/maxlestage/RUNIX"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
+rusty-s3 = "0.12"
+ureq = "3"
+jiff = "1"
+url = "2"

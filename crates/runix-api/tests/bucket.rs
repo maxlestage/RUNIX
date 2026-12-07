@@ -1,0 +1,296 @@
+//! Artifacts kept in a bucket of an S3-compatible object store (RustFS, in Docker): a
+//! job's artifact reaches the bucket, is served again once the server's folder is
+//! emptied, and a second server with a folder of its own already has it.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use runix_artifacts::Bucket;
+use runix_executor::Outcome;
+use runix_runner::protocol::{self, PipelineView, Source, Submit, Task};
+
+const TOKEN: &str = "bucket-test-token-0123456789";
+const RUSTFS: &str = "rustfs/rustfs:1.0.7";
+const KEY: &str = "runix-test-access";
+const SECRET: &str = "runix-test-secret-0123456789";
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-bucket-api-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct RustFs(String);
+
+impl Drop for RustFs {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "--force", "--volumes", &self.0])
+            .output();
+    }
+}
+
+/// An S3 server in Docker and a bucket created there.
+fn rustfs() -> Result<(RustFs, Bucket), String> {
+    let out = Command::new("docker")
+        .args(["run", "--detach", "--rm", "--publish", "127.0.0.1::9000"])
+        .args(["--env", &format!("RUSTFS_ACCESS_KEY={KEY}")])
+        .args(["--env", &format!("RUSTFS_SECRET_KEY={SECRET}"), RUSTFS])
+        .output()
+        .map_err(|e| format!("docker: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let container = RustFs(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    let port = Command::new("docker")
+        .args(["port", &container.0, "9000/tcp"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let port = String::from_utf8_lossy(&port.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.rsplit(':').next().map(str::to_owned))
+        .ok_or("no port")?;
+    let bucket = Bucket::new(
+        &format!("http://127.0.0.1:{port}/artifacts"),
+        "us-east-1",
+        KEY,
+        SECRET,
+    )?;
+    let started = Instant::now();
+    while let Err(e) = bucket.create() {
+        if started.elapsed() > Duration::from_secs(60) {
+            return Err(format!("RustFS did not start: {e}"));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Ok((container, bucket))
+}
+
+fn start(data: PathBuf, bucket: Bucket) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data,
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+        oidc: None,
+        github: None,
+        bucket: Some(bucket),
+    };
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, runix_api::router(config)).await
+            })
+    });
+    format!("http://{address}")
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn view(server: &str, id: u64) -> PipelineView {
+    http()
+        .get(format!("{server}{}", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap()
+}
+
+fn download(server: &str, path: &str) -> (u16, Vec<u8>) {
+    let mut response = http()
+        .get(format!("{server}{path}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    (
+        response.status().as_u16(),
+        response.body_mut().read_to_vec().unwrap(),
+    )
+}
+
+#[test]
+fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
+    let (_rustfs, bucket) = match rustfs() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("skipped: no S3 server in Docker here ({e})");
+            return;
+        }
+    };
+    let data = temp("data");
+    let server = start(data.clone(), bucket.clone());
+
+    let repo = temp("repo");
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    let workflow = format!(
+        r#"pipeline:
+  name: release
+  jobs:
+    build:
+      runner: {os}
+      steps:
+        - run: mkdir -p out && printf 'the binary\n' > out/app
+        - artifact: {{ upload: out, name: build }}
+"#
+    );
+    std::fs::write(repo.join(".runix/pipeline.yml"), &workflow).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "release"]);
+    let id = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow,
+            source: Source {
+                repository: repo.display().to_string(),
+                revision: git(&["rev-parse", "HEAD"]),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json::<protocol::Submitted>()
+        .unwrap()
+        .pipeline;
+
+    let work = temp("work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let started = Instant::now();
+    while view(&server, id).outcome.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let v = view(&server, id);
+    assert_eq!(v.outcome, Some(Outcome::Passed), "{:?}", v.jobs[0].state);
+    let app = v.jobs[0].artifacts[0].files[0].clone();
+
+    // Received by the server: in the bucket too.
+    assert_eq!(bucket.size(&app.sha256).unwrap(), Some(app.size));
+
+    // The server's folder emptied (a new disk, another node): served from the bucket.
+    std::fs::remove_dir_all(data.join("artifacts")).unwrap();
+    let url = protocol::artifact_file(
+        Task {
+            pipeline: id,
+            job: 0,
+        },
+        "build",
+        "app",
+    );
+    assert_eq!(download(&server, &url), (200, b"the binary\n".to_vec()));
+    // Damaged in the folder: fetched again, never served damaged.
+    let cached = data
+        .join("artifacts/blobs")
+        .join(&app.sha256[..2])
+        .join(&app.sha256);
+    std::fs::write(&cached, b"tampered\n").unwrap();
+    assert_eq!(download(&server, &url), (200, b"the binary\n".to_vec()));
+
+    // A second server, with a folder of its own: an agent need not send it again.
+    let other = start(temp("other"), bucket.clone());
+    let registered: protocol::Registered = http()
+        .post(format!("{other}{}", protocol::REGISTER))
+        .send_json(protocol::Register {
+            token: TOKEN.into(),
+            name: "elsewhere".into(),
+            capacity: 1,
+            profile: runix_runner_agent::detect(&work),
+            organisations: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let wanted = vec![app.sha256.clone(), "0".repeat(64)];
+    let missing: Vec<String> = http()
+        .post(format!("{other}/api/v1/agents/blobs/missing"))
+        .header("Authorization", format!("Bearer {}", registered.secret))
+        .send_json(&wanted)
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(missing, vec!["0".repeat(64)]);
+
+    // The health of the server says so.
+    let health: serde_json::Value = http()
+        .get(format!("{server}/api/v1/health"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let checks = health["checks"].as_array().expect("checks");
+    let store = checks
+        .iter()
+        .find(|c| c["service"] == "object storage")
+        .unwrap_or_else(|| panic!("{health}"));
+    assert_eq!(store["ok"], true, "{store}");
+    assert!(
+        store["detail"].as_str().unwrap().contains(&bucket.url()),
+        "{store}"
+    );
+
+    for dir in [data, repo, work, temp("other")] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -38,6 +38,7 @@ fn start(url: &str, data: &Path) -> String {
         forge: runix_api::Forge::default(),
         oidc: None,
         github: None,
+        bucket: None,
         notify: Default::default(),
     };
     let url = url.to_owned();

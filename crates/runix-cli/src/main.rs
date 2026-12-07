@@ -766,6 +766,15 @@ enum Command {
         /// The API of GitHub, when it is not where it usually is.
         #[arg(long, requires = "github_client_id")]
         github_api_url: Option<String>,
+        /// Keep the artifacts in a bucket of an S3-compatible object store too
+        /// (`https://HOST[:PORT]/BUCKET`): --data is then their cache, and the nodes of a
+        /// cluster need not share their artifacts. Its keys: RUNIX_BUCKET_ACCESS_KEY and
+        /// RUNIX_BUCKET_SECRET_KEY.
+        #[arg(long)]
+        bucket: Option<String>,
+        /// The region of the bucket.
+        #[arg(long, default_value = "us-east-1", requires = "bucket")]
+        bucket_region: String,
         /// An assistant that explains failed jobs (optional): the base of a chat
         /// completions API, such as a local model server
         /// (`http://127.0.0.1:11434/v1`). Its key, if it needs one: RUNIX_ASSISTANT_KEY.
@@ -4334,6 +4343,8 @@ fn main() -> ExitCode {
             github_role,
             github_url,
             github_api_url,
+            bucket,
+            bucket_region,
             assistant_url,
             assistant_model,
             assistant_lines,
@@ -4435,6 +4446,27 @@ fn main() -> ExitCode {
                             allow: github_allow,
                             role,
                         })
+                    }
+                    None => None,
+                },
+                bucket: match bucket {
+                    Some(url) => {
+                        let key = |name: &str| std::env::var(name).unwrap_or_default();
+                        match runix_artifacts::Bucket::new(
+                            &url,
+                            &bucket_region,
+                            &key("RUNIX_BUCKET_ACCESS_KEY"),
+                            &key("RUNIX_BUCKET_SECRET_KEY"),
+                        ) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                eprintln!(
+                                    "{} --bucket: {e} (its keys: RUNIX_BUCKET_ACCESS_KEY, RUNIX_BUCKET_SECRET_KEY)",
+                                    paint.err("✗")
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
                     }
                     None => None,
                 },

@@ -368,7 +368,27 @@ leader dies, its connection closes, PostgreSQL releases the lock, and a standby 
 it, loads the state from the database and serves: within seconds, and the jobs that were
 running end at their first attempt. A leader whose lock connection stops answering
 stops serving. One node serves at a time (active/passive). The nodes share their
-`--data` folder (the artifacts and the key of the secrets).
+`--data` folder (the artifacts and the key of the secrets), or only the keys when the
+artifacts are kept in a bucket.
+
+## Object storage
+
+```sh
+export RUNIX_BUCKET_ACCESS_KEY=… RUNIX_BUCKET_SECRET_KEY=…
+runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucket-region eu-west-3
+```
+
+With `--bucket`, every artifact file (and every deliverable of a release) is also kept in
+a bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
+Garage…), addressed by path (`https://HOST[:PORT][/PREFIX]/BUCKET`), its requests signed
+with AWS Signature V4. The server checks at start that the bucket exists and that the
+keys may use it, and does not start otherwise. A file is in the bucket before the server
+says it received it; when it cannot be sent there, it is not kept at all, and the agent
+sends it again. `--data/artifacts` is then a cache: a file missing there, or damaged, is
+fetched again from the bucket and checked against its SHA-256 on the way; a copy damaged
+in the bucket is refused, never served. An agent does not send a file the bucket already
+has, whichever node received it. The collection of files nothing references deletes them
+from the bucket too, and `GET /api/v1/health` says whether the bucket answers.
 
 ## Observability
 

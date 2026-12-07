@@ -359,6 +359,42 @@ fn a_server_offers_its_identity_provider_when_told_all_it_needs() {
 }
 
 #[test]
+fn a_server_with_a_bucket_needs_its_keys_and_a_bucket_that_answers() {
+    let dir = folder("server-bucket");
+    let server = |keys: bool| {
+        let mut command = bin();
+        command
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("data"))
+            .args(["--bucket", "http://127.0.0.1:9/artifacts"])
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "cli-bucket-token-0123456789")
+            .env_remove("RUNIX_BUCKET_ACCESS_KEY")
+            .env_remove("RUNIX_BUCKET_SECRET_KEY");
+        if keys {
+            command
+                .env("RUNIX_BUCKET_ACCESS_KEY", "access")
+                .env("RUNIX_BUCKET_SECRET_KEY", "secret");
+        }
+        command.output().unwrap()
+    };
+    let out = server(false);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("RUNIX_BUCKET_SECRET_KEY"), "{err}");
+    // Nothing answers there: the server does not start.
+    let out = server(true);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("--bucket http://127.0.0.1:9/artifacts:"),
+        "{err}"
+    );
+    assert!(!err.contains("secret"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_server_offers_github_sign_in_when_told_all_it_needs() {
     use std::io::BufRead;
     use std::process::Stdio;
