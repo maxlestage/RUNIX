@@ -472,6 +472,59 @@ async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> Stri
     "anonymous".into()
 }
 
+/// Through what a request came: `webhook`, `web` (a session, or a page of the web
+/// interface), `cli` (the `runix` command says so in its `User-Agent`), or `api`.
+pub(crate) fn origin(actor: &str, route: &str, headers: &HeaderMap) -> String {
+    let api =
+        route.starts_with("/api/") || route.starts_with("/registry/") || route.starts_with("/v2");
+    let origin = if route == "/api/v1/hooks/git" {
+        "webhook"
+    } else if actor == "web" || actor.starts_with("web:") || !api {
+        "web"
+    } else if headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("runix/"))
+    {
+        "cli"
+    } else {
+        "api"
+    };
+    origin.to_owned()
+}
+
+/// The pipeline an action names: that of its route, or the first `pipeline N` of its
+/// object.
+fn pipeline_named(route: &str, path: &str, object: Option<&str>) -> Option<u64> {
+    if let Some(at) = route.split('/').position(|r| r == "{pipeline}") {
+        return path.split('/').nth(at)?.parse().ok();
+    }
+    let object = object?;
+    let rest = &object[object.find("pipeline ")? + "pipeline ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// The project an action is about: that of the pipeline it names, or the project it
+/// made or removed.
+async fn project(
+    server: &crate::Server,
+    route: &str,
+    path: &str,
+    object: Option<&str>,
+) -> Option<String> {
+    if let Some(name) = object.and_then(|o| o.strip_prefix("project ")) {
+        return Some(name.to_owned());
+    }
+    let id = pipeline_named(route, path, object)?;
+    let inner = server.inner.lock().await;
+    inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| runix_auth::project_of(&p.source.repository))
+}
+
 /// The routes of the agents about their jobs: kept only for what their handler says
 /// the agent did ([`AgentActions`]).
 fn agent_traffic(route: &str) -> bool {
@@ -517,6 +570,8 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
                         status: response.status().as_u16(),
                         action: (*action).to_owned(),
                         object: Some(object.clone()),
+                        origin: "agent".to_owned(),
+                        project: project(&server, &route, &path, Some(object)).await,
                     },
                 )
                 .await;
@@ -525,12 +580,14 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
         return response;
     }
     let who = actor(&server, request.headers(), &route).await;
+    let origin = origin(&who, &route, request.headers());
     let response = next.run(request).await;
     let (action, mut object) = describe(&method, &route, &path);
     // What the handler found out (in the body) of what was acted on.
     if object.is_none() {
         object = response.extensions().get::<Object>().map(|o| o.0.clone());
     }
+    let about = project(&server, &route, &path, object.as_deref()).await;
     let entry = AuditEntry {
         at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -541,16 +598,23 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
         route,
         path,
         status: response.status().as_u16(),
+        project: about,
         action,
         object,
+        origin,
     };
     let also = response.extensions().get::<Also>().cloned();
     for (action, object) in also.map(|a| a.0).unwrap_or_default() {
+        let project = match project(&server, &entry.route, &entry.path, Some(&object)).await {
+            Some(p) => Some(p),
+            None => entry.project.clone(),
+        };
         keep(
             &server,
             AuditEntry {
                 action: action.to_owned(),
                 object: Some(object),
+                project,
                 ..entry.clone()
             },
         )
@@ -593,6 +657,8 @@ pub(crate) struct Trail {
     actor: Option<String>,
     #[serde(default)]
     action: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
     /// `json` (the default), `jsonl` or `csv`.
     #[serde(default)]
     format: Option<String>,
@@ -638,7 +704,8 @@ fn csv_field(text: &str) -> String {
 
 /// The actions, the oldest first, as CSV with a header line.
 pub(crate) fn csv(entries: &[AuditEntry]) -> String {
-    let mut out = String::from("at,actor,ip,method,route,path,status,action,object\r\n");
+    let mut out =
+        String::from("at,actor,ip,method,route,path,status,action,object,origin,project\r\n");
     for e in entries {
         let fields = [
             iso8601(e.at),
@@ -650,6 +717,8 @@ pub(crate) fn csv(entries: &[AuditEntry]) -> String {
             e.status.to_string(),
             csv_field(&e.action),
             csv_field(e.object.as_deref().unwrap_or("")),
+            csv_field(&e.origin),
+            csv_field(e.project.as_deref().unwrap_or("")),
         ];
         out.push_str(&fields.join(","));
         out.push_str("\r\n");
@@ -677,6 +746,7 @@ pub(crate) async fn trail(
         until: query.until,
         actor: query.actor,
         action: query.action,
+        project: query.project,
     };
     let limit = query
         .limit
@@ -858,6 +928,36 @@ mod audit_tests {
     }
 
     #[test]
+    fn where_an_action_came_from_and_its_pipeline() {
+        let mut cli = HeaderMap::new();
+        cli.insert(header::USER_AGENT, HeaderValue::from_static("runix/0.1.0"));
+        let none = HeaderMap::new();
+        assert_eq!(origin("token:ci", protocol::PIPELINES, &cli), "cli");
+        assert_eq!(origin("token:ci", protocol::PIPELINES, &none), "api");
+        assert_eq!(origin("token:ci", "/v2/{*rest}", &none), "api");
+        assert_eq!(origin("web:alice", "/api/v1/tokens", &none), "web");
+        assert_eq!(origin("anonymous", "/login", &none), "web");
+        assert_eq!(origin("webhook", "/api/v1/hooks/git", &none), "webhook");
+        assert_eq!(
+            pipeline_named(
+                "/api/v1/pipelines/{pipeline}/cancel",
+                "/api/v1/pipelines/12/cancel",
+                None
+            ),
+            Some(12)
+        );
+        assert_eq!(
+            pipeline_named(protocol::PIPELINES, "/api/v1/pipelines", Some("pipeline 7")),
+            Some(7)
+        );
+        assert_eq!(
+            pipeline_named("/x", "/x", Some("job build of pipeline 31")),
+            Some(31)
+        );
+        assert_eq!(pipeline_named("/x", "/x", Some("secret K")), None);
+    }
+
+    #[test]
     fn the_export_is_csv_a_spreadsheet_cannot_run() {
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1_796_341_200), "2026-12-03T23:40:00Z");
@@ -871,10 +971,12 @@ mod audit_tests {
             status: 403,
             action: "=cmd()".into(),
             object: Some("say \"hi\"".into()),
+            origin: "cli".into(),
+            project: Some("acme/app".into()),
         };
         assert_eq!(
             csv(&[e]),
-            "at,actor,ip,method,route,path,status,action,object\r\n1970-01-02T00:00:00Z,token:ci-bot,-,POST,/x,\"/x?a=1,2\",403,'=cmd(),\"say \"\"hi\"\"\"\r\n"
+            "at,actor,ip,method,route,path,status,action,object,origin,project\r\n1970-01-02T00:00:00Z,token:ci-bot,-,POST,/x,\"/x?a=1,2\",403,'=cmd(),\"say \"\"hi\"\"\",cli,acme/app\r\n"
         );
     }
 }

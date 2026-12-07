@@ -518,8 +518,12 @@ fn git(args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then_some(text)
 }
 
+/// What the server sees of the `runix` command (its audit trail says `cli`).
+const USER_AGENT: &str = concat!("runix/", env!("CARGO_PKG_VERSION"));
+
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .user_agent(USER_AGENT)
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()
@@ -2049,6 +2053,7 @@ pub struct AuditQuery {
     pub until: Option<String>,
     pub actor: Option<String>,
     pub action: Option<String>,
+    pub project: Option<String>,
     pub format: String,
 }
 
@@ -2122,7 +2127,11 @@ pub fn audit(query: AuditQuery, paint: &Paint) -> ExitCode {
             }
         }
     }
-    for (key, value) in [("actor", &query.actor), ("action", &query.action)] {
+    for (key, value) in [
+        ("actor", &query.actor),
+        ("action", &query.action),
+        ("project", &query.project),
+    ] {
         if let Some(v) = value {
             url.push_str(&format!("&{key}={}", protocol::encode(v)));
         }
@@ -2171,10 +2180,20 @@ pub fn audit(query: AuditQuery, paint: &Paint) -> ExitCode {
                 None => e.action.clone(),
             }
         };
+        let project = e
+            .project
+            .as_ref()
+            .map(|p| format!(" · {p}"))
+            .unwrap_or_default();
+        let origin = if e.origin.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", e.origin)
+        };
         println!(
             "{} {status} {what} {}",
             paint.dim(&utc(e.at)),
-            paint.dim(&format!("· {} · {}", e.actor, e.ip))
+            paint.dim(&format!("· {}{origin} · {}{project}", e.actor, e.ip))
         );
     }
     ExitCode::SUCCESS
@@ -4245,6 +4264,7 @@ pub fn lab_fault(
 /// An agent for files: no limit on how long a transfer takes, only on connecting.
 fn transfers() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()

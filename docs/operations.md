@@ -914,7 +914,10 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   named token, a fingerprint for a token the server started with, never the token;
   `web` or `web:NAME`, `webhook` or `anonymous`), from which address, the route, the path,
   what it was and on what (`secret.set` on `secret DEPLOY_KEY`, `token.revoke` on
-  `token ci-bot`, `pipeline.cancel` on `pipeline 12`…) and the answer; in PostgreSQL when
+  `token ci-bot`, `pipeline.cancel` on `pipeline 12`…), through what it came (`origin`:
+  `api`, `cli` when the `runix` command sent it, `web`, `webhook`, `agent`), the project
+  it is about (`project`: that of its pipeline, or the project made or removed) and the
+  answer; in PostgreSQL when
   there is one. Of the traffic of the agents, what they did is kept too, by
   `agent:NAME`: `job.start` (the job it took, and which attempt), `job.finish` (its
   result) and `artifact.publish` (each artifact kept: its files and bytes); their
@@ -932,7 +935,7 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   ones are removed when the artifacts are collected (every 10 minutes), and the collection says
   how many (`audit_removed`).
 - The trail is narrowed by time (`--since`, `--until`: a date, a UTC time or how long
-  ago), by actor and by action, and exported, the oldest first, as CSV or JSON Lines
+  ago), by actor, by action and by project (`--project acme/app`), and exported, the oldest first, as CSV or JSON Lines
   (`GET /api/v1/audit?format=csv`); reading it needs the `audit` permission.
 - Every answer says `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
   `Referrer-Policy: no-referrer`.
@@ -941,6 +944,7 @@ is told are insecure (`insecure-registries` in `daemon.json`).
 runix server --audit-retention 365d --audit-addresses masked
 runix audit --server http://127.0.0.1:7878 --limit 20
 runix audit --server http://127.0.0.1:7878 --since 7d --action token.revoke
+runix audit --server http://127.0.0.1:7878 --project acme/app
 runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --until 2026-12-01 --format csv
 ```
 

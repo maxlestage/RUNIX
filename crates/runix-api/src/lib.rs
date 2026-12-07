@@ -2743,6 +2743,9 @@ async fn submit(
         jobs: count,
     })
     .into_response();
+    response
+        .extensions_mut()
+        .insert(guard::Object(format!("pipeline {id}")));
     server.changed_workflow(id, &mut response).await;
     response
 }

@@ -1004,6 +1004,15 @@ pub struct AuditEntry {
     /// On what: `pipeline 12`, `secret DEPLOY_KEY`, `token ci-bot`…
     #[serde(default)]
     pub object: Option<String>,
+    /// Through what it came: `api` (a token, by a tool of its own), `cli` (the
+    /// `runix` command), `web` (the web interface), `webhook` (the Git forge),
+    /// `agent` (an agent about its jobs).
+    #[serde(default)]
+    pub origin: String,
+    /// The project it is about (`acme/app`), when it is about one: that of its
+    /// pipeline, or the project made or removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// What narrows the audit trail.
@@ -1019,6 +1028,9 @@ pub struct AuditFilter {
     pub actor: Option<String>,
     #[serde(default)]
     pub action: Option<String>,
+    /// About this project.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 impl AuditFilter {
@@ -1028,6 +1040,11 @@ impl AuditFilter {
             && self.until.is_none_or(|u| e.at < u)
             && self.actor.as_ref().is_none_or(|a| &e.actor == a)
             && self.action.as_ref().is_none_or(|a| &e.action == a)
+            && self.project.as_ref().is_none_or(|p| {
+                e.project
+                    .as_ref()
+                    .is_some_and(|q| q.eq_ignore_ascii_case(p))
+            })
     }
 }
 

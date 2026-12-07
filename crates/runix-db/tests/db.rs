@@ -496,6 +496,10 @@ async fn the_audit_trail_is_narrowed_and_expires() {
         status: 200,
         action: action.into(),
         object: object.map(str::to_owned),
+        origin: "api".into(),
+        project: object
+            .filter(|o| o.starts_with("pipeline"))
+            .map(|_| "acme/app".to_owned()),
     };
     let kept = [
         entry(1_000, "token:ci-bot", "pipeline.create", Some("pipeline 1")),
@@ -542,6 +546,17 @@ async fn the_audit_trail_is_narrowed_and_expires() {
     assert_eq!(
         db.audit_trail(10, &action).await.unwrap(),
         vec![kept[1].clone()]
+    );
+    // About a project, whatever the case of its name: its origin and project kept.
+    let project = AuditFilter {
+        project: Some("ACME/app".into()),
+        ..AuditFilter::default()
+    };
+    let about = db.audit_trail(10, &project).await.unwrap();
+    assert_eq!(about, vec![kept[2].clone(), kept[0].clone()]);
+    assert_eq!(
+        (about[0].origin.as_str(), about[0].project.as_deref()),
+        ("api", Some("acme/app"))
     );
     assert_eq!(
         db.audit_trail(1, &AuditFilter::default())

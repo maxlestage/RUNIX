@@ -342,6 +342,9 @@ enum Command {
         /// Only this action (`token.revoke`, `secret.set`, `pipeline.create`…).
         #[arg(long)]
         action: Option<String>,
+        /// Only what is about this project (`acme/app`).
+        #[arg(long)]
+        project: Option<String>,
         /// `text`, `json`, or an export, the oldest first: `csv` or `jsonl`.
         #[arg(long, default_value = "text")]
         format: String,
@@ -4083,6 +4086,7 @@ fn main() -> ExitCode {
             until,
             actor,
             action,
+            project,
             format,
             json,
         } => remote::audit(
@@ -4094,6 +4098,7 @@ fn main() -> ExitCode {
                 until,
                 actor,
                 action,
+                project,
                 format: if json { "json".into() } else { format },
             },
             &paint,

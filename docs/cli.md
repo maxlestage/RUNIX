@@ -207,6 +207,7 @@ runix analytics --server http://127.0.0.1:7878 --since 30d --by runner
 runix cache --server http://127.0.0.1:7878 --since 2026-11-01 --json
 runix audit --server http://127.0.0.1:7878 --limit 20
 runix audit --server http://127.0.0.1:7878 --since 7d --actor token:ci-bot
+runix audit --server http://127.0.0.1:7878 --project acme/app
 runix audit --server http://127.0.0.1:7878 --since 2026-11-01 --format csv
 runix token create ci-bot --role developer --expires 90d --server http://127.0.0.1:7878
 runix token create acme-ci --role developer --projects 'acme/*' --server http://127.0.0.1:7878
