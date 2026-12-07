@@ -54,7 +54,7 @@ runix completion powershell | Out-String | Invoke-Expression   # in $PROFILE
 
 ```sh
 runix init
-runix init --force
+runix init --force --template python
 runix validate
 runix validate ci/pipeline.yml
 runix pipeline inspect
