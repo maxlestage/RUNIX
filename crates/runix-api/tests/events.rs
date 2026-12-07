@@ -245,6 +245,14 @@ fn the_events_say_what_happens_as_it_happens() {
                 if name == "events-machine")
         })
     });
+    // What its machine uses, as it measured it at its heartbeat.
+    read(&mut all, &mut seen, |e| {
+        e.iter().any(|e| {
+            matches!(e, Event::Runner { name, machine: Some(m), .. }
+                if name == "events-machine" && m.memory_total > 0 && m.disk_total > 0
+                    && m.memory_available <= m.memory_total && m.disk_available <= m.disk_total)
+        })
+    });
 
     let os = std::env::consts::OS;
     let id = submit(
@@ -288,11 +296,53 @@ pipeline:
             events.last().unwrap(),
             Event::Pipeline {
                 outcome: Some(Outcome::Passed),
+                done: 2,
+                jobs: 2,
                 ..
             }
         ),
         "{events:#?}"
     );
+    // Its progress: none of its 2 jobs done at first, then one, then both; never back.
+    let progress: Vec<usize> = pipelines
+        .iter()
+        .map(|e| match e {
+            Event::Pipeline { done, jobs: 2, .. } => *done,
+            _ => panic!("{e:?}"),
+        })
+        .collect();
+    assert_eq!(progress.first(), Some(&0), "{progress:?}");
+    assert!(progress.contains(&1), "{progress:?}");
+    assert!(progress.windows(2).all(|w| w[0] <= w[1]), "{progress:?}");
+    // Then what the server noticed: it passed, as the channels are told.
+    let mut noticed = Vec::new();
+    read(&mut all, &mut noticed, |e| {
+        e.iter().any(|e| matches!(e, Event::Notification { .. }))
+    });
+    let notice = noticed
+        .iter()
+        .find_map(|e| match e {
+            Event::Notification { notice } => Some(notice),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(notice.event, "passed");
+    assert_eq!(notice.title, format!("live #{id} passed"));
+    assert_eq!(
+        notice.path.as_deref(),
+        Some(format!("/pipelines/{id}").as_str())
+    );
+    assert_eq!(notice.branch.as_deref(), Some("main"));
+    let wire = serde_json::to_value(
+        noticed
+            .iter()
+            .find(|e| matches!(e, Event::Notification { .. }))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wire["type"], "notification");
+    assert_eq!(wire["event"], "passed");
+    assert!(wire["at"].as_u64().unwrap() > 0);
     // Each job run by the agent, then done; each state once.
     for job in ["build", "test"] {
         let states = states(&events, job);
@@ -530,4 +580,48 @@ fn a_token_limited_to_projects_hears_of_their_pipelines_only() {
     let mut events = Vec::new();
     read(&mut owner, &mut events, |e| pipelines(e).contains(&fourth));
     assert!(!pipelines(&during(&mut limited, Duration::from_millis(600))).contains(&fourth));
+
+    // What is noticed: told to who may read its pipeline. Both cancelled; the owner
+    // hears of both, the limited token of its project's only.
+    for id in [theirs, ours] {
+        post(
+            &server,
+            TOKEN,
+            &format!("{}/{id}/cancel", protocol::PIPELINES),
+            &json!({}),
+        );
+    }
+    let cancelled = |events: &[Event]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Notification { notice } if notice.event == "cancelled" => {
+                    notice.path.clone()
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut events = Vec::new();
+    read(&mut owner, &mut events, |e| cancelled(e).len() == 2);
+    assert_eq!(
+        cancelled(&events),
+        [format!("/pipelines/{theirs}"), format!("/pipelines/{ours}")]
+    );
+    let mut events = Vec::new();
+    read(&mut limited, &mut events, |e| !cancelled(e).is_empty());
+    events.extend(during(&mut limited, Duration::from_millis(600)));
+    assert_eq!(
+        cancelled(&events),
+        [format!("/pipelines/{ours}")],
+        "{events:#?}"
+    );
+    assert!(
+        events.iter().all(|e| match e {
+            Event::Notification { notice } => notice.path == Some(format!("/pipelines/{ours}")),
+            Event::Pipeline { pipeline, .. } | Event::Job { pipeline, .. } => *pipeline == ours,
+            _ => false,
+        }),
+        "{events:#?}"
+    );
 }

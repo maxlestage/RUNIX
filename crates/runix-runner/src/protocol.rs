@@ -907,7 +907,7 @@ pub const OPENAPI: &str = "/api/v1/openapi.json";
 pub const EVENTS: &str = "/api/v1/events";
 
 /// What changed on a server, as [`EVENTS`] sends it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// A pipeline made, or one whose outcome changed.
@@ -920,6 +920,11 @@ pub enum Event {
         /// Once every job is done.
         outcome: Option<Outcome>,
         paused: bool,
+        /// Its progress: how many of its jobs are done, of how many.
+        #[serde(default)]
+        done: usize,
+        #[serde(default)]
+        jobs: usize,
     },
     /// A job whose state changed (queued, running, done), its agent, or why it waits.
     Job {
@@ -952,6 +957,15 @@ pub enum Event {
         paused: bool,
         running: usize,
         capacity: usize,
+        /// What its machine used at its last heartbeat (memory, load, disk).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<MachineLoad>,
+    },
+    /// An event the server noticed, as the channels of `--notify` are told of it (a
+    /// pipeline failed or passed, an approval waits, a deployment, a runner gone…).
+    Notification {
+        #[serde(flatten)]
+        notice: NoticeView,
     },
 }
 

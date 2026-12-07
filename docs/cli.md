@@ -383,9 +383,12 @@ runix events --pipeline 12 --logs --server http://127.0.0.1:7878
 runix events --json --server http://127.0.0.1:7878
 ```
 
-`runix events` follows the server over a WebSocket as it changes: the pipelines made and
-their outcome, each job queued, running on its agent, then done, the agents online or
-not, paused, and their load; `--logs` adds the lines of the logs as they are written.
+`runix events` follows the server over a WebSocket as it changes: the pipelines made,
+their progress (`running 1/3`: jobs done, of how many) and their outcome, each job
+queued, running on its agent, then done, the agents online or not, paused, their load
+and what their machine uses (memory, disk, load average), and what the server notices
+(a pipeline failed or passed, an approval waits, a runner gone…); `--logs` adds the
+lines of the logs as they are written.
 With `--pipeline` it follows that one pipeline from its start (its log so far) and ends
 with it: exit code 0 when it passed, 1 when it failed or was cancelled, 3 when it waits
 for an approval. `--json` prints each event as the server sends it, a line of JSON each
