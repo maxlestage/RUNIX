@@ -481,6 +481,10 @@ channels:
       team: infra
 ```
 
+The server keeps the last 200 events it noticed, whether or not it has channels: the
+page `/notifications` of the web interface and `GET /api/v1/notifications` show them,
+the newest first (a token limited to some projects sees those of their pipelines only).
+
 Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job waits
 for one), `deployment` (a deployment succeeded or failed, rollbacks included),
 `security` (a credential found in a log or an artifact), `stuck` (a job no online

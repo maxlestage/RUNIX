@@ -631,6 +631,8 @@ struct Server {
     notifier: runix_notifications::Notifier,
     /// The events already told.
     notified: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The latest events told, the oldest first, for the web interface and the API.
+    notices: std::sync::Mutex<std::collections::VecDeque<notify::Notice>>,
     /// When each digest channel last got its digest.
     digests: std::sync::Mutex<std::collections::HashMap<usize, SystemTime>>,
     /// The named tokens (their SHA-256), with their roles.
@@ -657,6 +659,7 @@ pub fn router(config: Config) -> Router {
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
+        notices: Default::default(),
         digests: Default::default(),
         inner: Mutex::new(inner),
         db: None,
@@ -889,6 +892,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notify::seed(&inner, &config.notify)),
+        notices: Default::default(),
         digests: Default::default(),
         config,
         inner: Mutex::new(inner),
@@ -1042,6 +1046,8 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route("/agents/{agent}", get(ui::agent))
         .route("/system", get(ui::system))
+        .route("/notifications", get(ui::notifications))
+        .route(protocol::NOTIFICATIONS, get(notifications))
         .route(
             "/pipelines/{pipeline}/jobs/{job}/log.txt",
             get(ui::log_text),
@@ -3047,6 +3053,44 @@ async fn set_quota(
         organisation,
     })
     .into_response()
+}
+
+/// Which events: `?event=failed`.
+#[derive(serde::Deserialize)]
+struct EventQuery {
+    event: Option<String>,
+}
+
+/// The events the server noticed, the newest first: those of the projects of the token.
+async fn notifications(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Query(asked): Query<EventQuery>,
+) -> Response {
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Some(event) = asked
+        .event
+        .as_deref()
+        .filter(|e| !runix_notifications::EVENTS.contains(e))
+    {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{event}` is not an event: {}",
+                runix_notifications::EVENTS.join(", ")
+            ),
+        )
+        .into_response();
+    }
+    let mut inner = server.inner.lock().await;
+    inner.sweep(server.config.offline_after);
+    inner.explain();
+    server.persist(&mut inner).await;
+    drop(inner);
+    Json(notify::noticed(&server, Some(&who), asked.event.as_deref())).into_response()
 }
 
 async fn pipelines(State(server): State<Shared>, headers: HeaderMap) -> Response {

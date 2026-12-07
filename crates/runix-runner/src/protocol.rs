@@ -800,6 +800,30 @@ pub const AUDIT: &str = "/api/v1/audit";
 pub const TOKENS: &str = "/api/v1/tokens";
 /// Who a token is: its name, role and permissions.
 pub const WHOAMI: &str = "/api/v1/whoami";
+/// `GET`: the events the server noticed (the last 200), the newest first, whether or
+/// not channels are told of them; `?event=failed` keeps those of one kind.
+pub const NOTIFICATIONS: &str = "/api/v1/notifications";
+
+/// An event the server noticed: what is told to the channels of `--notify`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeView {
+    /// When, in milliseconds since 1970.
+    pub at: u64,
+    /// `failed`, `passed`, `cancelled`, `approval`, `deployment`, `security`, `stuck`,
+    /// `slow`, `runner` or `quota`.
+    pub event: String,
+    pub title: String,
+    pub text: String,
+    /// Where to look on the server: `/pipelines/12`, `/environments`, `/agents/box`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+}
 /// The organisations: the owners of the projects of the pipelines.
 pub const ORGANISATIONS: &str = "/api/v1/organisations";
 

@@ -111,7 +111,7 @@ fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &st
         esc(title)
     );
     if signed_in {
-        html.push_str("<nav class=\"nav\"><a href=\"/environments\">Deploys</a><a href=\"/releases\">Releases</a><a href=\"/tests\">Tests</a><a href=\"/analytics\">Analytics</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
+        html.push_str("<nav class=\"nav\"><a href=\"/environments\">Deploys</a><a href=\"/releases\">Releases</a><a href=\"/tests\">Tests</a><a href=\"/analytics\">Analytics</a><a href=\"/notifications\">Notifications</a><form method=\"post\" action=\"/logout\"><button class=\"quiet\">Sign out</button></form></nav>");
     }
     let _ = write!(html, "</header><main>{body}</main></body></html>");
     let mut response = (code, html).into_response();
@@ -331,6 +331,94 @@ fn release_badge(release: &runix_runner::protocol::Release) -> (&'static str, &'
         ReleaseState::Published => ("ok", "published"),
         ReleaseState::Unpublished => ("warn", "unpublished"),
     }
+}
+
+/// The colour of an event.
+fn event_badge(event: &str) -> &'static str {
+    match event {
+        "failed" | "security" | "stuck" => "bad",
+        "passed" | "deployment" => "ok",
+        "cancelled" => "off",
+        _ => "wait",
+    }
+}
+
+/// The events the server noticed, the newest first: what is told to the channels of
+/// `--notify`, here whether or not there are any; `?event=failed` for one kind.
+pub(crate) async fn notifications(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Query(asked): Query<crate::EventQuery>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    if !signed_in(&mut inner, &headers) {
+        return to_login();
+    }
+    let who = session(&mut inner, &headers);
+    inner.sweep(server.config.offline_after);
+    inner.explain();
+    server.persist(&mut inner).await;
+    drop(inner);
+    let event = asked
+        .event
+        .as_deref()
+        .filter(|e| runix_notifications::EVENTS.contains(e));
+    let all = crate::notify::noticed(&server, who.as_ref(), None);
+    let mut body = format!(
+        "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Notifications</h1><p class=\"sub\">What the server noticed, the newest first (the last {} are kept): what it tells its channels, if it has any.</p>",
+        crate::notify::NOTICES
+    );
+    if all.is_empty() {
+        body.push_str("<p class=\"empty\">Nothing noticed yet: a pipeline that ends, a job that waits for an approval or is stuck, a deployment, a runner that goes offline…</p>");
+        return page(StatusCode::OK, "Notifications", false, true, &body);
+    }
+    // One pill a kind there is, with how many.
+    body.push_str("<p class=\"levels\">");
+    let pill = |body: &mut String, href: &str, word: &str, current: bool| {
+        let _ = if current {
+            write!(body, "<b class=\"pill\">{word}</b> ")
+        } else {
+            write!(body, "<a class=\"pill\" href=\"{href}\">{word}</a> ")
+        };
+    };
+    pill(
+        &mut body,
+        "/notifications",
+        &format!("all {}", all.len()),
+        event.is_none(),
+    );
+    for kind in runix_notifications::EVENTS {
+        let count = all.iter().filter(|n| n.event == kind).count();
+        if count > 0 {
+            pill(
+                &mut body,
+                &format!("/notifications?event={kind}"),
+                &format!("{kind} {count}"),
+                event == Some(kind),
+            );
+        }
+    }
+    body.push_str("</p><ul class=\"list\">");
+    for n in all.iter().filter(|n| event.is_none_or(|e| n.event == e)) {
+        let (open, close) = match &n.path {
+            Some(path) => (format!("<a class=\"card\" href=\"{}\">", esc(path)), "</a>"),
+            None => ("<div class=\"card\">".to_owned(), "</div>"),
+        };
+        let _ = write!(
+            body,
+            "<li>{open}<div class=\"row\"><span class=\"name\">{}</span>",
+            esc(&n.title)
+        );
+        badge(&mut body, (event_badge(&n.event), &n.event));
+        let _ = write!(
+            body,
+            "</div><p class=\"meta\">{} · {}</p>{close}</li>",
+            esc(&n.text).replace('\n', "<br>"),
+            esc(&crate::guard::iso8601(n.at / 1000))
+        );
+    }
+    body.push_str("</ul>");
+    page(StatusCode::OK, "Notifications", false, true, &body)
 }
 
 /// The releases, the latest first.

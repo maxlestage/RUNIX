@@ -223,7 +223,9 @@ async fn beyond(
         protocol::PIPELINES | protocol::SECRETS => true,
         "/api/v1/secrets/{name}" => true,
         // The analytics count the pipelines of its projects only.
-        protocol::WHOAMI | "/" | "/analytics" => method == Method::GET || method == Method::HEAD,
+        protocol::WHOAMI | "/" | "/analytics" | "/notifications" | protocol::NOTIFICATIONS => {
+            method == Method::GET || method == Method::HEAD
+        }
         _ => false,
     };
     (!reached).then(|| format!("{limited}: it reaches only their pipelines"))
