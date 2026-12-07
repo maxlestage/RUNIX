@@ -503,8 +503,9 @@ impl Db {
     /// An action, in the audit trail.
     pub async fn audit(&self, entry: &AuditEntry) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO audit (at, actor, ip, method, route, path, status, action, object)
-             VALUES (to_timestamp($1), $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO audit (at, actor, ip, method, route, path, status, action, object,
+                                origin, project)
+             VALUES (to_timestamp($1), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(entry.at as f64)
         .bind(&entry.actor)
@@ -515,6 +516,8 @@ impl Db {
         .bind(i32::from(entry.status))
         .bind(&entry.action)
         .bind(&entry.object)
+        .bind(&entry.origin)
+        .bind(&entry.project)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -528,12 +531,13 @@ impl Db {
     ) -> Result<Vec<AuditEntry>, Error> {
         sqlx::query(
             "SELECT EXTRACT(EPOCH FROM at)::float8 AS at, actor, ip, method, route, path, status,
-                    action, object
+                    action, object, origin, project
              FROM audit
              WHERE ($2::float8 IS NULL OR at >= to_timestamp($2))
                AND ($3::float8 IS NULL OR at < to_timestamp($3))
                AND ($4::text IS NULL OR actor = $4)
                AND ($5::text IS NULL OR action = $5)
+               AND ($6::text IS NULL OR lower(project) = lower($6))
              ORDER BY id DESC LIMIT $1",
         )
         .bind(int(limit))
@@ -541,6 +545,7 @@ impl Db {
         .bind(filter.until.map(|u| u as f64))
         .bind(&filter.actor)
         .bind(&filter.action)
+        .bind(&filter.project)
         .fetch_all(&self.pool)
         .await?
         .into_iter()
@@ -555,6 +560,8 @@ impl Db {
                 status: u16::try_from(row.try_get::<i32, _>("status")?).unwrap_or(0),
                 action: row.try_get("action")?,
                 object: row.try_get("object")?,
+                origin: row.try_get("origin")?,
+                project: row.try_get("project")?,
             })
         })
         .collect()

@@ -660,6 +660,40 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
         text(&out.stderr)
     );
 
+    // The audit trail says the command submitted them, and about which project.
+    let audit = |args: &[&str]| {
+        let out = bin()
+            .arg("audit")
+            .args(args)
+            .args(["--server", &address])
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let created: Vec<serde_json::Value> =
+        serde_json::from_str(&audit(&["--action", "pipeline.create", "--json"])).unwrap();
+    assert_eq!(created.len(), 2, "{created:?}");
+    for e in &created {
+        assert_eq!(e["origin"], "cli", "{e}");
+    }
+    let project = created[0]["project"].as_str().unwrap().to_owned();
+    assert!(!project.is_empty());
+    let about: Vec<serde_json::Value> =
+        serde_json::from_str(&audit(&["--project", &project, "--json"])).unwrap();
+    assert!(about.len() >= 2, "{about:?}");
+    assert!(about.iter().all(|e| e["project"] == project.as_str()));
+    let text_out = audit(&["--action", "pipeline.create", "--limit", "1"]);
+    assert!(
+        text_out.contains("pipeline.create pipeline 2")
+            && text_out.contains(" · cli · ")
+            && text_out.trim_end().ends_with(&format!(" · {project}")),
+        "{text_out}"
+    );
+    assert_eq!(audit(&["--project", "nobody/nothing"]), "no action\n");
+
     // A wrong token is refused.
     let out = bin()
         .args(["pipeline", "submit", "--server", &address])

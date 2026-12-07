@@ -304,10 +304,13 @@ fn the_audit_trail_says_what_on_what_is_narrowed_exported_and_expires() {
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(
         lines[0],
-        "at,actor,ip,method,route,path,status,action,object"
+        "at,actor,ip,method,route,path,status,action,object,origin,project"
     );
     assert_eq!(lines.len(), 3, "{csv}");
-    assert!(lines[1].ends_with(",secret.set,secret DEPLOY_KEY"), "{csv}");
+    assert!(
+        lines[1].ends_with(",secret.set,secret DEPLOY_KEY,api,"),
+        "{csv}"
+    );
     assert!(lines[2].contains(",token.create,"), "{csv}");
     let jsonl = get(&server, &format!("{}?format=jsonl", protocol::AUDIT), TOKEN)
         .body_mut()
@@ -338,4 +341,124 @@ fn the_audit_trail_says_what_on_what_is_narrowed_exported_and_expires() {
     assert_eq!(collected.audit_removed, 2, "{collected:?}");
     let left = trail(&server);
     assert!(left.iter().all(|e| e.action != "secret.set"), "{left:?}");
+}
+
+#[test]
+fn the_audit_trail_says_through_what_and_about_which_project() {
+    let server = start(|| runix_api::router(config("origin", runix_api::Limits::default())));
+    let auth = format!("Bearer {TOKEN}");
+    let submit = |repository: &str, agent: Option<&str>| -> u64 {
+        let mut request = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", &auth);
+        if let Some(agent) = agent {
+            request = request.header("User-Agent", agent);
+        }
+        let answer: serde_json::Value = request
+            .send_json(serde_json::json!({
+                "workflow": "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+                "source": { "repository": repository, "revision": "abc123" },
+            }))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        answer["pipeline"].as_u64().unwrap()
+    };
+    // By the command, then by a tool of its own.
+    let app = submit("https://github.com/Acme/App.git", Some("runix/0.1.0"));
+    let web = submit("git@github.com:other/web.git", None);
+    let cancel = http()
+        .post(format!("{server}/api/v1/pipelines/{app}/cancel"))
+        .header("Authorization", &auth)
+        .send_empty()
+        .unwrap();
+    assert!(cancel.status().is_success());
+    let made = http()
+        .post(format!("{server}{}", protocol::PROJECTS))
+        .header("Authorization", &auth)
+        .send_json(serde_json::json!({ "repository": "https://github.com/acme/tools.git" }))
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    // Through the web interface.
+    let login = http()
+        .post(format!("{server}/login"))
+        .send_form([("token", TOKEN)])
+        .unwrap();
+    // Signed in, and sent on to the overview.
+    assert!(login.status().is_success(), "{}", login.status());
+
+    let entries = trail(&server);
+    let what: Vec<(&str, Option<&str>, &str, Option<&str>)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.action.as_str(),
+                e.object.as_deref(),
+                e.origin.as_str(),
+                e.project.as_deref(),
+            )
+        })
+        .collect();
+    let app_object = format!("pipeline {app}");
+    let web_object = format!("pipeline {web}");
+    assert_eq!(
+        what,
+        [
+            ("session.open", None, "web", None),
+            (
+                "project.create",
+                Some("project acme/tools"),
+                "api",
+                Some("acme/tools")
+            ),
+            (
+                "pipeline.cancel",
+                Some(app_object.as_str()),
+                "api",
+                Some("acme/app")
+            ),
+            (
+                "pipeline.create",
+                Some(web_object.as_str()),
+                "api",
+                Some("other/web")
+            ),
+            (
+                "pipeline.create",
+                Some(app_object.as_str()),
+                "cli",
+                Some("acme/app")
+            ),
+        ],
+        "{entries:#?}"
+    );
+
+    // Narrowed to a project, whatever the case of its name; in the exports too.
+    let about: Vec<AuditEntry> = get(
+        &server,
+        &format!("{}?project=ACME/app", protocol::AUDIT),
+        TOKEN,
+    )
+    .body_mut()
+    .read_json()
+    .unwrap();
+    assert_eq!(
+        about.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(),
+        ["pipeline.cancel", "pipeline.create"]
+    );
+    let csv = get(
+        &server,
+        &format!("{}?project=acme/app&format=csv", protocol::AUDIT),
+        TOKEN,
+    )
+    .body_mut()
+    .read_to_string()
+    .unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 3, "{csv}");
+    assert!(
+        lines[1].ends_with(&format!(",pipeline.create,pipeline {app},cli,acme/app")),
+        "{csv}"
+    );
 }

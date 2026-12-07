@@ -1025,6 +1025,9 @@ async fn start(
             "pull_request": origin.pull_request, "fork": origin.fork,
         }),
     );
+    response
+        .extensions_mut()
+        .insert(crate::guard::Object(format!("pipeline {id}")));
     server.changed_workflow(id, &mut response).await;
     response
 }
