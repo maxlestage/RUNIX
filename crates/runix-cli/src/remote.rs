@@ -4598,3 +4598,206 @@ pub fn profiles(command: crate::ProfileCommand, paint: &Paint) -> ExitCode {
     })();
     done(result, paint)
 }
+
+/// What `runix artifacts download` is asked for.
+pub struct Wanted {
+    pub pipeline: u64,
+    pub job: String,
+    pub artifact: Option<String>,
+    pub to: PathBuf,
+    pub json: bool,
+}
+
+/// Where a file of an artifact goes under `to`: its path checked to stay there (plain
+/// names only, no `..`, no root), whatever the server says.
+fn inside(to: &Path, artifact: &str, path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut out = to.to_path_buf();
+    for part in [artifact, path] {
+        let relative = Path::new(part);
+        if part.is_empty()
+            || !relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(format!("{part} is not a path inside the folder"));
+        }
+        out.push(relative);
+    }
+    Ok(out)
+}
+
+/// `runix artifacts download`.
+pub fn download_artifacts(
+    server: &str,
+    token: Option<String>,
+    wanted: Wanted,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(), String> {
+        let Wanted {
+            pipeline,
+            job,
+            artifact,
+            to,
+            json,
+        } = wanted;
+        let view: protocol::PipelineView =
+            calls.get(&protocol::pipeline(pipeline)).and_then(parse)?;
+        let (index, kept) = view
+            .jobs
+            .iter()
+            .enumerate()
+            .find(|(_, j)| j.id == job)
+            .ok_or_else(|| format!("pipeline #{pipeline} has no job {job}"))?;
+        let artifacts: Vec<&runix_artifacts::StoredArtifact> = kept
+            .artifacts
+            .iter()
+            .filter(|a| artifact.as_ref().is_none_or(|name| &a.name == name))
+            .collect();
+        if artifacts.is_empty() {
+            return Err(match &artifact {
+                Some(name) => format!("job {job} of pipeline #{pipeline} kept no artifact {name}"),
+                None => format!("job {job} of pipeline #{pipeline} kept no artifact"),
+            });
+        }
+        // Read the body without a limit of time: an artifact can be large.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let task = protocol::Task {
+            pipeline,
+            job: index,
+        };
+        let mut written = Vec::new();
+        for artifact in artifacts {
+            for file in &artifact.files {
+                let target = inside(&to, &artifact.name, &file.path)?;
+                if let Some(folder) = target.parent() {
+                    std::fs::create_dir_all(folder)
+                        .map_err(|e| format!("{}: {e}", folder.display()))?;
+                }
+                let url = format!(
+                    "{}{}",
+                    calls.server,
+                    protocol::artifact_file(task, &artifact.name, &file.path)
+                );
+                let mut response = agent
+                    .get(&url)
+                    .header("Authorization", &calls.auth)
+                    .call()
+                    .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+                let code = response.status().as_u16();
+                if code != 200 {
+                    let text = response.body_mut().read_to_string().unwrap_or_default();
+                    return Err(format!(
+                        "{}/{}: refused ({code}): {}",
+                        artifact.name,
+                        file.path,
+                        text.trim()
+                    ));
+                }
+                // Beside it first: a file cut short or changed never takes its place.
+                let partial = target.with_file_name(format!(
+                    ".{}.part",
+                    target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ));
+                let copied = std::fs::File::create(&partial).and_then(|mut out| {
+                    std::io::copy(&mut response.body_mut().as_reader(), &mut out)
+                });
+                let checked = copied
+                    .map_err(|e| format!("{}: {e}", target.display()))
+                    .and_then(|_| {
+                        runix_artifacts::sha256_of(&partial)
+                            .map_err(|e| format!("{}: {e}", partial.display()))
+                    })
+                    .and_then(|sha| {
+                        if sha == file.sha256 {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{}/{}: its SHA-256 is {}, not {} as kept by the server",
+                                artifact.name,
+                                file.path,
+                                &sha[..12],
+                                &file.sha256[..file.sha256.len().min(12)]
+                            ))
+                        }
+                    })
+                    .and_then(|()| {
+                        std::fs::rename(&partial, &target)
+                            .map_err(|e| format!("{}: {e}", target.display()))
+                    });
+                if let Err(e) = checked {
+                    let _ = std::fs::remove_file(&partial);
+                    return Err(e);
+                }
+                written.push((artifact.name.clone(), file, target));
+            }
+            if !json {
+                let files = artifact.files.len();
+                println!(
+                    "{} {} · {files} file{} · {} → {}",
+                    paint.ok("✓"),
+                    artifact.name,
+                    if files == 1 { "" } else { "s" },
+                    crate::size(artifact.size()),
+                    to.join(&artifact.name).display()
+                );
+            }
+        }
+        if json {
+            let list: Vec<serde_json::Value> = written
+                .iter()
+                .map(|(name, file, target)| {
+                    serde_json::json!({
+                        "artifact": name,
+                        "path": file.path,
+                        "sha256": file.sha256,
+                        "size": file.size,
+                        "file": target.display().to_string(),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?
+            );
+        }
+        Ok(())
+    })();
+    done(result, paint)
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_of_an_artifact_never_goes_outside_the_folder() {
+        let to = Path::new("out");
+        assert_eq!(
+            inside(to, "dist", "bin/app").unwrap(),
+            Path::new("out").join("dist").join("bin").join("app")
+        );
+        for (artifact, path) in [
+            ("dist", "../escape"),
+            ("dist", "bin/../../escape"),
+            ("dist", "/etc/passwd"),
+            ("..", "app"),
+            ("dist", ""),
+            ("dist", "./app"),
+        ] {
+            assert!(inside(to, artifact, path).is_err(), "{artifact} {path}");
+        }
+    }
+}
