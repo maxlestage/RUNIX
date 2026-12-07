@@ -240,6 +240,7 @@ mod tests {
             replay_of: None,
             pull_request: None,
             fork: false,
+            paused: false,
             priority: Default::default(),
             branch: None,
         }

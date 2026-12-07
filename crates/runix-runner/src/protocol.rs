@@ -1185,6 +1185,9 @@ pub struct PipelineView {
     /// Its jobs are handed out before those of pipelines of a lower priority.
     #[serde(default)]
     pub priority: runix_workflow::Priority,
+    /// Paused: none of its jobs is handed out until it is resumed.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// `GET`: the history of a job of a pipeline, newest first, answer `Vec<JobRun>`.
