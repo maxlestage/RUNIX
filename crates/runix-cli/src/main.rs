@@ -29,6 +29,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod ask;
 mod backup;
 mod bench;
 #[cfg(test)]
@@ -1358,6 +1359,9 @@ pub(crate) enum TokenCommand {
     /// Revoke a named token: refused from now on, and its web sessions end.
     Revoke {
         name: String,
+        /// Without being asked first, on a terminal.
+        #[arg(long, short)]
+        yes: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1486,6 +1490,9 @@ pub(crate) enum TeamCommand {
     /// Remove a team: the tokens of its members are refused from then on.
     Delete {
         name: String,
+        /// Without being asked first, on a terminal.
+        #[arg(long, short)]
+        yes: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1525,6 +1532,9 @@ pub(crate) enum ProjectCommand {
     /// Remove a project, by its name: its pipelines stay.
     Delete {
         name: String,
+        /// Without being asked first, on a terminal.
+        #[arg(long, short)]
+        yes: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1567,6 +1577,9 @@ pub(crate) enum InviteCommand {
     /// Revoke an invitation not taken yet.
     Revoke {
         id: String,
+        /// Without being asked first, on a terminal.
+        #[arg(long, short)]
+        yes: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1618,6 +1631,9 @@ pub(crate) enum SecretCommand {
     /// Remove a secret (revocation).
     Delete {
         name: String,
+        /// Without being asked first, on a terminal.
+        #[arg(long, short)]
+        yes: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1780,6 +1796,9 @@ pub(crate) enum AgentCommand {
     Revoke {
         /// Its id (agent-3), or its name.
         agent: String,
+        /// Without being asked first, on a terminal.
+        #[arg(long, short)]
+        yes: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -2744,8 +2763,16 @@ fn init(force: bool, template: Option<starter::Template>, paint: &Paint) -> Exit
     }
     let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let found = starter::detect(&here);
+    // Several kinds: asked on a terminal, the first one otherwise.
     let template = template
-        .or_else(|| found.first().map(|(t, _)| *t))
+        .or_else(|| {
+            let options: Vec<String> = found
+                .iter()
+                .map(|(t, file)| format!("{} ({file})", t.name()))
+                .collect();
+            let chosen = ask::choose("Which kind of project is it?", &options);
+            found.get(chosen).map(|(t, _)| *t)
+        })
         .unwrap_or(starter::Template::Generic);
     let text = starter::workflow(template, &here);
     // The runs and their artifacts stay out of Git.

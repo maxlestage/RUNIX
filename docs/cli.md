@@ -505,6 +505,20 @@ runix env show production --json --server http://127.0.0.1:7878
 runix release show 1.4.0 --json --server http://127.0.0.1:7878
 ```
 
+## Interactive and non-interactive
+
+On a terminal, what cannot be undone is asked first, no by default: `runix token
+revoke`, `runix invite revoke`, `runix agent revoke`, `runix team delete`, `runix project
+delete` and `runix secret delete`. An answer other than `y` or `yes` does nothing, and the
+exit code is 1. `runix init` asks which kind of project it is when its files say
+several. Without a terminal (a script, a pipe), in a CI (`CI`, GitHub Actions, GitLab
+CI), or with `--yes` (`-y`), nothing is asked: the command does what it was told.
+
+```sh
+runix token revoke ci-bot --server http://127.0.0.1:7878
+runix project delete acme/app --yes --server http://127.0.0.1:7878
+```
+
 ## In a CI
 
 Run by GitHub Actions (`GITHUB_ACTIONS=true`) or GitLab CI (`GITLAB_CI=true`),

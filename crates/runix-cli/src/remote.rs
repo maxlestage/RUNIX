@@ -742,6 +742,21 @@ fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
 
 /// `runix secret set|list|delete`.
 pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
+    if let crate::SecretCommand::Delete {
+        name,
+        repository,
+        yes,
+        ..
+    } = &command
+        && !crate::ask::confirm(
+            &format!(
+                "Remove the secret {name} of {repository}? The jobs that name it no longer run."
+            ),
+            *yes,
+        )
+    {
+        return crate::ask::declined(paint);
+    }
     use crate::SecretCommand;
     let (server, token) = match &command {
         SecretCommand::Set { server, token, .. }
@@ -2543,6 +2558,14 @@ impl Calls {
 
 /// `runix token …`.
 pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
+    if let crate::TokenCommand::Revoke { name, yes, .. } = &command
+        && !crate::ask::confirm(
+            &format!("Revoke the token {name}? It is refused from then on."),
+            *yes,
+        )
+    {
+        return crate::ask::declined(paint);
+    }
     use crate::TokenCommand as C;
     let (server, token) = match &command {
         C::Create { server, token, .. }
@@ -2684,6 +2707,14 @@ pub fn tokens(command: crate::TokenCommand, paint: &Paint) -> ExitCode {
 
 /// `runix invite …`.
 pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
+    if let crate::InviteCommand::Revoke { id, yes, .. } = &command
+        && !crate::ask::confirm(
+            &format!("Revoke the invitation {id}? Its code can no longer be taken."),
+            *yes,
+        )
+    {
+        return crate::ask::declined(paint);
+    }
     use crate::InviteCommand as C;
     let since = |at: u64| -> (u64, bool) {
         let now = std::time::SystemTime::now()
@@ -3030,6 +3061,16 @@ pub fn print_log(
 }
 
 pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
+    if let crate::AgentCommand::Revoke { agent, yes, .. } = &command
+        && !crate::ask::confirm(
+            &format!(
+                "Revoke the agent {agent}? It is refused from then on, and its jobs go back to the queue."
+            ),
+            *yes,
+        )
+    {
+        return crate::ask::declined(paint);
+    }
     use crate::AgentCommand as C;
     let json = matches!(command, C::List { json: true, .. });
     let (server, token, agent, action) = match command {
@@ -3048,6 +3089,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
             agent,
             server,
             token,
+            ..
         } => (server, token, Some(agent), "revoke"),
         _ => return ExitCode::FAILURE,
     };
@@ -3125,6 +3167,14 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
 
 /// `runix team …`.
 pub fn teams(command: crate::TeamCommand, paint: &Paint) -> ExitCode {
+    if let crate::TeamCommand::Delete { name, yes, .. } = &command
+        && !crate::ask::confirm(
+            &format!("Remove the team {name}? The tokens of its members are refused from then on."),
+            *yes,
+        )
+    {
+        return crate::ask::declined(paint);
+    }
     use crate::TeamCommand as C;
     let (server, token) = match &command {
         C::Set { server, token, .. }
@@ -3223,6 +3273,14 @@ pub fn teams(command: crate::TeamCommand, paint: &Paint) -> ExitCode {
 
 /// `runix project …`.
 pub fn projects(command: crate::ProjectCommand, paint: &Paint) -> ExitCode {
+    if let crate::ProjectCommand::Delete { name, yes, .. } = &command
+        && !crate::ask::confirm(
+            &format!("Remove the project {name}? Its pipelines stay."),
+            *yes,
+        )
+    {
+        return crate::ask::declined(paint);
+    }
     use crate::ProjectCommand as C;
     let (server, token) = match &command {
         C::Create { server, token, .. }
