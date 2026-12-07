@@ -1841,10 +1841,14 @@ enum ProfileCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Make a profile the current one.
+    /// Make a profile the current one; with --here, that of the project here.
     Use {
         /// The profile.
         name: String,
+        /// For the project here only: written to its .runix/config.toml (which holds no
+        /// token, and can be committed), its commands use it whatever the current one.
+        #[arg(long)]
+        here: bool,
     },
 }
 

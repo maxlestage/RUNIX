@@ -1,7 +1,9 @@
 //! The profiles of `runix login`: a server, its token and who that token is, by name,
 //! in a file of this user that only they can read. The commands that talk to a server
 //! take theirs when not given `--server`, and its token when not given one, only for
-//! that server. `RUNIX_PROFILE` picks one for a command; otherwise the current one.
+//! that server. `RUNIX_PROFILE` picks one for a command; otherwise the one the project
+//! names in its `.runix/config.toml` (`runix profile use NAME --here`); otherwise the
+//! current one.
 //!
 //! The file is `RUNIX_CONFIG`, else `config.toml` in the `runix` folder of the
 //! configuration of this user (`$XDG_CONFIG_HOME`, `~/.config`, `%APPDATA%` on Windows).
@@ -88,12 +90,80 @@ pub fn save(config: &Config) -> Result<(), String> {
     written.map_err(error)
 }
 
-/// The name of the profile of this command: `RUNIX_PROFILE`, else the current one.
-pub fn chosen(config: &Config) -> Option<String> {
-    std::env::var("RUNIX_PROFILE")
+/// The configuration of a project: `.runix/config.toml`, which can be committed (it
+/// holds no token): the profile its commands use.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Local {
+    pub profile: Option<String>,
+}
+
+/// Where the configuration of a project is.
+pub const LOCAL: &str = ".runix/config.toml";
+
+/// The configuration of the project of `dir`: the first `.runix/config.toml` found from
+/// it up through its parents, with its path.
+pub fn local(dir: &Path) -> Option<Result<(PathBuf, Local), String>> {
+    let path = dir
+        .ancestors()
+        .map(|d| d.join(LOCAL))
+        .find(|p| p.is_file())?;
+    Some(
+        std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| toml::from_str(&text).map_err(|e| e.to_string()))
+            .map(|local| (path.clone(), local))
+            .map_err(|e| format!("{}: {e}", path.display())),
+    )
+}
+
+/// Why a profile is the one of this command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// `RUNIX_PROFILE`.
+    Variable,
+    /// The configuration of the project, at this path.
+    Project(PathBuf),
+    /// The current one (`runix login`, `runix profile use`).
+    Current,
+}
+
+impl Why {
+    pub fn said(&self) -> String {
+        match self {
+            Why::Variable => "RUNIX_PROFILE".into(),
+            Why::Project(path) => path.display().to_string(),
+            Why::Current => "current".into(),
+        }
+    }
+}
+
+/// The profile of this command and why: `RUNIX_PROFILE`, else that of the project (its
+/// `.runix/config.toml`), else the current one.
+pub fn choice(config: &Config) -> Option<(String, Why)> {
+    if let Some(name) = std::env::var("RUNIX_PROFILE")
         .ok()
         .filter(|p| !p.is_empty())
-        .or_else(|| config.current.clone())
+    {
+        return Some((name, Why::Variable));
+    }
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match local(&here) {
+        Some(Ok((
+            path,
+            Local {
+                profile: Some(name),
+            },
+        ))) => return Some((name, Why::Project(path))),
+        Some(Err(e)) => eprintln!("runix: {e}"),
+        _ => {}
+    }
+    config.current.clone().map(|name| (name, Why::Current))
+}
+
+/// The name of the profile of this command.
+pub fn chosen(config: &Config) -> Option<String> {
+    choice(config).map(|(name, _)| name)
 }
 
 /// The profile of this command, if there is one: read once.
@@ -155,5 +225,25 @@ mod tests {
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
         // An empty file: no profile.
         assert_eq!(toml::from_str::<Config>("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn the_configuration_of_a_project_is_found_from_its_folders() {
+        let root = std::env::temp_dir().join(format!("runix-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deep = root.join("app").join("src");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(local(&deep).is_none_or(|found| found.is_ok_and(|(p, _)| !p.starts_with(&root))));
+        std::fs::create_dir_all(root.join(".runix")).unwrap();
+        std::fs::write(root.join(LOCAL), "profile = \"work\"\n").unwrap();
+        let (path, found) = local(&deep).unwrap().unwrap();
+        assert_eq!(path, root.join(LOCAL));
+        assert_eq!(found.profile.as_deref(), Some("work"));
+        // The nearest one wins; a key it does not know is an error, not ignored.
+        std::fs::create_dir_all(root.join("app/.runix")).unwrap();
+        std::fs::write(root.join("app").join(LOCAL), "profil = \"typo\"\n").unwrap();
+        let error = local(&deep).unwrap().unwrap_err();
+        assert!(error.contains("profil"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
