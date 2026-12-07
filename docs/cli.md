@@ -213,6 +213,9 @@ runix invite create --role developer --projects 'acme/*' --expires 3d --server h
 runix team set backend --role developer --projects 'acme/api' --server http://127.0.0.1:7878
 runix team list --server http://127.0.0.1:7878
 runix team delete backend --server http://127.0.0.1:7878
+runix project create https://github.com/acme/app.git --description 'The app' --server http://127.0.0.1:7878
+runix project list --json --server http://127.0.0.1:7878
+runix project delete acme/app --server http://127.0.0.1:7878
 runix token create alice --team backend --server http://127.0.0.1:7878
 runix invite create --team backend --server http://127.0.0.1:7878
 runix invite list --server http://127.0.0.1:7878

@@ -358,6 +358,24 @@ async fn teams_are_kept_changed_and_removed() {
 }
 
 #[tokio::test]
+async fn projects_are_kept_and_removed() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let project = runix_auth::Project {
+        name: "acme/app".into(),
+        repository: "https://github.com/acme/app.git".into(),
+        description: Some("The app".into()),
+        created_at: 100,
+        created_by: "server".into(),
+        pipelines: 0,
+    };
+    db.save_project(&project).await.unwrap();
+    assert_eq!(db.projects().await.unwrap(), vec![project]);
+    db.delete_project("acme/app").await.unwrap();
+    assert!(db.projects().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn policies_are_kept_and_changed() {
     let Some(postgres) = database() else { return };
     let db = Db::connect(&postgres.url).await.unwrap();

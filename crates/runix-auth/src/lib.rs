@@ -326,6 +326,33 @@ pub struct Team {
     pub members: Vec<String>,
 }
 
+/// A project of a server, made before any pipeline of its: its name is the path of its
+/// repository (`acme/app` for `https://github.com/acme/app.git`), the one that tokens,
+/// teams and secrets are restricted to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    /// Its repository, as `git clone` takes it.
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Seconds since 1970.
+    pub created_at: u64,
+    /// The token that made it.
+    pub created_by: String,
+    /// Its pipelines on the server (when listed).
+    #[serde(default)]
+    pub pipelines: usize,
+}
+
+/// A project to make: its repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewProject {
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// A team to make, or to change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetTeam {

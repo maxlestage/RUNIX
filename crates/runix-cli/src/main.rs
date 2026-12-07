@@ -545,6 +545,13 @@ enum Command {
         #[command(subcommand)]
         command: TeamCommand,
     },
+    /// The projects of a server: each made from its repository and named by its path
+    /// (`acme/app`), the name tokens, teams and secrets are restricted to; in its
+    /// organisation before its first pipeline.
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// The organisations of a server: the owners of the projects of its pipelines, their
     /// jobs running and those waiting for their quota (`runix server --quota`).
     Org {
@@ -1473,6 +1480,45 @@ pub(crate) enum TeamCommand {
         token: Option<String>,
     },
     /// Remove a team: the tokens of its members are refused from then on.
+    Delete {
+        name: String,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProjectCommand {
+    /// Make a project from its repository: its name is the path of the repository
+    /// (`acme/app` for https://github.com/acme/app.git).
+    Create {
+        /// Its repository, as `git clone` takes it.
+        repository: String,
+        /// What it is, in one line.
+        #[arg(long)]
+        description: Option<String>,
+        /// The project made, as JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// An owner's or an admin's token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The projects the token reaches, with their pipelines.
+    List {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove a project, by its name: its pipelines stay.
     Delete {
         name: String,
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -3569,6 +3615,7 @@ fn main() -> ExitCode {
         Command::Token { command } => remote::tokens(command, &paint),
         Command::Invite { command } => remote::invitations(command, &paint),
         Command::Team { command } => remote::teams(command, &paint),
+        Command::Project { command } => remote::projects(command, &paint),
         Command::Org { command } => remote::organisations(command, &paint),
         Command::Policy { command } => remote::policies(command, &paint),
         Command::Package { command } => remote::package(command, &paint),

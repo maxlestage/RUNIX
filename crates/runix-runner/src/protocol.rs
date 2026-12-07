@@ -886,7 +886,7 @@ pub struct QuotaView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrganisationView {
     pub name: String,
-    /// Its projects that have pipelines, by name.
+    /// Its projects, made or with pipelines, by name.
     pub projects: Vec<String>,
     pub pipelines: usize,
     /// Its jobs running now.
@@ -898,6 +898,8 @@ pub struct OrganisationView {
     pub quota: Option<usize>,
 }
 
+/// The projects: listed, made, removed (`/{owner}/{name}`).
+pub const PROJECTS: &str = "/api/v1/projects";
 /// The teams: listed, made or changed and removed (`/{name}`).
 pub const TEAMS: &str = "/api/v1/teams";
 /// The invitations: listed, made, revoked (`/{id}`).
