@@ -11,8 +11,19 @@ fn folder(name: &str) -> PathBuf {
     dir
 }
 
+/// The binary, as a user runs it outside of any CI: whatever CI runs these tests, its
+/// output is that of a terminal (the test of the CI mode says when it is in one).
+fn bin() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+    command
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITLAB_CI")
+        .env_remove("GITHUB_STEP_SUMMARY");
+    command
+}
+
 fn runix(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_runix"))
+    bin()
         .args(args)
         .current_dir(dir)
         .env("NO_COLOR", "1")
@@ -145,7 +156,7 @@ fn lists_the_runs_retries_the_failed_one_and_prints_logs() {
     .unwrap();
     let fixed = dir.join("fixed-marker");
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .current_dir(&dir)
             .env("NO_COLOR", "1")
@@ -246,7 +257,7 @@ fn an_invalid_workflow_lists_every_problem_and_fails() {
 #[test]
 fn the_server_needs_a_long_enough_token() {
     let dir = folder("server-token");
-    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+    let out = bin()
         .args(["server", "--listen", "127.0.0.1:0"])
         .current_dir(&dir)
         .env("NO_COLOR", "1")
@@ -255,7 +266,7 @@ fn the_server_needs_a_long_enough_token() {
         .unwrap();
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("RUNIX_TOKEN"));
-    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+    let out = bin()
         .args(["server", "--listen", "127.0.0.1:0"])
         .env("NO_COLOR", "1")
         .env("RUNIX_TOKEN", "short")
@@ -284,7 +295,7 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
     let dir = folder("remote");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -337,7 +348,7 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+    let out = bin()
         .args(["pipeline", "submit", "--server", &address, "--wait"])
         .current_dir(&dir)
         .env("NO_COLOR", "1")
@@ -355,7 +366,7 @@ fn a_server_an_agent_and_a_submitted_pipeline() {
     assert!(stdout.ends_with("✓ pipeline #1 passed\n"), "{stdout}");
 
     // A wrong token is refused.
-    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+    let out = bin()
         .args(["pipeline", "submit", "--server", &address])
         .current_dir(&dir)
         .env("NO_COLOR", "1")
@@ -598,7 +609,7 @@ fn plugins_of_the_project_and_of_the_machine_run_here_and_on_an_agent() {
     )
     .unwrap();
     let runix = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .current_dir(&dir)
             .env("NO_COLOR", "1")
@@ -642,7 +653,7 @@ fn plugins_of_the_project_and_of_the_machine_run_here_and_on_an_agent() {
     // On an agent whose machine has the plugin, through a server.
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -685,7 +696,7 @@ fn plugins_of_the_project_and_of_the_machine_run_here_and_on_an_agent() {
     git(&["init", "--quiet"]);
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "plugins"]);
-    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+    let out = bin()
         .args(["pipeline", "submit", "--server", &address, "--wait"])
         .current_dir(&dir)
         .env("NO_COLOR", "1")
@@ -714,7 +725,7 @@ fn a_server_looks_for_the_plugins_of_its_notifications_when_it_starts() {
     )
     .unwrap();
     let server = |plugins: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args([
                 "server",
                 "--listen",
@@ -1033,7 +1044,7 @@ fn the_licences_of_the_packages_and_a_policy() {
     let home = dir.join("cargo-home");
     std::fs::create_dir_all(&home).unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .arg("licenses")
             .args(args)
             .args(["--crates-io", &crates])
@@ -1088,7 +1099,7 @@ fn an_artifact_signed_by_the_server_is_verified() {
     let dir = folder("signed");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -1148,7 +1159,7 @@ fn an_artifact_signed_by_the_server_is_verified() {
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let commit = git(&["rev-parse", "HEAD"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -1414,7 +1425,7 @@ fn the_cost_and_efficiency_of_the_runners() {
     let dir = folder("efficiency");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -1472,7 +1483,7 @@ fn the_cost_and_efficiency_of_the_runners() {
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -1575,7 +1586,7 @@ fn the_lineage_of_a_release() {
     let dir = folder("lineage");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -1635,7 +1646,7 @@ fn the_lineage_of_a_release() {
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let commit = git(&["rev-parse", "HEAD"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -1725,7 +1736,7 @@ fn a_pipeline_simulated_on_a_server() {
     let dir = folder("simulate");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -1788,7 +1799,7 @@ fn a_pipeline_simulated_on_a_server() {
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -1854,7 +1865,7 @@ fn the_caches_of_the_jobs_explained() {
     let dir = folder("cache-report");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -1915,7 +1926,7 @@ fn the_caches_of_the_jobs_explained() {
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "app"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -2013,7 +2024,7 @@ fn analytics_of_pipelines_jobs_and_deliveries() {
     let dir = folder("analytics");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -2071,7 +2082,7 @@ fn analytics_of_pipelines_jobs_and_deliveries() {
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "app"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -2302,7 +2313,7 @@ fn json_log_of_a_server(name: &str, level: &str) -> Vec<serde_json::Value> {
     let dir = folder(name);
     let errors = dir.join("server.log");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--log-format", "json"])
             .args(["--data", dir.join("data").to_str().unwrap()])
             .current_dir(&dir)
@@ -2418,7 +2429,7 @@ fn a_manual_job_approved_from_the_command_line() {
     let dir = folder("approve");
     let data = dir.join("server-data");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--data"])
             .arg(&data)
             .env("NO_COLOR", "1")
@@ -2443,7 +2454,7 @@ fn a_manual_job_approved_from_the_command_line() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -2491,7 +2502,7 @@ fn a_failed_job_run_again_from_the_command_line() {
     let dir = folder("job-retry");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -2553,7 +2564,7 @@ fn a_failed_job_run_again_from_the_command_line() {
     git(&["add", "pipeline.yml"]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -2626,7 +2637,7 @@ fn the_history_of_a_job_from_the_command_line() {
     let dir = folder("job-history");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -2689,7 +2700,7 @@ fn the_history_of_a_job_from_the_command_line() {
     git(&["add", "pipeline.yml"]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -2736,7 +2747,7 @@ fn a_failed_job_diagnosed_from_the_command_line() {
     let dir = folder("job-diagnose");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -2796,7 +2807,7 @@ fn a_failed_job_diagnosed_from_the_command_line() {
     git(&["add", "pipeline.yml"]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -2847,7 +2858,7 @@ fn the_log_of_a_running_job_followed_from_the_command_line() {
     let dir = folder("job-follow");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -2907,7 +2918,7 @@ fn the_log_of_a_running_job_followed_from_the_command_line() {
     git(&["add", "pipeline.yml"]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -3009,7 +3020,7 @@ fn the_log_of_an_agent_from_the_command_line() {
     let dir = folder("agent-log");
     let spawn = |args: &[&str]| {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args(args)
                 .current_dir(&dir)
                 .env("NO_COLOR", "1")
@@ -3067,7 +3078,7 @@ fn the_log_of_an_agent_from_the_command_line() {
     git(&["add", "pipeline.yml"]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -3157,7 +3168,7 @@ fn the_log_of_the_server_from_the_command_line() {
     let dir = folder("server-log");
     let data = dir.join("server-data");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--data"])
             .arg(&data)
             .env("NO_COLOR", "1")
@@ -3177,7 +3188,7 @@ fn the_log_of_the_server_from_the_command_line() {
         .unwrap_or_else(|| panic!("{first}"))
         .to_owned();
     let run = |args: &[&str], token: &str| {
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(args)
             .args(["--server", &address])
             .env("NO_COLOR", "1")
@@ -3310,7 +3321,7 @@ fn a_login_keeps_the_server_and_its_token_as_a_profile() {
     let dir = folder("login");
     let config = dir.join("config").join("runix").join("config.toml");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--data"])
             .arg(dir.join("server-data"))
             .env("NO_COLOR", "1")
@@ -3331,7 +3342,7 @@ fn a_login_keeps_the_server_and_its_token_as_a_profile() {
         .to_owned();
     // Without RUNIX_TOKEN: only the profiles of this test.
     let run = |args: &[&str], input: Option<&str>, profile: Option<&str>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+        let mut command = bin();
         command
             .args(args)
             .current_dir(&dir)
@@ -3434,7 +3445,7 @@ fn a_login_keeps_the_server_and_its_token_as_a_profile() {
     let project = dir.join("project");
     std::fs::create_dir_all(project.join("src")).unwrap();
     let run_in = |cwd: &Path, args: &[&str], profile: Option<&str>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+        let mut command = bin();
         command
             .args(args)
             .current_dir(cwd)
@@ -3620,7 +3631,7 @@ fn runix_updates_itself_from_its_server_and_comes_back_if_the_new_one_does_not_r
     const TOKEN: &str = "cli-update-token-0123456789";
     let dir = folder("update");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--data"])
             .arg(dir.join("server-data"))
             .env("NO_COLOR", "1")
@@ -3745,7 +3756,7 @@ fn a_runner_registered_once_runs_without_a_token_and_stays_the_same_agent() {
     let dir = folder("register");
     let work = dir.join("agent-work");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--data"])
             .arg(dir.join("server-data"))
             .env("NO_COLOR", "1")
@@ -3765,7 +3776,7 @@ fn a_runner_registered_once_runs_without_a_token_and_stays_the_same_agent() {
         .unwrap_or_else(|| panic!("{first}"))
         .to_owned();
     let with_token = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        let out = bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -3778,7 +3789,7 @@ fn a_runner_registered_once_runs_without_a_token_and_stays_the_same_agent() {
     // The agent, without any token.
     let agent = || {
         Child(
-            Command::new(env!("CARGO_BIN_EXE_runix"))
+            bin()
                 .args([
                     "runner",
                     "run",
@@ -3876,7 +3887,7 @@ fn a_runner_registered_once_runs_without_a_token_and_stays_the_same_agent() {
     git(&["init", "--quiet"]);
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "pipeline"]);
-    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+    let out = bin()
         .args(["pipeline", "submit", "--wait", "--server", &address])
         .current_dir(&app)
         .env("NO_COLOR", "1")
@@ -3919,7 +3930,7 @@ fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline
     const TOKEN: &str = "cli-project-token-0123456789";
     let dir = folder("project");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--data"])
             .arg(dir.join("server-data"))
             .env("NO_COLOR", "1")
@@ -3939,7 +3950,7 @@ fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline
         .unwrap_or_else(|| panic!("{first}"))
         .to_owned();
     let run = |args: &[&str], token: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        let out = bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -4159,7 +4170,7 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     const TOKEN: &str = "cli-json-token-0123456789";
     let dir = folder("json");
     let mut server = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
+        bin()
             .args(["server", "--listen", "127.0.0.1:0", "--data"])
             .arg(dir.join("server-data"))
             .env("NO_COLOR", "1")
@@ -4179,7 +4190,7 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
         .unwrap_or_else(|| panic!("{first}"))
         .to_owned();
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        let out = bin()
             .args(args)
             .args(["--server", &address])
             .current_dir(&dir)
@@ -4264,5 +4275,124 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     let out = runix(&local, &["pipeline", "list", "--json"]);
     assert_eq!(text(&out.stdout).trim(), "[]");
     let _ = std::fs::remove_dir_all(&local);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_a_ci_each_job_is_a_group_its_failure_an_annotation_and_the_jobs_a_summary() {
+    let dir = folder("ci-mode");
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        r#"version: 1
+pipeline:
+  name: main
+  jobs:
+    build:
+      runner: linux
+      steps:
+        - run: echo building
+    test:
+      runner: linux
+      depends_on: [build]
+      steps:
+        - run: echo "::error::not from runix"; echo testing; exit 3
+    lint:
+      runner: linux
+      allow_failure: true
+      steps:
+        - run: exit 1
+"#,
+    )
+    .unwrap();
+    let summary = dir.join("summary.md");
+    let out = bin()
+        .args(["pipeline", "run"])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = text(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    // Each job whole, in a group that opens on its result.
+    let opens = |header: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(&format!("::group::{header}")))
+            .unwrap_or_else(|| panic!("no group {header}:\n{stdout}"))
+    };
+    let build = opens("✓ build passed in ");
+    assert_eq!(lines[build + 2], "$ echo building", "{stdout}");
+    assert_eq!(lines[build + 3], "building", "{stdout}");
+    let test = opens("✗ test failed at step 1 (exit code 3)");
+    // What the job prints is not read as a command: between stop-commands and its token.
+    let token = lines[test + 1].strip_prefix("::stop-commands::").unwrap();
+    let said = lines[test..]
+        .iter()
+        .position(|l| *l == "::error::not from runix")
+        .unwrap()
+        + test;
+    let resumed = lines
+        .iter()
+        .position(|l| *l == format!("::{token}::"))
+        .unwrap();
+    assert!(said < resumed, "{stdout}");
+    assert_eq!(lines[resumed + 1], "::endgroup::");
+    assert!(
+        lines.contains(&"::error title=runix%3A test::test failed at step 1 (exit code 3)"),
+        "{stdout}"
+    );
+    // Allowed to fail: a warning, not an error.
+    opens("✗ lint failed at step 1 (exit code 1) (allowed to fail)");
+    assert!(
+        lines.contains(
+            &"::warning title=runix%3A lint::lint failed at step 1 (exit code 1) (allowed to fail)"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("▸ build") && !stdout.contains("build │"),
+        "{stdout}"
+    );
+    let table = std::fs::read_to_string(&summary).unwrap();
+    assert!(
+        table.starts_with("### RUNIX · pipeline main failed · run #1\n\n| Job | Result | Duration |\n|---|---|---|\n"),
+        "{table}"
+    );
+    assert!(table.contains("| build | passed in "), "{table}");
+    assert!(
+        table.contains("| test | failed at step 1 (exit code 3) | "),
+        "{table}"
+    );
+
+    // GitLab: collapsed sections, nothing GitHub reads.
+    let out = bin()
+        .args(["pipeline", "run"])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env("GITLAB_CI", "true")
+        .output()
+        .unwrap();
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains(":runix_0_build[collapsed=true]\r\x1b[0K✓ build passed in ")
+            && stdout.contains("s\n$ echo building\nbuilding\n"),
+        "{stdout:?}"
+    );
+    assert!(
+        stdout.contains("section_end:") && !stdout.contains("::group::"),
+        "{stdout:?}"
+    );
+
+    // Outside of any CI, as before.
+    let stdout = text(&runix(&dir, &["pipeline", "run"]).stdout);
+    assert!(
+        stdout.contains("▸ build\n") && stdout.contains("build │ $ echo building\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("::group::"), "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
