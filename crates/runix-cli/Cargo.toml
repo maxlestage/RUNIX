@@ -15,6 +15,7 @@ path = "src/main.rs"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 runix-auth = { path = "../runix-auth" }
+runix-cache = { path = "../runix-cache" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6.12"

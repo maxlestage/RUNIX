@@ -3443,3 +3443,105 @@ fn a_login_keeps_the_server_and_its_token_as_a_profile() {
     );
     drop(server);
 }
+
+#[test]
+fn the_cache_of_the_project_inspected_as_the_next_run_finds_it() {
+    let dir = folder("cache-inspect");
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.txt"), "one\n").unwrap();
+    std::fs::write(dir.join("README"), "about\n").unwrap();
+    let workflow = |test: &str| {
+        format!(
+            "jobs:\n  build:\n    runner: linux\n    cache:\n      inputs: [\"src/**\"]\n    steps:\n      - checkout\n      - run: cat src/main.txt\n  {test}:\n    runner: linux\n    needs: [build]\n    cache: true\n    steps:\n      - run: echo tested\n  lint:\n    runner: linux\n    steps:\n      - run: echo lint\n"
+        )
+    };
+    std::fs::write(dir.join(".runix/pipeline.yml"), workflow("test")).unwrap();
+    let inspect = || {
+        let out = runix(&dir, &["cache", "inspect", "--branch", "main"]);
+        assert!(out.status.success(), "{out:?}");
+        text(&out.stdout)
+    };
+    // Nothing yet; lint keeps no cache, so it is not listed.
+    assert_eq!(
+        inspect(),
+        "↻ build · runs: no earlier result of this job on this machine\n\
+         ↻ test · runs: no earlier result of this job on this machine\n\
+         .runix/cache · 0 entries\n"
+    );
+    let out = runix(&dir, &["pipeline", "run", "--branch", "main"]);
+    assert!(out.status.success(), "{out:?}");
+
+    // What it says, the next run does.
+    let said = inspect();
+    assert!(
+        said.starts_with("✓ build · reused: the result of run #1, saves "),
+        "{said}"
+    );
+    assert!(
+        said.contains("· 1 input file · expires in 29 d")
+            || said.contains("· 1 input file · expires in 30 d"),
+        "{said}"
+    );
+    assert!(
+        said.contains("✓ test · reused: the result of run #1"),
+        "{said}"
+    );
+    assert!(said.ends_with(".runix/cache · 2 entries\n"), "{said}");
+    let out = runix(&dir, &["pipeline", "run", "--branch", "main"]);
+    let ran = text(&out.stdout);
+    assert!(ran.contains("↺ build reused: it passed in run #1"), "{ran}");
+    assert!(ran.contains("↺ test reused: it passed in run #1"), "{ran}");
+
+    // A file of its inputs changed: named, then run for that reason.
+    std::fs::write(dir.join("src/main.txt"), "two\n").unwrap();
+    let said = inspect();
+    assert!(
+        said.contains("↻ build · runs: src/main.txt changed\n"),
+        "{said}"
+    );
+    let out = runix(&dir, &["cache", "inspect", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["entries"], 2);
+    assert_eq!(report["jobs"][0]["job"], "build");
+    assert_eq!(report["jobs"][0]["reused"], false);
+    assert_eq!(report["jobs"][0]["cause"], "inputs");
+    assert_eq!(report["jobs"][0]["last_run"], 1);
+    let out = runix(&dir, &["pipeline", "run", "--branch", "main"]);
+    let ran = text(&out.stdout);
+    assert!(
+        ran.contains("build │ cache miss: src/main.txt changed"),
+        "{ran}"
+    );
+
+    // Its steps changed; a job renamed: its old entry is listed apart.
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        workflow("check").replace("echo tested", "echo checked"),
+    )
+    .unwrap();
+    let said = inspect();
+    assert!(
+        said.contains("✓ build · reused: the result of run #3"),
+        "{said}"
+    );
+    assert!(
+        said.contains("↻ check · runs: no earlier result of this job on this machine\n"),
+        "{said}"
+    );
+    assert!(
+        // Every file is an input of test: it ran again in run #3.
+        said.contains("· test · run #3 · no longer a job of the workflow"),
+        "{said}"
+    );
+    // Nothing ran, nothing changed: inspecting kept the same three runs.
+    assert!(!dir.join(".runix/runs/4").exists());
+    // No job keeps one.
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        "jobs:\n  lint:\n    runner: linux\n    steps: [{ run: echo lint }]\n",
+    )
+    .unwrap();
+    assert!(inspect().starts_with("no job of "), "{}", inspect());
+    let _ = std::fs::remove_dir_all(&dir);
+}

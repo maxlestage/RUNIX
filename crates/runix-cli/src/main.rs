@@ -430,11 +430,15 @@ enum Command {
     /// another one through the server), the machine time that saved, what made it run
     /// anyway (no earlier result, its steps or its inputs changed, an expired result),
     /// the input files that invalidate the caches the most, and what keeps a job that
-    /// is rarely reused from being reused.
+    /// is rarely reused from being reused. `runix cache inspect`: the cache of this
+    /// project, here.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Cache {
+        #[command(subcommand)]
+        command: Option<CacheCommand>,
         /// The server, e.g. http://127.0.0.1:7878.
         #[arg(long, default_value = profile::server(), required = profile::required())]
-        server: String,
+        server: Option<String>,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,
@@ -1805,6 +1809,32 @@ enum JobCommand {
 }
 
 #[derive(Subcommand)]
+enum CacheCommand {
+    /// The cache of this project (.runix/cache), as the next `runix pipeline run` would
+    /// find it: for each job that keeps one, whether it would reuse an earlier result
+    /// (which run, the time it saves) or run, and why (no earlier result, its steps or
+    /// which input files changed, an expired result, its artifacts gone); then the
+    /// entries of jobs the workflow no longer has. Nothing runs, nothing changes.
+    Inspect {
+        /// The workflow file.
+        #[arg(default_value = DEFAULT_FILE)]
+        file: PathBuf,
+        /// The branch (by default, the current Git branch).
+        #[arg(long)]
+        branch: Option<String>,
+        /// The tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// What would start it.
+        #[arg(long, default_value = "manual")]
+        event: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProfileCommand {
     /// The profiles, the current one marked with *, never their tokens.
     List {
@@ -2872,6 +2902,119 @@ struct Start {
     peers: Vec<runix_executor::federation::Peer>,
 }
 
+/// `runix cache inspect`: what the cache of this project would decide for each job of
+/// the plan now, and the entries no job of it has any more.
+fn inspect_cache(plan: &runix_workflow::Plan, json: bool, paint: &Paint) -> ExitCode {
+    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cache = runix_cache::Cache::of(&project);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut jobs = Vec::new();
+    for job in &plan.jobs {
+        let Some(verdict) = runix_executor::cache_verdict(job, &project) else {
+            continue;
+        };
+        let (verdict, entry) = match verdict {
+            Ok(found) => found,
+            Err(why) => (Err(runix_cache::Cause::Unavailable { why }), None),
+        };
+        jobs.push((job.id.clone(), verdict, entry));
+    }
+    let planned: std::collections::HashSet<&str> =
+        plan.jobs.iter().map(|j| j.id.as_str()).collect();
+    let entries = cache.entries();
+    let gone: Vec<&runix_cache::Entry> = entries
+        .iter()
+        .map(|(_, e)| e)
+        .filter(|e| !planned.contains(e.job.as_str()))
+        .collect();
+    let expires = |entry: &runix_cache::Entry| entry.at + cache.max_age.as_secs();
+    if json {
+        let jobs: Vec<serde_json::Value> = jobs
+            .iter()
+            .map(|(id, verdict, entry)| match verdict {
+                Ok((run, saved)) => serde_json::json!({
+                    "job": id,
+                    "reused": true,
+                    "run": run,
+                    "saves_ms": u64::try_from(saved.as_millis()).unwrap_or(u64::MAX),
+                    "inputs": entry.as_ref().map_or(0, |e| e.inputs.len()),
+                    "expires_at": entry.as_ref().map(expires),
+                }),
+                Err(cause) => serde_json::json!({
+                    "job": id,
+                    "reused": false,
+                    "cause": cause.kind(),
+                    "why": cause.explain(),
+                    "last_run": entry.as_ref().map(|e| e.run),
+                }),
+            })
+            .collect();
+        let gone: Vec<serde_json::Value> = gone
+            .iter()
+            .map(|e| serde_json::json!({ "job": e.job, "run": e.run, "at": e.at }))
+            .collect();
+        let report = serde_json::json!({
+            "folder": runix_cache::DIR,
+            "entries": entries.len(),
+            "jobs": jobs,
+            "not_in_the_workflow": gone,
+        });
+        return match serde_json::to_string_pretty(&report) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if jobs.is_empty() {
+        println!(
+            "no job of {} keeps a cache: add `cache: true` (or `cache: {{ inputs: [...] }}`) to a job",
+            plan.name
+        );
+    }
+    for (id, verdict, entry) in &jobs {
+        match verdict {
+            Ok((run, saved)) => {
+                let left = entry
+                    .as_ref()
+                    .map(|e| expires(e).saturating_sub(now) / (24 * 3600))
+                    .unwrap_or_default();
+                println!(
+                    "{} {id} · reused: the result of run #{run}, saves {} · {} input file{} · expires in {left} d",
+                    paint.ok("✓"),
+                    seconds(*saved),
+                    entry.as_ref().map_or(0, |e| e.inputs.len()),
+                    if entry.as_ref().map_or(0, |e| e.inputs.len()) == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                );
+            }
+            Err(cause) => println!("{} {id} · runs: {}", paint.wrap("33", "↻"), cause.explain()),
+        }
+    }
+    for entry in &gone {
+        println!(
+            "· {} · run #{} · no longer a job of the workflow: its entry expires with the others",
+            entry.job, entry.run
+        );
+    }
+    println!(
+        "{} · {} entr{}",
+        runix_cache::DIR,
+        entries.len(),
+        if entries.len() == 1 { "y" } else { "ies" }
+    );
+    ExitCode::SUCCESS
+}
+
 fn run_pipeline(
     workflow: &Workflow,
     start: Start,
@@ -3613,12 +3756,40 @@ fn main() -> ExitCode {
             &paint,
         ),
         Command::Cache {
+            command:
+                Some(CacheCommand::Inspect {
+                    file,
+                    branch,
+                    tag,
+                    event,
+                    json,
+                }),
+            ..
+        } => {
+            let Ok(workflow) = load(&file, &paint) else {
+                return ExitCode::FAILURE;
+            };
+            let context = Context {
+                branch: branch.or_else(git_branch),
+                tag,
+                event: Some(event),
+            };
+            inspect_cache(&runix_workflow::plan(&workflow, &context), json, &paint)
+        }
+        Command::Cache {
+            command: None,
             server,
             token,
             since,
             until,
             json,
-        } => remote::cache(&server, token, &since, until.as_deref(), json, &paint),
+        } => match server {
+            Some(server) => remote::cache(&server, token, &since, until.as_deref(), json, &paint),
+            None => {
+                eprintln!("{} --server is needed", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        },
         Command::Tests {
             runs,
             server: Some(server),
