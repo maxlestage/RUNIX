@@ -223,6 +223,7 @@ fn runix(name: &str, oidc: Option<(&str, &[&str])>) -> String {
             allow: allow.iter().map(|a| a.to_string()).collect(),
             role: runix_auth::Role::Viewer,
         }),
+        github: None,
     };
     serve(runix_api::router(config), listener);
     url

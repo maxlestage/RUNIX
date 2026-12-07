@@ -58,6 +58,7 @@ fn a_windows_agent_runs_the_windows_jobs_in_powershell_and_cmd() {
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

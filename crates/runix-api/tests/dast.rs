@@ -20,6 +20,7 @@ fn the_server_shows_no_weakness_to_the_dynamic_analysis() {
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();

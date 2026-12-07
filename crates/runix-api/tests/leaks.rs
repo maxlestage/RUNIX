@@ -49,6 +49,7 @@ fn a_credential_printed_by_a_job_is_redacted_and_raised() {
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

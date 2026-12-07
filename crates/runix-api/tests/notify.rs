@@ -77,6 +77,7 @@ fn each_channel_gets_what_it_asked_for_in_its_format() {
             public_url: Some("https://ci.example.org".into()),
         },
         oidc: None,
+        github: None,
         notify: runix_notifications::Settings {
             channels,
             ..runix_notifications::Settings::default()
@@ -267,6 +268,7 @@ fn a_runner_that_goes_offline_and_comes_back_is_told() {
             public_url: Some("https://ci.example.org".into()),
         },
         oidc: None,
+        github: None,
         notify: runix_notifications::Settings {
             channels,
             ..runix_notifications::Settings::default()

@@ -36,6 +36,7 @@ fn start(address: &str, database: &str, data: &Path) -> (String, std::sync::mpsc
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     let started = Instant::now();
     let listener = loop {

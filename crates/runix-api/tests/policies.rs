@@ -32,6 +32,7 @@ fn start(database: Option<&str>) -> (String, std::sync::mpsc::Sender<()>) {
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     let database = database.map(str::to_owned);
     let (stop, stopped) = std::sync::mpsc::channel::<()>();

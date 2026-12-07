@@ -233,6 +233,7 @@ fn bitbucket_starts_pipelines_and_is_told_their_results() {
         },
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     let server = serve(runix_api::router(config));
     let repo = temp("repo");

@@ -358,6 +358,100 @@ fn a_server_offers_its_identity_provider_when_told_all_it_needs() {
     assert_eq!(begin.status().as_u16(), 502);
 }
 
+#[test]
+fn a_server_offers_github_sign_in_when_told_all_it_needs() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let dir = folder("server-github");
+    let server = |args: &[&str], secret: Option<&str>| {
+        let mut command = bin();
+        command
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("data"))
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", "cli-github-token-0123456789")
+            .env_remove("RUNIX_GITHUB_CLIENT_SECRET");
+        if let Some(secret) = secret {
+            command.env("RUNIX_GITHUB_CLIENT_SECRET", secret);
+        }
+        command
+    };
+    // Not without who may sign in and the address to come back to.
+    let out = server(&["--github-client-id", "Iv1.abc"], Some("s"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("--github-allow") && err.contains("--public-url"),
+        "{err}"
+    );
+    let all = [
+        "--github-client-id",
+        "Iv1.abc",
+        "--github-allow",
+        "octocat",
+        "--public-url",
+        "http://127.0.0.1:1",
+        "--github-url",
+        "https://github.acme.example/",
+    ];
+    // Nor without the secret of the OAuth App, nor with a role there is not.
+    let out = server(&all, None).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("RUNIX_GITHUB_CLIENT_SECRET"),
+        "{}",
+        text(&out.stderr)
+    );
+    let out = server(&[&all[..], &["--github-role", "root"]].concat(), Some("s"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("--github-role: owner, admin"));
+
+    let mut child = Child(
+        server(&all, Some("the-secret"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let login = http
+        .get(format!("{address}/login"))
+        .call()
+        .unwrap()
+        .into_body()
+        .read_to_string()
+        .unwrap();
+    assert!(login.contains("href=\"/login/github\""), "{login}");
+    // To the GitHub Enterprise Server named, for this OAuth App, back to the address.
+    let begin = http.get(format!("{address}/login/github")).call().unwrap();
+    assert_eq!(begin.status().as_u16(), 303);
+    let to = begin.headers()["location"].to_str().unwrap();
+    assert!(
+        to.starts_with("https://github.acme.example/login/oauth/authorize?client_id=Iv1.abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Flogin%2Fgithub%2Fcallback&"),
+        "{to}"
+    );
+    assert!(!to.contains("the-secret"));
+}
+
 /// Kills the process when the test ends, passed or not.
 struct Child(std::process::Child);
 

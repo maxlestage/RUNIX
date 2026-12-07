@@ -184,7 +184,7 @@ fn to_login() -> Response {
     Redirect::to("/login").into_response()
 }
 
-fn login_page(code: StatusCode, error: Option<&str>, oidc: bool) -> Response {
+fn login_page(server: &Shared, code: StatusCode, error: Option<&str>) -> Response {
     let mut body = String::from(
         "<form class=\"login\" method=\"post\" action=\"/login\"><h1>Sign in</h1><p class=\"sub\">With a token of this RUNIX server.</p>",
     );
@@ -192,8 +192,11 @@ fn login_page(code: StatusCode, error: Option<&str>, oidc: bool) -> Response {
         let _ = write!(body, "<p class=\"error\" role=\"alert\">{}</p>", esc(error));
     }
     body.push_str("<label for=\"token\">Token</label><input id=\"token\" name=\"token\" type=\"password\" autocomplete=\"current-password\" required autofocus><button>Sign in</button>");
-    if oidc {
+    if server.config.oidc.is_some() {
         body.push_str("<p class=\"sub\">Or <a href=\"/login/oidc\">sign in with your identity provider</a>.</p>");
+    }
+    if server.config.github.is_some() {
+        body.push_str("<p class=\"sub\">Or <a href=\"/login/github\">sign in with GitHub</a>.</p>");
     }
     body.push_str("</form>");
     page(code, "Sign in", false, false, &body)
@@ -201,11 +204,11 @@ fn login_page(code: StatusCode, error: Option<&str>, oidc: bool) -> Response {
 
 /// The sign-in page, saying why signing in did not go through.
 pub(crate) fn login_refused(server: &Shared, code: StatusCode, why: &str) -> Response {
-    login_page(code, Some(why), server.config.oidc.is_some())
+    login_page(server, code, Some(why))
 }
 
 pub(crate) async fn login_form(State(server): State<Shared>) -> Response {
-    login_page(StatusCode::OK, None, server.config.oidc.is_some())
+    login_page(&server, StatusCode::OK, None)
 }
 
 #[derive(serde::Deserialize)]

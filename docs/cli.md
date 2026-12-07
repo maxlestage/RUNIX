@@ -281,6 +281,14 @@ with `RUNIX_OIDC_CLIENT_SECRET`), the provider sends them back to
 names (an address, or `@domain`; repeatable) get a session, of the role `--oidc-role`
 (`viewer` by default). Tokens still sign in as before.
 
+With `--github-client-id`, people sign in with GitHub too (OAuth2): the client ID of an
+OAuth App whose callback is `PUBLIC_URL/login/github/callback`, its secret in
+`RUNIX_GITHUB_CLIENT_SECRET`. Only the GitHub logins, the addresses GitHub verified, or
+the verified addresses of a domain (`@acme.com`) that `--github-allow` names get a
+session, of the role `--github-role` (`viewer` by default), named `github:LOGIN`. A
+GitHub Enterprise Server: `--github-url https://github.acme.com` (its API at
+`/api/v3`, or `--github-api-url`).
+
 `runix kubernetes manifests` writes the manifests of a server and its agents for a
 Kubernetes cluster (see [operations](operations.md#on-kubernetes)): the server on a
 volume of its own behind the service `runix`, the agents named after their pods, the

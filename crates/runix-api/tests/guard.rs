@@ -24,6 +24,7 @@ fn config(name: &str, limits: runix_api::Limits) -> runix_api::Config {
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     }
 }
 

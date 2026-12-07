@@ -46,6 +46,7 @@ fn start(
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
+        github: None,
     };
     // The server before it on this address lets it go within a second or so.
     let started = Instant::now();
