@@ -38,6 +38,7 @@ mod kubernetes;
 mod profile;
 mod remote;
 mod service;
+mod starter;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use runix_executor::{Event, Options, Outcome, Status, Stream};
@@ -48,41 +49,6 @@ const DEFAULT_FILE: &str = ".runix/pipeline.yml";
 
 /// The workflow `runix init` writes: the first example of the RUNIX specification, with
 /// a `checkout` in each job so that `runix pipeline run` works on it as it is.
-const STARTER: &str = r#"version: 1
-project: my-project
-pipeline:
-  name: main
-  trigger:
-    push:
-      branches: [main]
-    pull_request: true
-  concurrency:
-    group: main
-    limit: 4
-  jobs:
-    lint:
-      runner: linux
-      steps:
-        - checkout
-        - run: cargo fmt --check
-        - run: cargo clippy -- -D warnings
-    tests:
-      runner: linux
-      depends_on: [lint]
-      steps:
-        - checkout
-        - run: cargo test --all
-    release:
-      runner: linux
-      depends_on: [tests]
-      if: branch == "main"
-      steps:
-        - checkout
-        - run: cargo build --release
-        - artifact:
-            upload: target/release
-            name: release-build
-"#;
 
 #[derive(Parser)]
 #[command(name = "runix", version, about = "RUNIX — BUILD. TEST. SHIP.")]
@@ -96,11 +62,18 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
-    /// Create a workflow to start from, in .runix/pipeline.yml.
+    /// Create a workflow to start from, in .runix/pipeline.yml: for the kind of project
+    /// its files say (Cargo.toml, package.json, go.mod, pyproject.toml or
+    /// requirements.txt, pom.xml or build.gradle), with the version of the language it
+    /// pins (rust-toolchain.toml, .nvmrc, go.mod, .python-version, pom.xml) as its
+    /// toolchains.
     Init {
         /// Replace the file if it exists.
         #[arg(long)]
         force: bool,
+        /// The kind of project, instead of the one its files say.
+        #[arg(long, value_enum)]
+        template: Option<starter::Template>,
     },
     /// Check a workflow: its format, its jobs, its dependencies.
     Validate {
@@ -2716,7 +2689,7 @@ fn sbom(project: &Path, format: &str, output: Option<&Path>, paint: &Paint) -> E
     ExitCode::SUCCESS
 }
 
-fn init(force: bool, paint: &Paint) -> ExitCode {
+fn init(force: bool, template: Option<starter::Template>, paint: &Paint) -> ExitCode {
     let path = Path::new(DEFAULT_FILE);
     if path.exists() && !force {
         eprintln!(
@@ -2725,27 +2698,46 @@ fn init(force: bool, paint: &Paint) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let found = starter::detect(&here);
+    let template = template
+        .or_else(|| found.first().map(|(t, _)| *t))
+        .unwrap_or(starter::Template::Generic);
+    let text = starter::workflow(template, &here);
     // The runs and their artifacts stay out of Git.
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(path, STARTER))
+        .and_then(|()| std::fs::write(path, &text))
         .and_then(|()| {
             std::fs::write(
                 ".runix/.gitignore",
                 "runs/\nartifacts/\ncache/\nbenchmarks/\n",
             )
         });
-    match written {
-        Ok(()) => {
-            println!("{} created {DEFAULT_FILE}", paint.ok("✓"));
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("{} cannot write {DEFAULT_FILE}: {e}", paint.err("✗"));
-            ExitCode::FAILURE
-        }
+    if let Err(e) = written {
+        eprintln!("{} cannot write {DEFAULT_FILE}: {e}", paint.err("✗"));
+        return ExitCode::FAILURE;
     }
+    let why = found
+        .iter()
+        .find(|(t, _)| *t == template)
+        .map_or_else(String::new, |(_, file)| format!(" ({file})"));
+    let pinned = starter::pinned(template, &here)
+        .map_or_else(String::new, |v| format!(" · {} {v}", template.name()));
+    println!(
+        "{} created {DEFAULT_FILE} · {}{why}{pinned}",
+        paint.ok("✓"),
+        template.name()
+    );
+    for (other, file) in found.iter().filter(|(t, _)| *t != template) {
+        println!(
+            "  also {} ({file}): runix init --force --template {}",
+            other.name(),
+            other.name()
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn plugins(command: PluginCommand, paint: &Paint) -> ExitCode {
@@ -3294,7 +3286,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let paint = Paint::new();
     match cli.command {
-        Command::Init { force } => init(force, &paint),
+        Command::Init { force, template } => init(force, template, &paint),
         Command::Validate { file } => validate(&file, &paint),
         Command::Update {
             check,
@@ -4760,12 +4752,6 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_starter_workflow_is_valid() {
-        let workflow = runix_workflow::parse(STARTER).unwrap();
-        assert_eq!(workflow.jobs.len(), 3);
-    }
 
     #[test]
     fn the_command_line_is_well_formed() {

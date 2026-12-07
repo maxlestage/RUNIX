@@ -33,7 +33,11 @@ fn init_then_validate_then_inspect() {
 
     let out = runix(&dir, &["init"]);
     assert!(out.status.success());
-    assert_eq!(text(&out.stdout), "✓ created .runix/pipeline.yml\n");
+    // Nothing says what the project is: steps to fill in.
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · generic\n"
+    );
     assert!(dir.join(".runix/pipeline.yml").is_file());
     assert_eq!(
         std::fs::read_to_string(dir.join(".runix/.gitignore")).unwrap(),
@@ -4047,4 +4051,102 @@ fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline
     );
     let (ok, _, err) = run(&["project", "delete", "acme/tools/cli"], TOKEN);
     assert!(!ok && err.contains("no project acme/tools/cli"), "{err}");
+}
+
+/// Whether this machine has a program, for the tests that run its pipelines.
+fn has(program: &str, arg: &str) -> bool {
+    Command::new(program)
+        .arg(arg)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
+    // A Go module that pins its Go: the workflow says it, and runs its tests.
+    let dir = folder("init-go");
+    std::fs::write(dir.join("go.mod"), "module example.com/sum\n\ngo 1.22\n").unwrap();
+    std::fs::write(
+        dir.join("sum.go"),
+        "package sum\n\nfunc Sum(a, b int) int { return a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("sum_test.go"),
+        "package sum\n\nimport \"testing\"\n\nfunc TestSum(t *testing.T) {\n\tif Sum(2, 3) != 5 {\n\t\tt.Fatal(\"2 + 3\")\n\t}\n}\n",
+    )
+    .unwrap();
+    let out = runix(&dir, &["init"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · go (go.mod) · go 1.22\n"
+    );
+    let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+    assert!(workflow.contains("go: \"1.22\""), "{workflow}");
+    assert!(workflow.contains("- run: go test ./..."), "{workflow}");
+    let out = runix(&dir, &["validate"]);
+    assert_eq!(
+        text(&out.stdout),
+        "✓ workflow valid · 2 jobs · 2 stages · DAG acyclic\n"
+    );
+    if has("go", "version") {
+        // Run with the Go of this machine: its version is not downloaded here.
+        let without = workflow.replace("      toolchains:\n        go: \"1.22\"\n", "");
+        std::fs::write(dir.join(".runix/pipeline.yml"), without).unwrap();
+        let out = runix(&dir, &["pipeline", "run", "--branch", "main"]);
+        let stdout = text(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+        assert!(
+            stdout.contains("tests") && stdout.contains("build"),
+            "{stdout}"
+        );
+        // A test that fails fails the pipeline.
+        std::fs::write(
+            dir.join("sum.go"),
+            "package sum\n\nfunc Sum(a, b int) int { return a - b }\n",
+        )
+        .unwrap();
+        let out = runix(&dir, &["pipeline", "run", "--branch", "main"]);
+        assert!(!out.status.success(), "{}", text(&out.stdout));
+    } else {
+        eprintln!("skipped running: no go here");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A Python project with a test, and Rust beside it: the first one found, the
+    // other said.
+    let dir = folder("init-python");
+    std::fs::write(dir.join("requirements.txt"), "").unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    std::fs::write(
+        dir.join("test_sum.py"),
+        "import unittest\n\nclass Sum(unittest.TestCase):\n    def test_sum(self):\n        self.assertEqual(2 + 3, 5)\n",
+    )
+    .unwrap();
+    let out = runix(&dir, &["init"]);
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · rust (Cargo.toml)\n  also python (requirements.txt): runix init --force --template python\n"
+    );
+    let out = runix(&dir, &["init", "--force", "--template", "python"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · python (requirements.txt)\n  also rust (Cargo.toml): runix init --force --template rust\n"
+    );
+    let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+    assert!(
+        workflow.contains("- run: .venv/bin/python -m unittest discover"),
+        "{workflow}"
+    );
+    if has("python3", "--version") {
+        let out = runix(&dir, &["pipeline", "run"]);
+        let stdout = text(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    } else {
+        eprintln!("skipped running: no python3 here");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
