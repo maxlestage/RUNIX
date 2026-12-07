@@ -505,6 +505,22 @@ runix env show production --json --server http://127.0.0.1:7878
 runix release show 1.4.0 --json --server http://127.0.0.1:7878
 ```
 
+## In a CI
+
+Run by GitHub Actions (`GITHUB_ACTIONS=true`) or GitLab CI (`GITLAB_CI=true`),
+`runix pipeline run` prints the log of each job whole once it ends, in a group of that CI
+that opens on its result (`::group::` on GitHub, a collapsed section on GitLab), so that
+jobs run side by side do not mix their lines. On GitHub, a job that fails is an error
+annotation of the run, one allowed to fail a warning, and the jobs, their results and
+their durations are added to the summary of the step (`GITHUB_STEP_SUMMARY`). What a job
+prints is never read as a command of GitHub: its lines are between `::stop-commands::`
+and a token it cannot guess. Elsewhere, the output is the one of a terminal.
+
+```sh
+# a step of a GitHub Actions workflow
+runix pipeline run --branch "$GITHUB_REF_NAME"
+```
+
 ## RUNIX LAB
 
 ```sh

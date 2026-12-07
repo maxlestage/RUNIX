@@ -34,6 +34,7 @@ mod bench;
 #[cfg(test)]
 mod docs;
 mod doctor;
+mod host;
 mod kubernetes;
 mod profile;
 mod remote;
@@ -3176,11 +3177,20 @@ fn run_pipeline(
         .filter(|j| j.allow_failure)
         .map(|j| j.id.clone())
         .collect();
+    // In a CI (GitHub Actions, GitLab CI): the log of each job whole once it ends, in a
+    // group of that CI, its failure an annotation, the jobs the summary of the step.
+    let ci = host::Host::detect();
+    let held: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
+        Arc::default();
+    let rows: Arc<std::sync::Mutex<Vec<host::Row>>> = Arc::default();
+    let (held_by_print, rows_by_print) = (held.clone(), rows.clone());
     let print = move |event: &Event| {
         let paint = Paint(colour);
         match event {
             Event::Started { job, attempt } if *attempt == 1 => {
-                println!("{} {job}", paint.dim("▸"));
+                if ci.is_none() {
+                    println!("{} {job}", paint.dim("▸"));
+                }
             }
             Event::Started { .. } => {}
             Event::Line { job, stream, text } => {
@@ -3189,7 +3199,13 @@ fn run_pipeline(
                     Stream::Stderr => paint.wrap("33", text),
                     Stream::Stdout => text.clone(),
                 };
-                println!("{} {text}", paint.dim(&format!("{job:<width$} │")));
+                if ci.is_some() {
+                    if let Ok(mut held) = held_by_print.lock() {
+                        held.entry(job.clone()).or_default().push(text);
+                    }
+                } else {
+                    println!("{} {text}", paint.dim(&format!("{job:<width$} │")));
+                }
             }
             Event::Finished(result) => {
                 let id = &result.id;
@@ -3232,12 +3248,13 @@ fn run_pipeline(
                     }
                     Status::Cancelled(why) => format!("{} {id} cancelled: {why}", paint.dim("⊗")),
                 };
-                if allowed.contains(id) && result.status.is_failure() {
-                    println!("{line} {}", paint.dim("(allowed to fail)"));
+                let allowed_to_fail = allowed.contains(id) && result.status.is_failure();
+                let line = if allowed_to_fail {
+                    format!("{line} {}", paint.dim("(allowed to fail)"))
                 } else {
-                    println!("{line}");
-                }
-                if let Some(usage) = &result.usage {
+                    line
+                };
+                let usage = result.usage.as_ref().map(|usage| {
                     let mut said = vec![
                         format!("CPU {:.2}s", usage.cpu_ms as f64 / 1000.0),
                         format!("peak memory {}", size(usage.memory)),
@@ -3245,8 +3262,47 @@ fn run_pipeline(
                     if let Some(disk) = usage.disk {
                         said.push(format!("workspace {}", size(disk)));
                     }
-                    println!("  {}", paint.dim(&said.join(" · ")));
+                    format!("  {}", paint.dim(&said.join(" · ")))
+                });
+                let Some(ci) = ci else {
+                    println!("{line}");
+                    if let Some(usage) = usage {
+                        println!("{usage}");
+                    }
+                    return;
+                };
+                let mut lines = held_by_print
+                    .lock()
+                    .ok()
+                    .and_then(|mut held| held.remove(id))
+                    .unwrap_or_default();
+                lines.extend(usage);
+                let Ok(mut rows) = rows_by_print.lock() else {
+                    return;
+                };
+                print!("{}", host::group(ci, rows.len(), id, &line, &lines));
+                // What it became, without its mark nor its name.
+                let said = line
+                    .split_once(&format!("{id} "))
+                    .map_or(line.as_str(), |(_, rest)| rest)
+                    .to_owned();
+                if result.status.is_failure() {
+                    let level = if allowed_to_fail { "warning" } else { "error" };
+                    if let Some(a) = host::annotation(
+                        ci,
+                        level,
+                        &format!("runix: {id}"),
+                        &format!("{id} {said}"),
+                        None,
+                    ) {
+                        println!("{a}");
+                    }
                 }
+                rows.push(host::Row {
+                    job: id.clone(),
+                    result: said,
+                    duration: seconds(result.duration),
+                });
             }
         }
     };
@@ -3322,6 +3378,23 @@ fn run_pipeline(
     }
     summary.push_str(&format!(" · {} · logs in {logs}", seconds(report.duration)));
     println!("{summary}");
+    if let Some(ci) = ci {
+        let rows = rows
+            .lock()
+            .map(|mut r| std::mem::take(&mut *r))
+            .unwrap_or_default();
+        let title = format!(
+            "RUNIX · pipeline {} {word} · run #{}",
+            plan.name, report.run
+        );
+        if let Err(e) = host::summary(ci, &title, &rows) {
+            eprintln!(
+                "{} the summary of the step is not written: {e}",
+                paint.err("✗")
+            );
+        }
+    }
+    drop(held);
     code
 }
 
