@@ -728,6 +728,22 @@ enum Command {
         /// teams, matrix), each with its events, pipelines, branches, environments.
         #[arg(long)]
         notify: Option<PathBuf>,
+        /// Sign in to the web interface with an identity provider too (OpenID
+        /// Connect): its issuer. Needs --oidc-client-id, --oidc-allow and --public-url
+        /// (the provider sends people back to PUBLIC_URL/login/oidc/callback). The
+        /// secret of a confidential client: RUNIX_OIDC_CLIENT_SECRET.
+        #[arg(long, requires_all = ["oidc_client_id", "oidc_allow", "public_url"])]
+        oidc_issuer: Option<String>,
+        /// This server as a client of the identity provider.
+        #[arg(long, requires = "oidc_issuer")]
+        oidc_client_id: Option<String>,
+        /// Who may sign in with the identity provider: an email address the provider
+        /// verified, or every address of a domain (`@acme.com`). Repeatable.
+        #[arg(long, requires = "oidc_issuer")]
+        oidc_allow: Vec<String>,
+        /// The role of those who sign in with the identity provider.
+        #[arg(long, default_value = "viewer", requires = "oidc_issuer")]
+        oidc_role: String,
         /// An assistant that explains failed jobs (optional): the base of a chat
         /// completions API, such as a local model server
         /// (`http://127.0.0.1:11434/v1`). Its key, if it needs one: RUNIX_ASSISTANT_KEY.
@@ -4272,6 +4288,10 @@ fn main() -> ExitCode {
             forge_token,
             public_url,
             notify,
+            oidc_issuer,
+            oidc_client_id,
+            oidc_allow,
+            oidc_role,
             assistant_url,
             assistant_model,
             assistant_lines,
@@ -4312,6 +4332,28 @@ fn main() -> ExitCode {
                 quotas,
                 public_badges,
                 forge_token,
+                oidc: match (oidc_issuer, oidc_client_id) {
+                    (Some(issuer), Some(client_id)) => {
+                        let Some(role) = runix_auth::Role::parse(&oidc_role) else {
+                            eprintln!(
+                                "{} --oidc-role: owner, admin, maintainer, developer, viewer, runner-admin or security-admin",
+                                paint.err("✗")
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        Some(runix_api::Oidc {
+                            issuer,
+                            client_id,
+                            client_secret: std::env::var("RUNIX_OIDC_CLIENT_SECRET")
+                                .ok()
+                                .filter(|s| !s.is_empty()),
+                            public_url: public_url.clone().unwrap_or_default(),
+                            allow: oidc_allow,
+                            role,
+                        })
+                    }
+                    _ => None,
+                },
                 public_url,
                 notify,
                 assistant: assistant_url.zip(assistant_model).map(|(url, model)| {
@@ -4985,6 +5027,10 @@ mod tests {
 
     #[test]
     fn every_command_that_reads_can_say_it_as_json() {
+        crate::docs::on_a_large_stack(every_command_that_reads_can_say_it_as_json_here);
+    }
+
+    fn every_command_that_reads_can_say_it_as_json_here() {
         fn walk(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
             for sub in command.get_subcommands() {
                 let path = format!("{path} {}", sub.get_name());
@@ -5008,7 +5054,9 @@ mod tests {
 
     #[test]
     fn the_command_line_is_well_formed() {
-        use clap::CommandFactory;
-        Cli::command().debug_assert();
+        crate::docs::on_a_large_stack(|| {
+            use clap::CommandFactory;
+            Cli::command().debug_assert();
+        });
     }
 }

@@ -41,6 +41,7 @@ fn node(
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let node = runix_api::Node {
         name: name.to_owned(),

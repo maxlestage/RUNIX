@@ -52,6 +52,9 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         route,
         "" | "/health"
             | "/login"
+            // Who signs in there is checked where it is handled.
+            | "/login/oidc"
+            | "/login/oidc/callback"
             | "/logout"
             | "/ui.css"
             | "/api/v1/hooks/git"

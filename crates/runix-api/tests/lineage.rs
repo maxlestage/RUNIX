@@ -39,6 +39,7 @@ fn start(data: &Path) -> String {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

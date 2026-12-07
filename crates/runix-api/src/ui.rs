@@ -184,19 +184,28 @@ fn to_login() -> Response {
     Redirect::to("/login").into_response()
 }
 
-fn login_page(code: StatusCode, error: Option<&str>) -> Response {
+fn login_page(code: StatusCode, error: Option<&str>, oidc: bool) -> Response {
     let mut body = String::from(
         "<form class=\"login\" method=\"post\" action=\"/login\"><h1>Sign in</h1><p class=\"sub\">With a token of this RUNIX server.</p>",
     );
     if let Some(error) = error {
         let _ = write!(body, "<p class=\"error\" role=\"alert\">{}</p>", esc(error));
     }
-    body.push_str("<label for=\"token\">Token</label><input id=\"token\" name=\"token\" type=\"password\" autocomplete=\"current-password\" required autofocus><button>Sign in</button></form>");
+    body.push_str("<label for=\"token\">Token</label><input id=\"token\" name=\"token\" type=\"password\" autocomplete=\"current-password\" required autofocus><button>Sign in</button>");
+    if oidc {
+        body.push_str("<p class=\"sub\">Or <a href=\"/login/oidc\">sign in with your identity provider</a>.</p>");
+    }
+    body.push_str("</form>");
     page(code, "Sign in", false, false, &body)
 }
 
-pub(crate) async fn login_form() -> Response {
-    login_page(StatusCode::OK, None)
+/// The sign-in page, saying why signing in did not go through.
+pub(crate) fn login_refused(server: &Shared, code: StatusCode, why: &str) -> Response {
+    login_page(code, Some(why), server.config.oidc.is_some())
+}
+
+pub(crate) async fn login_form(State(server): State<Shared>) -> Response {
+    login_page(StatusCode::OK, None, server.config.oidc.is_some())
 }
 
 #[derive(serde::Deserialize)]
@@ -204,21 +213,22 @@ pub(crate) struct Login {
     token: String,
 }
 
-pub(crate) async fn login(
-    State(server): State<Shared>,
-    headers: HeaderMap,
-    Form(form): Form<Login>,
+/// A session opened for `who`, its cookie set on the way to the overview. Come back from
+/// an identity provider (`from_elsewhere`), on a page that goes on by itself rather
+/// than a redirection: the navigation began on another site, and the cookie
+/// (`SameSite=Strict`) is sent only from the next page on.
+pub(crate) async fn open_session(
+    server: &Shared,
+    headers: &HeaderMap,
+    who: runix_auth::Identity,
+    from_elsewhere: bool,
 ) -> Response {
-    let Some(who) = server.identity(&form.token) else {
-        return login_page(
-            StatusCode::UNAUTHORIZED,
-            Some("This token is not valid here."),
-        );
-    };
+    let name = who.name.clone();
     let Ok(value) = secret() else {
-        return login_page(
+        return login_refused(
+            server,
             StatusCode::INTERNAL_SERVER_ERROR,
-            Some("No randomness on this server."),
+            "No randomness on this server.",
         );
     };
     server.inner.lock().await.sessions.push(Session {
@@ -235,11 +245,43 @@ pub(crate) async fn login(
         SESSION.as_secs(),
         if secure { "; Secure" } else { "" }
     );
-    let mut response = Redirect::to("/").into_response();
+    let mut response = if from_elsewhere {
+        let mut response = page(
+            StatusCode::OK,
+            "Signed in",
+            false,
+            false,
+            &format!(
+                "<section class=\"login\"><h1>Signed in</h1><p class=\"sub\">As {}. <a href=\"/\">Go on</a>.</p></section>",
+                esc(&name)
+            ),
+        );
+        response
+            .headers_mut()
+            .insert("refresh", HeaderValue::from_static("0; url=/"));
+        response
+    } else {
+        Redirect::to("/").into_response()
+    };
     if let Ok(v) = HeaderValue::from_str(&set) {
         response.headers_mut().insert(header::SET_COOKIE, v);
     }
     response
+}
+
+pub(crate) async fn login(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<Login>,
+) -> Response {
+    let Some(who) = server.identity(&form.token) else {
+        return login_refused(
+            &server,
+            StatusCode::UNAUTHORIZED,
+            "This token is not valid here.",
+        );
+    };
+    open_session(&server, &headers, who, false).await
 }
 
 pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> Response {

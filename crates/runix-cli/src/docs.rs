@@ -108,6 +108,10 @@ fn shell_words() {
 
 #[test]
 fn every_command_line_of_the_docs_is_one_runix_reads() {
+    on_a_large_stack(every_command_line_of_the_docs_is_one_runix_reads_here);
+}
+
+fn every_command_line_of_the_docs_is_one_runix_reads_here() {
     let lines = command_lines();
     assert!(lines.len() > 50, "{}", lines.len());
     for (page, words) in lines {
@@ -117,8 +121,24 @@ fn every_command_line_of_the_docs_is_one_runix_reads() {
     }
 }
 
+/// Runs `test` on a thread of a large stack: the whole command line, walked through in
+/// a debug build, does not hold in the 2 MiB of a thread of the tests.
+pub(crate) fn on_a_large_stack(test: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(test)
+        .expect("a thread");
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 #[test]
 fn every_command_is_documented() {
+    on_a_large_stack(every_command_is_documented_here);
+}
+
+fn every_command_is_documented_here() {
     fn leaves(command: &clap::Command, path: Vec<String>, out: &mut Vec<Vec<String>>) {
         let subcommands: Vec<&clap::Command> = command
             .get_subcommands()

@@ -65,6 +65,8 @@ pub struct ServerOptions {
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
     pub notify: Option<PathBuf>,
+    /// `--oidc-issuer` and the rest.
+    pub oidc: Option<runix_api::Oidc>,
     pub assistant: Option<runix_api::Assistant>,
     /// The file of the peers (`--peers`).
     pub peers: Option<std::path::PathBuf>,
@@ -130,6 +132,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         forge_token,
         public_url,
         notify,
+        oidc,
         assistant,
         peers,
         git_credentials,
@@ -311,6 +314,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         policy,
         forge,
         notify,
+        oidc,
     };
     // Written without failing: nobody may be reading the output of a server.
     let ready = |address| {

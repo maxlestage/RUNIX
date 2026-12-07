@@ -127,6 +127,7 @@ fn cargo_publishes_builds_yanks_and_searches_with_the_registry() {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let server = serve(runix_api::router(config));
     let made = http()
@@ -362,6 +363,7 @@ fn published_crates_outlive_their_server() {
                         policy: runix_api::Policy::default(),
                         forge: runix_api::Forge::default(),
                         notify: runix_notifications::Settings::default(),
+                        oidc: None,
                     };
                     let app = runix_api::open(config, db).await.unwrap();
                     ready.send(()).unwrap();

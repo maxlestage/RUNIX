@@ -27,6 +27,7 @@ fn start_on(url: &str) -> String {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let url = url.to_owned();
     let (ready, started) = std::sync::mpsc::channel();
@@ -222,6 +223,7 @@ fn start() -> String {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()

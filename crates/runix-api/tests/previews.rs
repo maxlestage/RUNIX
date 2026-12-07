@@ -186,6 +186,7 @@ fn setup(name: &str, expires: Option<u64>) -> Setup {
             public_url: Some("https://ci.example.org".into()),
         },
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let server = serve(runix_api::router(config));
     let os = std::env::consts::OS;

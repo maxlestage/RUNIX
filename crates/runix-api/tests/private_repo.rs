@@ -197,6 +197,7 @@ fn server(name: &str, credentials: Vec<GitCredential>) -> String {
         },
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     serve(runix_api::router(config))
 }

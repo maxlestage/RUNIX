@@ -140,6 +140,7 @@ fn each_role_does_what_it_may_and_no_more() {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let api = Api(serve(runix_api::router(config)));
 
@@ -352,6 +353,7 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let api = Api(serve(runix_api::router(config)));
     let submit = |token: &str, repository: &str| {
@@ -593,6 +595,7 @@ fn an_invitation_gives_one_token_once() {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let api = Api(serve(runix_api::router(config)));
     let invite = |by: &str, body: Value| api.send("POST", by, protocol::INVITATIONS, &body);
@@ -717,6 +720,7 @@ fn the_members_of_a_team_take_its_role_and_projects() {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let api = Api(serve(runix_api::router(config)));
     let pipeline = |repository: &str| -> u64 {

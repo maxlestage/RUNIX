@@ -36,6 +36,7 @@ fn start(url: &str, data: &Path) -> String {
         otlp: None,
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
+        oidc: None,
         notify: Default::default(),
     };
     let url = url.to_owned();

@@ -95,6 +95,7 @@ fn a_digest_sums_up_and_a_slow_job_is_said() {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: settings,
+        oidc: None,
     };
     let server = serve(runix_api::router(config));
     let repo = temp("repo");
