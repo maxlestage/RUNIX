@@ -127,6 +127,7 @@ fn a_pipeline_reports_its_state_on_its_commit() {
             public_url: Some("https://ci.example.org/".into()),
         },
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let server = serve(runix_api::router(config));
 

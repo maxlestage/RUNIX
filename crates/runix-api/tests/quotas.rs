@@ -59,6 +59,7 @@ fn start_notifying(
             ..runix_api::Policy::default()
         },
         forge: runix_api::Forge::default(),
+        oidc: None,
         notify,
     };
     let database = database.map(str::to_owned);

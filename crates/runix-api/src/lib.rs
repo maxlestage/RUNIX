@@ -37,6 +37,8 @@ mod notify;
 mod npm;
 mod observe;
 mod oci;
+mod oidc;
+pub use oidc::Oidc;
 mod openapi;
 mod pages;
 mod policies;
@@ -112,6 +114,8 @@ pub struct Config {
     pub forge: Forge,
     /// Where the notifications go, and when a job is stuck (`--notify`).
     pub notify: runix_notifications::Settings,
+    /// Signing in to the web interface with an identity provider (OpenID Connect).
+    pub oidc: Option<Oidc>,
 }
 
 /// The security policies of the releases.
@@ -649,6 +653,8 @@ struct Server {
     projects: std::sync::RwLock<Vec<runix_auth::Project>>,
     /// The security policies, as they are now.
     rules: std::sync::RwLock<policies::Rules>,
+    /// The sign-ins begun at the identity provider.
+    oidc: std::sync::Mutex<Vec<oidc::Pending>>,
 }
 
 type Shared = Arc<Server>;
@@ -676,6 +682,7 @@ pub fn router(config: Config) -> Router {
         teams: Default::default(),
         projects: Default::default(),
         rules: std::sync::RwLock::new(policies::Rules::of(&config.policy)),
+        oidc: Default::default(),
         config,
     })
 }
@@ -912,6 +919,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         teams: std::sync::RwLock::new(teams),
         projects: std::sync::RwLock::new(projects),
         rules: std::sync::RwLock::new(rules),
+        oidc: Default::default(),
     }))
 }
 
@@ -1041,6 +1049,8 @@ fn routes(server: Server) -> Router {
         .route("/", get(ui::home))
         .route("/ui.css", get(ui::css))
         .route("/login", get(ui::login_form).post(ui::login))
+        .route("/login/oidc", get(oidc::begin))
+        .route("/login/oidc/callback", get(oidc::callback))
         .route("/logout", post(ui::logout))
         .route("/pipelines/{pipeline}", get(ui::pipeline))
         .route("/pipelines/{pipeline}/replay", post(ui::replay))

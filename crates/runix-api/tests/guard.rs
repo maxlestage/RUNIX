@@ -23,6 +23,7 @@ fn config(name: &str, limits: runix_api::Limits) -> runix_api::Config {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     }
 }
 

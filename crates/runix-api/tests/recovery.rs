@@ -36,6 +36,7 @@ fn config() -> runix_api::Config {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     }
 }
 

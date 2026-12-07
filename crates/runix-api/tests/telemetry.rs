@@ -173,6 +173,7 @@ fn the_trace_of_a_pipeline_reaches_a_real_collector() {
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

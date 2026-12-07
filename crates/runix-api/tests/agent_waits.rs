@@ -68,6 +68,7 @@ fn an_agent_waits_for_a_server_that_starts_after_it() {
             policy: runix_api::Policy::default(),
             forge: runix_api::Forge::default(),
             notify: runix_notifications::Settings::default(),
+            oidc: None,
         };
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

@@ -232,6 +232,7 @@ fn bitbucket_starts_pipelines_and_is_told_their_results() {
             public_url: Some("https://ci.example.org".into()),
         },
         notify: runix_notifications::Settings::default(),
+        oidc: None,
     };
     let server = serve(runix_api::router(config));
     let repo = temp("repo");

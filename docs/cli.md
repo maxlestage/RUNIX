@@ -180,6 +180,7 @@ not.
 ```sh
 runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix --data /var/lib/runix
 runix server --database postgres://runix@db/runix --node a --advertise http://10.0.0.1:7878
+runix server --oidc-issuer https://accounts.google.com --oidc-client-id runix-web --oidc-allow @acme.com --oidc-role developer --public-url https://ci.acme.com
 runix agent run --server http://ci.example.org:7878 --capacity 2
 runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mini
 runix agent install --server https://ci.example.org --capacity 2 --start
@@ -272,6 +273,13 @@ SHA-256 is the one the server recorded when it received it. A path that would le
 folder (`..`, a root) is refused, whatever the server says. `--json` lists each file
 with its artifact, size, SHA-256 and where it went. `runix artifacts verify` then checks
 the files against the signature of the server.
+
+With `--oidc-issuer`, people sign in to the web interface with an identity provider
+too (OpenID Connect): the server is its client `--oidc-client-id` (a confidential one
+with `RUNIX_OIDC_CLIENT_SECRET`), the provider sends them back to
+`PUBLIC_URL/login/oidc/callback`, and only the emails it verified that `--oidc-allow`
+names (an address, or `@domain`; repeatable) get a session, of the role `--oidc-role`
+(`viewer` by default). Tokens still sign in as before.
 
 `runix kubernetes manifests` writes the manifests of a server and its agents for a
 Kubernetes cluster (see [operations](operations.md#on-kubernetes)): the server on a

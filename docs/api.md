@@ -2,8 +2,9 @@
 
 The server speaks JSON over HTTP. A person or a tool sends a token of the server
 (`Authorization: Bearer TOKEN`); an agent registers with that token, then sends the
-secret the server gave it. The web interface signs in with the token and keeps a
-session in an `HttpOnly`, `SameSite=Strict` cookie.
+secret the server gave it. The web interface signs in with the token, or with an
+identity provider (OpenID Connect), and keeps a session in an `HttpOnly`,
+`SameSite=Strict` cookie.
 
 Each token has a role, and each route asks for a permission; a token whose role does
 not give it is refused (403, saying which permission is missing). The tokens the server
@@ -166,7 +167,9 @@ everything but `/api/v1/nodes`.
 | `GET` | `/badge.svg` | token, or `token=` in the query (none with `--public-badges`) | The badge of a branch (`?branch=`, `pipeline=`, `label=`): an SVG image of its last pipeline that ended |
 | `GET` | `/` | web session | The web interface: an overview (pipelines by state, success rate, mean time, agents, memory of their machines, alerts, latest deployments), the pipelines and the agents |
 | `GET` | `/ui.css` | none | Its style sheet |
-| `GET` | `/login` | none | The sign-in page |
+| `GET` | `/login` | none | The sign-in page; with an identity provider (`--oidc-issuer`), a link to sign in with it |
+| `GET` | `/login/oidc` | none | To the identity provider (OpenID Connect, authorization code flow): a `state` bound to this browser by an `HttpOnly`, `SameSite=Lax` cookie, a `nonce`, PKCE (`S256`); 404 without a provider, 502 when it does not answer |
+| `GET` | `/login/oidc/callback` | none (the provider's answer) | Back from the provider: once, in the browser that began it (400 otherwise), the code traded for an ID token (as a confidential client with `RUNIX_OIDC_CLIENT_SECRET`), which must be signed by a key of the provider (RSA, ECDSA, EdDSA; never a shared secret), of its issuer, for this client, not expired, with the nonce, naming an email the provider verified that `--oidc-allow` allows (403 with why otherwise); then a session of the `--oidc-role` role, named by that email |
 | `POST` | `/login` | none | Sign in with a token |
 | `POST` | `/logout` | web session | Sign out |
 | `GET` | `/system` | web session (admin) | The server's own log, its last 1000 events, each line dated and of its level, errors and warnings counted |

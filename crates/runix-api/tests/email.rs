@@ -154,6 +154,7 @@ fn a_stuck_job_and_a_failure_arrive_by_email() {
             public_url: Some("https://ci.example.org".into()),
         },
         notify: settings,
+        oidc: None,
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
