@@ -188,7 +188,7 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
 /// Why a token limited to some projects may not make this request, if it may not: it
 /// reaches the pipelines of its projects (their jobs, logs, artifacts…), the list of
 /// pipelines and their analytics (theirs only), a new pipeline of one of them, their secrets as its role
-/// allows, and who it is; nothing that belongs to every project (agents, environments,
+/// allows, their projects as its role allows, and who it is; nothing that belongs to every project (agents, environments,
 /// releases, registries, tokens…).
 async fn beyond(
     server: &Shared,
@@ -220,8 +220,8 @@ async fn beyond(
     // The lists, a new pipeline and the secrets of a repository are checked where they
     // are handled.
     let reached = match route {
-        protocol::PIPELINES | protocol::SECRETS => true,
-        "/api/v1/secrets/{name}" => true,
+        protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS => true,
+        "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // The analytics count the pipelines of its projects only.
         protocol::WHOAMI | "/" | "/analytics" | "/notifications" | protocol::NOTIFICATIONS => {
             method == Method::GET || method == Method::HEAD

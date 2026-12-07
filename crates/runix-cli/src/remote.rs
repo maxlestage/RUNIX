@@ -3184,6 +3184,97 @@ pub fn teams(command: crate::TeamCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
+/// `runix project …`.
+pub fn projects(command: crate::ProjectCommand, paint: &Paint) -> ExitCode {
+    use crate::ProjectCommand as C;
+    let (server, token) = match &command {
+        C::Create { server, token, .. }
+        | C::List { server, token, .. }
+        | C::Delete { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let pipelines = |n: usize| match n {
+        0 => "no pipeline".to_owned(),
+        1 => "1 pipeline".to_owned(),
+        n => format!("{n} pipelines"),
+    };
+    let result = match command {
+        C::Create {
+            repository,
+            description,
+            json: as_json,
+            ..
+        } => api
+            .post(
+                protocol::PROJECTS,
+                &runix_auth::NewProject {
+                    repository,
+                    description,
+                },
+            )
+            .and_then(parse::<runix_auth::Project>)
+            .map(|p| {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
+                } else {
+                    println!(
+                        "{} project {} · {} · {}",
+                        paint.ok("✓"),
+                        p.name,
+                        p.repository,
+                        pipelines(p.pipelines)
+                    );
+                }
+            }),
+        C::List { json: as_json, .. } => api
+            .get(protocol::PROJECTS)
+            .and_then(parse::<Vec<runix_auth::Project>>)
+            .map(|list| {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&list).unwrap_or_default()
+                    );
+                    return;
+                }
+                if list.is_empty() {
+                    println!("no project");
+                }
+                for p in list {
+                    println!(
+                        "{} · {} · {}{} · made by {} {}",
+                        p.name,
+                        p.repository,
+                        pipelines(p.pipelines),
+                        p.description
+                            .as_deref()
+                            .map(|d| format!(" · {d}"))
+                            .unwrap_or_default(),
+                        p.created_by,
+                        crate::ago(p.created_at)
+                    );
+                }
+            }),
+        C::Delete { name, .. } => api
+            .delete(&format!(
+                "{}/{}",
+                protocol::PROJECTS,
+                name.trim_matches('/')
+            ))
+            .and_then(parse::<runix_auth::Project>)
+            .map(|p| {
+                println!(
+                    "{} project {} removed (its pipelines stay)",
+                    paint.ok("✓"),
+                    p.name
+                );
+            }),
+    };
+    done(result, paint)
+}
+
 /// ` for acme/app, acme/*` when a token is limited to some projects.
 fn only(projects: &[String]) -> String {
     if projects.is_empty() {

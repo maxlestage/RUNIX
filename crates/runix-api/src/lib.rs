@@ -37,6 +37,7 @@ mod npm;
 mod observe;
 mod oci;
 mod policies;
+mod projects;
 mod pypi;
 mod registry;
 mod releases;
@@ -641,6 +642,8 @@ struct Server {
     invitations: std::sync::RwLock<Vec<invitations::Invitation>>,
     /// The teams, whose role and projects their members take.
     teams: std::sync::RwLock<Vec<runix_auth::Team>>,
+    /// The projects made (`runix project create`).
+    projects: std::sync::RwLock<Vec<runix_auth::Project>>,
     /// The security policies, as they are now.
     rules: std::sync::RwLock<policies::Rules>,
 }
@@ -668,6 +671,7 @@ pub fn router(config: Config) -> Router {
         named: Default::default(),
         invitations: Default::default(),
         teams: Default::default(),
+        projects: Default::default(),
         rules: std::sync::RwLock::new(policies::Rules::of(&config.policy)),
         config,
     })
@@ -782,6 +786,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         }
     }
     let teams = db.teams().await?;
+    let projects = db.projects().await?;
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
@@ -902,6 +907,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         named: std::sync::RwLock::new(named),
         invitations: std::sync::RwLock::new(invited),
         teams: std::sync::RwLock::new(teams),
+        projects: std::sync::RwLock::new(projects),
         rules: std::sync::RwLock::new(rules),
     }))
 }
@@ -1069,6 +1075,14 @@ fn routes(server: Server) -> Router {
         .route(protocol::WHOAMI, get(access::whoami))
         .route(protocol::TOKENS, get(access::list).post(access::create))
         .route(protocol::TEAMS, get(teams::list))
+        .route(
+            protocol::PROJECTS,
+            get(projects::list).post(projects::create),
+        )
+        .route(
+            "/api/v1/projects/{*name}",
+            axum::routing::delete(projects::remove),
+        )
         .route(protocol::ORGANISATIONS, get(organisations))
         .route(protocol::POLICIES, get(policies::list).put(policies::set))
         .route(
@@ -2957,6 +2971,23 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
                 held: 0,
                 quota: None,
             });
+    }
+    // Those of the projects made, even without a pipeline yet.
+    for project in projects::all(&server) {
+        let name = runix_auth::organisation_of(&project.repository);
+        let view = all
+            .entry(name.clone())
+            .or_insert_with(|| protocol::OrganisationView {
+                name,
+                projects: Vec::new(),
+                pipelines: 0,
+                running: 0,
+                held: 0,
+                quota: None,
+            });
+        if !view.projects.contains(&project.name) {
+            view.projects.push(project.name);
+        }
     }
     for p in &inner.pipelines {
         let name = runix_auth::organisation_of(&p.source.repository);

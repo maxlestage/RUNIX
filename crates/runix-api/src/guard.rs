@@ -212,6 +212,12 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("DELETE", "/api/v1/agents/{agent}") => ("agent.revoke".to_owned(), on("agent")),
         ("PUT", "/api/v1/teams/{name}") => ("team.set".to_owned(), on("team")),
         ("DELETE", "/api/v1/teams/{name}") => ("team.delete".to_owned(), on("team")),
+        ("POST", protocol::PROJECTS) => ("project.create".to_owned(), None),
+        ("DELETE", "/api/v1/projects/{*name}") => (
+            "project.delete".to_owned(),
+            path.strip_prefix("/api/v1/projects/")
+                .map(|name| format!("project {name}")),
+        ),
         ("POST", protocol::INVITATIONS) => ("invitation.create".to_owned(), None),
         ("DELETE", "/api/v1/invitations/{id}") => {
             ("invitation.revoke".to_owned(), on("invitation"))
@@ -781,6 +787,14 @@ mod audit_tests {
                 "organisation.quota".into(),
                 Some("organisation acme".into())
             )
+        );
+        assert_eq!(
+            d(
+                Method::DELETE,
+                "/api/v1/projects/{*name}",
+                "/api/v1/projects/acme/app"
+            ),
+            ("project.delete".into(), Some("project acme/app".into()))
         );
         assert_eq!(
             d(Method::PUT, protocol::POLICIES, protocol::POLICIES),

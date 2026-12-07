@@ -676,6 +676,16 @@ when it is removed (`runix team delete backend`), their tokens are refused from 
 Who changes or removes a team must be able to give the role it had and the one it gets,
 as for a token. `runix team list` says the members of each team.
 
+A project is made from its repository: `runix project create
+https://github.com/acme/app.git` (an owner or an admin), named by the path of the
+repository, `acme/app`, the name that tokens, teams and secrets are restricted to.
+Whatever the address of the repository (`git@github.com:acme/app`), it is made once. It
+is then in its organisation (`runix org list`) before its first pipeline, and `runix
+project list` says the pipelines of each one; a token limited to some projects sees
+theirs only, and makes or removes no other. `runix project delete acme/app` removes it,
+not its pipelines. The projects are kept in PostgreSQL, and each one made or removed is in
+the audit trail (`project.create`, `project.delete`).
+
 ### Debugging a job
 
 `runix job debug 12 test --server …` runs the job `test` of pipeline 12 again, as

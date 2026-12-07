@@ -1226,6 +1226,38 @@ impl Db {
             .collect()
     }
 
+    /// Keeps a project made.
+    pub async fn save_project(&self, project: &runix_auth::Project) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO projects (name, body) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET body = $2",
+        )
+        .bind(&project.name)
+        .bind(Json(project))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a project.
+    pub async fn delete_project(&self, name: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM projects WHERE name = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The projects made, by name.
+    pub async fn projects(&self) -> Result<Vec<runix_auth::Project>, Error> {
+        let rows = sqlx::query("SELECT body FROM projects ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("project", row.try_get("body")?))
+            .collect()
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(

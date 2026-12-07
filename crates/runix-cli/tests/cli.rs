@@ -3906,3 +3906,145 @@ fn a_runner_registered_once_runs_without_a_token_and_stays_the_same_agent() {
     assert!(!agents().contains("agent-2"), "{}", agents());
     drop(server);
 }
+
+#[test]
+fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-project-token-0123456789";
+    let dir = folder("project");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let run = |args: &[&str], token: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", token)
+            .env("RUNIX_CONFIG", dir.join("no-profile.toml"))
+            .env_remove("RUNIX_PROFILE")
+            .output()
+            .unwrap();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+
+    let (ok, out, err) = run(&["project", "list"], TOKEN);
+    assert!(ok && out.trim() == "no project", "{out}{err}");
+    // Its name is the path of its repository.
+    let (ok, out, err) = run(
+        &[
+            "project",
+            "create",
+            "https://github.com/Acme/App.git",
+            "--description",
+            "The app",
+        ],
+        TOKEN,
+    );
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("project acme/app · https://github.com/Acme/App.git · no pipeline"),
+        "{out}"
+    );
+    // Once only, whatever the address of its repository.
+    let (ok, _, err) = run(&["project", "create", "git@github.com:acme/app"], TOKEN);
+    assert!(!ok && err.contains("exists already"), "{err}");
+    // Not a repository of a project.
+    let (ok, _, err) = run(&["project", "create", "https://github.com/acme"], TOKEN);
+    assert!(!ok && err.contains("is not a repository"), "{err}");
+    let (ok, out, err) = run(
+        &[
+            "project",
+            "create",
+            "git@gitlab.com:acme/tools/cli.git",
+            "--json",
+        ],
+        TOKEN,
+    );
+    assert!(ok, "{err}");
+    let made: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(made["name"], "acme/tools/cli");
+    assert_eq!(made["created_by"], "server");
+
+    // In its organisation, without a pipeline.
+    let (ok, out, err) = run(&["org", "list"], TOKEN);
+    assert!(ok, "{err}");
+    assert!(out.contains("acme") && out.contains("acme/app"), "{out}");
+
+    // A token limited to a project sees it only, and makes none beyond it.
+    let (ok, out, err) = run(
+        &[
+            "token",
+            "create",
+            "app-maintainer",
+            "--role",
+            "admin",
+            "--projects",
+            "acme/app",
+        ],
+        TOKEN,
+    );
+    assert!(ok, "{err}");
+    let limited = out
+        .split_whitespace()
+        .find(|w| w.len() >= 32 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_owned();
+    let (ok, out, err) = run(&["project", "list", "--json"], &limited);
+    assert!(ok, "{err}");
+    let seen: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let names: Vec<&str> = seen
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["acme/app"]);
+    let (ok, _, err) = run(
+        &["project", "create", "https://github.com/acme/web"],
+        &limited,
+    );
+    assert!(
+        !ok && err.contains("limited to the projects acme/app"),
+        "{err}"
+    );
+    let (ok, _, err) = run(&["project", "delete", "acme/tools/cli"], &limited);
+    assert!(
+        !ok && err.contains("limited to the projects acme/app"),
+        "{err}"
+    );
+
+    // Removed, then listed no more; a project it does not know is an error.
+    let (ok, out, err) = run(&["project", "delete", "acme/tools/cli"], TOKEN);
+    assert!(
+        ok && out.contains("project acme/tools/cli removed"),
+        "{out}{err}"
+    );
+    let (ok, out, _) = run(&["project", "list"], TOKEN);
+    assert!(
+        ok && out.contains("acme/app") && !out.contains("acme/tools/cli"),
+        "{out}"
+    );
+    let (ok, _, err) = run(&["project", "delete", "acme/tools/cli"], TOKEN);
+    assert!(!ok && err.contains("no project acme/tools/cli"), "{err}");
+}

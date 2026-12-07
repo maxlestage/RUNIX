@@ -115,6 +115,9 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/teams` | token | The teams: name, role, projects, maker, and the tokens of their members that still work |
 | `PUT` | `/api/v1/teams/{name}` | token | Make or change one: `{ role, projects }`; its members take them at once, and their web sessions end |
 | `DELETE` | `/api/v1/teams/{name}` | token | Remove one: the tokens of its members are refused from then on |
+| `GET` | `/api/v1/projects` | token | The projects the token reaches: name (the path of the repository), repository, description, maker, and their pipelines |
+| `POST` | `/api/v1/projects` | token | Make one from its repository: `{ repository, description }`; `409` if it exists, `403` beyond the projects of the token |
+| `DELETE` | `/api/v1/projects/{*name}` | token | Remove one (`acme/app`); its pipelines stay |
 | `GET` | `/api/v1/invitations` | token | The invitations: id, role, projects, maker, expiry, who took them, revocation (never their codes) |
 | `POST` | `/api/v1/invitations` | token | Invite: `{ role, projects, expires_in }` or `{ team, expires_in }` (seconds, 7 days when absent); its code is in the answer, only there |
 | `DELETE` | `/api/v1/invitations/{id}` | token | Revoke one not taken yet |
