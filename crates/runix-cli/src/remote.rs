@@ -3663,42 +3663,11 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
             ..
         } => (|| {
             let target = output.unwrap_or_else(|| PathBuf::from(&file));
-            let mut r = transfers()
-                .get(format!("{base}/{package}/{version}/{file}"))
-                .header("Authorization", &calls.auth)
-                .call()
-                .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
-            if r.status() != 200 {
-                return Err(format!(
-                    "refused ({}): {}",
-                    r.status().as_u16(),
-                    r.body_mut().read_to_string().unwrap_or_default()
-                ));
-            }
-            let expected = r
-                .headers()
-                .get("x-checksum-sha256")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-                .ok_or("the server gave no SHA-256")?;
-            let part = target.with_extension("part");
-            let written = (|| {
-                let mut out = std::fs::File::create(&part)?;
-                std::io::copy(&mut r.body_mut().as_reader(), &mut out)?;
-                out.sync_all()
-            })();
-            if let Err(e) = written {
-                let _ = std::fs::remove_file(&part);
-                return Err(format!("{}: {e}", target.display()));
-            }
-            let got = runix_artifacts::sha256_of(&part).map_err(|e| e.to_string())?;
-            if got != expected {
-                let _ = std::fs::remove_file(&part);
-                return Err(format!(
-                    "{file} arrived as {got}, not the {expected} the server keeps: not written"
-                ));
-            }
-            std::fs::rename(&part, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+            let got = fetch(
+                &calls,
+                &format!("{base}/{package}/{version}/{file}"),
+                &target,
+            )?;
             println!(
                 "{} {} · sha256 {got} checked",
                 paint.ok("✓"),
@@ -3742,6 +3711,169 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
             Ok(())
         })(),
     };
+    done(result, paint)
+}
+
+/// A file of the generic registry written to `target` only once its SHA-256 is the
+/// one the server keeps (beside it first); that SHA-256.
+fn fetch(calls: &Calls, url: &str, target: &Path) -> Result<String, String> {
+    let mut r = transfers()
+        .get(url)
+        .header("Authorization", &calls.auth)
+        .call()
+        .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+    if r.status() != 200 {
+        return Err(format!(
+            "refused ({}): {}",
+            r.status().as_u16(),
+            r.body_mut().read_to_string().unwrap_or_default()
+        ));
+    }
+    let expected = r
+        .headers()
+        .get("x-checksum-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .ok_or("the server gave no SHA-256")?;
+    let part = target.with_extension("part");
+    let written = (|| {
+        let mut out = std::fs::File::create(&part)?;
+        std::io::copy(&mut r.body_mut().as_reader(), &mut out)?;
+        out.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", target.display()));
+    }
+    let got = runix_artifacts::sha256_of(&part).map_err(|e| e.to_string())?;
+    if got != expected {
+        let _ = std::fs::remove_file(&part);
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!(
+            "{name} arrived as {got}, not the {expected} the server keeps: not written"
+        ));
+    }
+    std::fs::rename(&part, target).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(got)
+}
+
+/// A version as numbers (`1.2.3`, `v1.2.3`, `1.2`), to compare; none for another form
+/// (`nightly`), which is never taken for newer.
+pub(crate) fn version_numbers(version: &str) -> Option<Vec<u64>> {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let numbers: Option<Vec<u64>> = version.split('.').map(|n| n.parse().ok()).collect();
+    numbers.filter(|n| !n.is_empty() && n.len() <= 4)
+}
+
+/// The file of runix for this machine in the generic registry: `runix-OS-ARCH`.
+pub(crate) fn update_file() -> String {
+    format!(
+        "runix-{}-{}{}",
+        std::env::consts::OS,
+        runix_workflow::normalize_arch(std::env::consts::ARCH),
+        std::env::consts::EXE_SUFFIX
+    )
+}
+
+/// `runix update`: the newest version of runix the server keeps for this machine, put
+/// in place of this binary once checked; the old one back if the new one does not run.
+pub fn update(server: &str, token: Option<String>, check: bool, paint: &Paint) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(), String> {
+        let current = env!("CARGO_PKG_VERSION");
+        let file = update_file();
+        let package: runix_registry::generic::Package = match calls.get("/registry/generic/runix") {
+            Ok(text) => parse(text)?,
+            Err(e) if e.starts_with("refused (404)") => {
+                println!(
+                    "{} runix {current} · {} keeps no version of runix (the generic package runix)",
+                    paint.ok("✓"),
+                    calls.server
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let newest = package
+            .versions
+            .iter()
+            .filter(|v| v.files.iter().any(|f| f.file == file))
+            .filter_map(|v| Some((version_numbers(&v.version)?, v)))
+            .max_by(|(a, _), (b, _)| a.cmp(b));
+        let mine = version_numbers(current).unwrap_or_default();
+        let Some((_, version)) = newest.filter(|(n, _)| *n > mine) else {
+            println!(
+                "{} runix {current} is up to date: no newer version for {file} on {}",
+                paint.ok("✓"),
+                calls.server
+            );
+            return Ok(());
+        };
+        if check {
+            println!(
+                "{} runix {} is on {} (this one: {current}): runix update installs it",
+                paint.wrap("33", "↑"),
+                version.version,
+                calls.server
+            );
+            return Ok(());
+        }
+        let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+        let new = binary.with_file_name(format!(".{file}.{}", std::process::id()));
+        let sha = fetch(
+            &calls,
+            &format!(
+                "{}/registry/generic/runix/{}/{file}",
+                calls.server, version.version
+            ),
+            &new,
+        )?;
+        let old =
+            binary.with_file_name(format!(".runix-{current}{}", std::env::consts::EXE_SUFFIX));
+        let swap = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&binary)?.permissions().mode();
+                std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode | 0o111))?;
+            }
+            // The running binary is moved aside (Windows lets it be renamed, not
+            // replaced), then the new one takes its name.
+            std::fs::rename(&binary, &old)?;
+            if let Err(e) = std::fs::rename(&new, &binary) {
+                let _ = std::fs::rename(&old, &binary);
+                return Err(e);
+            }
+            Ok(())
+        })();
+        if let Err(e) = swap {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("{}: {e}", binary.display()));
+        }
+        // It must run: otherwise the old one comes back.
+        let runs = std::process::Command::new(&binary)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !runs {
+            let _ = std::fs::remove_file(&binary);
+            let _ = std::fs::rename(&old, &binary);
+            return Err(format!(
+                "runix {} from {} does not run here: runix {current} kept",
+                version.version, calls.server
+            ));
+        }
+        let _ = std::fs::remove_file(&old);
+        println!(
+            "{} runix {current} → {} · {file} · sha256 {sha} checked · {}",
+            paint.ok("✓"),
+            version.version,
+            binary.display()
+        );
+        Ok(())
+    })();
     done(result, paint)
 }
 
@@ -4839,5 +4971,21 @@ mod download_tests {
         ] {
             assert!(inside(to, artifact, path).is_err(), "{artifact} {path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(version_numbers("0.10.0") > version_numbers("0.9.9"));
+        assert!(version_numbers("v1.2") > version_numbers("1.1.9"));
+        assert_eq!(version_numbers("1.2.3"), Some(vec![1, 2, 3]));
+        assert_eq!(version_numbers("nightly"), None);
+        assert_eq!(version_numbers("1.2.3-rc1"), None);
+        assert_eq!(version_numbers(""), None);
+        assert!(update_file().starts_with("runix-"));
     }
 }

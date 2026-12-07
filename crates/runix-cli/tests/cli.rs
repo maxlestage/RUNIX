@@ -3605,3 +3605,129 @@ fn the_cache_of_the_project_inspected_as_the_next_run_finds_it() {
     assert!(inspect().starts_with("no job of "), "{}", inspect());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn runix_updates_itself_from_its_server_and_comes_back_if_the_new_one_does_not_run() {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-update-token-0123456789";
+    let dir = folder("update");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    // A copy of runix, which updates itself.
+    let installed = dir.join("bin").join("runix");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    let fresh = || std::fs::copy(env!("CARGO_BIN_EXE_runix"), &installed).unwrap();
+    fresh();
+    let run = |program: &Path, args: &[&str]| {
+        let out = Command::new(program)
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let version = |program: &Path| {
+        let out = Command::new(program).arg("--version").output().unwrap();
+        text(&out.stdout).trim().to_owned()
+    };
+    let current = version(&installed);
+    assert_eq!(current, format!("runix {}", env!("CARGO_PKG_VERSION")));
+    let (code, out, _) = run(&installed, &["update"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("keeps no version of runix"), "{out}");
+
+    // Versions put as generic packages: one for this machine, a newer one for another
+    // machine only, and one that does not run.
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let file = format!("runix-{}-{arch}", std::env::consts::OS);
+    let other = if std::env::consts::OS == "linux" {
+        "runix-macos-arm64"
+    } else {
+        "runix-linux-x86_64"
+    };
+    let put = |version: &str, name: &str, script: &str| {
+        let folder = dir.join("put").join(version);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(name);
+        std::fs::write(&path, script).unwrap();
+        let (code, _, err) = run(
+            Path::new(env!("CARGO_BIN_EXE_runix")),
+            &["package", "push", "runix", version, path.to_str().unwrap()],
+        );
+        assert_eq!(code, Some(0), "{err}");
+    };
+    put("99.0.0", &file, "#!/bin/sh\necho \"runix 99.0.0\"\n");
+    put("100.0.0", other, "#!/bin/sh\necho elsewhere\n");
+    put("nightly", &file, "#!/bin/sh\necho nightly\n");
+
+    let (code, out, _) = run(&installed, &["update", "--check"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        out.contains(&format!(
+            "runix 99.0.0 is on {address} (this one: {})",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{out}"
+    );
+    assert_eq!(version(&installed), current, "--check changed nothing");
+    let (code, out, err) = run(&installed, &["update"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!("→ 99.0.0 · {file} · sha256 ")),
+        "{out}"
+    );
+    assert_eq!(version(&installed), "runix 99.0.0");
+    let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0o111, "{mode:o}");
+    // Nothing else left beside it.
+    let left: Vec<_> = std::fs::read_dir(installed.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(left, ["runix"]);
+
+    // A newer one that does not run: the old one stays.
+    fresh();
+    put("101.0.0", &file, "#!/bin/sh\nexit 3\n");
+    let (code, _, err) = run(&installed, &["update"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains("runix 101.0.0 from") && err.contains("does not run here"),
+        "{err}"
+    );
+    assert_eq!(version(&installed), current);
+    let left = std::fs::read_dir(installed.parent().unwrap())
+        .unwrap()
+        .count();
+    assert_eq!(left, 1);
+    drop(server);
+}
