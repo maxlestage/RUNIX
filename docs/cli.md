@@ -5,6 +5,16 @@ agent, and the commands that talk to a server. The commands that talk to a serve
 `--server URL` and read the token from `RUNIX_TOKEN` (`--token` works, but shows the
 token in the list of processes). `runix COMMAND --help` describes every option.
 
+Tab completes the commands, their options and their values once the shell has the
+script of `runix completion` (bash, zsh, fish, powershell or elvish):
+
+```sh
+source <(runix completion bash)                         # in ~/.bashrc
+runix completion zsh > "${fpath[1]}/_runix"             # then restart zsh
+runix completion fish > ~/.config/fish/completions/runix.fish
+runix completion powershell | Out-String | Invoke-Expression   # in $PROFILE
+```
+
 ## The project, on this machine
 
 ```sh
