@@ -417,6 +417,8 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
     assert_eq!(seen, [ours]);
     let (_, all) = api.get(OWNER, protocol::PIPELINES);
     assert_eq!(serde_json::from_str::<Vec<Value>>(&all).unwrap().len(), 2);
+    // The artifacts of their pipelines: a list it may read (none kept yet).
+    assert_eq!(api.get(&acme, protocol::ARTIFACTS), (200, "[]".to_owned()));
 
     // A pipeline of its projects, its jobs, its log; not another's.
     assert_eq!(api.get(&acme, &format!("/api/v1/pipelines/{ours}")).0, 200);

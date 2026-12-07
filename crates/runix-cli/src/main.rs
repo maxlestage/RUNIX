@@ -939,6 +939,35 @@ enum ServerCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum ArtifactsCommand {
+    /// The artifacts the jobs kept, the newest pipeline first: pipeline, job, name,
+    /// files, size, project, branch, commit.
+    List {
+        /// Only those of this project (`owner/name`).
+        #[arg(long)]
+        project: Option<String>,
+        /// Only those of the pipelines of this branch.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Only those of the pipelines of this name.
+        #[arg(long)]
+        pipeline: Option<String>,
+        /// Only the artifacts of this name.
+        #[arg(long)]
+        name: Option<String>,
+        /// This page of the list, from 1.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        page: Option<u32>,
+        /// How many a page holds (100 at most; 30 by default).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+        per_page: Option<u32>,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Collect now (the server does every ten minutes): expire what is due, delete the
     /// files nothing references any more.
     Collect {
@@ -3651,6 +3680,35 @@ fn main() -> ExitCode {
                 branch,
                 name,
                 state,
+                artifact: None,
+                page,
+                per_page,
+            },
+            json,
+            &paint,
+        ),
+        Command::Artifacts {
+            command:
+                ArtifactsCommand::List {
+                    project,
+                    branch,
+                    pipeline,
+                    name,
+                    page,
+                    per_page,
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::artifacts(
+            &server,
+            token,
+            remote::Filters {
+                project,
+                branch,
+                name: pipeline,
+                state: None,
+                artifact: name,
                 page,
                 per_page,
             },

@@ -232,9 +232,10 @@ async fn beyond(
         protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // The analytics count the pipelines of its projects only.
-        // The events of the pipelines of its projects only.
+        // The events of the pipelines of its projects only; their artifacts too.
         protocol::WHOAMI
         | protocol::EVENTS
+        | protocol::ARTIFACTS
         | "/"
         | "/analytics"
         | "/notifications"

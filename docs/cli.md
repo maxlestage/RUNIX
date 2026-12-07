@@ -254,6 +254,7 @@ runix server status
 runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
 runix artifacts collect --server http://127.0.0.1:7878
+runix artifacts list --project acme/app --branch main --name dist --per-page 5 --server http://127.0.0.1:7878
 runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
 runix artifact download --pipeline 12 --job build --artifact dist --to downloads --json --server http://127.0.0.1:7878
@@ -267,6 +268,12 @@ and every restart is the same agent: paused or not, its history, never a new one
 agent that ran with a token keeps its identity the same way. When its name, capacity,
 organisations or machine change, it registers again if it has the token (else it says
 so and stays as it was); revoked, it stops and does not come back.
+
+`runix artifacts list` lists the artifacts the jobs kept, the newest pipeline first: the
+pipeline, the job, the artifact, its files and size, the project, the branch, the
+commit, and whether the server signed it; narrowed by `--project`, `--branch`,
+`--pipeline` (its name) and `--name` (of the artifact), a page at a time (`--page`,
+`--per-page`), or as the server answers it (`--json`).
 
 `runix artifacts download` (or `runix artifact download`) fetches the artifacts a job
 kept, or the one `--artifact` names: each file goes to `DIR/ARTIFACT/PATH` (`--to`, the

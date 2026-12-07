@@ -138,7 +138,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
             workflow,
             source: Source {
                 repository: repo.display().to_string(),
-                revision: commit,
+                revision: commit.clone(),
             },
             branch: None,
             tag: None,
@@ -216,6 +216,56 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     ] {
         assert_eq!(download(&server, &wrong, Some(TOKEN)).0, 404, "{wrong}");
     }
+
+    // Every artifact kept, the newest pipeline first, with where it comes from.
+    let list = |query: &str| -> (Vec<protocol::ArtifactEntry>, Option<String>, Option<String>) {
+        let mut response = http()
+            .get(format!("{server}{}{query}", protocol::ARTIFACTS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        let (total, link) = (header("x-total-count"), header("link"));
+        (response.body_mut().read_json().unwrap(), total, link)
+    };
+    let (all, total, _) = list("");
+    assert_eq!(total.as_deref(), Some("2"));
+    let names: Vec<(&str, &str)> = all
+        .iter()
+        .map(|e| (e.job_id.as_str(), e.artifact.name.as_str()))
+        .collect();
+    assert_eq!(names, [("build", "release build"), ("docs", "docs")]);
+    assert_eq!(all[0].pipeline, id);
+    assert_eq!(all[0].pipeline_name, "release");
+    assert_eq!(all[0].job, 0);
+    assert_eq!(all[0].repository, repo.display().to_string());
+    assert_eq!(all[0].commit, commit);
+    assert_eq!(all[0].artifact, build[0]);
+    let (docs, ..) = list("?artifact=docs");
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].job, 1);
+    assert!(list("?artifact=nothing").0.is_empty());
+    assert!(list("?name=other").0.is_empty());
+    assert!(list("?project=someone/else").0.is_empty());
+    let (page, total, link) = list("?per_page=1&page=2");
+    assert_eq!(page, docs);
+    assert_eq!(total.as_deref(), Some("2"));
+    let link = link.unwrap();
+    assert!(
+        link.contains("/api/v1/artifacts?page=1&per_page=1>; rel=\"prev\""),
+        "{link}"
+    );
+    let refused = http()
+        .get(format!("{server}{}", protocol::ARTIFACTS))
+        .call()
+        .unwrap();
+    assert_eq!(refused.status(), 401);
 
     // The same notes in both jobs: kept once.
     let blobs: usize = walk(&data.join("artifacts/blobs"));

@@ -1673,6 +1673,8 @@ pub struct Filters {
     pub branch: Option<String>,
     pub name: Option<String>,
     pub state: Option<String>,
+    /// The name of an artifact (`runix artifacts list`).
+    pub artifact: Option<String>,
     pub page: Option<u32>,
     pub per_page: Option<u32>,
 }
@@ -1699,55 +1701,11 @@ pub fn pipelines(
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
-    let server = server.trim_end_matches('/');
-    let Some(token) = self::token(token, Some(server), paint) else {
+    let Some(Listed { text, total, page }) =
+        listed(server, token, protocol::PIPELINES, &filters, paint)
+    else {
         return ExitCode::FAILURE;
     };
-    let mut query = Vec::new();
-    for (key, value) in [
-        ("project", &filters.project),
-        ("branch", &filters.branch),
-        ("name", &filters.name),
-        ("state", &filters.state),
-    ] {
-        if let Some(v) = value {
-            query.push(format!("{key}={}", query_value(v)));
-        }
-    }
-    let paged = filters.page.is_some() || filters.per_page.is_some();
-    let per_page = filters.per_page.unwrap_or(30) as usize;
-    let page = filters.page.unwrap_or(1) as usize;
-    if paged {
-        query.push(format!("page={page}"));
-        query.push(format!("per_page={per_page}"));
-    }
-    let url = if query.is_empty() {
-        format!("{server}{}", protocol::PIPELINES)
-    } else {
-        format!("{server}{}?{}", protocol::PIPELINES, query.join("&"))
-    };
-    let answer = http()
-        .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .call();
-    let mut response = match answer {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let code = response.status().as_u16();
-    let total: Option<usize> = response
-        .headers()
-        .get("x-total-count")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
-    let text = response.body_mut().read_to_string().unwrap_or_default();
-    if !(200..300).contains(&code) {
-        eprintln!("{} refused ({code}): {text}", paint.err("✗"));
-        return ExitCode::FAILURE;
-    }
     if json {
         return done(print_json(text), paint);
     }
@@ -1783,19 +1741,161 @@ pub fn pipelines(
             p.branch.as_deref().unwrap_or("-")
         );
     }
-    let total = total.unwrap_or(list.len());
-    let count = match total {
-        0 => "no pipeline".to_owned(),
-        1 => "1 pipeline".to_owned(),
-        n => format!("{n} pipelines"),
-    };
-    if paged {
-        let last = total.div_ceil(per_page).max(1);
-        println!("{}", paint.dim(&format!("page {page} of {last} · {count}")));
-    } else {
-        println!("{}", paint.dim(&count));
-    }
+    counted(
+        total.unwrap_or(list.len()),
+        page,
+        ("pipeline", "pipelines"),
+        paint,
+    );
     ExitCode::SUCCESS
+}
+
+/// `runix artifacts list`: the artifacts the jobs kept, the newest pipeline first,
+/// narrowed by project, branch, pipeline and artifact name, a page at a time.
+pub fn artifacts(
+    server: &str,
+    token: Option<String>,
+    filters: Filters,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(Listed { text, total, page }) =
+        listed(server, token, protocol::ARTIFACTS, &filters, paint)
+    else {
+        return ExitCode::FAILURE;
+    };
+    if json {
+        return done(print_json(text), paint);
+    }
+    let list: Vec<protocol::ArtifactEntry> = match serde_json::from_str(&text) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!(
+                "{} the server answered no list of artifacts: {e}",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    for e in &list {
+        let files = match e.artifact.files.len() {
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        };
+        let mut line = format!(
+            "#{} {} · job {} · {} · {files} · {} · {} · {} · {}",
+            e.pipeline,
+            e.pipeline_name,
+            e.job_id,
+            paint.wrap("1", &e.artifact.name),
+            crate::size(e.artifact.size()),
+            runix_auth::project_of(&e.repository),
+            e.branch.as_deref().unwrap_or("-"),
+            &e.commit[..e.commit.len().min(12)],
+        );
+        if e.artifact.signature.is_some() {
+            line.push_str(" · signed");
+        }
+        if !e.artifact.leaks.is_empty() {
+            line.push_str(&format!(" · {}", paint.err("credentials found")));
+        }
+        println!("{line}");
+    }
+    counted(
+        total.unwrap_or(list.len()),
+        page,
+        ("artifact", "artifacts"),
+        paint,
+    );
+    ExitCode::SUCCESS
+}
+
+/// How many a list holds, and which page of it this is.
+fn counted(total: usize, page: Option<(usize, usize)>, (one, many): (&str, &str), paint: &Paint) {
+    let count = match total {
+        0 => format!("no {one}"),
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    match page {
+        Some((page, per_page)) => {
+            let last = total.div_ceil(per_page).max(1);
+            println!("{}", paint.dim(&format!("page {page} of {last} · {count}")));
+        }
+        None => println!("{}", paint.dim(&count)),
+    }
+}
+
+/// A list as the server answered it.
+struct Listed {
+    text: String,
+    /// How many the filters keep (`X-Total-Count`).
+    total: Option<usize>,
+    /// The page asked for and its size, if one was.
+    page: Option<(usize, usize)>,
+}
+
+/// A list asked of the server with the filters.
+fn listed(
+    server: &str,
+    token: Option<String>,
+    path: &str,
+    filters: &Filters,
+    paint: &Paint,
+) -> Option<Listed> {
+    let server = server.trim_end_matches('/');
+    let token = self::token(token, Some(server), paint)?;
+    let mut query = Vec::new();
+    for (key, value) in [
+        ("project", &filters.project),
+        ("branch", &filters.branch),
+        ("name", &filters.name),
+        ("state", &filters.state),
+        ("artifact", &filters.artifact),
+    ] {
+        if let Some(v) = value {
+            query.push(format!("{key}={}", query_value(v)));
+        }
+    }
+    let paged = filters.page.is_some() || filters.per_page.is_some();
+    let per_page = filters.per_page.unwrap_or(30) as usize;
+    let page = filters.page.unwrap_or(1) as usize;
+    if paged {
+        query.push(format!("page={page}"));
+        query.push(format!("per_page={per_page}"));
+    }
+    let url = if query.is_empty() {
+        format!("{server}{path}")
+    } else {
+        format!("{server}{path}?{}", query.join("&"))
+    };
+    let answer = http()
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .call();
+    let mut response = match answer {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{} cannot reach {server}: {e}", paint.err("✗"));
+            return None;
+        }
+    };
+    let code = response.status().as_u16();
+    let total: Option<usize> = response
+        .headers()
+        .get("x-total-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&code) {
+        eprintln!("{} refused ({code}): {text}", paint.err("✗"));
+        return None;
+    }
+    Some(Listed {
+        text,
+        total,
+        page: paged.then_some((page, per_page)),
+    })
 }
 
 /// A job state in a word.
