@@ -907,3 +907,140 @@ fn the_members_of_a_team_take_its_role_and_projects() {
         "{body}"
     );
 }
+
+#[test]
+fn the_members_of_an_organisation_are_who_reaches_its_projects() {
+    let config = runix_api::Config {
+        tokens: vec![OWNER.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("members"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+        oidc: None,
+        github: None,
+    };
+    let api = Api(serve(runix_api::router(config)));
+    let make = |body: Value| -> String {
+        let (code, body) = api.send("POST", OWNER, protocol::TOKENS, &body);
+        assert_eq!(code, 201, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let everywhere = make(json!({ "name": "ci-all", "role": "developer" }));
+    make(json!({ "name": "acme-dev", "role": "maintainer", "projects": ["acme/app"] }));
+    make(json!({ "name": "elsewhere", "role": "developer", "projects": ["other/*"] }));
+    make(json!({ "name": "mixed", "role": "viewer", "projects": ["other/app", "acme/*"] }));
+    make(json!({ "name": "later", "role": "viewer", "projects": ["acme/*"], "expires_in": 86400 }));
+    make(json!({ "name": "short", "role": "admin", "expires_in": 1 }));
+    make(json!({ "name": "gone", "role": "admin" }));
+    assert_eq!(
+        api.send("DELETE", OWNER, "/api/v1/tokens/gone", &json!({}))
+            .0,
+        200
+    );
+    let (code, body) = api.send(
+        "PUT",
+        OWNER,
+        "/api/v1/teams/frontend",
+        &json!({ "role": "developer", "projects": ["acme/web"] }),
+    );
+    assert_eq!(code, 201, "{body}");
+    make(json!({ "name": "carol", "team": "frontend" }));
+    let limited_admin =
+        make(json!({ "name": "acme-admin", "role": "admin", "projects": ["acme/*"] }));
+    std::thread::sleep(Duration::from_millis(2100));
+
+    let members = |org: &str| -> Vec<Value> {
+        let (code, body) = api.get(OWNER, &format!("/api/v1/organisations/{org}/members"));
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let names = |list: &[Value]| -> Vec<String> {
+        list.iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let acme = members("acme");
+    // The server's own tokens first, then by name; nobody expired or revoked, nobody of
+    // other projects only.
+    assert_eq!(
+        names(&acme),
+        [
+            "server",
+            "acme-admin",
+            "acme-dev",
+            "carol",
+            "ci-all",
+            "later",
+            "mixed"
+        ]
+    );
+    let of = |name: &str| acme.iter().find(|m| m["name"] == name).unwrap().clone();
+    assert_eq!(of("server")["role"], "owner");
+    assert!(of("server").get("projects").is_none());
+    assert_eq!(of("ci-all")["role"], "developer");
+    assert!(of("ci-all").get("projects").is_none());
+    assert_eq!(of("acme-dev")["projects"], json!(["acme/app"]));
+    // Only its projects of this organisation.
+    assert_eq!(of("mixed")["projects"], json!(["acme/*"]));
+    // A member of a team: the team's role and projects, and the team said.
+    assert_eq!(
+        (
+            &of("carol")["role"],
+            &of("carol")["team"],
+            &of("carol")["projects"]
+        ),
+        (
+            &json!("developer"),
+            &json!("frontend"),
+            &json!(["acme/web"])
+        )
+    );
+    assert!(of("later")["expires_at"].as_u64().unwrap() > 0);
+    let typed: Vec<runix_auth::Member> =
+        serde_json::from_value(Value::Array(acme.clone())).unwrap();
+    assert_eq!(typed.len(), acme.len());
+
+    assert_eq!(
+        names(&members("other")),
+        ["server", "ci-all", "elsewhere", "mixed"]
+    );
+    // An organisation without a project yet: who would reach it.
+    assert_eq!(names(&members("newco")), ["server", "ci-all"]);
+
+    // The team changes: its members go with it.
+    let (code, _) = api.send(
+        "PUT",
+        OWNER,
+        "/api/v1/teams/frontend",
+        &json!({ "role": "developer", "projects": ["other/web"] }),
+    );
+    assert_eq!(code, 200);
+    assert!(!names(&members("acme")).contains(&"carol".to_owned()));
+    assert!(names(&members("other")).contains(&"carol".to_owned()));
+    // Removed: its members reach nothing.
+    assert_eq!(
+        api.send("DELETE", OWNER, "/api/v1/teams/frontend", &json!({}))
+            .0,
+        200
+    );
+    assert!(!names(&members("other")).contains(&"carol".to_owned()));
+
+    // An admin may list them; a developer may not, nor a token limited to projects (it
+    // belongs to every project), nor someone without a token.
+    let (code, body) = api.get(&everywhere, "/api/v1/organisations/acme/members");
+    assert_eq!(code, 403, "{body}");
+    let (code, body) = api.get(&limited_admin, "/api/v1/organisations/acme/members");
+    assert_eq!(code, 403, "{body}");
+    assert_eq!(api.get("nope", "/api/v1/organisations/acme/members").0, 401);
+    let (code, body) = api.get(OWNER, "/api/v1/organisations/bad!name/members");
+    assert_eq!(code, 400, "{body}");
+}

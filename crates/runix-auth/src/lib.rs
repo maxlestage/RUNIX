@@ -240,6 +240,25 @@ pub fn organisation_of(repository: &str) -> String {
     project.split('/').next().unwrap_or_default().to_owned()
 }
 
+/// Those of `projects` that reach repositories of `organisation` (`acme/app`, `acme/*`,
+/// `acme/group/*`); none when `projects` is empty, as it reaches every one. `None`
+/// when none of them does.
+pub fn within_organisation(projects: &[String], organisation: &str) -> Option<Vec<String>> {
+    if projects.is_empty() {
+        return Some(Vec::new());
+    }
+    let ours: Vec<String> = projects
+        .iter()
+        .filter(|p| {
+            p.split('/')
+                .next()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(organisation))
+        })
+        .cloned()
+        .collect();
+    (!ours.is_empty()).then_some(ours)
+}
+
 /// Whether `projects` reach `repository`: all when empty.
 pub fn covers(projects: &[String], repository: &str) -> bool {
     if projects.is_empty() {
@@ -307,6 +326,25 @@ pub struct NewToken {
     /// The team it belongs to, instead of a role and projects of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
+}
+
+/// Who reaches the projects of an organisation (`GET /api/v1/organisations/{name}/members`):
+/// a token that works, with the role it holds there and how.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// The name of its token (`server` for the tokens the server started with).
+    pub name: String,
+    pub role: Role,
+    /// The team its role and projects come from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// The projects of the organisation it holds its role for (`acme/app`, `acme/*`);
+    /// empty: every project of the server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// When its token expires, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 /// A team: a role and the projects it holds for, which the tokens of its members take,
@@ -480,6 +518,24 @@ fn random(prefix: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_projects_of_an_organisation() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(within_organisation(&[], "acme"), Some(vec![]));
+        assert_eq!(
+            within_organisation(&p(&["acme/app", "other/*", "ACME/*"]), "acme"),
+            Some(p(&["acme/app", "ACME/*"]))
+        );
+        assert_eq!(
+            within_organisation(&p(&["acme/group/*"]), "acme"),
+            Some(p(&["acme/group/*"]))
+        );
+        assert_eq!(
+            within_organisation(&p(&["acmeco/*", "other/app"]), "acme"),
+            None
+        );
+    }
 
     #[test]
     fn each_role_does_what_it_says() {

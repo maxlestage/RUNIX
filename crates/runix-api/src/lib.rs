@@ -1115,6 +1115,10 @@ fn routes(server: Server) -> Router {
             axum::routing::put(set_quota),
         )
         .route(
+            "/api/v1/organisations/{name}/members",
+            get(teams::organisation_members),
+        )
+        .route(
             "/api/v1/teams/{name}",
             axum::routing::put(teams::set).delete(teams::remove),
         )
@@ -1379,7 +1383,10 @@ impl Server {
 
     /// The role of a named token and the projects it holds for: those of its team, whatever
     /// they are now; none when its team no longer exists.
-    fn held(&self, info: &runix_auth::TokenInfo) -> Option<(runix_auth::Role, Vec<String>)> {
+    pub(crate) fn held(
+        &self,
+        info: &runix_auth::TokenInfo,
+    ) -> Option<(runix_auth::Role, Vec<String>)> {
         match &info.team {
             None => Some((info.role, info.projects.clone())),
             Some(name) => self

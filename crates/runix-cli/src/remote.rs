@@ -3224,14 +3224,56 @@ fn scope(projects: &[String], team: Option<&String>) -> String {
 
 /// `runix org …`.
 pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
-    let json = matches!(command, crate::OrgCommand::List { json: true, .. });
+    let json = matches!(
+        command,
+        crate::OrgCommand::List { json: true, .. } | crate::OrgCommand::Members { json: true, .. }
+    );
     let (server, token) = match &command {
         crate::OrgCommand::List { server, token, .. }
+        | crate::OrgCommand::Members { server, token, .. }
         | crate::OrgCommand::Quota { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
     };
+    if let crate::OrgCommand::Members { organisation, .. } = &command {
+        let path = format!("{}/{organisation}/members", protocol::ORGANISATIONS);
+        if json {
+            return done(api.get(&path).and_then(print_json), paint);
+        }
+        let result = api
+            .get(&path)
+            .and_then(parse::<Vec<runix_auth::Member>>)
+            .map(|list| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                for m in &list {
+                    let reach = if m.projects.is_empty() {
+                        "every project".to_owned()
+                    } else {
+                        m.projects.join(", ")
+                    };
+                    let team = m
+                        .team
+                        .as_ref()
+                        .map(|t| format!(" · team {t}"))
+                        .unwrap_or_default();
+                    let expires = m
+                        .expires_at
+                        .filter(|at| *at > now)
+                        .map(|at| format!(" · expires {}", crate::within(at)))
+                        .unwrap_or_default();
+                    println!("{} · {} · {reach}{team}{expires}", m.name, m.role);
+                }
+                println!(
+                    "{} member{} of {organisation}",
+                    list.len(),
+                    if list.len() == 1 { "" } else { "s" }
+                );
+            });
+        return done(result, paint);
+    }
     if let crate::OrgCommand::Quota {
         organisation, jobs, ..
     } = command

@@ -1494,6 +1494,19 @@ pub(crate) enum OrgCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Who reaches the projects of an organisation: the tokens that work there, with
+    /// the role they hold, their projects of it, their team (never their values).
+    Members {
+        /// The organisation: the owner of its projects (`acme` for `acme/api`).
+        organisation: String,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Change the quota of an organisation while the server runs, kept over a restart:
     /// the most of its jobs that run at once (`*` for every organisation without one of
     /// its own); those waiting for it go at once if it rises.
