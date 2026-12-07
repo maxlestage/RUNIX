@@ -54,6 +54,8 @@ runix pipeline run --peers peers.yml
 runix pipeline list
 runix pipeline retry
 runix pipeline retry --run 3
+runix cache inspect
+runix cache inspect --branch main --event push --json
 runix job logs test
 runix job logs "test (linux, stable)" --run 3
 runix job explain 12 test --server https://ci.example.org
@@ -293,6 +295,13 @@ leave out), or `runner` (the agent that ran each job), `platform` (the system it
 on) and `job` (the job of the workflow, by its name: their jobs only): the jobs that ran, their failure rate, how long they ran and how long they
 waited for a machine once they could start (median). `--json` gives the report, or
 `current` and `against`, or `report`, `by` and `groups`.
+
+`runix cache inspect` reads the cache of the project here (`.runix/cache`) as the next
+`runix pipeline run` would, by the same rules, and runs nothing: for each job that keeps
+one, whether it would reuse an earlier result (the run, the time it saves, its input
+files, when it expires) or run, and why (`new`, `steps`, `inputs` with the files that
+changed, were added or removed, `expired`, `artifacts gone`); then the entries of jobs
+the workflow no longer has. `--json` gives the same, each job with its `cause`.
 
 `runix cache` reads the pipelines of the server and reports, over the period, how the
 cache of each job that keeps one (`cache:` in its workflow) did: its runs, how many

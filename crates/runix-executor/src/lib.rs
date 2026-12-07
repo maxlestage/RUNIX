@@ -877,7 +877,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
     let mut caching = None;
     let mut note = None;
     if let Some(rule) = &job.cache {
-        match look_up(job, rule, context) {
+        match look_up(job, rule, &context.project, &context.cache) {
             Ok((verdict, entry, key, signature, inputs)) => {
                 let decision = match &verdict {
                     Ok((run, saved)) => runix_cache::Decision::Hit {
@@ -1018,16 +1018,36 @@ type LookUp = (
     std::collections::BTreeMap<String, String>,
 );
 
+/// The run a job would reuse and the time that saves, or why it would run; and the
+/// entry the cache holds for it.
+pub type CacheVerdict = (
+    Result<(u32, Duration), runix_cache::Cause>,
+    Option<runix_cache::Entry>,
+);
+
+/// What the cache of a project would decide now for a job that keeps one, on this
+/// machine, without running anything (`runix cache inspect`): the run it would reuse and
+/// the time that saves, or why it would run; and the entry it holds for the job. `None`
+/// for a job that keeps no cache.
+pub fn cache_verdict(job: &PlannedJob, project: &Path) -> Option<Result<CacheVerdict, String>> {
+    let rule = job.cache.as_ref()?;
+    Some(
+        look_up(job, rule, project, &project.join(runix_cache::DIR))
+            .map(|(verdict, entry, ..)| (verdict, entry)),
+    )
+}
+
 /// The decision of the cache for a job on this machine, with what to record if it runs.
 fn look_up(
     job: &PlannedJob,
     rule: &runix_workflow::CacheRule,
-    context: &RunContext,
+    project: &Path,
+    cache: &Path,
 ) -> Result<LookUp, String> {
     let arch = runix_workflow::normalize_arch(std::env::consts::ARCH);
     let key = runix_cache::Cache::key(&job.id, std::env::consts::OS, &arch);
-    let files = checkout::files(&context.project);
-    let inputs = runix_cache::inputs(&context.project, &files, &rule.inputs)?;
+    let files = checkout::files(project);
+    let inputs = runix_cache::inputs(project, &files, &rule.inputs)?;
     // What the job does: its steps, its image, its matrix values, its variables.
     let does = (&job.actions, &job.container, &job.matrix, &job.services);
     let signature = runix_cache::sha256(
@@ -1039,7 +1059,7 @@ fn look_up(
         .map_err(|e| e.to_string())?
         .as_bytes(),
     );
-    let cache = runix_cache::Cache::in_dir(context.cache.clone());
+    let cache = runix_cache::Cache::in_dir(cache.to_path_buf());
     let mut verdict = cache.verdict(&key, &signature, &inputs);
     let entry = cache.get(&key);
     // A hit hands over the artifacts it kept: they must still be there.

@@ -321,6 +321,26 @@ impl Cache {
         self.load(key)
     }
 
+    /// Every entry it holds, with its key, ordered by job: what `runix cache inspect`
+    /// lists. Entries it cannot read are left out.
+    pub fn entries(&self) -> Vec<(String, Entry)> {
+        let Ok(read) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<(String, Entry)> = read
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| {
+                let key = p.file_stem()?.to_string_lossy().into_owned();
+                let entry = serde_json::from_str(&fs::read_to_string(&p).ok()?).ok()?;
+                Some((key, entry))
+            })
+            .collect();
+        entries.sort_by(|(_, a), (_, b)| a.job.cmp(&b.job).then(a.at.cmp(&b.at)));
+        entries
+    }
+
     /// Hit or miss, and why.
     pub fn check(&self, key: &str, signature: &str, inputs: &BTreeMap<String, String>) -> Decision {
         match self.verdict(key, signature, inputs) {
@@ -548,6 +568,33 @@ mod tests {
         assert_eq!(some["Cargo.lock"], sha256(b"l"));
         assert_eq!(inputs(&dir, &files, &[]).unwrap().len(), 3);
         assert!(inputs(&dir, &files, &["src/[".into()]).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_entries_are_listed_by_job_unreadable_ones_left_out() {
+        let dir = temp("entries");
+        let cache = Cache::of(&dir);
+        assert!(cache.entries().is_empty());
+        let one = entry("test", "s", map(&[("a", "1")]), 2, Duration::from_secs(3));
+        let two = entry("build", "s", map(&[]), 1, Duration::from_secs(1));
+        cache
+            .store(&Cache::key("test", "linux", "x86_64"), &one)
+            .unwrap();
+        cache
+            .store(&Cache::key("build", "linux", "x86_64"), &two)
+            .unwrap();
+        fs::write(dir.join(DIR).join("broken.json"), "{").unwrap();
+        let listed = cache.entries();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|(_, e)| e.job.as_str())
+                .collect::<Vec<_>>(),
+            ["build", "test"]
+        );
+        assert_eq!(listed[1].0, Cache::key("test", "linux", "x86_64"));
+        assert_eq!(listed[1].1, one);
         let _ = fs::remove_dir_all(dir);
     }
 }
