@@ -132,6 +132,19 @@ enum Command {
         #[command(subcommand)]
         command: ProfileCommand,
     },
+    /// Update runix from a server: the newest version of the generic package runix there
+    /// with a file for this machine (runix-OS-ARCH, put with `runix package push`), when it
+    /// is newer than this one; checked against its SHA-256, put in place of this binary,
+    /// which comes back if the new one does not run.
+    Update {
+        /// Only say whether a newer version is there.
+        #[arg(long)]
+        check: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Print the completion script of a shell, to complete runix commands, their
     /// options and their values with Tab: `source <(runix completion bash)`.
     Completion {
@@ -3212,6 +3225,11 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Init { force } => init(force, &paint),
         Command::Validate { file } => validate(&file, &paint),
+        Command::Update {
+            check,
+            server,
+            token,
+        } => remote::update(&server, token, check, &paint),
         Command::Login { server, profile } => remote::login(&server, &profile, &paint),
         Command::Logout { profile } => remote::logout(profile, &paint),
         Command::Profile { command } => remote::profiles(command, &paint),

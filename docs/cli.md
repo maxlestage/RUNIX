@@ -455,6 +455,23 @@ runix package list tools --json --server http://127.0.0.1:7878
 replaced (exit code 1). `pull` writes the file only once its SHA-256 is the one the
 server keeps. Putting a file needs the `release` permission.
 
+## Updating runix
+
+```sh
+runix package push runix 0.2.0 dist/runix-linux-x86_64 dist/runix-macos-arm64 --server http://127.0.0.1:7878
+runix update --check --server http://127.0.0.1:7878
+runix update --server http://127.0.0.1:7878
+```
+
+A server is also where its machines get `runix`: its versions are the generic package
+`runix`, one file per system, named `runix-OS-ARCH` (`linux`, `macos`, `windows`;
+`x86_64`, `arm64`; `.exe` on Windows). `runix update` takes the newest version there that
+has a file for this machine, when it is newer than this one (versions compared as
+numbers, `1.10.0` after `1.9.0`; one that is not, such as `nightly`, is never taken).
+The file is written beside the binary, checked against its SHA-256, given its
+permissions, then put in its place; if it does not run (`--version`), the old one comes
+back and the exit code is 1. `--check` only says whether a newer version is there.
+
 ## RUNIX LAB
 
 ```sh
