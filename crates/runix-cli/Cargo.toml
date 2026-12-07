@@ -18,6 +18,8 @@ runix-auth = { path = "../runix-auth" }
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6.12"
+rpassword = "7.5.5"
+toml = "1.2.3"
 runix-api = { path = "../runix-api" }
 runix-db = { path = "../runix-db" }
 runix-artifacts = { path = "../runix-artifacts" }

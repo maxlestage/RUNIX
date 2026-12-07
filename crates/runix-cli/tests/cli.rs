@@ -3182,3 +3182,150 @@ fn the_completion_scripts_complete_the_commands_of_runix() {
     let out = runix(&dir, &["completion", "tcsh"]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn a_login_keeps_the_server_and_its_token_as_a_profile() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-login-token-0123456789";
+    let dir = folder("login");
+    let config = dir.join("config").join("runix").join("config.toml");
+    let mut server = Child(
+        Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    // Without RUNIX_TOKEN: only the profiles of this test.
+    let run = |args: &[&str], input: Option<&str>, profile: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+        command
+            .args(args)
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_CONFIG", &config)
+            .env_remove("RUNIX_TOKEN")
+            .env_remove("RUNIX_PROFILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(profile) = profile {
+            command.env("RUNIX_PROFILE", profile);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(input) = input {
+            stdin.write_all(input.as_bytes()).unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // Not signed in: --server is needed, as always.
+    let (ok, _, err) = run(&["token", "whoami"], None, None);
+    assert!(!ok && err.contains("--server <SERVER>"), "{err}");
+    // A token the server refuses is not kept.
+    let (ok, _, err) = run(
+        &["login", "--server", &address],
+        Some("not-the-token-0123456789\n"),
+        None,
+    );
+    assert!(!ok && err.contains("does not take this token"), "{err}");
+    assert!(!config.exists());
+
+    // Signed in, the token on the standard input.
+    let (ok, out, err) = run(
+        &["login", "--server", &format!("{address}/")],
+        Some(&format!("{TOKEN}\n")),
+        None,
+    );
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        format!("✓ signed in to {address} as server (owner) · profile default, the current one")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&config), 0o600);
+        assert_eq!(mode(config.parent().unwrap()), 0o700);
+    }
+    // The commands that talk to a server need neither --server nor a token.
+    let (ok, out, err) = run(&["token", "whoami"], None, None);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("server · owner"), "{out}");
+    let (ok, out, _) = run(&["audit", "--help"], None, None);
+    assert!(
+        ok && out.contains(&format!("[default: {address}]")),
+        "{out}"
+    );
+    // Its token is never sent to another server.
+    let other = address.replace("127.0.0.1", "localhost");
+    let (ok, _, err) = run(&["token", "whoami", "--server", &other], None, None);
+    assert!(!ok && err.contains("a token is needed"), "{err}");
+
+    // A second profile, chosen for one command or made the current one.
+    let (ok, _, err) = run(
+        &["login", "--server", &other, "--profile", "local"],
+        Some(TOKEN),
+        None,
+    );
+    assert!(ok, "{err}");
+    let (ok, out, _) = run(&["profile", "list"], None, None);
+    assert!(ok);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            format!("  default · {address} · server (owner)"),
+            format!("* local · {other} · server (owner)"),
+        ]
+    );
+    assert!(!out.contains(TOKEN) && !std::fs::read_to_string(&config).unwrap().is_empty());
+    let (ok, out, _) = run(&["profile", "list", "--json"], None, Some("default"));
+    assert!(ok);
+    let list: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(list[0]["current"], true);
+    assert_eq!(list[1]["server"], other.as_str());
+    assert!(!out.contains(TOKEN));
+    let (ok, _, err) = run(&["profile", "use", "nope"], None, None);
+    assert!(!ok && err.contains("no profile nope"), "{err}");
+    let (ok, _, _) = run(&["profile", "use", "default"], None, None);
+    assert!(ok);
+    let (ok, out, _) = run(&["profile", "list"], None, None);
+    assert!(ok && out.starts_with("* default"), "{out}");
+
+    // Forgotten: the current one, then --server is needed again.
+    let (ok, out, err) = run(&["logout"], None, None);
+    assert!(ok, "{err}");
+    assert!(out.contains("profile default forgotten"), "{out}");
+    let (ok, _, err) = run(&["token", "whoami"], None, None);
+    assert!(!ok && err.contains("--server <SERVER>"), "{err}");
+    // The other one still works, when chosen.
+    let (ok, out, err) = run(&["token", "whoami"], None, Some("local"));
+    assert!(ok && out.starts_with("server · owner"), "{err}");
+    let (ok, _, err) = run(&["logout", "--profile", "local"], None, None);
+    assert!(ok, "{err}");
+    let (ok, out, _) = run(&["profile", "list"], None, None);
+    assert!(
+        ok && out.trim() == "no profile: runix login --server URL",
+        "{out}"
+    );
+    drop(server);
+}
