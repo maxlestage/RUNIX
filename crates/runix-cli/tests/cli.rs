@@ -4378,7 +4378,8 @@ pipeline:
         .unwrap();
     let stdout = text(&out.stdout);
     assert!(
-        stdout.contains(":runix_0_build[collapsed=true]\r\x1b[0K✓ build passed in ")
+        // Its number is the order the jobs ended in: lint may end first.
+        stdout.contains("_build[collapsed=true]\r\x1b[0K✓ build passed in ")
             && stdout.contains("s\n$ echo building\nbuilding\n"),
         "{stdout:?}"
     );
