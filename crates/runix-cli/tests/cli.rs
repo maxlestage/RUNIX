@@ -4396,3 +4396,176 @@ pipeline:
     assert!(!stdout.contains("::group::"), "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `runix ARGS` in a terminal (a pseudo-terminal of `script`), `input` typed: its exit
+/// code and what the terminal showed. None without `script` here.
+#[cfg(target_os = "linux")]
+fn in_terminal(
+    dir: &Path,
+    args: &[&str],
+    input: &str,
+    env: &[(&str, &str)],
+) -> Option<(i32, String)> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let quoted: Vec<String> = std::iter::once(env!("CARGO_BIN_EXE_runix"))
+        .chain(args.iter().copied())
+        .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
+        .collect();
+    let mut command = Command::new("script");
+    command
+        .args(["-qec", &quoted.join(" "), "/dev/null"])
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITLAB_CI")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    let mut child = command.spawn().ok()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    Some((
+        out.status.code().unwrap_or(-1),
+        text(&out.stdout).replace("\r\n", "\n"),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn on_a_terminal_what_cannot_be_undone_is_asked_and_never_in_a_script() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-ask-token-0123456789";
+    let dir = folder("ask");
+    if in_terminal(&dir, &["--version"], "", &[]).is_none_or(|(code, _)| code != 0) {
+        eprintln!("skipped: no `script` for a terminal here");
+        return;
+    }
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let config = dir.join("no-profile.toml");
+    let config = config.to_str().unwrap();
+    let env = [("RUNIX_TOKEN", TOKEN), ("RUNIX_CONFIG", config)];
+    let script = |args: &[&str], extra: &[(&str, &str)]| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .env("RUNIX_CONFIG", config)
+            .env_remove("CI")
+            .envs(extra.iter().copied())
+            .output()
+            .unwrap();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let terminal = |args: &[&str], input: &str, extra: &[(&str, &str)]| {
+        let mut all: Vec<&str> = args.to_vec();
+        all.extend(["--server", &address]);
+        let env: Vec<(&str, &str)> = env.iter().chain(extra).copied().collect();
+        in_terminal(&dir, &all, input, &env).unwrap()
+    };
+    let revoked = |name: &str| {
+        let (_, out, _) = script(&["token", "list", "--json"], &[]);
+        let list: serde_json::Value = serde_json::from_str(&out).unwrap();
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()["revoked_at"]
+            .is_u64()
+    };
+    for name in ["ci-bot", "deploy-bot", "nightly-bot"] {
+        assert!(script(&["token", "create", name, "--role", "viewer"], &[]).0);
+    }
+
+    // Asked: no by default, nothing done, exit code 1.
+    let (code, shown) = terminal(&["token", "revoke", "ci-bot"], "\n", &[]);
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.contains("Revoke the token ci-bot? It is refused from then on. [y/N]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("✗ nothing done (--yes to do it without being asked)"),
+        "{shown}"
+    );
+    assert!(!revoked("ci-bot"));
+    // Yes.
+    let (code, shown) = terminal(&["token", "revoke", "ci-bot"], "y\n", &[]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("✓ ci-bot revoked"), "{shown}");
+    assert!(revoked("ci-bot"));
+    // --yes, or a CI: not asked.
+    let (code, shown) = terminal(&["token", "revoke", "deploy-bot", "--yes"], "", &[]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(!shown.contains("[y/N]"), "{shown}");
+    let (code, shown) = terminal(&["token", "revoke", "nightly-bot"], "", &[("CI", "true")]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        !shown.contains("[y/N]") && revoked("nightly-bot"),
+        "{shown}"
+    );
+
+    // A script is never asked: it does what it was told, as before.
+    assert!(
+        script(
+            &["project", "create", "https://github.com/acme/app.git"],
+            &[]
+        )
+        .0
+    );
+    let (ok, out, err) = script(&["project", "delete", "acme/app"], &[]);
+    assert!(ok && out.contains("project acme/app removed"), "{out}{err}");
+    assert!(!err.contains("[y/N]"), "{err}");
+    drop(server);
+
+    // Several kinds of project: init asks which one.
+    let project = folder("ask-init");
+    std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    std::fs::write(project.join("requirements.txt"), "").unwrap();
+    let (code, shown) = in_terminal(&project, &["init"], "2\n", &[]).unwrap();
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown.contains(
+            "Which kind of project is it?\n  1) rust (Cargo.toml)\n  2) python (requirements.txt)\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("✓ created .runix/pipeline.yml · python (requirements.txt)"),
+        "{shown}"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&dir);
+}
