@@ -43,12 +43,9 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn file_path(server: &Shared, path: &str) -> std::path::PathBuf {
-    let mut out = server.config.data.join("registry").join("maven");
-    for segment in path.split('/') {
-        out.push(segment);
-    }
-    out
+/// Where a file is kept, under `data/registry` (and in the bucket).
+fn file_path(path: &str) -> String {
+    format!("maven/{path}")
 }
 
 /// `/registry/maven/{*path}`.
@@ -151,7 +148,18 @@ async fn fetch(server: &Shared, path: &str, kind: &Kind, head: bool) -> Response
     if head {
         return (headers, Body::empty()).into_response();
     }
-    match tokio::fs::File::open(file_path(server, path)).await {
+    // From the folder, or else fetched from the bucket and checked first.
+    let files = server.registry_files.clone();
+    let (kept, sha256) = (file_path(path), file.checksums.sha256.clone());
+    let local = tokio::task::spawn_blocking(move || files.fetched(&kept, &sha256))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    let opened = match local {
+        Ok(local) => tokio::fs::File::open(local).await,
+        Err(e) => Err(e),
+    };
+    match opened {
         Ok(f) => (
             headers,
             Body::from_stream(tokio_util::io::ReaderStream::new(f)),
@@ -202,7 +210,11 @@ async fn receive(
 }
 
 async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> Response {
-    let target = file_path(server, path);
+    let kept = file_path(path);
+    let target = match server.registry_files.path(&kept) {
+        Ok(t) => t,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
     let mut nonce = [0u8; 8];
     let _ = getrandom::fill(&mut nonce);
     let part = target.with_file_name(format!(
@@ -233,7 +245,13 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
             )
         };
     }
-    if let Err(e) = tokio::fs::rename(&part, &target).await {
+    let files = server.registry_files.clone();
+    let (relative, received) = (kept.clone(), part.clone());
+    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    if let Err(e) = placed {
         let _ = tokio::fs::remove_file(&part).await;
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -251,7 +269,7 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
         && let Err(e) = db.save_maven_file(&stored).await
     {
         if matches!(kind, Kind::File { .. }) {
-            let _ = tokio::fs::remove_file(&target).await;
+            let _ = server.registry_files.remove(&kept);
         }
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
