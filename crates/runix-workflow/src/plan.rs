@@ -118,6 +118,16 @@ pub struct CacheRule {
     pub inputs: Vec<String>,
 }
 
+/// `cache: { directories: [target], key: [Cargo.lock] }`: folders of the workspace of a
+/// job restored before its steps and kept after it passed, under a key made of the job,
+/// its machine and the content of its key files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folders {
+    pub directories: Vec<String>,
+    #[serde(default)]
+    pub key: Vec<String>,
+}
+
 /// When a failed job runs again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RetryPolicy {
@@ -167,6 +177,9 @@ pub struct PlannedJob {
     /// Its result may be reused when its steps and inputs are unchanged.
     #[serde(default)]
     pub cache: Option<CacheRule>,
+    /// Folders of its workspace kept from one run to the next on its machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Folders>,
     /// The secrets it asks for, by name.
     #[serde(default)]
     pub secrets: Vec<String>,
@@ -554,9 +567,24 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .collect(),
                 cache: match &job.cache {
                     Some(crate::model::Cache::On(true)) => Some(CacheRule { inputs: Vec::new() }),
-                    Some(crate::model::Cache::Spec(spec)) => Some(CacheRule {
-                        inputs: spec.inputs.clone(),
-                    }),
+                    Some(crate::model::Cache::Spec(spec)) => match &spec.inputs {
+                        Some(inputs) => Some(CacheRule {
+                            inputs: inputs.clone(),
+                        }),
+                        None if spec.directories.is_empty() => {
+                            Some(CacheRule { inputs: Vec::new() })
+                        }
+                        None => None,
+                    },
+                    _ => None,
+                },
+                folders: match &job.cache {
+                    Some(crate::model::Cache::Spec(spec)) if !spec.directories.is_empty() => {
+                        Some(Folders {
+                            directories: spec.directories.clone(),
+                            key: spec.key.clone(),
+                        })
+                    }
                     _ => None,
                 },
                 matrix: values,

@@ -1,0 +1,264 @@
+//! The folders a job keeps from one run to the next on its machine (`cache: {
+//! directories: [target], key: [Cargo.lock] }`, as Travis CI's `cache: directories:`):
+//! restored into its workspace before its steps, kept once it passed, as one compressed
+//! archive under a key made of the job, the system and architecture of the machine, the
+//! folders and the content of its key files. Without an archive of that key, the newest
+//! one of the job is restored, and its log says which key files changed since.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use runix_workflow::Folders;
+use sha2::{Digest, Sha256};
+
+/// The archives kept for a job, the newest first; older ones are removed.
+const KEPT: usize = 3;
+
+/// What an archive holds, beside it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Meta {
+    key: String,
+    /// Each key file, with the SHA-256 of its content (`absent` when it is not there).
+    files: BTreeMap<String, String>,
+    directories: Vec<String>,
+}
+
+/// What was restored for a job, to know what to keep once it passed.
+pub(crate) struct Restored {
+    folder: PathBuf,
+    key: String,
+    files: BTreeMap<String, String>,
+    /// An archive of this very key was restored: nothing new to keep.
+    exact: bool,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1e6)
+}
+
+/// The SHA-256 of each key file of the project.
+fn digests(project: &Path, key: &[String]) -> BTreeMap<String, String> {
+    key.iter()
+        .map(|file| {
+            let digest = fs::read(project.join(file.trim()))
+                .map(|bytes| hex(&Sha256::digest(&bytes)))
+                .unwrap_or_else(|_| "absent".into());
+            (file.trim().to_owned(), digest)
+        })
+        .collect()
+}
+
+fn key_of(job: &str, folders: &Folders, files: &BTreeMap<String, String>) -> String {
+    let mut hash = Sha256::new();
+    for part in [job, std::env::consts::OS, std::env::consts::ARCH] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    for dir in &folders.directories {
+        hash.update(dir.trim().as_bytes());
+        hash.update([1]);
+    }
+    for (file, digest) in files {
+        hash.update(file.as_bytes());
+        hash.update([2]);
+        hash.update(digest.as_bytes());
+        hash.update([3]);
+    }
+    hex(&hash.finalize())[..16].to_owned()
+}
+
+fn names(folders: &Folders) -> String {
+    folders
+        .directories
+        .iter()
+        .map(|d| d.trim())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn unpack(archive: &Path, workdir: &Path) -> Result<u64, String> {
+    let size = fs::metadata(archive).map_err(|e| e.to_string())?.len();
+    let file = File::open(archive).map_err(|e| e.to_string())?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    tar.set_preserve_mtime(true);
+    // Its entries stay in the workspace: `..` and absolute paths are refused by `unpack`.
+    tar.unpack(workdir).map_err(|e| e.to_string())?;
+    Ok(size)
+}
+
+/// The archives of the job with what they hold, the newest first.
+fn archives(folder: &Path) -> Vec<(PathBuf, Meta)> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf, Meta)> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if path.extension()? != "json" {
+                        return None;
+                    }
+                    let meta: Meta = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                    let archive = folder.join(format!("{}.tar.gz", meta.key));
+                    let modified = fs::metadata(&archive).ok()?.modified().ok()?;
+                    Some((modified, archive, meta))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, p, m)| (p, m)).collect()
+}
+
+/// Restores the folders of `job` into `workdir`, from `cache`; what was restored, and a
+/// line for its log.
+pub(crate) fn restore(
+    folders: &Folders,
+    job: &str,
+    cache: &Path,
+    project: &Path,
+    workdir: &Path,
+) -> (Restored, String) {
+    let folder = cache.join("directories").join(crate::slug(job));
+    let files = digests(project, &folders.key);
+    let key = key_of(job, folders, &files);
+    let exact = folder.join(format!("{key}.tar.gz"));
+    let mut restored = Restored {
+        folder,
+        key: key.clone(),
+        files,
+        exact: false,
+    };
+    if exact.is_file() {
+        return match unpack(&exact, workdir) {
+            Ok(size) => {
+                restored.exact = true;
+                let line = format!(
+                    "cache directories: {} restored (key {key}, {})",
+                    names(folders),
+                    megabytes(size)
+                );
+                (restored, line)
+            }
+            Err(e) => (
+                restored,
+                format!("cache directories: not restored (key {key}): {e}"),
+            ),
+        };
+    }
+    let Some((archive, meta)) = archives(&restored.folder).into_iter().next() else {
+        let line = format!("cache directories: none kept yet for this job (key {key})");
+        return (restored, line);
+    };
+    // Why this key is another one: its key files, or its folders, changed.
+    let mut changed: Vec<String> = restored
+        .files
+        .iter()
+        .filter(|(file, digest)| meta.files.get(*file) != Some(*digest))
+        .map(|(file, _)| file.clone())
+        .chain(
+            meta.files
+                .keys()
+                .filter(|f| !restored.files.contains_key(*f))
+                .cloned(),
+        )
+        .collect();
+    if meta.directories != folders.directories {
+        changed.push("the folders kept".into());
+    }
+    let why = if changed.is_empty() {
+        "the machine or the job changed".into()
+    } else {
+        format!("changed since: {}", changed.join(", "))
+    };
+    let line = match unpack(&archive, workdir) {
+        Ok(size) => format!(
+            "cache directories: no archive of key {key}; {} restored from the newest, of key {} ({why}; {})",
+            names(folders),
+            meta.key,
+            megabytes(size)
+        ),
+        Err(e) => format!("cache directories: not restored (key {}): {e}", meta.key),
+    };
+    (restored, line)
+}
+
+fn pack(folders: &Folders, workdir: &Path, target: &Path) -> Result<Vec<String>, String> {
+    let file = File::create(target).map_err(|e| e.to_string())?;
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        file,
+        flate2::Compression::fast(),
+    ));
+    tar.follow_symlinks(false);
+    let mut missing = Vec::new();
+    for dir in &folders.directories {
+        let dir = dir.trim().trim_end_matches('/');
+        let path = workdir.join(dir);
+        if path.is_dir() {
+            tar.append_dir_all(dir, &path)
+                .map_err(|e| format!("{dir}: {e}"))?;
+        } else {
+            missing.push(dir.to_owned());
+        }
+    }
+    tar.into_inner()
+        .and_then(|gz| gz.finish())
+        .map_err(|e| e.to_string())?;
+    Ok(missing)
+}
+
+/// Keeps the folders of a job that passed; a line for its log.
+pub(crate) fn keep(restored: &Restored, folders: &Folders, workdir: &Path) -> String {
+    let key = &restored.key;
+    if restored.exact {
+        return format!("cache directories: key {key} already kept, unchanged");
+    }
+    if let Err(e) = fs::create_dir_all(&restored.folder) {
+        return format!("cache directories: not kept: {e}");
+    }
+    let partial = restored.folder.join(format!(
+        ".{key}.{}.{}.part",
+        std::process::id(),
+        crate::ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let archive = restored.folder.join(format!("{key}.tar.gz"));
+    let meta = Meta {
+        key: key.clone(),
+        files: restored.files.clone(),
+        directories: folders.directories.clone(),
+    };
+    let done = pack(folders, workdir, &partial).and_then(|missing| {
+        fs::rename(&partial, &archive).map_err(|e| e.to_string())?;
+        let json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+        fs::write(restored.folder.join(format!("{key}.json")), json).map_err(|e| e.to_string())?;
+        Ok(missing)
+    });
+    let line = match done {
+        Ok(missing) => {
+            let size = fs::metadata(&archive).map_or(0, |m| m.len());
+            let mut line = format!(
+                "cache directories: {} kept (key {key}, {})",
+                names(folders),
+                megabytes(size)
+            );
+            if !missing.is_empty() {
+                line.push_str(&format!("; not there: {}", missing.join(", ")));
+            }
+            line
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&partial);
+            format!("cache directories: not kept: {e}")
+        }
+    };
+    // Only the newest archives stay.
+    for (old, meta) in archives(&restored.folder).into_iter().skip(KEPT) {
+        let _ = fs::remove_file(&old);
+        let _ = fs::remove_file(restored.folder.join(format!("{}.json", meta.key)));
+    }
+    line
+}

@@ -2830,6 +2830,7 @@ dependencies = [
 name = "runix-executor"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "globset",
  "libc",
  "runix-cache",
@@ -2845,6 +2846,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "tar",
  "ureq",
 ]
 

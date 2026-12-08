@@ -13,6 +13,7 @@
 mod checkout;
 pub mod docker;
 pub mod federation;
+mod folders;
 mod process;
 
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
@@ -1137,7 +1138,7 @@ fn sandbox_limits(
 
 /// Attempts started by this process: each one gets a folder (and a container) of its
 /// own, even when two agents of one process run jobs of the same name and number.
-static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt: u32) -> Attempt {
     // Only the tests and the coverage of the last attempt are kept.
@@ -1169,6 +1170,17 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     for note in &job.policy {
         output.line(Stream::Runix, &format!("policy: {note}"));
     }
+    // The folders it keeps from one run to the next, back in its workspace.
+    let kept = job
+        .folders
+        .as_ref()
+        .filter(|_| job.container.is_none())
+        .map(|f| {
+            let (restored, line) =
+                folders::restore(f, &job.id, &context.cache, &context.project, &workdir);
+            output.line(Stream::Runix, &line);
+            (f, restored)
+        });
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
     // Its services, ready, before its steps; removed when the attempt ends.
     let running_services = if job.services.is_empty() {
@@ -1744,6 +1756,13 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
             &env,
             deadline,
         );
+    }
+    // Its folders, once it passed, for the next run.
+    if result.is_none()
+        && !job.debug
+        && let Some((f, restored)) = &kept
+    {
+        output.line(Stream::Runix, &folders::keep(restored, f, &workdir));
     }
     // What the job left running is stopped with it.
     if let Some(sandbox) = sandbox.take() {
