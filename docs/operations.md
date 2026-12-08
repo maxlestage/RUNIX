@@ -398,8 +398,10 @@ when it was published (the checksum of the Cargo index, the npm integrity, the S
 a Python file or a gem), is fetched again from the bucket, and refused when the copy of
 the bucket does not have it either. The files of the Maven and generic registries
 (`registry/maven/PATH`, `registry/generic/PACKAGE/VERSION/FILE`), served as a stream,
-are fetched from the bucket when `--data/registry` lacks them, and kept and served only
-once their SHA-256 is the one recorded. The blobs and manifests of the container registry
+are checked against their SHA-256 the first time they are served and whenever their size
+or time of change differ, fetched from the bucket when `--data/registry` lacks them or
+holds them damaged, and kept and served only once their SHA-256 is the one recorded
+(without a bucket, a damaged copy is refused). The blobs and manifests of the container registry
 (`registry/oci/blobs/sha256/HEX`) go the same way, checked against their digest; only the
 uploads under way stay on the node that receives them.
 

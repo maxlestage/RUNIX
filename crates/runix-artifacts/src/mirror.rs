@@ -2,11 +2,14 @@
 //! when there is one: written there before they are said kept, fetched back from it
 //! when the folder lacks them (another node, a new disk) or holds them damaged.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
-use crate::{Bucket, sha256_of_bytes};
+use crate::{Bucket, sha256_of, sha256_of_bytes};
 
 /// A folder of files, mirrored in a bucket under a prefix.
 #[derive(Clone, Debug)]
@@ -14,6 +17,9 @@ pub struct Mirror {
     root: PathBuf,
     prefix: String,
     bucket: Option<Bucket>,
+    /// The files of the folder whose SHA-256 was checked, with the size and time of
+    /// change they had then: read again only once one of them changes.
+    checked: Arc<Mutex<HashMap<PathBuf, (u64, SystemTime)>>>,
 }
 
 impl Mirror {
@@ -23,6 +29,7 @@ impl Mirror {
             root: root.into(),
             prefix: prefix.trim_matches('/').to_owned(),
             bucket,
+            checked: Arc::default(),
         }
     }
 
@@ -140,13 +147,36 @@ impl Mirror {
         Ok(path)
     }
 
-    /// The path of a kept file in the folder, to be read as a stream: when the folder
-    /// lacks it, it is fetched from the bucket first, and kept only if its SHA-256 is
-    /// `sha256`.
+    /// The path of a kept file in the folder, to be read as a stream, once its SHA-256
+    /// is `sha256`: a copy in the folder is checked the first time and again whenever
+    /// its size or time of change differ; when the folder lacks it or holds it damaged,
+    /// it is fetched from the bucket first, and kept only if its SHA-256 is `sha256`.
+    /// Without a bucket, a damaged copy is refused, never served.
     pub fn fetched(&self, relative: &str, sha256: &str) -> io::Result<PathBuf> {
         let path = self.path(relative)?;
-        if path.is_file() {
-            return Ok(path);
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+        {
+            let stamp = (meta.len(), meta.modified()?);
+            let known = self
+                .checked
+                .lock()
+                .map(|c| c.get(&path) == Some(&stamp))
+                .unwrap_or(false);
+            if known {
+                return Ok(path);
+            }
+            if sha256_of(&path)? == sha256 {
+                self.remember(&path, stamp);
+                return Ok(path);
+            }
+            if self.bucket.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{relative} is damaged: its digest is not the one recorded"),
+                ));
+            }
+            fs::remove_file(&path)?;
         }
         let Some(bucket) = &self.bucket else {
             return Err(io::Error::new(io::ErrorKind::NotFound, relative.to_owned()));
@@ -182,6 +212,8 @@ impl Mirror {
         match written {
             Ok(actual) if actual == sha256 => {
                 fs::rename(&part, &path)?;
+                let meta = fs::metadata(&path)?;
+                self.remember(&path, (meta.len(), meta.modified()?));
                 Ok(path)
             }
             Ok(_) => {
@@ -200,6 +232,12 @@ impl Mirror {
         }
     }
 
+    fn remember(&self, path: &Path, stamp: (u64, SystemTime)) {
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.insert(path.to_owned(), stamp);
+        }
+    }
+
     /// The file is kept, in the folder or in the bucket.
     pub fn has(&self, relative: &str) -> bool {
         let Ok(path) = self.path(relative) else {
@@ -215,6 +253,9 @@ impl Mirror {
     /// Removes a kept file, from the folder and the bucket.
     pub fn remove(&self, relative: &str) -> io::Result<()> {
         let path = self.path(relative)?;
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.remove(&path);
+        }
         match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -245,6 +286,32 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         // Unchecked, it is what the folder holds.
         assert_eq!(m.read("cargo/app/1.0.0.crate", None).unwrap(), b"damaged");
+        // Served as a stream: checked once, then again when it changes.
+        let maven = b"a jar of 1.0";
+        let maven_sha = sha256_of_bytes(maven);
+        let jar = m.keep("maven/a/b/1.0/b-1.0.jar", maven).unwrap();
+        assert_eq!(
+            m.fetched("maven/a/b/1.0/b-1.0.jar", &maven_sha).unwrap(),
+            jar
+        );
+        assert_eq!(
+            m.fetched("maven/a/b/1.0/b-1.0.jar", &maven_sha).unwrap(),
+            jar
+        );
+        fs::write(&jar, b"a jar of 1.1").unwrap();
+        let e = m
+            .fetched("maven/a/b/1.0/b-1.0.jar", &maven_sha)
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            jar.is_file(),
+            "without a bucket, the damaged copy stays to be seen"
+        );
+        fs::write(&jar, maven).unwrap();
+        assert_eq!(
+            m.fetched("maven/a/b/1.0/b-1.0.jar", &maven_sha).unwrap(),
+            jar
+        );
         m.remove("cargo/app/1.0.0.crate").unwrap();
         assert_eq!(
             m.read("cargo/app/1.0.0.crate", None).unwrap_err().kind(),
