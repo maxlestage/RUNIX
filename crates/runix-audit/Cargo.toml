@@ -1,0 +1,12 @@
+[package]
+name = "runix-audit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The audit trail of a RUNIX server: what it keeps of each action, what narrows a search of it, what is kept of the address of a client, and its exports in CSV and JSON Lines."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

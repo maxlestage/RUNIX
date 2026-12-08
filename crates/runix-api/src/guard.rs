@@ -24,6 +24,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use runix_runner::protocol::{self, AuditEntry};
+
+pub use runix_audit::Addresses;
+pub(crate) use runix_audit::iso8601;
 use serde::Deserialize;
 
 use crate::Shared;
@@ -57,52 +60,6 @@ impl Limits {
         burst: 0,
         auth_failures: 0,
     };
-}
-
-/// What the audit trail keeps of the address of an action.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Addresses {
-    /// All of it.
-    #[default]
-    Full,
-    /// Its network only: `/24` for IPv4, `/48` for IPv6.
-    Masked,
-    /// Nothing: `-`.
-    None,
-}
-
-impl Addresses {
-    pub fn parse(text: &str) -> Option<Addresses> {
-        Some(match text {
-            "full" => Addresses::Full,
-            "masked" => Addresses::Masked,
-            "none" => Addresses::None,
-            _ => return None,
-        })
-    }
-
-    /// What is kept of `ip`.
-    pub fn keep(self, ip: &str) -> String {
-        match self {
-            Addresses::Full => ip.to_owned(),
-            Addresses::None => "-".to_owned(),
-            Addresses::Masked => match ip.parse::<std::net::IpAddr>() {
-                Ok(std::net::IpAddr::V4(v4)) => {
-                    let [a, b, c, _] = v4.octets();
-                    format!("{a}.{b}.{c}.0/24")
-                }
-                Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-                    Some(v4) => Addresses::Masked.keep(&v4.to_string()),
-                    None => {
-                        let s = v6.segments();
-                        let net = std::net::Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0);
-                        format!("{net}/48")
-                    }
-                },
-                Err(_) => ip.to_owned(),
-            },
-        }
-    }
 }
 
 /// What an action was on, as its handler tells the audit trail when only the body of the
@@ -667,65 +624,6 @@ pub(crate) struct Trail {
 /// The most actions one export gives.
 const EXPORT: usize = 1_000_000;
 
-/// Seconds since 1970, as `2026-12-02T23:40:00Z`.
-pub(crate) fn iso8601(at: u64) -> String {
-    let (days, secs) = (at / 86_400, at % 86_400);
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
-}
-
-/// A field of CSV (RFC 4180): quoted when it must be; a formula is never started.
-fn csv_field(text: &str) -> String {
-    let text = if text.starts_with(['=', '+', '-', '@']) && text != "-" {
-        format!("'{text}")
-    } else {
-        text.to_owned()
-    };
-    if text.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", text.replace('"', "\"\""))
-    } else {
-        text
-    }
-}
-
-/// The actions, the oldest first, as CSV with a header line.
-pub(crate) fn csv(entries: &[AuditEntry]) -> String {
-    let mut out =
-        String::from("at,actor,ip,method,route,path,status,action,object,origin,project\r\n");
-    for e in entries {
-        let fields = [
-            iso8601(e.at),
-            csv_field(&e.actor),
-            csv_field(&e.ip),
-            csv_field(&e.method),
-            csv_field(&e.route),
-            csv_field(&e.path),
-            e.status.to_string(),
-            csv_field(&e.action),
-            csv_field(e.object.as_deref().unwrap_or("")),
-            csv_field(&e.origin),
-            csv_field(e.project.as_deref().unwrap_or("")),
-        ];
-        out.push_str(&fields.join(","));
-        out.push_str("\r\n");
-    }
-    out
-}
-
 /// `GET /api/v1/audit`: the trail, the newest first, narrowed by time, actor and
 /// action; or exported (`format=csv` or `jsonl`), the oldest first.
 pub(crate) async fn trail(
@@ -779,14 +677,17 @@ pub(crate) async fn trail(
     }
     entries.reverse();
     let (body, kind, name) = if format == "csv" {
-        (csv(&entries), "text/csv; charset=utf-8", "audit.csv")
+        (
+            runix_audit::csv(&entries),
+            "text/csv; charset=utf-8",
+            "audit.csv",
+        )
     } else {
-        let mut out = String::new();
-        for e in &entries {
-            out.push_str(&serde_json::to_string(e).unwrap_or_default());
-            out.push('\n');
-        }
-        (out, "application/jsonl", "audit.jsonl")
+        (
+            runix_audit::jsonl(&entries),
+            "application/jsonl",
+            "audit.jsonl",
+        )
     };
     (
         [
@@ -804,24 +705,6 @@ pub(crate) async fn trail(
 #[cfg(test)]
 mod audit_tests {
     use super::*;
-
-    #[test]
-    fn addresses_are_kept_as_told() {
-        assert_eq!(Addresses::Full.keep("203.0.113.7"), "203.0.113.7");
-        assert_eq!(Addresses::Masked.keep("203.0.113.7"), "203.0.113.0/24");
-        assert_eq!(
-            Addresses::Masked.keep("2001:db8:85a3:8d3:1319:8a2e:370:7348"),
-            "2001:db8:85a3::/48"
-        );
-        assert_eq!(
-            Addresses::Masked.keep("::ffff:198.51.100.9"),
-            "198.51.100.0/24"
-        );
-        assert_eq!(Addresses::Masked.keep("local"), "local");
-        assert_eq!(Addresses::None.keep("203.0.113.7"), "-");
-        assert_eq!(Addresses::parse("masked"), Some(Addresses::Masked));
-        assert_eq!(Addresses::parse("partial"), None);
-    }
 
     #[test]
     fn each_action_is_named_with_its_object() {
@@ -955,28 +838,5 @@ mod audit_tests {
             Some(31)
         );
         assert_eq!(pipeline_named("/x", "/x", Some("secret K")), None);
-    }
-
-    #[test]
-    fn the_export_is_csv_a_spreadsheet_cannot_run() {
-        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
-        assert_eq!(iso8601(1_796_341_200), "2026-12-03T23:40:00Z");
-        let e = AuditEntry {
-            at: 86_400,
-            actor: "token:ci-bot".into(),
-            ip: "-".into(),
-            method: "POST".into(),
-            route: "/x".into(),
-            path: "/x?a=1,2".into(),
-            status: 403,
-            action: "=cmd()".into(),
-            object: Some("say \"hi\"".into()),
-            origin: "cli".into(),
-            project: Some("acme/app".into()),
-        };
-        assert_eq!(
-            csv(&[e]),
-            "at,actor,ip,method,route,path,status,action,object,origin,project\r\n1970-01-02T00:00:00Z,token:ci-bot,-,POST,/x,\"/x?a=1,2\",403,'=cmd(),\"say \"\"hi\"\"\",cli,acme/app\r\n"
-        );
     }
 }

@@ -2688,6 +2688,7 @@ dependencies = [
  "jsonwebtoken",
  "oas3",
  "runix-artifacts",
+ "runix-audit",
  "runix-auth",
  "runix-cache",
  "runix-db",
@@ -2728,6 +2729,14 @@ dependencies = [
  "sha2",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "runix-audit"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2897,6 +2906,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "runix-artifacts",
+ "runix-audit",
  "runix-cache",
  "runix-deploy",
  "runix-executor",
