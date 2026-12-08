@@ -87,7 +87,7 @@ impl Shell {
                 let script = Script::write(
                     "ps1",
                     &format!(
-                        "\u{feff}$ErrorActionPreference = 'Stop'\n{command}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n"
+                        "\u{feff}$ErrorActionPreference = 'Stop'\n{LOCATION}\n{command}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n"
                     ),
                 )?;
                 let mut args = owned(&[self.name(), "-NoLogo", "-NoProfile", "-NonInteractive"]);
@@ -113,6 +113,10 @@ impl Shell {
         })
     }
 }
+
+/// PowerShell in the folder of its process: where it could not read the folders above
+/// it (an AppContainer, on Windows), it starts at the root of the drive instead.
+const LOCATION: &str = "if ((Get-Location).ProviderPath -ne [Environment]::CurrentDirectory) { try { Set-Location -LiteralPath ([Environment]::CurrentDirectory) } catch { Write-Warning \"runix: its folder: $_\" } }";
 
 /// Whether a program of this name is in the `PATH`.
 pub fn on_path(program: &str) -> bool {
@@ -148,7 +152,7 @@ impl Drop for Script {
 }
 
 /// The command that runs `command` in `shell`, in the sandbox of the job when it has
-/// one (not on Windows).
+/// one (its script given to it: on Windows, its AppContainer reads it).
 fn prepare(
     shell: Shell,
     command: &str,
@@ -158,8 +162,13 @@ fn prepare(
         .program(command)
         .map_err(|e| End::Error(format!("its script: {e}")))?;
     let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    if let (Some(sandbox), Some(script)) = (sandbox, &script) {
+        sandbox
+            .allow(&script.0)
+            .map_err(|e| End::Error(format!("its script: {e}")))?;
+    }
     let cmd = match sandbox {
-        Some(sandbox) if !cfg!(windows) => sandbox.command(&args[0], &rest),
+        Some(sandbox) => sandbox.command(&args[0], &rest),
         _ => {
             let mut c = Command::new(&args[0]);
             c.args(&rest);

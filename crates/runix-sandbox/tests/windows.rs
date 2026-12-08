@@ -1,6 +1,8 @@
 //! The sandbox of Windows, for real: a Job Object of its own for each job. Memory beyond
 //! its limit is refused, a process beyond its limit is not created, its CPUs are a hard
-//! cap, and what it leaves running is stopped; each refusal is said.
+//! cap, and what it leaves running is stopped; each refusal is said. Without network, an
+//! AppContainer of its own: a server of the machine out of reach, its workspace and its
+//! temporary folder written, the folder of the user not even read.
 //!
 //! The commands of these tests are this test program itself, run again as a child
 //! (`child` below, which does something only when `RUNIX_SANDBOX_CHILD` says what):
@@ -64,6 +66,10 @@ fn said(sandbox: &mut Sandbox, what: &str) -> Vec<String> {
 /// The child: does what `RUNIX_SANDBOX_CHILD` says, once told to go.
 #[test]
 fn child() {
+    // Run again by a sandbox to launch the child in its AppContainer.
+    if let Some(code) = runix_sandbox::launched() {
+        std::process::exit(code);
+    }
     let Ok(what) = std::env::var("RUNIX_SANDBOX_CHILD") else {
         return;
     };
@@ -138,6 +144,29 @@ fn child() {
             println!("RESULT left {}", child.id());
             std::mem::forget(child);
         }
+        // The network: a server at this address; then the files it may write, and the
+        // folder of the user.
+        "reach" => {
+            let address = value.parse().unwrap();
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+                Ok(_) => println!("RESULT reach connected"),
+                Err(e) => println!("RESULT reach refused ({e})"),
+            }
+            for (place, dir) in [
+                ("workspace", std::env::current_dir().unwrap()),
+                ("temp", std::env::temp_dir()),
+            ] {
+                match std::fs::write(dir.join("written.txt"), "runix") {
+                    Ok(()) => println!("RESULT wrote {place}"),
+                    Err(e) => println!("RESULT wrote nothing in {place} ({e})"),
+                }
+            }
+            let profile = std::env::var_os("USERPROFILE").unwrap();
+            match std::fs::read_dir(profile) {
+                Ok(_) => println!("RESULT profile read"),
+                Err(e) => println!("RESULT profile refused ({e})"),
+            }
+        }
         other => panic!("no {other}"),
     }
 }
@@ -166,7 +195,7 @@ fn result<'a>(text: &'a str, what: &str) -> Vec<&'a str> {
 }
 
 #[test]
-fn the_sandbox_of_windows_is_a_job_object_and_says_what_it_does_not_hold() {
+fn the_sandbox_of_windows_is_a_job_object_and_an_appcontainer() {
     let sandbox = Sandbox::new(
         &name("report"),
         &Limits {
@@ -179,20 +208,133 @@ fn the_sandbox_of_windows_is_a_job_object_and_says_what_it_does_not_hold() {
     );
     let report = sandbox.report();
     assert_eq!(
-        report[0], "sandbox: memory 64 MB, 1 CPU, 4 processes (a Job Object)",
-        "{report:?}"
-    );
-    assert!(
-        report
-            .iter()
-            .any(|l| l.starts_with("sandbox: not enforced: no network:")),
+        report,
+        ["sandbox: memory 64 MB, 1 CPU, 4 processes (a Job Object); \
+             no network (an AppContainer of its own, without any capability)"],
         "{report:?}"
     );
     let capabilities = runix_sandbox::capabilities();
     assert!(
-        capabilities.starts_with("memory, CPUs and processes: a Job Object"),
+        capabilities
+            .starts_with("memory, CPUs and processes: a Job Object; no network: an AppContainer"),
         "{capabilities}"
     );
+}
+
+/// Runs the child doing `what` in `workspace`: by `sandbox` (in its AppContainer, through
+/// its launcher, this program again) when there is one.
+fn run_in(
+    sandbox: Option<&mut Sandbox>,
+    workspace: &std::path::Path,
+    what: &str,
+) -> (Option<i32>, String) {
+    let exe = std::env::current_exe().unwrap();
+    let harness = ["child", "--exact", "--nocapture", "--test-threads=1"];
+    let mut command = match &sandbox {
+        Some(sandbox) => sandbox.command(exe.to_str().unwrap(), &harness),
+        None => {
+            let mut c = Command::new(&exe);
+            c.args(harness);
+            c
+        }
+    };
+    if let Some(sandbox) = &sandbox {
+        command.envs(sandbox.env());
+    }
+    let mut child = command
+        .env("RUNIX_SANDBOX_CHILD", what)
+        .current_dir(workspace)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(sandbox) = &sandbox {
+        sandbox.track(child.id());
+    }
+    writeln!(child.stdin.take().unwrap(), "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text)
+}
+
+#[test]
+fn without_network_a_command_reaches_nothing_and_writes_only_its_own_folders() {
+    // A server of this machine, on its loopback.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    let what = format!("reach:{address}");
+    // Free, the child reaches it, and reads the folder of the user.
+    let free = std::env::temp_dir().join(name("free"));
+    std::fs::create_dir_all(&free).unwrap();
+    let (code, text) = run_in(None, &free, &what);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(result(&text, "reach"), ["reach connected"], "{text}");
+    assert_eq!(result(&text, "profile"), ["profile read"], "{text}");
+    let _ = std::fs::remove_file(std::env::temp_dir().join("written.txt"));
+    // In its AppContainer: nothing, but its workspace and its temporary folder.
+    let workspace = std::env::temp_dir().join(name("workspace"));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut sandbox = Sandbox::new(
+        &name("network"),
+        &Limits {
+            no_network: true,
+            workspace: Some(workspace.clone()),
+            ..Limits::default()
+        },
+    );
+    let report = sandbox.report();
+    assert!(
+        report[0].ends_with("no network (an AppContainer of its own, without any capability)"),
+        "{report:?}"
+    );
+    let exe = std::env::current_exe().unwrap();
+    sandbox.set_launcher(
+        exe.clone(),
+        ["child", "--exact", "--nocapture", "--test-threads=1"]
+            .map(String::from)
+            .into(),
+    );
+    sandbox.allow(&exe).unwrap();
+    let temp = sandbox.env();
+    let (code, text) = run_in(Some(&mut sandbox), &workspace, &what);
+    assert_eq!(code, Some(0), "{text}");
+    let reach = result(&text, "reach");
+    assert!(
+        reach.len() == 1 && reach[0].starts_with("reach refused"),
+        "{text}"
+    );
+    assert_eq!(
+        result(&text, "wrote"),
+        ["wrote workspace", "wrote temp"],
+        "{text}"
+    );
+    assert!(
+        result(&text, "profile")[0].starts_with("profile refused"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("written.txt")).unwrap(),
+        "runix"
+    );
+    // Its temporary folder is its own, and goes with it.
+    assert_eq!(temp[0].0, "TEMP");
+    let own = std::path::PathBuf::from(&temp[0].1);
+    assert!(own.join("written.txt").is_file(), "{temp:?}");
+    drop(sandbox);
+    assert!(!own.exists(), "{own:?} left");
+    let _ = std::fs::remove_dir_all(&workspace);
+    let _ = std::fs::remove_dir_all(&free);
 }
 
 #[test]

@@ -1,0 +1,109 @@
+//! The sandbox of a job on Windows, through the binary as a user runs it: a job without
+//! network (`network: none`) runs its steps in an AppContainer of its own, each started by
+//! `runix` itself run again; a server of the machine is out of its reach, while the same
+//! step in a job with network reaches it, and it writes its workspace and its temporary
+//! folder, in PowerShell as in `cmd`.
+#![cfg(windows)]
+
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::process::Command;
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    dir
+}
+
+#[test]
+fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
+    // A server of this machine, on its loopback.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nfrom-machine",
+            );
+        }
+    });
+    let dir = folder("appcontainer");
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            r#"jobs:
+  online:
+    runner: windows
+    steps:
+      - run: curl.exe -s -m 10 http://{address}/
+  offline:
+    runner: windows
+    resources:
+      network: none
+    steps:
+      - run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Output "probe workspace $env:RUNIX_WORKSPACE location $(Get-Location) process $([Environment]::CurrentDirectory) temp $env:TEMP"
+          foreach ($dir in @('C:\', 'C:\Users', $env:USERPROFILE, [Environment]::CurrentDirectory)) {{
+            try {{ Write-Output "probe list $dir $(([IO.Directory]::GetFileSystemEntries($dir)).Count)" }} catch {{ Write-Output "probe list $dir refused" }}
+          }}
+          exit 0
+      - run: |
+          Set-Content -Path made.txt -Value made-in-workspace
+          Get-Content made.txt
+          Set-Content -Path (Join-Path $env:TEMP made.txt) -Value made-in-temp
+          Get-Content (Join-Path $env:TEMP made.txt)
+      - run: curl.exe -s -m 10 http://{address}/
+  offline-cmd:
+    runner: windows
+    shell: cmd
+    resources:
+      network: none
+    steps:
+      - run: echo cmd-in-its-appcontainer
+      - run: curl.exe -s -m 10 http://{address}/
+"#
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["pipeline", "run"])
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    println!("{stdout}{stderr}");
+    assert_ne!(out.status.code(), Some(0), "{stdout}{stderr}");
+    // Each job without network says how it is cut.
+    assert_eq!(
+        stdout
+            .matches("no network (an AppContainer of its own, without any capability)")
+            .count(),
+        2,
+        "{stdout}"
+    );
+    // The job with network reaches the server; the others do not, but write their
+    // workspace and temporary folder, and fail on the step that tried.
+    assert_eq!(stdout.matches("from-machine").count(), 1, "{stdout}");
+    assert!(stdout.contains("✓ online"), "{stdout}");
+    for written in [
+        "made-in-workspace",
+        "made-in-temp",
+        "cmd-in-its-appcontainer",
+    ] {
+        assert!(stdout.contains(written), "{written}: {stdout}");
+    }
+    assert!(stdout.contains("✗ offline failed at step 3"), "{stdout}");
+    assert!(
+        stdout.contains("✗ offline-cmd failed at step 2"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

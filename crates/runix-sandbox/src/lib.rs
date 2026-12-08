@@ -42,7 +42,14 @@
 //! - **on Windows**: a Job Object of its own, that every command of the job joins as
 //!   soon as it starts (and what it starts after): memory beyond its limit is refused,
 //!   a process beyond its limit is not created, its CPUs are a hard cap, and what it
-//!   leaves running is stopped, even if the agent dies. Its network is not cut.
+//!   leaves running is stopped, even if the agent dies. Without network
+//!   (`network: none`, and `restricted`, which has no proxy there), an AppContainer of
+//!   its own without any capability: each command is started in it by a launcher
+//!   ([`launched`]: the program of the agent, run again), that joins the Job Object
+//!   first; the AppContainer reaches no network, nor the loopback of the machine, and of
+//!   the files only those Windows gives to every application (the system, the programs)
+//!   and those the sandbox gives it: its workspace, the temporary folder of its profile
+//!   (`TEMP`, `TMP`; removed with it), the scripts of its steps ([`Sandbox::allow`]).
 //!
 //! Where the system does not allow one of them (no namespace, no Seatbelt), the job still runs, and its log says what is not
 //! enforced, and why.
@@ -127,7 +134,17 @@ pub struct Sandbox {
     /// Where it has a limit of disk: the watcher of its workspace.
     disk: Option<Watch>,
     /// Its commands start under the seccomp filter.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     syscalls: bool,
+    /// Its AppContainer, on Windows, without network.
+    #[cfg(windows)]
+    container: Option<imp::Container>,
+    /// What starts its commands in its AppContainer: a program and its first arguments
+    /// (the program of the agent when none is given).
+    launcher: Option<(PathBuf, Vec<String>)>,
+    /// The name of the sandbox (of its Job Object).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    name: String,
 }
 
 /// The watcher of the process groups of a job: its memory and processes, read every
@@ -154,6 +171,29 @@ pub enum Isolation {
     /// One network namespace for the whole job, made by the agent, where its proxy
     /// listens: each of its commands joins it.
     Joined,
+    /// An AppContainer of Windows without any capability.
+    AppContainer,
+}
+
+/// What tells the program of the agent, run again, to launch a command of a job in its
+/// AppContainer ([`launched`]): the AppContainer, the Job Object and the command line.
+pub const LAUNCH: &str = "RUNIX_SANDBOX_LAUNCH";
+
+/// When this program was run again by a sandbox to launch a command of a job in its
+/// AppContainer (Windows): launches it there and waits for it, and gives its exit code,
+/// for the program to end with. Otherwise `None`: the program goes on as usual. The
+/// program of the agent calls it first thing.
+pub fn launched() -> Option<i32> {
+    let spec = std::env::var(LAUNCH).ok()?;
+    #[cfg(windows)]
+    {
+        Some(imp::launch(&spec))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = spec;
+        None
+    }
 }
 
 /// The Seatbelt profile of a command without network: everything else as usual, the
@@ -192,6 +232,10 @@ impl Sandbox {
             seen_full: 0,
             disk: None,
             syscalls: false,
+            #[cfg(windows)]
+            container: None,
+            launcher: None,
+            name: name.to_owned(),
         };
         let processes = limits.processes.unwrap_or(PROCESSES);
         let mut wanted = Vec::new();
@@ -276,6 +320,20 @@ impl Sandbox {
                     .push(format!("its allow-list: {why}: no network")),
             }
         }
+        #[cfg(windows)]
+        if limits.no_network && sandbox.egress.is_none() {
+            match imp::Container::new(name, limits.workspace.as_deref()) {
+                Ok(container) => {
+                    sandbox.network = Some(Isolation::AppContainer);
+                    sandbox.enforced.push(
+                        "no network (an AppContainer of its own, without any capability)".into(),
+                    );
+                    sandbox.container = Some(container);
+                }
+                Err(why) => sandbox.missing.push(format!("no network: {why}")),
+            }
+        }
+        #[cfg(not(windows))]
         if limits.no_network && sandbox.egress.is_none() {
             match imp::network() {
                 Ok(isolation) => {
@@ -286,7 +344,9 @@ impl Sandbox {
                             "no network (a user and network namespace of its own)".into()
                         }
                         Isolation::Seatbelt => "no network (a Seatbelt profile)".into(),
-                        Isolation::Joined => "no network (a namespace of its own)".into(),
+                        Isolation::Joined | Isolation::AppContainer => {
+                            "no network (a namespace of its own)".into()
+                        }
                     });
                 }
                 Err(why) => sandbox.missing.push(format!("no network: {why}")),
@@ -333,9 +393,49 @@ impl Sandbox {
         self.network
     }
 
+    /// What starts its commands in its AppContainer, on Windows: `program` run with
+    /// `args` first, that calls [`launched`] (the program of the agent when none is
+    /// given).
+    pub fn set_launcher(&mut self, program: PathBuf, args: Vec<String>) {
+        self.launcher = Some((program, args));
+    }
+
+    /// Gives its AppContainer, on Windows, `path`: a file to read and run, or a folder
+    /// to read and write with what it holds. Elsewhere, nothing to do.
+    pub fn allow(&self, path: &std::path::Path) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(container) = &self.container {
+            return container.allow(path);
+        }
+        let _ = path;
+        Ok(())
+    }
+
     /// A command of the job, `program` with `args`, that starts in the sandbox and
     /// leads a process group of its own (to [`Sandbox::track`] once spawned).
     pub fn command(&self, program: &str, args: &[&str]) -> Command {
+        #[cfg(windows)]
+        if let Some(container) = &self.container {
+            let (launcher, first) = match &self.launcher {
+                Some((program, args)) => (program.clone(), args.clone()),
+                None => (
+                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("runix")),
+                    Vec::new(),
+                ),
+            };
+            let mut line = vec![imp::quote(&imp::resolve(program))];
+            line.extend(args.iter().map(|a| imp::quote(a)));
+            let job = match &self.groups {
+                Some(Groups::Job(_)) => self.name.as_str(),
+                _ => "",
+            };
+            let mut command = Command::new(launcher);
+            command.args(first).env(
+                LAUNCH,
+                format!("{}\u{1f}{job}\u{1f}{}", container.name(), line.join(" ")),
+            );
+            return command;
+        }
         let mut command = if self.network == Some(Isolation::Seatbelt) {
             let mut c = Command::new(SANDBOX_EXEC);
             c.args(["-p", SEATBELT, program]).args(args);
@@ -454,6 +554,11 @@ impl Sandbox {
     /// What the commands of the job are given in their environment: the address of its
     /// proxy, when it has one (`network: restricted`).
     pub fn env(&self) -> Vec<(String, String)> {
+        #[cfg(windows)]
+        if let Some(container) = &self.container {
+            let temp = container.temp().display().to_string();
+            return vec![("TEMP".into(), temp.clone()), ("TMP".into(), temp)];
+        }
         self.egress
             .as_ref()
             .map(egress::Proxy::env)
@@ -835,6 +940,9 @@ pub fn capabilities() -> String {
         Ok(Isolation::Seatbelt) => {
             text.push_str("; no network: a Seatbelt profile; only some hosts: a proxy");
         }
+        Ok(Isolation::AppContainer) => text.push_str(
+            "; no network: an AppContainer; only some hosts: not enforced (no network at all)",
+        ),
         Err(why) => {
             let _ = write!(text, "; no network: not enforced ({why})");
         }
@@ -1149,7 +1257,7 @@ mod imp {
             put(path, b"0")?;
         }
         match p.network {
-            None | Some(Isolation::Seatbelt) => {}
+            None | Some(Isolation::Seatbelt | Isolation::AppContainer) => {}
             Some(Isolation::Joined) => {
                 // SAFETY: setns only changes the namespace of this process, to that of
                 // the job, a file kept open by its sandbox.
@@ -1397,7 +1505,32 @@ mod imp {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+        TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeleteAppContainerProfile,
+        DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION,
+        DefineDosDeviceW, QueryDosDeviceW,
+    };
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
     use windows_sys::Win32::System::IO::{
         CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
     };
@@ -1409,12 +1542,19 @@ mod imp {
         JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
         JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        TerminateJobObject,
+        JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+        LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ReleaseMutex,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
     };
+
+    /// The right to put a process in a Job Object.
+    const JOB_OBJECT_ASSIGN_PROCESS: u32 = 1;
 
     use super::{Groups, Isolation, Limits};
 
@@ -1460,8 +1600,14 @@ mod imp {
     }
 
     impl JobObject {
-        fn new() -> Result<JobObject, String> {
-            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        fn new(name: Option<&str>) -> Result<JobObject, String> {
+            let name = name.map(|n| wide(job_name(n)));
+            let job = unsafe {
+                CreateJobObjectW(
+                    std::ptr::null(),
+                    name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                )
+            };
             if job.is_null() {
                 return Err(format!(
                     "no Job Object: {}",
@@ -1555,15 +1701,15 @@ mod imp {
     }
 
     pub(super) fn probe_groups() -> Result<&'static str, String> {
-        JobObject::new().map(|_| "a Job Object")
+        JobObject::new(None).map(|_| "a Job Object")
     }
 
     pub(super) fn groups(
-        _: &str,
+        name: &str,
         limits: &Limits,
         processes: u64,
     ) -> Result<(Groups, &'static str), String> {
-        let made = JobObject::new()?;
+        let made = JobObject::new(Some(name))?;
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
@@ -1602,12 +1748,514 @@ mod imp {
     }
 
     pub(super) fn network() -> Result<Isolation, String> {
-        Err("the network of a job on its machine is cut on Linux and macOS only".into())
+        Container::new(&format!("runix-probe-{}", std::process::id()), None)
+            .map(|_| Isolation::AppContainer)
     }
 
     pub(super) fn egress()
     -> Result<(Isolation, Option<std::fs::File>, std::net::TcpListener), String> {
-        Err("the network of a job on its machine is cut on Linux and macOS only".into())
+        Err("no proxy of its own on Windows".into())
+    }
+
+    /// The name of the Job Object of a sandbox, in the namespace of the session.
+    fn job_name(name: &str) -> String {
+        format!("Local\\{name}")
+    }
+
+    /// `text` for Windows: UTF-16, ended by a zero.
+    fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt as _;
+        text.as_ref().encode_wide().chain([0]).collect()
+    }
+
+    /// What `FAILED` is to an `HRESULT`: the error it says.
+    fn hresult(what: &str, code: i32) -> String {
+        format!(
+            "{what}: {} (0x{:08x})",
+            std::io::Error::from_raw_os_error(code & 0xffff),
+            code as u32
+        )
+    }
+
+    /// `ERROR_ALREADY_EXISTS` as an `HRESULT`.
+    const ALREADY_EXISTS: i32 = 0x8007_00b7_u32 as i32;
+
+    /// An AppContainer of a job: no capability, so no network; what it may read and
+    /// write is what [`Container::allow`] gives it, with what Windows gives every
+    /// application. Its profile is removed when dropped, with its temporary folder.
+    pub struct Container {
+        name: String,
+        sid: PSID,
+        temp: PathBuf,
+        /// Its workspace, by its long name.
+        workspace: Option<PathBuf>,
+    }
+
+    // Its SID is only read, through the calls of Windows, from any thread.
+    unsafe impl Send for Container {}
+    unsafe impl Sync for Container {}
+
+    impl std::fmt::Debug for Container {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Container({})", self.name)
+        }
+    }
+
+    impl Container {
+        /// Its profile (made again if one of this name is left), its temporary folder,
+        /// and `workspace` given to it.
+        pub(super) fn new(name: &str, workspace: Option<&Path>) -> Result<Container, String> {
+            let wide_name = wide(name);
+            let mut sid: PSID = std::ptr::null_mut();
+            let mut made = unsafe {
+                CreateAppContainerProfile(
+                    wide_name.as_ptr(),
+                    wide_name.as_ptr(),
+                    wide("A job of RUNIX").as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    &mut sid,
+                )
+            };
+            if made == ALREADY_EXISTS {
+                unsafe { DeleteAppContainerProfile(wide_name.as_ptr()) };
+                made = unsafe {
+                    CreateAppContainerProfile(
+                        wide_name.as_ptr(),
+                        wide_name.as_ptr(),
+                        wide("A job of RUNIX").as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        &mut sid,
+                    )
+                };
+            }
+            if made < 0 {
+                return Err(hresult("no AppContainer", made));
+            }
+            let mut container = Container {
+                name: name.to_owned(),
+                sid,
+                temp: PathBuf::new(),
+                workspace: workspace.and_then(long),
+            };
+            // Its own temporary folder, where Windows sends it whatever `TEMP` says.
+            container.temp = container.folder()?.join("Temp");
+            std::fs::create_dir_all(&container.temp)
+                .map_err(|e| format!("its temporary folder: {e}"))?;
+            container.allow(&container.temp)?;
+            if let Some(workspace) = workspace {
+                container.allow(workspace)?;
+            }
+            Ok(container)
+        }
+
+        pub(super) fn name(&self) -> &str {
+            &self.name
+        }
+
+        /// The folder of its profile (`…\Packages\NAME\AC`), removed with it.
+        fn folder(&self) -> Result<PathBuf, String> {
+            use std::os::windows::ffi::OsStringExt as _;
+            let owned = |text: *mut u16| {
+                let mut length = 0;
+                while unsafe { *text.add(length) } != 0 {
+                    length += 1;
+                }
+                std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(text, length) })
+            };
+            unsafe {
+                let mut sid: *mut u16 = std::ptr::null_mut();
+                if ConvertSidToStringSidW(self.sid, &mut sid) == 0 {
+                    return Err(format!("its SID: {}", std::io::Error::last_os_error()));
+                }
+                let mut path: *mut u16 = std::ptr::null_mut();
+                let got = GetAppContainerFolderPath(sid, &mut path);
+                LocalFree(sid.cast());
+                if got < 0 {
+                    return Err(hresult("its folder", got));
+                }
+                let folder = PathBuf::from(owned(path));
+                CoTaskMemFree(path.cast());
+                Ok(folder)
+            }
+        }
+
+        pub(super) fn temp(&self) -> &Path {
+            &self.temp
+        }
+
+        /// Gives it `path`: a folder to read and write with all it holds (and will
+        /// hold), or a file to read, write and run.
+        pub(super) fn allow(&self, path: &Path) -> Result<(), String> {
+            let inheritance = if path.is_dir() {
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT
+            } else {
+                NO_INHERITANCE
+            };
+            let name = wide(path);
+            let fail = |what: &str, code: u32| {
+                format!(
+                    "{}: {what}: {}",
+                    path.display(),
+                    std::io::Error::from_raw_os_error(code as i32)
+                )
+            };
+            let mut old: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let got = unsafe {
+                GetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut old,
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            if got != 0 {
+                return Err(fail("its access", got));
+            }
+            let access = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: GENERIC_ALL,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstrName: self.sid.cast(),
+                },
+            };
+            let mut new: *mut ACL = std::ptr::null_mut();
+            let merged = unsafe { SetEntriesInAclW(1, &access, old, &mut new) };
+            let set = if merged == 0 {
+                unsafe {
+                    SetNamedSecurityInfoW(
+                        name.as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        new,
+                        std::ptr::null(),
+                    )
+                }
+            } else {
+                merged
+            };
+            unsafe {
+                if !new.is_null() {
+                    LocalFree(new.cast());
+                }
+                LocalFree(descriptor);
+            }
+            if set != 0 {
+                return Err(fail("given to its AppContainer", set));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Container {
+        fn drop(&mut self) {
+            // The drives of its workspace a launcher stopped short left behind.
+            if let Some(workspace) = &self.workspace {
+                Drive::forget(workspace);
+            }
+            let _ = std::fs::remove_dir_all(&self.temp);
+            unsafe {
+                DeleteAppContainerProfile(wide(&self.name).as_ptr());
+                FreeSid(self.sid);
+            }
+        }
+    }
+
+    /// `path` by its long name, without `\\?\`.
+    fn long(path: &Path) -> Option<PathBuf> {
+        let full = std::fs::canonicalize(path).ok()?;
+        let text = full.display().to_string();
+        Some(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)))
+    }
+
+    /// A drive letter that names a folder, for the user, until dropped.
+    struct Drive {
+        name: Vec<u16>,
+        target: Vec<u16>,
+        letter: char,
+    }
+
+    /// What `QueryDosDeviceW` says of a drive: its target, if it is defined.
+    fn target_of(name: &[u16]) -> Option<String> {
+        let mut buffer = vec![0u16; 4096];
+        let length =
+            unsafe { QueryDosDeviceW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            return None;
+        }
+        let end = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
+
+    impl Drive {
+        /// The last free letter, from `Z:`, made to name `folder`; none when all are
+        /// taken. One launcher at a time chooses (a mutex of the session).
+        fn map(folder: &Path) -> Option<Drive> {
+            unsafe {
+                let lock = CreateMutexW(
+                    std::ptr::null(),
+                    0,
+                    wide("Local\\runix-sandbox-drives").as_ptr(),
+                );
+                if lock.is_null() {
+                    return None;
+                }
+                WaitForSingleObject(lock, 10_000);
+                let target = wide(folder);
+                let mut made = None;
+                for letter in ('D'..='Z').rev() {
+                    let name = wide(format!("{letter}:"));
+                    if target_of(&name).is_some() {
+                        continue;
+                    }
+                    if DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, name.as_ptr(), target.as_ptr())
+                        != 0
+                    {
+                        made = Some(Drive {
+                            name,
+                            target,
+                            letter,
+                        });
+                    }
+                    break;
+                }
+                ReleaseMutex(lock);
+                CloseHandle(lock);
+                made
+            }
+        }
+
+        fn root(&self) -> PathBuf {
+            PathBuf::from(format!("{}:\\", self.letter))
+        }
+
+        /// Removes the drives that name `workspace` or a folder in it.
+        fn forget(workspace: &Path) {
+            let workspace = workspace.display().to_string().to_lowercase();
+            for letter in 'D'..='Z' {
+                let name = wide(format!("{letter}:"));
+                let Some(target) = target_of(&name) else {
+                    continue;
+                };
+                let folder = target.strip_prefix(r"\??\").unwrap_or(&target);
+                if folder.to_lowercase().starts_with(&workspace) {
+                    unsafe {
+                        DefineDosDeviceW(
+                            DDD_REMOVE_DEFINITION
+                                | DDD_EXACT_MATCH_ON_REMOVE
+                                | DDD_NO_BROADCAST_SYSTEM,
+                            name.as_ptr(),
+                            wide(folder).as_ptr(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            unsafe {
+                DefineDosDeviceW(
+                    DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM,
+                    self.name.as_ptr(),
+                    self.target.as_ptr(),
+                );
+            }
+        }
+    }
+
+    /// The program a command names, found in the `PATH` as `CreateProcess` would not
+    /// (never in the workspace): its whole path, or the name as it is.
+    pub(super) fn resolve(program: &str) -> String {
+        let path = Path::new(program);
+        if path.components().count() > 1 {
+            return program.to_owned();
+        }
+        let file = if path.extension().is_some() {
+            program.to_owned()
+        } else {
+            format!("{program}.exe")
+        };
+        std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(&file))
+                    .find(|p| p.is_file())
+            })
+            .map_or_else(|| program.to_owned(), |p| p.display().to_string())
+    }
+
+    /// An argument in a command line of Windows, as the programs read it back
+    /// (`CommandLineToArgvW`): quoted when it must be, its backslashes doubled before a
+    /// quote.
+    pub(super) fn quote(arg: &str) -> String {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+            return arg.to_owned();
+        }
+        let mut quoted = String::from('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    quoted.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes));
+                    quoted.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+        quoted.push('"');
+        quoted
+    }
+
+    /// The launcher: joins the Job Object of the sandbox, then starts the command in its
+    /// AppContainer, with the same standard streams, and waits for it. Its exit code, or
+    /// 126 when it could not be started (said on the error stream).
+    pub(super) fn launch(spec: &str) -> i32 {
+        // What it starts must not launch again.
+        unsafe { std::env::remove_var(super::LAUNCH) };
+        let mut parts = spec.splitn(3, '\u{1f}');
+        let (Some(name), Some(job), Some(line)) = (parts.next(), parts.next(), parts.next()) else {
+            eprintln!("runix: sandbox: a launch it cannot read");
+            return 126;
+        };
+        match start(name, job, line) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("runix: sandbox: {e}");
+                126
+            }
+        }
+    }
+
+    fn start(name: &str, job: &str, line: &str) -> Result<i32, String> {
+        let last = || std::io::Error::last_os_error();
+        unsafe {
+            // In the Job Object first: what it starts is in it from its start.
+            if !job.is_empty() {
+                let handle =
+                    OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, 0, wide(job_name(job)).as_ptr());
+                if handle.is_null() {
+                    return Err(format!("its Job Object: {}", last()));
+                }
+                let joined = AssignProcessToJobObject(handle, GetCurrentProcess());
+                CloseHandle(handle);
+                if joined == 0 {
+                    return Err(format!("its Job Object: {}", last()));
+                }
+            }
+            let mut sid: PSID = std::ptr::null_mut();
+            let derived = DeriveAppContainerSidFromAppContainerName(wide(name).as_ptr(), &mut sid);
+            if derived < 0 {
+                return Err(hresult("its AppContainer", derived));
+            }
+            let capabilities = SECURITY_CAPABILITIES {
+                AppContainerSid: sid,
+                Capabilities: std::ptr::null_mut(),
+                CapabilityCount: 0,
+                Reserved: 0,
+            };
+            let mut size = 0usize;
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+            let mut list = vec![0u8; size];
+            let attributes: LPPROC_THREAD_ATTRIBUTE_LIST = list.as_mut_ptr().cast();
+            if InitializeProcThreadAttributeList(attributes, 1, 0, &mut size) == 0 {
+                FreeSid(sid);
+                return Err(format!("its attributes: {}", last()));
+            }
+            let updated = UpdateProcThreadAttribute(
+                attributes,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (&raw const capabilities).cast(),
+                size_of::<SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            let mut info = STARTUPINFOEXW::default();
+            info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            info.lpAttributeList = attributes;
+            for (stream, slot) in [
+                (STD_INPUT_HANDLE, &mut info.StartupInfo.hStdInput),
+                (STD_OUTPUT_HANDLE, &mut info.StartupInfo.hStdOutput),
+                (STD_ERROR_HANDLE, &mut info.StartupInfo.hStdError),
+            ] {
+                let handle = GetStdHandle(stream);
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                *slot = handle;
+            }
+            let mut command = wide(line);
+            // Its workspace as the root of a drive of its own, for the time of the command:
+            // PowerShell reads back the folders above where it starts, which are closed to
+            // it (else it starts at `C:\`).
+            let here = std::env::current_dir().ok().and_then(|dir| long(&dir));
+            let workspace = std::env::var_os("RUNIX_WORKSPACE")
+                .and_then(|dir| long(Path::new(&dir)))
+                .filter(|dir| here.as_ref().is_some_and(|h| h.starts_with(dir)));
+            let top = workspace.clone().or_else(|| here.clone());
+            let drive = top.as_ref().and_then(|top| Drive::map(top));
+            let folder = match (&drive, &top, &here) {
+                (Some(drive), Some(top), Some(here)) => {
+                    if workspace.is_some() {
+                        std::env::set_var("RUNIX_WORKSPACE", drive.root());
+                    }
+                    Some(
+                        drive
+                            .root()
+                            .join(here.strip_prefix(top).unwrap_or(Path::new(""))),
+                    )
+                }
+                _ => here,
+            }
+            .map(|dir| wide(&dir));
+            let mut process = PROCESS_INFORMATION::default();
+            let created = updated != 0
+                && CreateProcessW(
+                    std::ptr::null(),
+                    command.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    EXTENDED_STARTUPINFO_PRESENT,
+                    std::ptr::null(),
+                    folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+                    &info.StartupInfo,
+                    &mut process,
+                ) != 0;
+            let error = last();
+            DeleteProcThreadAttributeList(attributes);
+            FreeSid(sid);
+            if !created {
+                return Err(format!("{line}: {error}"));
+            }
+            CloseHandle(process.hThread);
+            WaitForSingleObject(process.hProcess, INFINITE);
+            let mut code = 1u32;
+            GetExitCodeProcess(process.hProcess, &mut code);
+            CloseHandle(process.hProcess);
+            Ok(code as i32)
+        }
     }
 
     /// A command of the job started: into its Job Object.
@@ -1676,6 +2324,10 @@ mod tests {
             seen_full: 0,
             disk: None,
             syscalls: false,
+            #[cfg(windows)]
+            container: None,
+            launcher: None,
+            name: "test".into(),
         };
         assert_eq!(
             sandbox.report(),

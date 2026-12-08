@@ -3574,6 +3574,10 @@ fn run_pipeline(
 }
 
 fn main() -> ExitCode {
+    // Run again by the sandbox of a job, to start one of its commands (Windows).
+    if let Some(code) = runix_sandbox::launched() {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     let paint = Paint::new();
     match cli.command {
