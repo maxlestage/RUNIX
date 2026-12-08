@@ -265,6 +265,7 @@ mod tests {
                 files: files
                     .iter()
                     .map(|(p, s)| StoredFile {
+                        hashes: Default::default(),
                         path: p.to_string(),
                         sha256: s.repeat(64 / s.len()),
                         size: 1,

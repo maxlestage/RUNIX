@@ -8,6 +8,8 @@ description = "The artifact store of RUNIX: files kept by their SHA-256 (dedupli
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+blake3 = "1.8"
+sha3 = "0.12"
 flate2 = "1.1"
 tar = "0.4"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
