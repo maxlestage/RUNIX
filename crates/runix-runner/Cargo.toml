@@ -20,5 +20,6 @@ runix-tests = { path = "../runix-tests" }
 runix-workflow = { path = "../runix-workflow" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 serde-saphyr = "2"
 ureq = { version = "3", features = ["json"] }

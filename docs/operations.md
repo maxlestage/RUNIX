@@ -23,6 +23,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   the secrets cannot be decrypted. And the key the releases are signed with,
   `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
   makes new signatures, and the old releases then check only with the old public key.
+  And `folders.json`: the archives of the folders jobs keep (`cache: { directories }`),
+  shared between the machines, the three newest of each job; their files are in the
+  store with the artifacts, and are not collected while they are listed there.
 - **Retention of the artifacts**: an artifact expires after the `expire_in:` of its
   step, or `--artifact-retention` (30 days by default; `never` keeps them); with
   `--artifact-quota 50GB`, the oldest expire first beyond the quota. The artifacts of a

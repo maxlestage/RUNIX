@@ -141,6 +141,33 @@ pub fn artifact_file(task: Task, name: &str, path: &str) -> String {
     )
 }
 
+/// The folders a job keeps from one run to the next (`cache: { directories }`), as
+/// the server shares them between the machines of a system and an architecture: what
+/// its archive holds, and the file of that archive (a blob, by its SHA-256).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderArchive {
+    #[serde(flatten)]
+    pub meta: runix_executor::folders::Meta,
+    pub sha256: String,
+    pub size: u64,
+    /// The machine that kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// `GET ?key=KEY`: of the folders of the job of `task` the server keeps for machines of
+/// the system and architecture of this agent, the archive of that key, or else the
+/// newest ([`FolderArchive`]; 404: none). `POST` a [`FolderArchive`] this agent kept for
+/// it, its file sent first (refused for a pull request from a fork).
+pub fn folders(task: Task) -> String {
+    format!("/api/v1/agents/jobs/{}/{}/folders", task.pipeline, task.job)
+}
+
+/// `GET`: the file of an archive [`folders`] gave.
+pub fn folder_file(task: Task, sha256: &str) -> String {
+    format!("{}/{sha256}", folders(task))
+}
+
 /// `POST`: lines of the log of a job the agent runs. Body: a list of [`Line`].
 pub fn lines(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/lines", task.pipeline, task.job)

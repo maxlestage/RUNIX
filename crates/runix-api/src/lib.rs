@@ -42,6 +42,7 @@ mod oidc;
 pub use oidc::Oidc;
 mod github;
 pub use github::GitHubLogin;
+mod folders;
 mod openapi;
 mod pages;
 mod policies;
@@ -647,6 +648,8 @@ struct Server {
     registry_files: runix_artifacts::Mirror,
     /// The schedules of `trigger: cron:`, by repository and branch.
     schedules: std::sync::Mutex<cron::Schedules>,
+    /// The folders jobs keep, shared between the machines.
+    folders: std::sync::Mutex<folders::Kept>,
     /// What is counted as it happens, for `/metrics`.
     metrics: Arc<std::sync::Mutex<observe::Metrics>>,
     /// The limits per address, and the audit trail when there is no database.
@@ -728,6 +731,7 @@ pub fn router(config: Config) -> Router {
         ),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         schedules: Default::default(),
+        folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
@@ -973,6 +977,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         ),
         vault,
         schedules: std::sync::Mutex::new(schedules),
+        folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notify::seed(&inner, &config.notify)),
@@ -1005,6 +1010,14 @@ fn routes(server: Server) -> Router {
         .route(protocol::NEXT, post(next))
         .route("/api/v1/agents/jobs/{pipeline}/{job}/lines", post(lines))
         .route("/api/v1/agents/jobs/{pipeline}/{job}/finish", post(finish))
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/folders",
+            get(folders::find).post(folders::keep),
+        )
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}",
+            get(folders::file),
+        )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/input",
             post(debug::take),
@@ -2918,6 +2931,14 @@ impl Inner {
             comments_url: origin.comments_url.clone(),
             workflow: origin.workflow.clone(),
         };
+        // A fork's code reads the folders its jobs keep, never writes them.
+        if origin.fork {
+            for planned in &mut pipeline.plan.jobs {
+                if let Some(folders) = &mut planned.folders {
+                    folders.read_only = true;
+                }
+            }
+        }
         // A fork's network is that of the policy, whatever its workflow says.
         if let Some((network, hosts)) = &origin.network {
             for planned in &mut pipeline.plan.jobs {

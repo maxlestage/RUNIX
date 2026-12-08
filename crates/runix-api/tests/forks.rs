@@ -155,7 +155,7 @@ fn repositories() -> (PathBuf, String, PathBuf, String) {
     std::fs::write(
         base.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    secret:\n      runner: {os}\n      secrets: [DEPLOY_TOKEN]\n      steps:\n        - run: test -n \"$DEPLOY_TOKEN\" && echo has-token\n    plain:\n      runner: {os}\n      steps:\n        - run: echo plain\n    boxed:\n      runner: linux\n      container: alpine:3\n      steps:\n        - run: echo boxed\n"
+            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    secret:\n      runner: {os}\n      secrets: [DEPLOY_TOKEN]\n      steps:\n        - run: test -n \"$DEPLOY_TOKEN\" && echo has-token\n    plain:\n      runner: {os}\n      cache:\n        directories: [deps]\n      steps:\n        - run: mkdir -p deps && echo plain\n    boxed:\n      runner: linux\n      container: alpine:3\n      steps:\n        - run: echo boxed\n"
         ),
     )
     .unwrap();
@@ -225,7 +225,10 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
         let started = Instant::now();
         loop {
             let v = view(&server, id);
-            if v.jobs[0].state != JobState::Queued && v.jobs[0].state != JobState::Running {
+            if v.jobs[..2]
+                .iter()
+                .all(|j| j.state != JobState::Queued && j.state != JobState::Running)
+            {
                 return v;
             }
             assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
@@ -263,6 +266,26 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
         .read_to_string()
         .unwrap();
     assert!(log.contains("has-token"), "{log}");
+    let log_of = |pipeline: u64, job: usize| {
+        http()
+            .get(format!("{server}{}", protocol::log(Task { pipeline, job })))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+    };
+    // Its folders are kept, and shared through the server.
+    let plain = log_of(id, 1);
+    assert!(
+        plain.contains("cache directories: deps kept (key "),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("shared cache: the folders of key "),
+        "{plain}"
+    );
 
     // From a fork: its code runs, without the secret.
     let (code, answer) = pull_request(
@@ -284,6 +307,17 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
             "secrets (DEPLOY_TOKEN) are never given to a pull request from a fork".into()
         ))
     );
+    // Its jobs may read folders kept (those of the repository its code comes from),
+    // and never write them: not on this machine, not on the server.
+    let plain = log_of(id, 1);
+    assert_eq!(v.jobs[1].state, JobState::Done(Status::Passed), "{plain}");
+    assert!(
+        plain.contains(
+            "cache directories: not kept: a pull request from a fork reads them, never writes them"
+        ),
+        "{plain}"
+    );
+    assert!(!plain.contains("sent to the server"), "{plain}");
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 
