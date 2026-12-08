@@ -464,6 +464,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The schedules of `trigger: cron:` a server keeps, by repository and branch (those
+    /// of the last push to the branch): their next minute, and what the last started.
+    Schedules {
+        /// Of this repository (or project) only.
+        #[arg(long)]
+        repository: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// What changes on a server, as it happens (a WebSocket): pipelines made and their
     /// outcomes, jobs and their states, the agents, and with --logs the lines of the
     /// logs. With --pipeline, until that pipeline ends; its exit code is then that of
@@ -4002,6 +4016,12 @@ fn main() -> ExitCode {
             token,
             json,
         } => remote::status(&server, token, json, &paint),
+        Command::Schedules {
+            repository,
+            json,
+            server,
+            token,
+        } => remote::schedules(&server, token, repository.as_deref(), json, &paint),
         Command::Kubernetes {
             command:
                 KubernetesCommand::Manifests {

@@ -943,7 +943,7 @@ async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
 
 /// Reads the workflow at the commit and, when its trigger accepts the event, creates
 /// the pipeline.
-async fn start(
+pub(crate) async fn start(
     server: &Shared,
     mut source: Source,
     reference: String,
@@ -987,6 +987,18 @@ async fn start(
                 .into_response();
         }
     };
+    // What it schedules (`cron:`), from the workflow a push or a schedule brings to the
+    // branch: kept, or forgotten.
+    if let GitEvent::Push { branch, .. } | GitEvent::Cron { branch } = &event {
+        crate::cron::remember(
+            server,
+            &source.repository,
+            branch,
+            &source.revision,
+            &workflow,
+        )
+        .await;
+    }
     if let Err(reason) = runix_workflow::starts(workflow.trigger.as_ref(), &event) {
         return answer(StatusCode::OK, serde_json::json!({ "skipped": reason }));
     }
@@ -1057,8 +1069,31 @@ fn workflow_at(
 }
 
 /// What opens a private repository, when the server was given it.
-fn credential_for(server: &Shared, repository: &str) -> Option<GitCredential> {
+pub(crate) fn credential_for(server: &Shared, repository: &str) -> Option<GitCredential> {
     runix_runner::credentials::find(&server.config.policy.git_credentials, repository).cloned()
+}
+
+/// The commit a branch of a repository is at, asked of the repository itself.
+pub(crate) fn head_of(
+    repository: &str,
+    branch: &str,
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    if repository.starts_with('-') || branch.starts_with('-') {
+        return Err("invalid repository or branch".into());
+    }
+    let reference = format!("refs/heads/{branch}");
+    let said = fetch(
+        &std::env::temp_dir(),
+        &["ls-remote", "--", repository, &reference],
+        credential,
+    )?;
+    said.lines()
+        .find_map(|line| {
+            let (commit, name) = line.split_once('\t')?;
+            (name == reference && hash(commit)).then(|| commit.to_owned())
+        })
+        .ok_or_else(|| format!("no branch {branch} in {repository}"))
 }
 
 fn hash(text: &str) -> bool {

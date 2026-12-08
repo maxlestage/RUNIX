@@ -65,6 +65,17 @@ Bitbucket is answered `200` with why (`{"skipped": "[skip ci] in the commit mess
 GitHub Actions and GitLab CI read the same words: in a repository that they build
 too, such a commit is skipped by them as well.
 
+`cron` schedules pipelines, as the cron builds of Travis CI: each entry is a cron
+expression of five fields in UTC (minute, hour, day of the month, month, day of the
+week; `*`, values, ranges `1-5`, steps `*/15`, lists `1,15`, the names `jan`–`dec` and
+`sun`–`sat`, and `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`), checked by
+`runix validate`. A push to a branch received by the webhook tells the server the
+schedules of the workflow it brings (a push whose workflow has none forgets them); when
+one comes due, the server starts a pipeline at the commit the branch is at then (asked
+of the repository), with the event `cron` (`if: event == "cron"`), every job running.
+`runix schedules` (or `GET /api/v1/schedules`) lists them with their next minute and
+what the last one started; the audit trail says each one (actor `cron`).
+
 `priority` is `high`, `normal` (when it is not written) or `low`. When the machines
 are scarce, the server hands out the jobs of `high` pipelines first and those of `low`
 ones last; between pipelines of the same priority, the oldest first. The page of the

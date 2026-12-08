@@ -982,6 +982,32 @@ pub const ACCEPT: &str = "/api/v1/invitations/accept";
 /// `runix-audit`).
 pub use runix_audit::{AuditEntry, AuditFilter};
 
+/// The schedules of `trigger: cron:` the server keeps, by repository and branch.
+pub const SCHEDULES: &str = "/api/v1/schedules";
+
+/// The schedules of a branch, as [`SCHEDULES`] lists them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleView {
+    pub repository: String,
+    pub branch: String,
+    /// Its cron expressions, as the workflow says them.
+    pub cron: Vec<String>,
+    /// The commit whose workflow they come from (the last push received).
+    pub commit: String,
+    /// The next minute one of them comes due (`2026-12-09T03:00:00Z`).
+    #[serde(default)]
+    pub next: Option<String>,
+    /// The last minute one came due.
+    #[serde(default)]
+    pub last: Option<String>,
+    /// The pipeline it started then.
+    #[serde(default)]
+    pub pipeline: Option<u64>,
+    /// Or why it started none.
+    #[serde(default)]
+    pub skipped: Option<String>,
+}
+
 /// The nodes of a cluster on one database (any node answers).
 pub const NODES: &str = "/api/v1/nodes";
 

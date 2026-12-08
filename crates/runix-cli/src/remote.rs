@@ -2331,6 +2331,60 @@ fn utc(at: u64) -> String {
 }
 
 /// `runix status --server …`: the health of a server and its alerts.
+/// `runix schedules`: the schedules of `trigger: cron:` the server keeps.
+pub fn schedules(
+    server: &str,
+    token: Option<String>,
+    repository: Option<&str>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let path = match repository {
+        Some(r) => format!("{}?repository={}", protocol::SCHEDULES, query_value(r)),
+        None => protocol::SCHEDULES.to_owned(),
+    };
+    let schedules = match calls
+        .get(&path)
+        .and_then(parse::<Vec<protocol::ScheduleView>>)
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string(&schedules).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    if schedules.is_empty() {
+        println!(
+            "{}",
+            paint.dim("no schedule: no push brought a `cron:` yet")
+        );
+    }
+    for s in &schedules {
+        println!(
+            "{} {}  {}",
+            paint.ok(&s.repository),
+            s.branch,
+            s.cron.join(" · ")
+        );
+        let next = s.next.as_deref().unwrap_or("never");
+        let last = match (&s.last, s.pipeline, &s.skipped) {
+            (Some(at), Some(id), _) => format!("last {at}: pipeline {id}"),
+            (Some(at), None, Some(why)) => format!("last {at}: no pipeline ({why})"),
+            (Some(at), None, None) => format!("last {at}"),
+            (None, ..) => "never started yet".to_owned(),
+        };
+        println!("  {}", paint.dim(&format!("next {next} · {last}")));
+    }
+    ExitCode::SUCCESS
+}
+
 pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;

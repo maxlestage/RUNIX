@@ -19,6 +19,7 @@
 //! ```
 
 pub mod condition;
+pub mod cron;
 pub mod model;
 mod plan;
 pub mod trigger;

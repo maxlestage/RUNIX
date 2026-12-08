@@ -1265,6 +1265,48 @@ impl Db {
             .collect()
     }
 
+    /// Keeps the schedules of a branch (its body: what the server knows of them).
+    pub async fn save_schedule(
+        &self,
+        repository: &str,
+        branch: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO schedules (repository, branch, body) VALUES ($1, $2, $3)
+             ON CONFLICT (repository, branch) DO UPDATE SET body = $3",
+        )
+        .bind(repository)
+        .bind(branch)
+        .bind(Json(body))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets the schedules of a branch.
+    pub async fn delete_schedule(&self, repository: &str, branch: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM schedules WHERE repository = $1 AND branch = $2")
+            .bind(repository)
+            .bind(branch)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The schedules of every branch, by repository and branch.
+    pub async fn schedules(&self) -> Result<Vec<serde_json::Value>, Error> {
+        let rows = sqlx::query("SELECT body FROM schedules ORDER BY repository, branch")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let Json(body): Json<serde_json::Value> = row.try_get("body")?;
+                Ok(body)
+            })
+            .collect()
+    }
+
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(

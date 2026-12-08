@@ -581,6 +581,11 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
     response
 }
 
+/// An action the server did of itself (a schedule that came due), into the audit trail.
+pub(crate) async fn record(server: &crate::Server, entry: AuditEntry) {
+    keep(server, entry).await;
+}
+
 /// An action, into the audit trail: PostgreSQL when there is one, the memory of the
 /// server otherwise.
 async fn keep(server: &crate::Server, entry: AuditEntry) {

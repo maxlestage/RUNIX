@@ -428,6 +428,18 @@ A cancelled pipeline (or job) ends what had not ended as cancelled: a job that r
 stopped on its machine (its agent learns it within a second, and stops its commands),
 and what depends on a cancelled job does not run.
 
+### Schedules
+
+```sh
+runix schedules --server http://127.0.0.1:7878
+runix schedules --repository acme/app --json --server http://127.0.0.1:7878
+```
+
+`runix schedules` lists the schedules of `trigger: cron:` the server keeps, by
+repository and branch (those of the workflow of the last push the webhook received):
+their expressions, the next minute one comes due (UTC), and what the last one started
+(its pipeline, or why none) ([`GET /api/v1/schedules`](api.md)).
+
 `pipeline simulate` plays the pipeline on the server as it is now, and runs nothing:
 the plan the server would make of it (its stages, what its conditions skip, the jobs
 that wait for an approval), the machine each job would go to among those registered

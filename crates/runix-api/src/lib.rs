@@ -20,6 +20,7 @@ mod assistant;
 mod badge;
 mod cluster;
 mod control;
+mod cron;
 mod debug;
 mod deliverables;
 mod deploys;
@@ -641,6 +642,8 @@ struct Server {
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
+    /// The schedules of `trigger: cron:`, by repository and branch.
+    schedules: std::sync::Mutex<cron::Schedules>,
     /// What is counted as it happens, for `/metrics`.
     metrics: Arc<std::sync::Mutex<observe::Metrics>>,
     /// The limits per address, and the audit trail when there is no database.
@@ -721,6 +724,7 @@ pub fn router(config: Config) -> Router {
             config.bucket.clone(),
         ),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
+        schedules: Default::default(),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
@@ -851,6 +855,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     }
     let teams = db.teams().await?;
     let projects = db.projects().await?;
+    let schedules = cron::loaded(db.schedules().await?);
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
@@ -963,6 +968,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             config.bucket.clone(),
         ),
         vault,
+        schedules: std::sync::Mutex::new(schedules),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notify::seed(&inner, &config.notify)),
@@ -987,8 +993,10 @@ fn routes(server: Server) -> Router {
     let server = Arc::new(server);
     retention::schedule(Arc::downgrade(&server));
     notify::schedule(Arc::downgrade(&server));
+    cron::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
+        .route(protocol::SCHEDULES, get(cron::list))
         .route(protocol::HEARTBEAT, post(heartbeat))
         .route(protocol::NEXT, post(next))
         .route("/api/v1/agents/jobs/{pipeline}/{job}/lines", post(lines))
