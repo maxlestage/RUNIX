@@ -203,8 +203,17 @@ pub enum Cache {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CacheSpec {
+    /// Its result is reused when its steps and these files are unchanged (all of them
+    /// when empty); not reused when absent beside `directories`.
     #[serde(default)]
-    pub inputs: Vec<String>,
+    pub inputs: Option<Vec<String>>,
+    /// Folders of its workspace kept from one run to the next on its machine
+    /// (dependencies, build output), as Travis CI's `cache: directories:`.
+    #[serde(default)]
+    pub directories: Vec<String>,
+    /// The files whose content names what those folders hold (`Cargo.lock`).
+    #[serde(default)]
+    pub key: Vec<String>,
 }
 
 /// `runner: linux`, or `runner: { os: linux }`.

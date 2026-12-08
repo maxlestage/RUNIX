@@ -34,8 +34,8 @@ pub use condition::Context;
 pub use model::{Execution, Job, Step};
 pub use model::{Priority, RetryReason};
 pub use plan::{
-    Action, CacheRule, FEDERATED_WORKFLOW, Plan, PlannedJob, PlannedService, RetryPolicy, Skip,
-    When, normalize_arch, plan,
+    Action, CacheRule, FEDERATED_WORKFLOW, Folders, Plan, PlannedJob, PlannedService, RetryPolicy,
+    Skip, When, normalize_arch, plan,
 };
 pub use trigger::{GitEvent, starts};
 
@@ -324,10 +324,44 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             }
         }
         if let Some(model::Cache::Spec(spec)) = &job.cache {
-            for pattern in &spec.inputs {
+            for pattern in spec.inputs.iter().flatten() {
                 if let Err(e) = trigger::glob(pattern) {
                     say(format!("cache: {e}"));
                 }
+            }
+            // Paths inside the workspace, never out of it.
+            let inside = |path: &str| {
+                let p = std::path::Path::new(path.trim());
+                !path.trim().is_empty()
+                    && !path.trim().starts_with('~')
+                    && p.components().all(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    })
+                    && p.components()
+                        .any(|c| matches!(c, std::path::Component::Normal(_)))
+            };
+            for dir in &spec.directories {
+                if !inside(dir) {
+                    say(format!(
+                        "cache: directories: `{dir}` is not a folder of the workspace (a relative path, without `..`)"
+                    ));
+                }
+            }
+            for file in &spec.key {
+                if !inside(file) {
+                    say(format!(
+                        "cache: key: `{file}` is not a file of the project (a relative path, without `..`)"
+                    ));
+                }
+            }
+            if spec.directories.is_empty() && !spec.key.is_empty() {
+                say("cache: key: names the content of `directories`, which are missing".into());
+            }
+            if !spec.directories.is_empty() && job.container.is_some() {
+                say("cache: directories: kept on the machine, not in a container".into());
             }
         }
         if id.is_empty()

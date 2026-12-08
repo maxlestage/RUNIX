@@ -104,7 +104,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `resources` | `cpu`, `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, measured every second), beyond which the running step is stopped; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d` |
-| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture |
+| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `{ directories: [...], key: [...] }`: folders of its workspace kept from one run to the next on its machine (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
@@ -180,6 +180,36 @@ jobs:
 Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 `test (macos, stable)`, `test (macos, nightly)` and `test (linux, 1.85, true)`; the two
 `nightly` ones may fail.
+
+### Folders kept from one run to the next
+
+`cache: { directories: [...] }` keeps folders of the workspace of a job (dependencies,
+build output) on its machine, as Travis CI's `cache: directories:`: restored before its
+steps, kept once it passed (not when it failed), in one compressed archive. Its key is
+made of the job, the system and architecture of the machine, the folders, and the
+content of the files under `key:` (a lockfile): when no archive has that key, the newest
+one of the job is restored, and its log says which key file changed since; the new key
+is kept once the job passed. The three newest archives of a job stay. A path is relative
+to the workspace, without `..`; a job in a `container:` cannot keep folders. Its steps
+still run: with `directories` alone, its result is not reused (add `inputs` for that).
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    env:
+      CARGO_HOME: .cargo
+    cache:
+      directories: [.cargo/registry, target]
+      key: [Cargo.lock]
+    steps:
+      - checkout
+      - run: cargo build --locked
+```
+
+The log of each run says what happened: `none kept yet for this job`, `restored (key
+3f2a…)`, `no archive of key 9c01…; restored from the newest, of key 3f2a… (changed since:
+Cargo.lock)`, `kept (key 9c01…, 41.2 MB)`.
 
 ### Variables
 

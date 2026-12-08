@@ -897,3 +897,126 @@ fn an_unknown_when_is_refused_when_the_workflow_is_read() {
         "{error}"
     );
 }
+
+#[test]
+fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
+    let dir = project("folders");
+    std::fs::write(dir.join("deps.lock"), "v1\n").unwrap();
+    let workflow = r#"jobs:
+  build:
+    runner: linux
+    cache:
+      directories: [deps, out/bin]
+      key: [deps.lock]
+    steps:
+      - checkout
+      - run: if [ -f deps/fetched ]; then echo "deps from the cache, $(cat deps/fetched)"; else mkdir -p deps && cp deps.lock deps/fetched && echo "deps fetched"; fi
+      - run: mkdir -p out/bin && echo built > out/bin/app
+  broken:
+    runner: linux
+    cache:
+      directories: [deps]
+    steps:
+      - run: if [ -d deps ]; then echo "deps restored"; fi; mkdir -p deps && touch deps/half && exit 1
+"#;
+    let log = |run: u32, job: &str| {
+        std::fs::read_to_string(dir.join(format!(".runix/runs/{run}/{job}.log"))).unwrap()
+    };
+    let said = |lines: &[(String, String)], job: &str| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|(j, _)| j == job)
+            .map(|(_, t)| t.clone())
+            .collect()
+    };
+    // The first time: nothing to restore; kept once it passed, not when it failed.
+    let (report, lines) = go(&dir, workflow, |_| {});
+    assert_eq!(*status(&report, "build"), Status::Passed);
+    assert_eq!(said(&lines, "build"), ["deps fetched"]);
+    let first = log(1, "build");
+    assert!(
+        first.contains("cache directories: none kept yet for this job (key "),
+        "{first}"
+    );
+    assert!(
+        first.contains("cache directories: deps, out/bin kept (key "),
+        "{first}"
+    );
+    let key = first
+        .split("kept (key ")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(key.len(), 16, "{first}");
+    assert!(
+        !log(1, "broken").contains("kept (key"),
+        "{}",
+        log(1, "broken")
+    );
+
+    // The next run: the same key, restored; its steps still run (no result reused).
+    let (report, lines) = go(&dir, workflow, |_| {});
+    assert_eq!(*status(&report, "build"), Status::Passed);
+    assert_eq!(said(&lines, "build"), ["deps from the cache, v1"]);
+    let second = log(2, "build");
+    assert!(
+        second.contains(&format!(
+            "cache directories: deps, out/bin restored (key {key}, "
+        )),
+        "{second}"
+    );
+    assert!(
+        second.contains(&format!(
+            "cache directories: key {key} already kept, unchanged"
+        )),
+        "{second}"
+    );
+    assert!(said(&lines, "broken").is_empty(), "{lines:?}");
+    assert!(
+        log(2, "broken").contains("cache directories: none kept yet for this job"),
+        "{}",
+        log(2, "broken")
+    );
+
+    // A key file changes: the newest archive is restored, and the log says why; the new
+    // key is kept.
+    std::fs::write(dir.join("deps.lock"), "v2\n").unwrap();
+    let (report, lines) = go(&dir, workflow, |_| {});
+    assert_eq!(*status(&report, "build"), Status::Passed);
+    assert_eq!(said(&lines, "build"), ["deps from the cache, v1"]);
+    let third = log(3, "build");
+    assert!(
+        third.contains(&format!(
+            "deps, out/bin restored from the newest, of key {key} (changed since: deps.lock; "
+        )),
+        "{third}"
+    );
+    assert!(
+        third.contains("cache directories: deps, out/bin kept (key "),
+        "{third}"
+    );
+    assert!(!third.contains(&format!("kept (key {key}")), "{third}");
+}
+
+#[test]
+fn folders_outside_the_workspace_are_refused_when_the_workflow_is_read() {
+    let error = parse(
+        "jobs:\n  a:\n    runner: linux\n    cache:\n      directories: [../up, /etc, ~/.cargo, target]\n      key: [../Cargo.lock]\n    steps:\n      - run: 'true'\n  b:\n    runner: linux\n    cache:\n      key: [Cargo.lock]\n    steps:\n      - run: 'true'\n  c:\n    runner: linux\n    container: rust:1\n    cache:\n      directories: [target]\n    steps:\n      - run: 'true'\n",
+    )
+    .unwrap_err()
+    .to_string();
+    for said in [
+        "cache: directories: `../up` is not a folder of the workspace",
+        "cache: directories: `/etc` is not a folder of the workspace",
+        "cache: directories: `~/.cargo` is not a folder of the workspace",
+        "cache: key: `../Cargo.lock` is not a file of the project",
+        "job `b`: cache: key: names the content of `directories`, which are missing",
+        "job `c`: cache: directories: kept on the machine, not in a container",
+    ] {
+        assert!(error.contains(said), "{said}\n{error}");
+    }
+    assert!(!error.contains("`target`"), "{error}");
+}
