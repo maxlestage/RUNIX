@@ -423,6 +423,8 @@ struct Job {
     cache: Option<runix_cache::Note>,
     /// What its steps consumed on their machine, when it was measured.
     usage: Option<runix_executor::Usage>,
+    /// The toolchains it was given, at the versions installed for it.
+    toolchains: Vec<runix_executor::UsedToolchain>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -468,6 +470,7 @@ impl Job {
             coverage: self.coverage.clone(),
             cache: self.cache.clone(),
             usage: self.usage,
+            toolchains: self.toolchains.clone(),
             received: self.received,
             queued_at: self.queued.map(epoch_millis),
             started_at: self.started.map(epoch_millis),
@@ -928,6 +931,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 coverage: row.coverage.clone(),
                 cache: row.cache.clone(),
                 usage: row.usage,
+                toolchains: row.toolchains.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 received: row.received,
                 queued: row.queued_at.map(from_millis),
@@ -2617,6 +2621,7 @@ async fn finish(
             p.jobs[job].coverage = result.coverage;
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
+            p.jobs[job].toolchains = result.toolchains.clone();
         }
         // What a job that passed took, on this machine: where it goes next time.
         let took = (status == Status::Passed)
@@ -2993,6 +2998,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             }),
             _ => None,
         })
@@ -3038,6 +3044,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 coverage: job.coverage.clone(),
                 cache: job.cache.clone(),
                 usage: job.usage,
+                toolchains: job.toolchains.clone(),
             })
             .collect(),
         replay_of: p.replay_of,

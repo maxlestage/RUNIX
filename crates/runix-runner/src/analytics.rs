@@ -575,6 +575,7 @@ mod tests {
             started_at: Some(times[1]),
             ended_at: Some(times[2]),
             usage: None,
+            toolchains: Vec::new(),
         }
     }
 

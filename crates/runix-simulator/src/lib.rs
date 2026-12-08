@@ -268,6 +268,7 @@ pub fn play(
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             };
         }
         match action {
@@ -306,6 +307,7 @@ pub fn play(
                                 coverage: None,
                                 cache: None,
                                 usage: None,
+                                toolchains: Vec::new(),
                             };
                         }
                     }
@@ -349,6 +351,7 @@ pub fn play(
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             };
         }
     }
@@ -367,6 +370,7 @@ pub fn play(
         coverage: None,
         cache: None,
         usage: None,
+        toolchains: Vec::new(),
     }
 }
 

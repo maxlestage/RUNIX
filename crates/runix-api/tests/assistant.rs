@@ -209,6 +209,7 @@ fn failed_pipeline(server: &str) -> u64 {
                     coverage: None,
                     cache: None,
                     usage: None,
+                    toolchains: Vec::new(),
                 },
             )
             .unwrap();

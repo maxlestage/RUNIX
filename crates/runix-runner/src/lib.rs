@@ -760,6 +760,7 @@ pub fn serve_as(
                     coverage: None,
                     cache: None,
                     usage: None,
+                    toolchains: Vec::new(),
                 });
                 say(&format!("{}: {:?}", result.id, result.status));
                 let mut result = result;
@@ -1069,6 +1070,7 @@ fn execute(
             coverage: None,
             cache: None,
             usage: None,
+            toolchains: Vec::new(),
         };
     }
     let on_event: Arc<dyn Fn(&Event) + Send + Sync> = {

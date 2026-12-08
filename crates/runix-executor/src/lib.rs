@@ -110,6 +110,19 @@ pub struct JobResult {
     /// What its steps consumed on their machine, when it was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// The toolchains it was given, each at the version installed for it: what a replay
+    /// installs again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchains: Vec<UsedToolchain>,
+}
+
+/// A toolchain a job was given: its language, the version its workflow asked for
+/// (`lts`, `22`) and the one it got (`22.12.0`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsedToolchain {
+    pub language: String,
+    pub wanted: String,
+    pub version: String,
 }
 
 /// What the steps of a job consumed on their machine (Linux, macOS), all its attempts
@@ -394,6 +407,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         coverage: None,
                         cache: None,
                         usage: None,
+                        toolchains: Vec::new(),
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -430,6 +444,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         coverage: None,
                         cache: None,
                         usage: None,
+                        toolchains: Vec::new(),
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -491,6 +506,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             })
         })
         .collect();
@@ -788,6 +804,8 @@ struct Output {
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// What its steps consumed, once one was measured.
     usage: Mutex<Option<Usage>>,
+    /// The toolchains it was given, in its last attempt.
+    toolchains: Mutex<Vec<UsedToolchain>>,
 }
 
 impl Output {
@@ -849,6 +867,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             coverage: Mutex::new(None),
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
+            toolchains: Mutex::new(Vec::new()),
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -870,6 +889,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             };
         }
     };
@@ -903,6 +923,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             coverage: None,
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
+                            toolchains: Vec::new(),
                         };
                     }
                     Err(cause) => note = Some(runix_cache::Note::miss(cause)),
@@ -981,6 +1002,11 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
         coverage: output.coverage.lock().ok().and_then(|mut c| c.take()),
         cache: note,
         usage: output.usage.lock().ok().and_then(|u| *u),
+        toolchains: output
+            .toolchains
+            .lock()
+            .map(|mut t| std::mem::take(&mut *t))
+            .unwrap_or_default(),
     }
 }
 
@@ -1256,10 +1282,16 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     if !job.toolchains.is_empty() {
         let home = runix_toolchains::home();
         let mut bins = Vec::new();
+        let mut used = Vec::new();
         for (language, version) in &job.toolchains {
             match runix_toolchains::ensure(&home, language, version) {
                 Ok(toolchain) => {
                     output.line(Stream::Runix, &toolchain.describe());
+                    used.push(UsedToolchain {
+                        language: toolchain.language.clone(),
+                        wanted: toolchain.wanted.clone(),
+                        version: toolchain.version.clone(),
+                    });
                     env.extend(toolchain.env);
                     bins.push(toolchain.bin);
                 }
@@ -1275,6 +1307,9 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     };
                 }
             }
+        }
+        if let Ok(mut t) = output.toolchains.lock() {
+            *t = used;
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
         let joined = std::env::join_paths(bins.into_iter().chain(std::env::split_paths(&path)))

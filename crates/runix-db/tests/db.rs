@@ -56,6 +56,7 @@ fn job(state: JobState) -> JobRow {
         ended_at: None,
         cache: None,
         usage: None,
+        toolchains: Vec::new(),
     }
 }
 
@@ -139,6 +140,11 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         ended_at: None,
         cache: None,
         usage: None,
+        toolchains: vec![runix_executor::UsedToolchain {
+            language: "node".into(),
+            wanted: "lts".into(),
+            version: "22.12.0".into(),
+        }],
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![
