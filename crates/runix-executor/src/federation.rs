@@ -16,10 +16,16 @@
 //! its repository is one the peer is declared for; the peer decides, by the role of the
 //! token, what it lets it do. The step submits the workflow file of the project to the
 //! peer, at the same repository and commit, waits for the pipeline, tells its jobs as
-//! they end, and passes when it passes.
+//! they end, and passes when it passes. The artifacts it names are then brought into the
+//! workspace of the job, each in a folder of its name, every file checked against its
+//! SHA-256.
 
 use std::fmt;
+use std::io::{Read as _, Write as _};
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -183,6 +189,10 @@ pub(crate) struct Request<'a> {
     pub revision: &'a str,
     pub branch: Option<&'a str>,
     pub event: Option<&'a str>,
+    /// The artifacts of its pipeline to bring back.
+    pub artifacts: &'a [String],
+    /// The workspace of the job, where they come.
+    pub workdir: &'a Path,
 }
 
 /// How a job of the peer ended, in words: `passed`, `failed`…
@@ -290,7 +300,12 @@ pub(crate) fn run(
                 }
             }
             match view["outcome"].as_str() {
-                Some("Passed") => return Ended::Passed,
+                Some("Passed") => {
+                    return match fetch(&agent, request, id, &view, say) {
+                        Ok(()) => Ended::Passed,
+                        Err(why) => Ended::Failed(why),
+                    };
+                }
                 Some(other @ ("Failed" | "Cancelled" | "Waiting" | "Hybrid")) => {
                     return Ended::Failed(format!(
                         "pipeline #{id} of {} {}",
@@ -308,6 +323,146 @@ pub(crate) fn run(
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// `text` in a path of a URL: what is not a letter, a digit or `-._~` percent-encoded.
+fn segment(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Brings the artifacts the step names from pipeline `id` of the peer into the workspace:
+/// each in a folder of its name, every file checked against its SHA-256.
+fn fetch(
+    agent: &ureq::Agent,
+    request: &Request,
+    id: u64,
+    view: &Value,
+    say: &dyn Fn(&str),
+) -> Result<(), String> {
+    let peer = request.peer;
+    let auth = format!("Bearer {}", peer.token);
+    for name in request.artifacts {
+        // Each with its job: its name, and where it is in the pipeline.
+        let held: Vec<((&str, usize), &Value)> = view["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .flat_map(|(index, job)| {
+                let job_id = job["id"].as_str().unwrap_or_default();
+                job["artifacts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| a["name"].as_str() == Some(name.as_str()))
+                    .map(move |a| ((job_id, index), a))
+            })
+            .collect();
+        let ((job, index), artifact) = match held.as_slice() {
+            [one] => *one,
+            [] => {
+                return Err(format!(
+                    "pipeline #{id} of {} kept no artifact `{name}`",
+                    peer.name
+                ));
+            }
+            several => {
+                let jobs: Vec<&str> = several.iter().map(|((j, _), _)| *j).collect();
+                return Err(format!(
+                    "pipeline #{id} of {}: several jobs kept an artifact `{name}` ({})",
+                    peer.name,
+                    jobs.join(", ")
+                ));
+            }
+        };
+        let folder = request.workdir.join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut bytes = 0u64;
+        let files = artifact["files"].as_array().cloned().unwrap_or_default();
+        for file in &files {
+            let path = file["path"].as_str().unwrap_or_default();
+            let relative = Path::new(path);
+            if path.is_empty()
+                || relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(format!(
+                    "{}: `{path}` of `{name}` is not a path inside it",
+                    peer.name
+                ));
+            }
+            let expected = file["sha256"].as_str().unwrap_or_default();
+            let url = format!(
+                "{}/api/v1/pipelines/{id}/jobs/{index}/artifacts/{}/{}",
+                peer.url,
+                segment(name),
+                path.split('/').map(segment).collect::<Vec<_>>().join("/")
+            );
+            let mut response = agent
+                .get(&url)
+                .header("Authorization", &auth)
+                .call()
+                .map_err(|e| format!("{} does not answer: {e}", peer.name))?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "{}: {path} of `{name}`: {}",
+                    peer.name,
+                    response.status()
+                ));
+            }
+            let target = folder.join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{name}: {e}"))?;
+            }
+            let mut out =
+                std::fs::File::create(&target).map_err(|e| format!("{name}/{path}: {e}"))?;
+            let mut reader = response.body_mut().as_reader();
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let read = reader
+                    .read(&mut buffer)
+                    .map_err(|e| format!("{name}/{path}: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                out.write_all(&buffer[..read])
+                    .map_err(|e| format!("{name}/{path}: {e}"))?;
+                bytes += read as u64;
+            }
+            let got: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if got != expected {
+                drop(out);
+                let _ = std::fs::remove_file(&target);
+                return Err(format!(
+                    "{}: {path} of `{name}` is not what it kept (SHA-256 {got}, not {expected})",
+                    peer.name
+                ));
+            }
+        }
+        say(&format!(
+            "artifact {name} of {} (job {job}): {} file{}, {bytes} bytes, in {name}/",
+            peer.name,
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

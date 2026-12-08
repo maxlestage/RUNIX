@@ -1456,6 +1456,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 workflow,
                 branch,
                 event,
+                artifacts,
             } => {
                 output.line(Stream::Runix, &format!("$ federate {workflow} to {peer}"));
                 let Some(access) = context.peers.iter().find(|p| p.name == *peer) else {
@@ -1495,6 +1496,8 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     revision,
                     branch: branch.as_deref(),
                     event: event.as_deref(),
+                    artifacts,
+                    workdir: &workdir,
                 };
                 let ended = federation::run(
                     &request,

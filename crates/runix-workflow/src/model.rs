@@ -358,6 +358,10 @@ pub struct Federate {
     pub branch: Option<String>,
     #[serde(default)]
     pub event: Option<String>,
+    /// Artifacts of the pipeline of the peer, brought into the workspace once it passed,
+    /// each in a folder of its name.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

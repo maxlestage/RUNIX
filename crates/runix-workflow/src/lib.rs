@@ -258,6 +258,7 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.extend(f.federate.workflow.as_deref());
                 texts.extend(f.federate.branch.as_deref());
                 texts.extend(f.federate.event.as_deref());
+                texts.extend(f.federate.artifacts.iter().map(String::as_str));
             }
             Step::Plugin(p) => {
                 texts.push(&p.plugin);
@@ -531,6 +532,24 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     {
                         say(format!(
                             "step {n}: federate: the workflow is a file of the project, not `{w}`"
+                        ));
+                    }
+                    for name in &f.federate.artifacts {
+                        if name.trim().is_empty()
+                            || name == "."
+                            || name == ".."
+                            || name.contains(['/', '\\'])
+                        {
+                            say(format!(
+                                "step {n}: federate: artifacts: `{name}` is not the name of an artifact (it is the folder it comes into)"
+                            ));
+                        }
+                    }
+                    let mut names = f.federate.artifacts.clone();
+                    names.sort();
+                    if names.windows(2).any(|w| w[0] == w[1]) {
+                        say(format!(
+                            "step {n}: federate: artifacts: a name is given twice"
                         ));
                     }
                 }
