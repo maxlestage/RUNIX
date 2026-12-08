@@ -46,7 +46,7 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
     steps:
       - run: |
           $ErrorActionPreference = 'Continue'
-          Write-Output "probe location $(Get-Location) process $([Environment]::CurrentDirectory) temp $env:TEMP"
+          Write-Output "probe workspace $env:RUNIX_WORKSPACE location $(Get-Location) process $([Environment]::CurrentDirectory) temp $env:TEMP"
           foreach ($dir in @('C:\', 'C:\Users', $env:USERPROFILE, [Environment]::CurrentDirectory)) {{
             try {{ Write-Output "probe list $dir $(([IO.Directory]::GetFileSystemEntries($dir)).Count)" }} catch {{ Write-Output "probe list $dir refused" }}
           }}

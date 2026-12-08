@@ -1523,6 +1523,10 @@ mod imp {
         ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
         SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION,
+        DefineDosDeviceW, QueryDosDeviceW,
+    };
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -1542,11 +1546,11 @@ mod imp {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
         LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        PROCESS_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+        PROCESS_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ReleaseMutex,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     /// The right to put a process in a Job Object.
@@ -1783,6 +1787,8 @@ mod imp {
         name: String,
         sid: PSID,
         temp: PathBuf,
+        /// Its workspace, by its long name.
+        workspace: Option<PathBuf>,
     }
 
     // Its SID is only read, through the calls of Windows, from any thread.
@@ -1831,6 +1837,7 @@ mod imp {
                 name: name.to_owned(),
                 sid,
                 temp: PathBuf::new(),
+                workspace: workspace.and_then(long),
             };
             // Its own temporary folder, where Windows sends it whatever `TEMP` says.
             container.temp = container.folder()?.join("Temp");
@@ -1955,10 +1962,118 @@ mod imp {
 
     impl Drop for Container {
         fn drop(&mut self) {
+            // The drives of its workspace a launcher stopped short left behind.
+            if let Some(workspace) = &self.workspace {
+                Drive::forget(workspace);
+            }
             let _ = std::fs::remove_dir_all(&self.temp);
             unsafe {
                 DeleteAppContainerProfile(wide(&self.name).as_ptr());
                 FreeSid(self.sid);
+            }
+        }
+    }
+
+    /// `path` by its long name, without `\\?\`.
+    fn long(path: &Path) -> Option<PathBuf> {
+        let full = std::fs::canonicalize(path).ok()?;
+        let text = full.display().to_string();
+        Some(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)))
+    }
+
+    /// A drive letter that names a folder, for the user, until dropped.
+    struct Drive {
+        name: Vec<u16>,
+        target: Vec<u16>,
+        letter: char,
+    }
+
+    /// What `QueryDosDeviceW` says of a drive: its target, if it is defined.
+    fn target_of(name: &[u16]) -> Option<String> {
+        let mut buffer = vec![0u16; 4096];
+        let length =
+            unsafe { QueryDosDeviceW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            return None;
+        }
+        let end = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
+
+    impl Drive {
+        /// The last free letter, from `Z:`, made to name `folder`; none when all are
+        /// taken. One launcher at a time chooses (a mutex of the session).
+        fn map(folder: &Path) -> Option<Drive> {
+            unsafe {
+                let lock = CreateMutexW(
+                    std::ptr::null(),
+                    0,
+                    wide("Local\\runix-sandbox-drives").as_ptr(),
+                );
+                if lock.is_null() {
+                    return None;
+                }
+                WaitForSingleObject(lock, 10_000);
+                let target = wide(folder);
+                let mut made = None;
+                for letter in ('D'..='Z').rev() {
+                    let name = wide(format!("{letter}:"));
+                    if target_of(&name).is_some() {
+                        continue;
+                    }
+                    if DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, name.as_ptr(), target.as_ptr())
+                        != 0
+                    {
+                        made = Some(Drive {
+                            name,
+                            target,
+                            letter,
+                        });
+                    }
+                    break;
+                }
+                ReleaseMutex(lock);
+                CloseHandle(lock);
+                made
+            }
+        }
+
+        fn root(&self) -> PathBuf {
+            PathBuf::from(format!("{}:\\", self.letter))
+        }
+
+        /// Removes the drives that name `workspace` or a folder in it.
+        fn forget(workspace: &Path) {
+            let workspace = workspace.display().to_string().to_lowercase();
+            for letter in 'D'..='Z' {
+                let name = wide(format!("{letter}:"));
+                let Some(target) = target_of(&name) else {
+                    continue;
+                };
+                let folder = target.strip_prefix(r"\??\").unwrap_or(&target);
+                if folder.to_lowercase().starts_with(&workspace) {
+                    unsafe {
+                        DefineDosDeviceW(
+                            DDD_REMOVE_DEFINITION
+                                | DDD_EXACT_MATCH_ON_REMOVE
+                                | DDD_NO_BROADCAST_SYSTEM,
+                            name.as_ptr(),
+                            wide(folder).as_ptr(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            unsafe {
+                DefineDosDeviceW(
+                    DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM,
+                    self.name.as_ptr(),
+                    self.target.as_ptr(),
+                );
             }
         }
     }
@@ -2091,15 +2206,29 @@ mod imp {
                 *slot = handle;
             }
             let mut command = wide(line);
-            // Its folder by its long name: inside, a short one (`RUNNER~1`) cannot be read
-            // back, the folders above it being closed to it.
-            let folder = std::env::current_dir()
-                .and_then(std::fs::canonicalize)
-                .ok()
-                .map(|dir| {
-                    let text = dir.display().to_string();
-                    wide(text.strip_prefix(r"\\?\").unwrap_or(&text))
-                });
+            // Its workspace as the root of a drive of its own, for the time of the command:
+            // PowerShell reads back the folders above where it starts, which are closed to
+            // it (else it starts at `C:\`).
+            let here = std::env::current_dir().ok().and_then(|dir| long(&dir));
+            let workspace = std::env::var_os("RUNIX_WORKSPACE")
+                .and_then(|dir| long(Path::new(&dir)))
+                .filter(|dir| here.as_ref().is_some_and(|h| h.starts_with(dir)));
+            let top = workspace.clone().or_else(|| here.clone());
+            let drive = top.as_ref().and_then(|top| Drive::map(top));
+            let folder = match (&drive, &top, &here) {
+                (Some(drive), Some(top), Some(here)) => {
+                    if workspace.is_some() {
+                        std::env::set_var("RUNIX_WORKSPACE", drive.root());
+                    }
+                    Some(
+                        drive
+                            .root()
+                            .join(here.strip_prefix(top).unwrap_or(Path::new(""))),
+                    )
+                }
+                _ => here,
+            }
+            .map(|dir| wide(&dir));
             let mut process = PROCESS_INFORMATION::default();
             let created = updated != 0
                 && CreateProcessW(
