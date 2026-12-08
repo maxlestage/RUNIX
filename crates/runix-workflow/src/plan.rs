@@ -32,6 +32,9 @@ pub enum Action {
     Run {
         command: String,
         with: IndexMap<String, String>,
+        /// After which steps it runs.
+        #[serde(default, skip_serializing_if = "When::is_success")]
+        when: When,
     },
     /// Files kept after the job, under a name; on a server, for `expire_in` seconds
     /// (its retention otherwise).
@@ -64,6 +67,46 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         artifacts: Vec<String>,
     },
+}
+
+/// When a `run` step runs, after the steps before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    /// While every step before it passed.
+    #[default]
+    Success,
+    /// Only once a step before it failed (Travis CI's `after_failure`).
+    Failure,
+    /// Whether the steps before it passed or not (Travis CI's `after_script`).
+    Always,
+}
+
+impl std::fmt::Display for When {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            When::Success => "success",
+            When::Failure => "failure",
+            When::Always => "always",
+        })
+    }
+}
+
+impl When {
+    pub const NAMES: [&str; 3] = ["success", "failure", "always"];
+
+    pub fn named(name: &str) -> Option<Self> {
+        match name.trim() {
+            "success" => Some(When::Success),
+            "failure" => Some(When::Failure),
+            "always" => Some(When::Always),
+            _ => None,
+        }
+    }
+
+    pub fn is_success(&self) -> bool {
+        *self == When::Success
+    }
 }
 
 /// The workflow a `federate` step runs when it names none.
@@ -302,6 +345,11 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
                 .iter()
                 .map(|(k, v)| (k.clone(), fill(&v.to_string(), values)))
                 .collect(),
+            when: run
+                .when
+                .as_deref()
+                .and_then(When::named)
+                .unwrap_or_default(),
         },
         Step::Artifact(a) => Action::Artifact {
             upload: fill(&a.artifact.upload, values),
@@ -574,5 +622,32 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
         fast_finish: workflow.fast_finish,
         jobs,
         stages,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn when_reaches_the_agent_and_is_left_out_by_default() {
+        let workflow = crate::parse(
+            "jobs:\n  a:\n    runner: linux\n    steps:\n      - run: make\n      - run: cat log\n        when: failure\n      - run: rm -rf tmp\n        when: always\n",
+        )
+        .unwrap();
+        let planned = plan(&workflow, &crate::Context::default());
+        let json = serde_json::to_value(&planned.jobs[0].actions).unwrap();
+        assert!(json[0].get("when").is_none(), "{json}");
+        assert_eq!(json[1]["when"], "failure", "{json}");
+        let back: Vec<Action> = serde_json::from_value(json).unwrap();
+        assert_eq!(back, planned.jobs[0].actions);
+        let whens: Vec<When> = back
+            .iter()
+            .map(|a| match a {
+                Action::Run { when, .. } => *when,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(whens, [When::Success, When::Failure, When::Always]);
     }
 }

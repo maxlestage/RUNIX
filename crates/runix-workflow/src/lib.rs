@@ -35,7 +35,7 @@ pub use model::{Execution, Job, Step};
 pub use model::{Priority, RetryReason};
 pub use plan::{
     Action, CacheRule, FEDERATED_WORKFLOW, Plan, PlannedJob, PlannedService, RetryPolicy, Skip,
-    normalize_arch, plan,
+    When, normalize_arch, plan,
 };
 pub use trigger::{GitEvent, starts};
 
@@ -477,6 +477,18 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 )),
                 Step::Run(run) if run.run.trim().is_empty() => {
                     say(format!("step {n}: `run` is empty"));
+                }
+                Step::Run(run)
+                    if run
+                        .when
+                        .as_deref()
+                        .is_some_and(|w| plan::When::named(w).is_none()) =>
+                {
+                    say(format!(
+                        "step {n}: when: `{}` is not {}",
+                        run.when.as_deref().unwrap_or_default(),
+                        plan::When::NAMES.join(", ")
+                    ));
                 }
                 Step::Artifact(a) if a.artifact.expire_in.is_some() => {
                     let text = a.artifact.expire_in.as_deref().unwrap_or_default();

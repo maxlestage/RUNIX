@@ -26,7 +26,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use runix_workflow::{Action, Context, Execution, Plan, PlannedJob, RetryReason, Skip};
+use runix_workflow::{Action, Context, Execution, Plan, PlannedJob, RetryReason, Skip, When};
 use sha2::{Digest, Sha256};
 
 /// Where the runs, their logs and their artifacts are kept, inside the project.
@@ -1342,8 +1342,8 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     let mut result = None;
     for (index, action) in job.actions.iter().enumerate() {
         let step = index + 1;
-        // After a failure, only the test reports are still read; once cancelled,
-        // nothing more.
+        // After a failure, only the test reports are still read, and the steps that run
+        // after one (`when: failure` or `always`); once cancelled, nothing more.
         if output.cancelled() {
             if !matches!(result, Some(Attempt::Cancelled { .. })) {
                 output.line(Stream::Runix, "cancelled: no further step");
@@ -1351,8 +1351,32 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
             }
             continue;
         }
-        if result.is_some() && !matches!(action, Action::Tests { .. } | Action::Coverage { .. }) {
-            continue;
+        let report = matches!(action, Action::Tests { .. } | Action::Coverage { .. });
+        let when = match action {
+            Action::Run { when, .. } => *when,
+            _ => When::Success,
+        };
+        match &result {
+            Some(_) if !report && when == When::Success => continue,
+            Some(Attempt::TimedOut { .. }) if !report => {
+                output.line(
+                    Stream::Runix,
+                    &format!("step {step} not run (when: {when}): the job is out of time"),
+                );
+                continue;
+            }
+            Some(_) if !report => output.line(
+                Stream::Runix,
+                &format!("step {step} runs after the failure (when: {when})"),
+            ),
+            None if when == When::Failure => {
+                output.line(
+                    Stream::Runix,
+                    &format!("step {step} skipped (when: failure): no step failed"),
+                );
+                continue;
+            }
+            _ => {}
         }
         // To be debugged: only its checkouts; the shell does the rest.
         if job.debug && !matches!(action, Action::Builtin { name } if name == "checkout") {
@@ -1381,12 +1405,22 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                 result = Some(Attempt::Failed { step, code: None });
                 continue;
             }
-            Action::Run { command, with } => {
+            Action::Run { command, with, .. } => {
                 output.line(Stream::Runix, &format!("$ {command}"));
                 let mut step_env = env.clone();
                 for (key, value) in with {
                     step_env.push((format!("RUNIX_WITH_{}", variable(key)), value.clone()));
                 }
+                // How the job is going, as Travis CI's TRAVIS_TEST_RESULT.
+                step_env.push((
+                    "RUNIX_JOB_STATUS".into(),
+                    if result.is_some() {
+                        "failure"
+                    } else {
+                        "success"
+                    }
+                    .into(),
+                ));
                 let end = match &container {
                     Some(c) => c.run(shell.name(), command, &step_env, deadline, output),
                     None => {
@@ -1406,7 +1440,8 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                     }
                 };
                 if let Some(failed) = ended(end, step, output) {
-                    result = Some(failed);
+                    // The first failure is the one of the job.
+                    result.get_or_insert(failed);
                     continue;
                 }
             }
@@ -1768,7 +1803,7 @@ fn debug(
         .and_then(|()| {
             for (index, action) in job.actions.iter().enumerate() {
                 let text = job.steps.get(index).cloned().unwrap_or_default();
-                if let Action::Run { command, with } = action {
+                if let Action::Run { command, with, .. } = action {
                     let mut script = String::new();
                     for (key, value) in with {
                         script.push_str(&format!(

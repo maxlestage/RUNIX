@@ -803,3 +803,97 @@ fn what_the_steps_of_a_job_consume_is_measured() {
     assert_eq!(skipped.usage, None);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn steps_after_a_failure_run_as_their_when_says() {
+    let dir = project("when");
+    let (report, lines) = go(
+        &dir,
+        r#"jobs:
+  passes:
+    runner: linux
+    steps:
+      - run: echo "built, $RUNIX_JOB_STATUS"
+      - run: echo never here
+        when: failure
+      - run: echo "cleaned, $RUNIX_JOB_STATUS"
+        when: always
+  fails:
+    runner: linux
+    steps:
+      - run: echo "before, $RUNIX_JOB_STATUS"
+      - run: exit 3
+      - run: echo never after
+      - run: echo "the logs, $RUNIX_JOB_STATUS"
+        when: failure
+      - run: exit 9
+        when: always
+      - run: echo "cleaned, $RUNIX_JOB_STATUS"
+        when: always
+  late:
+    runner: linux
+    timeout: 1s
+    steps:
+      - run: sleep 30
+      - run: echo too late
+        when: always
+"#,
+        |_| {},
+    );
+    let said = |job: &str| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|(j, _)| j == job)
+            .map(|(_, t)| t.clone())
+            .collect()
+    };
+    // Every step before it passed: `failure` is skipped, `always` runs.
+    assert_eq!(*status(&report, "passes"), Status::Passed);
+    assert_eq!(said("passes"), ["built, success", "cleaned, success"]);
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/passes.log")).unwrap();
+    assert!(
+        log.contains("step 2 skipped (when: failure): no step failed"),
+        "{log}"
+    );
+    // After a failure: the steps `failure` and `always` run, the others not; the job
+    // fails at its first failure, whatever fails after it.
+    assert_eq!(
+        *status(&report, "fails"),
+        Status::Failed {
+            step: 2,
+            code: Some(3)
+        }
+    );
+    assert_eq!(
+        said("fails"),
+        ["before, success", "the logs, failure", "cleaned, failure"]
+    );
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/fails.log")).unwrap();
+    for line in [
+        "step 4 runs after the failure (when: failure)",
+        "step 5 runs after the failure (when: always)",
+        "step 6 runs after the failure (when: always)",
+    ] {
+        assert!(log.contains(line), "{line}\n{log}");
+    }
+    assert!(!log.contains("never after"), "{log}");
+    // Out of time: nothing more runs.
+    assert_eq!(*status(&report, "late"), Status::TimedOut { step: 1 });
+    assert!(said("late").is_empty());
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/late.log")).unwrap();
+    assert!(
+        log.contains("step 2 not run (when: always): the job is out of time"),
+        "{log}"
+    );
+}
+
+#[test]
+fn an_unknown_when_is_refused_when_the_workflow_is_read() {
+    let error = parse("jobs:\n  a:\n    runner: linux\n    steps:\n      - run: 'true'\n        when: on_failure\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("step 1: when: `on_failure` is not success, failure, always"),
+        "{error}"
+    );
+}

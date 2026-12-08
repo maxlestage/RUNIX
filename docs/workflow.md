@@ -205,7 +205,7 @@ jobs:
 
 A name is made of letters, digits and `_`, and does not start with a digit. RUNIX
 refuses, when it reads the workflow, a name starting with `RUNIX` (those it gives:
-`RUNIX_JOB`, `RUNIX_WORKSPACE`, `RUNIX_MATRIX_*`…), `PATH` (its `toolchains:` come
+`RUNIX_JOB`, `RUNIX_WORKSPACE`, `RUNIX_MATRIX_*`, `RUNIX_JOB_STATUS`…), `PATH` (its `toolchains:` come
 first in it), and a name that is also one of the job's `secrets`. The variables reach
 its steps on the machine and in its container; a change of one of them is a change of
 the job, whose cached result is then not reused. The page of the job on a server lists
@@ -399,7 +399,7 @@ on Windows.
 | Step | What it does |
 |---|---|
 | `checkout` | The built-in action: the source of the pipeline, at its commit |
-| `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code |
+| `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server |
 | `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
@@ -454,6 +454,32 @@ jobs:
       - artifact:
           upload: sbom
           name: sbom
+```
+
+### After a failure
+
+A failed step stops its job: the steps after it do not run, except the test and
+coverage reports and the `run` steps whose `when:` says so. `when: failure` runs only once
+a step failed (to print a log, keep what explains the failure), `when: always` whether
+they passed or not (to clean up, stop what was started). The job still fails at its
+first failure, with its exit code, whatever fails after it; a job out of time runs
+nothing more, and its log says so. Each step is given `RUNIX_JOB_STATUS`: `success`
+while every step before it passed, `failure` once one failed.
+
+```yaml
+jobs:
+  test:
+    runner: linux
+    steps:
+      - checkout
+      - run: docker compose up -d
+      - run: cargo test
+      - run: docker compose logs
+        when: failure
+      - run: docker compose down
+        when: always
+      - run: echo "the tests ended with $RUNIX_JOB_STATUS"
+        when: always
 ```
 
 ### Levels of the lines of a log
