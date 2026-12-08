@@ -48,8 +48,8 @@
 //!   ([`launched`]: the program of the agent, run again), that joins the Job Object
 //!   first; the AppContainer reaches no network, nor the loopback of the machine, and of
 //!   the files only those Windows gives to every application (the system, the programs)
-//!   and those the sandbox gives it: its workspace, a temporary folder of its own
-//!   (`TEMP`, `TMP`), the scripts of its steps ([`Sandbox::allow`]).
+//!   and those the sandbox gives it: its workspace, the temporary folder of its profile
+//!   (`TEMP`, `TMP`; removed with it), the scripts of its steps ([`Sandbox::allow`]).
 //!
 //! Where the system does not allow one of them (no namespace, no Seatbelt), the job still runs, and its log says what is not
 //! enforced, and why.
@@ -1511,18 +1511,19 @@ mod imp {
         CloseHandle, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
     };
     use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-        SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
-        TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+        TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
-        DeriveAppContainerSidFromAppContainerName,
+        DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
         SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
@@ -1826,11 +1827,13 @@ mod imp {
             if made < 0 {
                 return Err(hresult("no AppContainer", made));
             }
-            let container = Container {
+            let mut container = Container {
                 name: name.to_owned(),
                 sid,
-                temp: std::env::temp_dir().join(name),
+                temp: PathBuf::new(),
             };
+            // Its own temporary folder, where Windows sends it whatever `TEMP` says.
+            container.temp = container.folder()?.join("Temp");
             std::fs::create_dir_all(&container.temp)
                 .map_err(|e| format!("its temporary folder: {e}"))?;
             container.allow(&container.temp)?;
@@ -1842,6 +1845,33 @@ mod imp {
 
         pub(super) fn name(&self) -> &str {
             &self.name
+        }
+
+        /// The folder of its profile (`…\Packages\NAME\AC`), removed with it.
+        fn folder(&self) -> Result<PathBuf, String> {
+            use std::os::windows::ffi::OsStringExt as _;
+            let owned = |text: *mut u16| {
+                let mut length = 0;
+                while unsafe { *text.add(length) } != 0 {
+                    length += 1;
+                }
+                std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(text, length) })
+            };
+            unsafe {
+                let mut sid: *mut u16 = std::ptr::null_mut();
+                if ConvertSidToStringSidW(self.sid, &mut sid) == 0 {
+                    return Err(format!("its SID: {}", std::io::Error::last_os_error()));
+                }
+                let mut path: *mut u16 = std::ptr::null_mut();
+                let got = GetAppContainerFolderPath(sid, &mut path);
+                LocalFree(sid.cast());
+                if got < 0 {
+                    return Err(hresult("its folder", got));
+                }
+                let folder = PathBuf::from(owned(path));
+                CoTaskMemFree(path.cast());
+                Ok(folder)
+            }
         }
 
         pub(super) fn temp(&self) -> &Path {
