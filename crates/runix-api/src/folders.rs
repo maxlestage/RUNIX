@@ -6,8 +6,11 @@
 //! in `folders.json` of the data folder. A job gets those of the branch of its pipeline,
 //! else those of its fallback branch (the branch a pull request targets, or the default
 //! branch of the repository), never those of another branch. Never written by a pull
-//! request from a fork.
+//! request from a fork. An archive no job used for the retention of the server
+//! (`--cache-retention`, 30 days) is forgotten, and beyond the quota of a repository
+//! (`--cache-quota`), the one unused the longest goes first.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use axum::Json;
@@ -20,12 +23,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Refusal, Report, Shared, refuse, running_on};
 
+/// Now, in milliseconds since 1970.
+pub(crate) fn now() -> u64 {
+    runix_runner::protocol::now_millis()
+}
+
+fn bytes(size: u64) -> String {
+    match size {
+        0..1_000 => format!("{size} B"),
+        1_000..1_000_000 => format!("{:.1} kB", size as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", size as f64 / 1e6),
+        _ => format!("{:.1} GB", size as f64 / 1e9),
+    }
+}
+
+fn days(time: std::time::Duration) -> String {
+    match time.as_secs() {
+        s if s >= 86_400 && s % 86_400 == 0 => format!("{} days", s / 86_400),
+        s if s >= 3_600 && s % 3_600 == 0 => format!("{} hours", s / 3_600),
+        s => format!("{s} s"),
+    }
+}
+
 /// The archives kept for a job on a platform and a branch: the newest first, older ones
 /// forgotten.
 const KEPT: usize = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Entry {
+pub(crate) struct Entry {
     repository: String,
     /// `linux-x86_64`.
     platform: String,
@@ -36,6 +61,30 @@ struct Entry {
     archive: FolderArchive,
     /// When it was kept, in milliseconds since 1970.
     at: u64,
+    /// When a job last asked for it, or kept it.
+    #[serde(default)]
+    used: u64,
+}
+
+impl Entry {
+    fn used(&self) -> u64 {
+        self.used.max(self.at)
+    }
+}
+
+impl std::fmt::Display for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the folders of {}", self.job)?;
+        if let Some(branch) = &self.branch {
+            write!(f, " on branch {branch}")?;
+        }
+        write!(
+            f,
+            " (key {}, {})",
+            self.archive.meta.key,
+            bytes(self.archive.size)
+        )
+    }
 }
 
 /// The archives the server keeps, and where it writes them down.
@@ -80,6 +129,61 @@ impl Kept {
         self.entries
             .iter()
             .filter(move |e| e.repository == repository && e.platform == platform && e.job == job)
+    }
+
+    /// Forgets the archives unused for longer than the retention, then, in each
+    /// repository over its quota, those unused the longest; each with why.
+    pub(crate) fn evict(&mut self, retention: &crate::Retention, now: u64) -> Vec<(Entry, String)> {
+        let mut gone = Vec::new();
+        if let Some(keep) = retention.cache_keep {
+            let since = now.saturating_sub(u64::try_from(keep.as_millis()).unwrap_or(u64::MAX));
+            let (old, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
+                .into_iter()
+                .partition(|e| e.used() < since);
+            self.entries = kept;
+            let why = format!("unused for {}", days(keep));
+            gone.extend(old.into_iter().map(|e| (e, why.clone())));
+        }
+        if let Some(quota) = retention.cache_quota {
+            let repositories: BTreeSet<String> =
+                self.entries.iter().map(|e| e.repository.clone()).collect();
+            for repository in repositories {
+                loop {
+                    // A file shared by two archives counts once.
+                    let sizes: HashMap<&str, u64> = self
+                        .entries
+                        .iter()
+                        .filter(|e| e.repository == repository)
+                        .map(|e| (e.archive.sha256.as_str(), e.archive.size))
+                        .collect();
+                    if sizes.values().sum::<u64>() <= quota {
+                        break;
+                    }
+                    let Some(oldest) = self
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.repository == repository)
+                        .min_by_key(|(_, e)| e.used())
+                        .map(|(i, _)| i)
+                    else {
+                        break;
+                    };
+                    let entry = self.entries.remove(oldest);
+                    gone.push((
+                        entry,
+                        format!(
+                            "unused the longest, to keep {repository} under its cache quota of {}",
+                            bytes(quota)
+                        ),
+                    ));
+                }
+            }
+        }
+        if !gone.is_empty() {
+            self.save();
+        }
+        gone
     }
 
     /// The archives a job of `scope` may restore: of its branch, then of its fallback;
@@ -168,21 +272,35 @@ pub(crate) async fn find(
             Err(refusal) => return refusal.into_response(),
         }
     };
-    let Ok(kept) = server.folders.lock() else {
+    let Ok(mut kept) = server.folders.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let at = now();
+    for (entry, why) in kept.evict(&server.config.retention, at) {
+        tracing::info!("folders forgotten: {entry}, {why}");
+    }
     let found = kept.for_scope(&scope);
     // The very key, of its branch first; else the newest of its branch, else of its
     // fallback.
     let exact = found.iter().find(|e| e.archive.meta.key == wanted.key);
-    match exact.or(found.first()) {
-        Some(entry) => Json(FolderArchive {
-            branch: entry.branch.clone(),
-            ..entry.archive.clone()
-        })
-        .into_response(),
-        None => refuse(StatusCode::NOT_FOUND, "no folders kept for this job").into_response(),
+    let Some(archive) = exact.or(found.first()).map(|entry| FolderArchive {
+        branch: entry.branch.clone(),
+        ..entry.archive.clone()
+    }) else {
+        return refuse(StatusCode::NOT_FOUND, "no folders kept for this job").into_response();
+    };
+    // Used now: the last to go beyond the quota.
+    if let Some(entry) = kept.entries.iter_mut().find(|e| {
+        e.repository == scope.repository
+            && e.platform == scope.platform
+            && e.job == scope.job
+            && e.branch == archive.branch
+            && e.archive.meta.key == archive.meta.key
+    }) {
+        entry.used = at;
     }
+    kept.save();
+    Json(archive).into_response()
 }
 
 /// `GET /api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}`: only the file of an
@@ -280,6 +398,18 @@ pub(crate) async fn keep(
             return refuse(StatusCode::CONFLICT, "its file was not sent first").into_response();
         }
     }
+    let retention = server.config.retention;
+    if let Some(quota) = retention.cache_quota.filter(|q| archive.size > *q) {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "{} is more than the cache quota of a repository on this server, {}",
+                bytes(archive.size),
+                bytes(quota)
+            ),
+        )
+        .into_response();
+    }
     archive.machine = Some(machine);
     archive.branch = None;
     let Ok(mut kept) = server.folders.lock() else {
@@ -296,7 +426,8 @@ pub(crate) async fn keep(
         job: job.clone(),
         branch: branch.clone(),
         archive,
-        at: runix_runner::protocol::now_millis(),
+        at: now(),
+        used: now(),
     });
     // Only the newest of each job and branch stay.
     let mut of: Vec<u64> = kept
@@ -310,5 +441,14 @@ pub(crate) async fn keep(
         kept.entries.retain(|e| !same(e) || e.at >= oldest);
     }
     kept.save();
-    StatusCode::NO_CONTENT.into_response()
+    let forgotten: Vec<String> = kept
+        .evict(&retention, now())
+        .into_iter()
+        .map(|(entry, why)| format!("{entry}, {why}"))
+        .collect();
+    if forgotten.is_empty() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        Json(runix_runner::protocol::FoldersKept { forgotten }).into_response()
+    }
 }

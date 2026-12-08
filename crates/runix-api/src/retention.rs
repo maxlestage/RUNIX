@@ -38,6 +38,12 @@ pub struct Retention {
     pub audit: Option<Duration>,
     /// What the audit trail keeps of the address of each action.
     pub audit_addresses: crate::guard::Addresses,
+    /// How long an archive of folders (`cache: { directories }`) is kept once no job
+    /// used it; forever when `None`.
+    pub cache_keep: Option<Duration>,
+    /// The most bytes the archives of folders of a repository may take; beyond, the one
+    /// unused the longest goes first.
+    pub cache_quota: Option<u64>,
 }
 
 impl Default for Retention {
@@ -49,6 +55,8 @@ impl Default for Retention {
             grace: Duration::from_secs(3600),
             audit: None,
             audit_addresses: crate::guard::Addresses::Full,
+            cache_keep: Some(Duration::from_secs(30 * 86_400)),
+            cache_quota: None,
         }
     }
 }
@@ -187,7 +195,12 @@ pub(crate) async fn collect(server: &Server) -> Collection {
                 server
                     .folders
                     .lock()
-                    .map(|kept| kept.files().collect::<Vec<_>>())
+                    .map(|mut kept| {
+                        for (entry, why) in kept.evict(&retention, crate::folders::now()) {
+                            tracing::info!("folders forgotten: {entry}, {why}");
+                        }
+                        kept.files().collect::<Vec<_>>()
+                    })
                     .unwrap_or_default(),
             )
             .collect()

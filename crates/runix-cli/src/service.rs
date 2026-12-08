@@ -515,6 +515,8 @@ pub fn install_server(install: ServerInstall, paint: &Paint) -> ExitCode {
         },
         Err(e) => return fail(e),
     };
+    // Only Unix narrows its permissions: elsewhere the closure does nothing more.
+    #[cfg_attr(not(unix), allow(clippy::bind_instead_of_map))]
     let created = std::fs::create_dir_all(&data).and_then(|()| {
         #[cfg(unix)]
         {

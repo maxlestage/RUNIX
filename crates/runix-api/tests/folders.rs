@@ -1,6 +1,8 @@
 //! The folders a job keeps, shared through a real server: kept by one machine, fetched
 //! by another that never ran the job; each branch apart, a new branch starting from the
-//! default branch and a pull request from the branch it targets.
+//! default branch and a pull request from the branch it targets; a repository under its
+//! cache quota, the archive unused the longest going first, and archives unused for too
+//! long forgotten.
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -22,6 +24,10 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn start(data: PathBuf) -> String {
+    start_with(data, runix_api::Retention::default())
+}
+
+fn start_with(data: PathBuf, retention: runix_api::Retention) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -33,7 +39,7 @@ fn start(data: PathBuf) -> String {
         data,
         lab: false,
         limits: runix_api::Limits::default(),
-        retention: runix_api::Retention::default(),
+        retention,
         otlp: None,
         policy: runix_api::Policy::default(),
         forge: runix_api::Forge::default(),
@@ -97,6 +103,16 @@ fn run_on(server: &str, repo: &std::path::Path, commit: &str, name: &str) -> Str
 /// Submits the workflow at `commit` for `branch`, through the API: no fallback branch.
 fn submit(server: &str, repo: &std::path::Path, commit: &str, branch: &str) -> u64 {
     let workflow = std::fs::read_to_string(repo.join(".runix/pipeline.yml")).unwrap();
+    submit_text(server, repo, commit, branch, workflow)
+}
+
+fn submit_text(
+    server: &str,
+    repo: &std::path::Path,
+    commit: &str,
+    branch: &str,
+    workflow: String,
+) -> u64 {
     http()
         .post(format!("{server}{}", protocol::PIPELINES))
         .header("Authorization", format!("Bearer {TOKEN}"))
@@ -440,5 +456,170 @@ fn each_branch_keeps_its_folders_and_starts_from_the_default_or_target_branch() 
     );
     assert!(!fifth.contains(" for branch "), "{fifth}");
     assert!(!fifth.contains("sent to the server"), "{fifth}");
+    let _ = std::fs::remove_dir_all(repo);
+}
+
+/// A repository of one commit, and a workflow of the jobs `jobs` (each after the one
+/// before): each keeps `deps`, made of `size` random bytes when it is not there.
+fn quota_repo(name: &str) -> (PathBuf, String) {
+    let repo = temp(name);
+    std::fs::write(repo.join("README"), "app\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "one"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    (repo, commit)
+}
+
+fn workflow(jobs: &[(&str, usize)]) -> String {
+    let os = std::env::consts::OS;
+    let mut text = String::from("pipeline:\n  name: build\n  jobs:\n");
+    let mut before: Option<&str> = None;
+    for (job, size) in jobs {
+        text.push_str(&format!(
+            "    {job}:\n      runner: {os}\n      cache:\n        directories: [deps]\n"
+        ));
+        if let Some(before) = before {
+            text.push_str(&format!("      needs: [{before}]\n"));
+        }
+        text.push_str(&format!(
+            "      steps:\n        - run: if [ -f deps/blob ]; then echo \"deps from the cache\"; else mkdir -p deps && head -c {size} /dev/urandom > deps/blob && echo \"deps made\"; fi\n"
+        ));
+        before = Some(job);
+    }
+    text
+}
+
+/// The log of every job of pipeline `id`, one after the other.
+fn logs(server: &str, id: u64) -> String {
+    (0..view(server, id).jobs.len())
+        .map(|job| {
+            http()
+                .get(format!(
+                    "{server}{}",
+                    protocol::log(Task { pipeline: id, job })
+                ))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn a_repository_stays_under_its_cache_quota_the_least_used_going_first() {
+    let server = start_with(
+        temp("quota-data"),
+        runix_api::Retention {
+            cache_quota: Some(70_000),
+            ..runix_api::Retention::default()
+        },
+    );
+    let (repo, commit) = quota_repo("quota-repo");
+    let submit =
+        |jobs: &[(&str, usize)]| submit_text(&server, &repo, &commit, "main", workflow(jobs));
+
+    // `a` then `b`: 60 kB, under the quota.
+    let id = submit(&[("a", 30_000), ("b", 30_000)]);
+    run(&server, id, "q-one");
+    let first = logs(&server, id);
+    assert_eq!(first.matches("sent to the server").count(), 2, "{first}");
+    assert!(!first.contains("the server forgot"), "{first}");
+
+    // `a` again, on another machine: fetched, so used the last.
+    let id = submit(&[("a", 30_000)]);
+    run(&server, id, "q-two");
+    let second = logs(&server, id);
+    assert!(second.contains("): fetched"), "{second}");
+    assert!(second.contains("deps from the cache"), "{second}");
+
+    // `c`: over the quota, `b`, unused the longest, is forgotten, not `a`, kept first.
+    let id = submit(&[("c", 30_000)]);
+    run(&server, id, "q-three");
+    let third = logs(&server, id);
+    assert!(third.contains("sent to the server"), "{third}");
+    let quota_line = third
+        .lines()
+        .find(|l| l.contains("the server forgot"))
+        .unwrap_or_else(|| panic!("{third}"));
+    assert!(
+        quota_line
+            .contains("shared cache: the server forgot the folders of b on branch main (key "),
+        "{quota_line}"
+    );
+    assert!(
+        quota_line.contains(&format!(
+            "unused the longest, to keep {} under its cache quota of 70.0 kB",
+            repo.display()
+        )),
+        "{quota_line}"
+    );
+    assert_eq!(third.matches("the server forgot").count(), 1, "{third}");
+
+    // On new machines: `a` still there, `b` gone.
+    let id = submit(&[("a", 30_000)]);
+    run(&server, id, "q-four");
+    let fourth = logs(&server, id);
+    assert!(fourth.contains("deps from the cache"), "{fourth}");
+    let id = submit(&[("b", 30_000)]);
+    run(&server, id, "q-five");
+    let fifth = logs(&server, id);
+    assert!(!fifth.contains("the server keeps"), "{fifth}");
+    assert!(fifth.contains("deps made"), "{fifth}");
+
+    // An archive larger than the quota by itself: refused, and said.
+    let id = submit(&[("big", 100_000)]);
+    run(&server, id, "q-six");
+    let big = logs(&server, id);
+    assert!(
+        big.contains("shared cache: the folders were not sent: refused (413)"),
+        "{big}"
+    );
+    assert!(
+        big.contains("is more than the cache quota of a repository on this server, 70.0 kB"),
+        "{big}"
+    );
+    let _ = std::fs::remove_dir_all(repo);
+}
+
+#[test]
+fn folders_unused_for_longer_than_the_retention_are_forgotten() {
+    let server = start_with(
+        temp("expiry-data"),
+        runix_api::Retention {
+            cache_keep: Some(Duration::from_secs(2)),
+            ..runix_api::Retention::default()
+        },
+    );
+    let (repo, commit) = quota_repo("expiry-repo");
+    let submit = || submit_text(&server, &repo, &commit, "main", workflow(&[("a", 1_000)]));
+    let id = submit();
+    run(&server, id, "e-one");
+    assert!(logs(&server, id).contains("sent to the server"));
+    // Used again at once: still there.
+    let id = submit();
+    run(&server, id, "e-two");
+    let second = logs(&server, id);
+    assert!(second.contains("deps from the cache"), "{second}");
+    // Then unused for longer than the retention: forgotten.
+    std::thread::sleep(Duration::from_secs(3));
+    let id = submit();
+    run(&server, id, "e-three");
+    let third = logs(&server, id);
+    assert!(!third.contains("the server keeps"), "{third}");
+    assert!(third.contains("deps made"), "{third}");
     let _ = std::fs::remove_dir_all(repo);
 }
