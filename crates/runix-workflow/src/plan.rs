@@ -130,6 +130,14 @@ pub struct Folders {
     /// never writes it (its code could put anything in it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The branch the job runs for: it keeps its folders apart from those of the other
+    /// branches, and restores its own first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The branch whose folders it restores when its own has none: the branch a pull
+    /// request targets, or the default branch of the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 /// When a failed job runs again.
@@ -588,6 +596,8 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                             directories: spec.directories.clone(),
                             key: spec.key.clone(),
                             read_only: false,
+                            branch: context.branch.clone(),
+                            fallback: None,
                         })
                     }
                     _ => None,

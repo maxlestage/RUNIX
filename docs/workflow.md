@@ -201,6 +201,15 @@ newest of each job, by repository, in its store (`folders.json` in its data fold
 which). The jobs of a pull request from a fork read the folders of their repository and
 never write them, on their machine or on the server.
 
+Each branch keeps its own folders, as in Travis CI: a job restores those of the branch
+of its pipeline, and when that branch has none of its key, those of its fallback branch
+— the branch a pull request targets, or the default branch of the repository for a push
+(as the webhook of GitHub, Gitea, Forgejo or GitLab says it). What it keeps goes to its
+own branch, so a branch never changes the folders of another, and the three newest stay
+for each branch. A pipeline submitted through the API, without a webhook, has no
+fallback: a new branch starts empty. The log says where an archive came from: `restored
+(key 3f2a… of branch main)`, `kept by build-1 for branch main`.
+
 ```yaml
 jobs:
   build:

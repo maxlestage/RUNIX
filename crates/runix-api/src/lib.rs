@@ -542,6 +542,9 @@ pub(crate) struct Origin {
     pub(crate) comments_url: Option<String>,
     /// The SHA-256 of the text of its workflow.
     pub(crate) workflow: Option<String>,
+    /// The branch whose kept folders its jobs restore when theirs has none: the branch a
+    /// pull request targets, or the default branch of the repository.
+    pub(crate) fallback: Option<String>,
 }
 
 impl Pipeline {
@@ -2931,12 +2934,14 @@ impl Inner {
             comments_url: origin.comments_url.clone(),
             workflow: origin.workflow.clone(),
         };
-        // A fork's code reads the folders its jobs keep, never writes them.
-        if origin.fork {
-            for planned in &mut pipeline.plan.jobs {
-                if let Some(folders) = &mut planned.folders {
-                    folders.read_only = true;
-                }
+        for planned in &mut pipeline.plan.jobs {
+            if let Some(folders) = &mut planned.folders {
+                // A fork's code reads the folders its jobs keep, never writes them.
+                folders.read_only = origin.fork;
+                folders.fallback = origin
+                    .fallback
+                    .clone()
+                    .filter(|f| Some(f) != pipeline.branch.as_ref());
             }
         }
         // A fork's network is that of the policy, whatever its workflow says.

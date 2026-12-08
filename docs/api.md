@@ -48,9 +48,9 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/lines` | agent | Lines of a job's log; `?attempt=A&from=N` numbers them, and a batch sent again is kept once |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/input` | agent | What was typed in the shell of a job run to be debugged since the agent last asked, and whether its input ended (`{"lines": [...], "end": false}`) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/finish` | agent | The result of a job, with its artifacts and tests; sent again with its attempt, it is received once |
-| `GET` | `/api/v1/agents/jobs/{pipeline}/{job}/folders` | agent | Of the folders the job keeps (`cache: { directories }`), the archive the server keeps for `?key=KEY` on this agent's system and architecture, or else the newest; 404: none |
-| `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/folders` | agent | An archive of folders this agent kept once the job passed (its file sent first as a blob); refused for a pull request from a fork |
-| `GET` | `/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}` | agent | The file of an archive of folders of that job |
+| `GET` | `/api/v1/agents/jobs/{pipeline}/{job}/folders` | agent | Of the folders the job keeps (`cache: { directories }`), the archive the server keeps for `?key=KEY` on this agent's system and architecture, or else the newest: of the branch of its pipeline, else of the branch a pull request targets or the default branch (`branch` says which); 404: none |
+| `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/folders` | agent | An archive of folders this agent kept once the job passed (its file sent first as a blob); kept for the branch of its pipeline; refused for a pull request from a fork |
+| `GET` | `/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}` | agent | The file of an archive of folders that job may restore |
 | `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
 | `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256 |
 | `POST` | `/api/v1/artifacts/collect` | token | Collect the artifacts now: what expired, the files deleted, the bytes freed |

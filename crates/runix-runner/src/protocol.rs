@@ -153,11 +153,15 @@ pub struct FolderArchive {
     /// The machine that kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// The branch of the pipeline that kept it, set by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// `GET ?key=KEY`: of the folders of the job of `task` the server keeps for machines of
 /// the system and architecture of this agent, the archive of that key, or else the
-/// newest ([`FolderArchive`]; 404: none). `POST` a [`FolderArchive`] this agent kept for
+/// newest ([`FolderArchive`]; 404: none): of the branch of its pipeline, else of its
+/// fallback branch (the one a pull request targets, or the default branch). `POST` a [`FolderArchive`] this agent kept for
 /// it, its file sent first (refused for a pull request from a fork).
 pub fn folders(task: Task) -> String {
     format!("/api/v1/agents/jobs/{}/{}/folders", task.pipeline, task.job)

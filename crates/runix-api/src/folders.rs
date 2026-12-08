@@ -2,8 +2,11 @@
 //! between the machines of the server: an agent sends the archive it kept once a job
 //! passed (its file as a blob of the store, deduplicated by its SHA-256), and the next
 //! machine of the same system and architecture that runs the job, without that archive,
-//! gets it. Kept by repository, system, architecture and job: the three newest, in
-//! `folders.json` of the data folder. Never written by a pull request from a fork.
+//! gets it. Kept by repository, system, architecture, job and branch: the three newest,
+//! in `folders.json` of the data folder. A job gets those of the branch of its pipeline,
+//! else those of its fallback branch (the branch a pull request targets, or the default
+//! branch of the repository), never those of another branch. Never written by a pull
+//! request from a fork.
 
 use std::path::PathBuf;
 
@@ -17,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Refusal, Report, Shared, refuse, running_on};
 
-/// The archives kept for a job on a platform: the newest first, older ones forgotten.
+/// The archives kept for a job on a platform and a branch: the newest first, older ones
+/// forgotten.
 const KEPT: usize = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +30,9 @@ struct Entry {
     /// `linux-x86_64`.
     platform: String,
     job: String,
+    /// The branch of the pipeline that kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
     archive: FolderArchive,
     /// When it was kept, in milliseconds since 1970.
     at: u64,
@@ -74,6 +81,20 @@ impl Kept {
             .iter()
             .filter(move |e| e.repository == repository && e.platform == platform && e.job == job)
     }
+
+    /// The archives a job of `scope` may restore: of its branch, then of its fallback;
+    /// each the newest first.
+    fn for_scope<'a>(&'a self, scope: &'a Scope) -> Vec<&'a Entry> {
+        let mut found: Vec<&Entry> = self
+            .of(&scope.repository, &scope.platform, &scope.job)
+            .filter(|e| {
+                e.branch == scope.branch || (scope.fallback.is_some() && e.branch == scope.fallback)
+            })
+            .collect();
+        // Its own branch first, then the newest.
+        found.sort_by_key(|e| (e.branch != scope.branch, std::cmp::Reverse(e.at)));
+        found
+    }
 }
 
 /// Where a job runs, as the server knows it.
@@ -86,6 +107,10 @@ struct Scope {
     folders: Option<runix_workflow::Folders>,
     /// The name of the machine of the agent.
     machine: String,
+    /// The branch of its pipeline.
+    branch: Option<String>,
+    /// The branch whose archives it gets when its own has none.
+    fallback: Option<String>,
 }
 
 /// The scope of the job of `task`, when it runs on the agent that asks.
@@ -107,6 +132,11 @@ fn scope(inner: &mut crate::Inner, headers: &HeaderMap, task: Task) -> Result<Sc
     let Some(planned) = pipeline.plan.jobs.get(task.job) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such job"));
     };
+    let fallback = planned
+        .folders
+        .as_ref()
+        .and_then(|f| f.fallback.clone())
+        .filter(|f| Some(f) != pipeline.branch.as_ref());
     Ok(Scope {
         repository: pipeline.source.repository.clone(),
         platform,
@@ -114,6 +144,8 @@ fn scope(inner: &mut crate::Inner, headers: &HeaderMap, task: Task) -> Result<Sc
         fork: pipeline.fork,
         folders: planned.folders.clone(),
         machine: name,
+        branch: pipeline.branch.clone(),
+        fallback,
     })
 }
 
@@ -129,12 +161,7 @@ pub(crate) async fn find(
     Path((pipeline, job)): Path<(u64, usize)>,
     Query(wanted): Query<Wanted>,
 ) -> Response {
-    let Scope {
-        repository,
-        platform,
-        job,
-        ..
-    } = {
+    let scope = {
         let mut inner = server.inner.lock().await;
         match scope(&mut inner, &headers, Task { pipeline, job }) {
             Ok(s) => s,
@@ -144,28 +171,28 @@ pub(crate) async fn find(
     let Ok(kept) = server.folders.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let mut found: Vec<&Entry> = kept.of(&repository, &platform, &job).collect();
-    found.sort_by_key(|e| std::cmp::Reverse(e.at));
+    let found = kept.for_scope(&scope);
+    // The very key, of its branch first; else the newest of its branch, else of its
+    // fallback.
     let exact = found.iter().find(|e| e.archive.meta.key == wanted.key);
     match exact.or(found.first()) {
-        Some(entry) => Json(entry.archive.clone()).into_response(),
+        Some(entry) => Json(FolderArchive {
+            branch: entry.branch.clone(),
+            ..entry.archive.clone()
+        })
+        .into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no folders kept for this job").into_response(),
     }
 }
 
 /// `GET /api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}`: only the file of an
-/// archive of that job, on that platform.
+/// archive that job may restore, on that platform.
 pub(crate) async fn file(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((pipeline, job, sha256)): Path<(u64, usize, String)>,
 ) -> Response {
-    let Scope {
-        repository,
-        platform,
-        job,
-        ..
-    } = {
+    let scope = {
         let mut inner = server.inner.lock().await;
         match scope(&mut inner, &headers, Task { pipeline, job }) {
             Ok(s) => s,
@@ -177,7 +204,8 @@ pub(crate) async fn file(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         match kept
-            .of(&repository, &platform, &job)
+            .for_scope(&scope)
+            .into_iter()
             .find(|e| e.archive.sha256 == sha256)
         {
             Some(e) => e.archive.size,
@@ -219,6 +247,8 @@ pub(crate) async fn keep(
         fork,
         folders,
         machine,
+        branch,
+        ..
     } = {
         let mut inner = server.inner.lock().await;
         match scope(&mut inner, &headers, Task { pipeline, job }) {
@@ -251,33 +281,33 @@ pub(crate) async fn keep(
         }
     }
     archive.machine = Some(machine);
+    archive.branch = None;
     let Ok(mut kept) = server.folders.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    kept.entries.retain(|e| {
-        !(e.repository == repository
-            && e.platform == platform
-            && e.job == job
-            && e.archive.meta.key == archive.meta.key)
-    });
+    let same = |e: &Entry| {
+        e.repository == repository && e.platform == platform && e.job == job && e.branch == branch
+    };
+    kept.entries
+        .retain(|e| !(same(e) && e.archive.meta.key == archive.meta.key));
     kept.entries.push(Entry {
         repository: repository.clone(),
         platform: platform.clone(),
         job: job.clone(),
+        branch: branch.clone(),
         archive,
         at: runix_runner::protocol::now_millis(),
     });
-    // Only the newest of each job stay.
+    // Only the newest of each job and branch stay.
     let mut of: Vec<u64> = kept
-        .of(&repository, &platform, &job)
+        .entries
+        .iter()
+        .filter(|e| same(e))
         .map(|e| e.at)
         .collect();
     of.sort_unstable_by(|a, b| b.cmp(a));
     if let Some(&oldest) = of.get(KEPT - 1) {
-        kept.entries.retain(|e| {
-            !(e.repository == repository && e.platform == platform && e.job == job)
-                || e.at >= oldest
-        });
+        kept.entries.retain(|e| !same(e) || e.at >= oldest);
     }
     kept.save();
     StatusCode::NO_CONTENT.into_response()
