@@ -545,6 +545,39 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
     std::fs::remove_dir_all(data.join("registry/oci/blobs")).unwrap();
     assert_eq!(pull(&format!("blobs/{config_digest}")).0, 500);
 
+    // What was asked of the bucket, in the metrics: every operation, the bytes both ways.
+    let metrics = http()
+        .get(format!("{server}/metrics"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    let value = |line: &str| -> u64 {
+        metrics
+            .lines()
+            .find_map(|l| l.strip_prefix(line)?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no {line} in\n{metrics}"))
+    };
+    for (operation, result) in [
+        ("put", "ok"),
+        ("get", "ok"),
+        ("head", "ok"),
+        ("head", "missing"),
+        ("check", "ok"),
+    ] {
+        let line = format!(
+            "runix_object_storage_requests_total{{operation=\"{operation}\",result=\"{result}\"}}"
+        );
+        assert!(value(&line) > 0, "{line}");
+    }
+    // At least the files sent and pulled back above.
+    assert!(value("runix_object_storage_bytes_total{direction=\"sent\"}") >= 2 * big.len() as u64);
+    assert!(
+        value("runix_object_storage_bytes_total{direction=\"received\"}") >= 2 * big.len() as u64
+    );
+
     for dir in [data, repo, work, package, npm_dir, temp("other")] {
         let _ = std::fs::remove_dir_all(dir);
     }

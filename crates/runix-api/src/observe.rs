@@ -707,6 +707,38 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
             );
         }
     }
+    // The bucket where the artifacts and the files of the registries are also kept.
+    if let Some(bucket) = server.store.bucket() {
+        let usage = bucket.usage();
+        metric(
+            &mut out,
+            "runix_object_storage_requests_total",
+            "counter",
+            "Requests to the bucket of object storage, by operation and result (ok, missing, error).",
+        );
+        for (operation, result, n) in &usage.requests {
+            let _ = writeln!(
+                out,
+                "runix_object_storage_requests_total{{operation=\"{operation}\",result=\"{result}\"}} {n}"
+            );
+        }
+        metric(
+            &mut out,
+            "runix_object_storage_bytes_total",
+            "counter",
+            "Bytes sent to the bucket and received from it.",
+        );
+        let _ = writeln!(
+            out,
+            "runix_object_storage_bytes_total{{direction=\"sent\"}} {}",
+            usage.sent
+        );
+        let _ = writeln!(
+            out,
+            "runix_object_storage_bytes_total{{direction=\"received\"}} {}",
+            usage.received
+        );
+    }
     (
         [(
             header::CONTENT_TYPE,
