@@ -1,7 +1,9 @@
 //! Replays: a past pipeline run again at the same commit with the same plan (the
 //! inputs, matrix values and conditions as they were declared), then compared with it,
 //! job by job: the same result? the same artifacts, byte for byte (by SHA-256)? and,
-//! for context, which tools or system changed on the machine that ran it.
+//! for context, which tools or system changed on the machine that ran it. The toolchains
+//! of its jobs are installed at the versions the original was given, not at what
+//! `lts` or `22` means by then.
 
 use std::collections::BTreeMap;
 
@@ -110,6 +112,21 @@ pub(crate) fn compare_job(original: &JobView, replay: &JobView) -> JobComparison
             differences.push(format!("tool {name}: new ({})", tb[name]));
         }
     }
+    // Its toolchains: the replay installs the versions of the original; another one
+    // means it could not.
+    for used in &original.toolchains {
+        if let Some(other) = replay
+            .toolchains
+            .iter()
+            .find(|t| t.language == used.language)
+            .filter(|t| t.version != used.version)
+        {
+            differences.push(format!(
+                "toolchain {}: {} → {}",
+                used.language, used.version, other.version
+            ));
+        }
+    }
     JobComparison {
         id: replay.id.clone(),
         verdict: if same {
@@ -143,6 +160,21 @@ pub(crate) fn comparison(original: &Pipeline, replay: &Pipeline) -> Comparison {
     }
 }
 
+/// The plan of `original` with the toolchains of each job at the very versions it was
+/// given (`node: lts` → `node: 22.12.0`): a replay installs those, whatever is newest by
+/// then. A job that got none (it did not run, or was reused) keeps what it asked for.
+pub(crate) fn pinned(original: &Pipeline) -> runix_workflow::Plan {
+    let mut plan = original.plan.clone();
+    for (planned, job) in plan.jobs.iter_mut().zip(&original.jobs) {
+        for used in &job.toolchains {
+            if let Some(version) = planned.toolchains.get_mut(&used.language) {
+                *version = used.version.clone();
+            }
+        }
+    }
+    plan
+}
+
 /// A new pipeline replaying `id`; its id.
 pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize)> {
     let mut inner = server.inner.lock().await;
@@ -153,7 +185,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         source: original.source.clone(),
         branch: original.branch.clone(),
         tag: original.tag.clone(),
-        plan: original.plan.clone(),
+        plan: pinned(original),
         approve: original.approve.clone(),
         jobs: original.plan.jobs.iter().map(|_| Job::queued()).collect(),
         replay_of: Some(id),
@@ -258,6 +290,7 @@ mod tests {
             started_at: None,
             ended_at: None,
             cache: None,
+            toolchains: Vec::new(),
             usage: None,
         }
     }
@@ -299,5 +332,28 @@ mod tests {
         );
         let running = job(JobState::Running, &[], &[]);
         assert_eq!(compare_job(&a, &running).verdict, Verdict::Pending);
+    }
+
+    #[test]
+    fn another_version_of_a_toolchain_is_said() {
+        let passed = JobState::Done(Status::Passed);
+        let node = |version: &str| runix_executor::UsedToolchain {
+            language: "node".into(),
+            wanted: "22".into(),
+            version: version.into(),
+        };
+        let mut a = job(passed.clone(), &[("app", "a")], &[]);
+        let mut b = a.clone();
+        a.toolchains = vec![node("22.12.0")];
+        b.toolchains = vec![node("22.12.0")];
+        let same = compare_job(&a, &b);
+        assert_eq!(
+            (same.verdict, same.differences.len()),
+            (Verdict::Identical, 0)
+        );
+        b.toolchains = vec![node("22.13.1")];
+        let c = compare_job(&a, &b);
+        assert_eq!(c.verdict, Verdict::Identical);
+        assert_eq!(c.differences, ["toolchain node: 22.12.0 → 22.13.1"]);
     }
 }

@@ -382,6 +382,7 @@ jobs:
             coverage: None,
             cache: None,
             usage: None,
+            toolchains: Vec::new(),
         };
         alive.finish(job.task, result).unwrap();
     }
@@ -413,6 +414,7 @@ jobs:
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             }
         ),
         Err(Error::Refused(409, _))
@@ -562,6 +564,7 @@ fn a_server_that_restarts_carries_on_where_it_was() {
         coverage: None,
         cache: None,
         usage: None,
+        toolchains: Vec::new(),
     };
     agent.finish(build.task, passed("build")).unwrap();
     let test = agent.next().unwrap().expect("the next job");

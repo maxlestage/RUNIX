@@ -451,7 +451,9 @@ Machines offline and jobs never run on the server are said.
 
 `pipeline replay` runs a pipeline again at the same commit with the same plan and
 compares it with the original, job by job: the result, every artifact by its SHA-256,
-the tools of the machine.
+the tools of the machine. The toolchains of its jobs are installed at the versions the
+original was given (`node: "22"` that got 22.12.0 is replayed with 22.12.0, whatever is
+newest by then); another version is said.
 
 ## Secrets
 

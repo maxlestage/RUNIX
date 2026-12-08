@@ -152,6 +152,7 @@ fn passed() -> JobResult {
         coverage: None,
         cache: None,
         usage: None,
+        toolchains: Vec::new(),
     }
 }
 

@@ -233,7 +233,9 @@ the agent trusts the authorities of that bundle. It is kept in the cache of the 
 (`~/.cache/runix/toolchains`, or `RUNIX_TOOLCHAINS` for the agent): the jobs that
 follow, of any pipeline, find it there, and a whole version found there needs no
 network (a partial one without network: the newest one kept that matches). Its `bin`
-goes first in the `PATH` of the steps; the log says what was installed or found.
+goes first in the `PATH` of the steps; the log says what was installed or found. The
+server keeps the version each job got (`toolchains` in the view of its jobs), and a
+replay of the pipeline asks for that very one (see `runix pipeline replay`).
 
 ```yaml
 jobs:

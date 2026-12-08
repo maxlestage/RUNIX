@@ -276,6 +276,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
         coverage: None,
         cache: None,
         usage: None,
+        toolchains: Vec::new(),
     };
     // One passes, one fails, one waits for a Mac no one has.
     submit("linux");
@@ -474,6 +475,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             },
         )
         .unwrap();
@@ -664,6 +666,7 @@ fn a_failed_job_runs_again_from_its_page() {
         coverage: None,
         cache: None,
         usage: None,
+        toolchains: Vec::new(),
     };
     let first = agent.next().unwrap().unwrap();
     // While it runs, nothing to run again.
@@ -771,6 +774,7 @@ fn the_page_of_a_job_shows_its_history() {
                     coverage: None,
                     cache: None,
                     usage: None,
+                    toolchains: Vec::new(),
                 },
             )
             .unwrap();
@@ -933,6 +937,7 @@ fn the_page_of_a_job_shows_what_it_consumed() {
                     memory: 512 << 20,
                     disk: Some(3 << 20),
                 }),
+                toolchains: Vec::new(),
             },
         )
         .unwrap();
@@ -1044,6 +1049,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             },
         )
         .unwrap();
@@ -1738,6 +1744,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             memory: 64 * 1024 * 1024,
             disk: Some(2 * 1024 * 1024),
         }),
+        toolchains: Vec::new(),
     };
     // One passes, its result reused; one fails, run because its steps changed; one waits
     // for a Mac no one has.
@@ -2098,6 +2105,7 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
                 coverage: None,
                 cache: None,
                 usage: None,
+                toolchains: Vec::new(),
             },
         )
         .unwrap();
