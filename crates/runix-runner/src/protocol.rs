@@ -978,75 +978,9 @@ pub const INVITATIONS: &str = "/api/v1/invitations";
 /// An invitation taken: its code for a named token, without any token.
 pub const ACCEPT: &str = "/api/v1/invitations/accept";
 
-/// An action on the server, in the audit trail.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditEntry {
-    /// When, in seconds since 1970.
-    pub at: u64,
-    /// Who: `token:` and the name of a named token, or the start of the SHA-256 of a
-    /// token the server started with (never the token); `web` or `web:NAME` (a session
-    /// of the web interface), `webhook`, `agent:NAME` (what an agent did: a job taken
-    /// or ended, an artifact published), or `anonymous`.
-    pub actor: String,
-    /// From where: the address, masked (`203.0.113.0/24`) or left out (`-`) as the
-    /// server is told.
-    pub ip: String,
-    pub method: String,
-    /// The route, as declared (`/api/v1/secrets/{name}`).
-    pub route: String,
-    /// The path asked for.
-    pub path: String,
-    /// What the server answered.
-    pub status: u16,
-    /// What it was: `pipeline.create`, `secret.set`, `token.revoke`…
-    #[serde(default)]
-    pub action: String,
-    /// On what: `pipeline 12`, `secret DEPLOY_KEY`, `token ci-bot`…
-    #[serde(default)]
-    pub object: Option<String>,
-    /// Through what it came: `api` (a token, by a tool of its own), `cli` (the
-    /// `runix` command), `web` (the web interface), `webhook` (the Git forge),
-    /// `agent` (an agent about its jobs).
-    #[serde(default)]
-    pub origin: String,
-    /// The project it is about (`acme/app`), when it is about one: that of its
-    /// pipeline, or the project made or removed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-}
-
-/// What narrows the audit trail.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditFilter {
-    /// From this time on (seconds since 1970).
-    #[serde(default)]
-    pub since: Option<u64>,
-    /// Before this time.
-    #[serde(default)]
-    pub until: Option<u64>,
-    #[serde(default)]
-    pub actor: Option<String>,
-    #[serde(default)]
-    pub action: Option<String>,
-    /// About this project.
-    #[serde(default)]
-    pub project: Option<String>,
-}
-
-impl AuditFilter {
-    /// Whether an entry is one it keeps.
-    pub fn keeps(&self, e: &AuditEntry) -> bool {
-        self.since.is_none_or(|s| e.at >= s)
-            && self.until.is_none_or(|u| e.at < u)
-            && self.actor.as_ref().is_none_or(|a| &e.actor == a)
-            && self.action.as_ref().is_none_or(|a| &e.action == a)
-            && self.project.as_ref().is_none_or(|p| {
-                e.project
-                    .as_ref()
-                    .is_some_and(|q| q.eq_ignore_ascii_case(p))
-            })
-    }
-}
+/// An action on the server, in the audit trail, and what narrows the trail (the crate
+/// `runix-audit`).
+pub use runix_audit::{AuditEntry, AuditFilter};
 
 /// The nodes of a cluster on one database (any node answers).
 pub const NODES: &str = "/api/v1/nodes";
