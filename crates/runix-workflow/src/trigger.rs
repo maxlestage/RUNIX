@@ -31,6 +31,10 @@ pub enum GitEvent {
         target: String,
         paths: Vec<String>,
     },
+    /// A schedule of `cron:` that came due, for the head of a branch.
+    Cron {
+        branch: String,
+    },
 }
 
 impl GitEvent {
@@ -40,6 +44,7 @@ impl GitEvent {
             GitEvent::Push { .. } => "push",
             GitEvent::Tag { .. } => "tag",
             GitEvent::PullRequest { .. } => "pull_request",
+            GitEvent::Cron { .. } => "cron",
         }
     }
 }
@@ -59,6 +64,11 @@ pub(crate) fn check(trigger: &Trigger, problems: &mut Vec<String>) {
     for switch in [&trigger.pull_request, &trigger.merge_request, &trigger.tag] {
         if let Some(Switch::Filter(f)) = switch {
             filters.push(f);
+        }
+    }
+    for schedule in &trigger.cron {
+        if let Err(e) = crate::cron::Schedule::parse(schedule) {
+            problems.push(format!("trigger: cron: {e}"));
         }
     }
     for filter in filters {
@@ -149,6 +159,7 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
             GitEvent::PullRequest { .. } => {
                 Err("the workflow has no trigger: pull requests do not start it".into())
             }
+            GitEvent::Cron { .. } => Err("the workflow has no trigger: no `cron:`".into()),
         };
     };
     match event {
@@ -202,6 +213,10 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
                 _ => Err("the trigger has no `pull_request:`".into()),
             }
         }
+        GitEvent::Cron { .. } if trigger.cron.is_empty() => {
+            Err("the trigger has no `cron:`".into())
+        }
+        GitEvent::Cron { .. } => Ok(()),
     }
 }
 

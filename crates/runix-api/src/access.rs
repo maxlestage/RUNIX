@@ -236,6 +236,7 @@ async fn beyond(
         protocol::WHOAMI
         | protocol::EVENTS
         | protocol::ARTIFACTS
+        | protocol::SCHEDULES
         | "/"
         | "/analytics"
         | "/notifications"
