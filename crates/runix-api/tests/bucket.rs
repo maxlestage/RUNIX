@@ -487,6 +487,64 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
         assert!(!local.exists(), "{path}");
     }
 
+    // An image of the container registry: its blob and its manifest in the bucket,
+    // pulled again once the folder of the registry lacks them, checked first.
+    let sha = |bytes: &[u8]| format!("sha256:{}", runix_artifacts::sha256_of_bytes(bytes));
+    let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+    let config_digest = sha(&config);
+    let pushed = http()
+        .post(format!(
+            "{server}/v2/acme/app/blobs/uploads/?digest={config_digest}"
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send(&config[..])
+        .unwrap();
+    assert_eq!(pushed.status(), 201);
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest, "size": config.len() },
+        "layers": [],
+    })
+    .to_string();
+    let manifest_digest = sha(manifest.as_bytes());
+    let mut tagged = http()
+        .put(format!("{server}/v2/acme/app/manifests/1.0"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .content_type("application/vnd.oci.image.manifest.v1+json")
+        .send(manifest.as_bytes())
+        .unwrap();
+    assert_eq!(
+        tagged.status(),
+        201,
+        "{}",
+        tagged.body_mut().read_to_string().unwrap()
+    );
+    for digest in [&config_digest, &manifest_digest] {
+        let key = format!("registry/oci/blobs/sha256/{}", &digest[7..]);
+        assert!(bucket.object_size(&key).unwrap().is_some(), "{key}");
+    }
+    std::fs::remove_dir_all(data.join("registry/oci/blobs")).unwrap();
+    let pull = |path: &str| {
+        let mut r = http()
+            .get(format!("{server}/v2/acme/app/{path}"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Accept", "application/vnd.oci.image.manifest.v1+json")
+            .call()
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_vec().unwrap())
+    };
+    assert_eq!(pull("manifests/1.0"), (200, manifest.clone().into_bytes()));
+    assert_eq!(
+        pull(&format!("blobs/{config_digest}")),
+        (200, config.clone())
+    );
+    // Damaged in the bucket and gone from the folder: refused, never served.
+    let config_key = format!("registry/oci/blobs/sha256/{}", &config_digest[7..]);
+    bucket.put_object(&config_key, &damaged).unwrap();
+    std::fs::remove_dir_all(data.join("registry/oci/blobs")).unwrap();
+    assert_eq!(pull(&format!("blobs/{config_digest}")).0, 500);
+
     for dir in [data, repo, work, package, npm_dir, temp("other")] {
         let _ = std::fs::remove_dir_all(dir);
     }

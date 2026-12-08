@@ -368,8 +368,8 @@ leader dies, its connection closes, PostgreSQL releases the lock, and a standby 
 it, loads the state from the database and serves: within seconds, and the jobs that were
 running end at their first attempt. A leader whose lock connection stops answering
 stops serving. One node serves at a time (active/passive). The nodes share their
-`--data` folder (the artifacts and the key of the secrets), or only the keys when the
-artifacts are kept in a bucket.
+`--data` folder (the artifacts, the files of the registries and the keys), or only the
+keys when those files are kept in a bucket.
 
 ## Object storage
 
@@ -379,7 +379,8 @@ runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucke
 ```
 
 With `--bucket`, every artifact file, every deliverable of a release and every file of
-the Cargo, npm, Python, RubyGems, Maven and generic registries is also kept in a bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
+the registries (Cargo, npm, Python, RubyGems, Maven, generic, containers) is also kept in a
+bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
 Garage…), addressed by path (`https://HOST[:PORT][/PREFIX]/BUCKET`), its requests signed
 with AWS Signature V4. The server checks at start that the bucket exists and that the
 keys may use it, and does not start otherwise. A file is in the bucket before the server
@@ -398,8 +399,9 @@ a Python file or a gem), is fetched again from the bucket, and refused when the 
 the bucket does not have it either. The files of the Maven and generic registries
 (`registry/maven/PATH`, `registry/generic/PACKAGE/VERSION/FILE`), served as a stream,
 are fetched from the bucket when `--data/registry` lacks them, and kept and served only
-once their SHA-256 is the one recorded. The container registry still keeps its blobs in
-`--data/registry` only.
+once their SHA-256 is the one recorded. The blobs and manifests of the container registry
+(`registry/oci/blobs/sha256/HEX`) go the same way, checked against their digest; only the
+uploads under way stay on the node that receives them.
 
 ## Observability
 

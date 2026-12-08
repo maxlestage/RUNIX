@@ -58,9 +58,22 @@ fn root(server: &Shared) -> PathBuf {
     server.config.data.join("registry").join("oci")
 }
 
-fn blob_path(server: &Shared, digest: &str) -> PathBuf {
-    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
-    root(server).join("blobs").join("sha256").join(hex)
+/// Where a blob (or a manifest) is kept, under `data/registry` (and in the bucket).
+fn blob_path(digest: &str) -> String {
+    format!("oci/blobs/sha256/{}", hex_of(digest))
+}
+
+fn hex_of(digest: &str) -> &str {
+    digest.strip_prefix("sha256:").unwrap_or(digest)
+}
+
+/// The registry keeps that blob, here or in the bucket.
+async fn has_blob(server: &Shared, digest: &str) -> bool {
+    let files = server.registry_files.clone();
+    let kept = blob_path(digest);
+    tokio::task::spawn_blocking(move || files.has(&kept))
+        .await
+        .unwrap_or(false)
 }
 
 fn upload_path(server: &Shared, id: &str) -> PathBuf {
@@ -221,7 +234,13 @@ async fn get_manifest(server: &Shared, name: &str, reference: &str, head: bool) 
             format!("no manifest {name}:{reference}"),
         );
     };
-    let bytes = match tokio::fs::read(blob_path(server, &image.digest)).await {
+    let bytes = match crate::read_registry_file(
+        server,
+        blob_path(&image.digest),
+        hex_of(&image.digest).to_owned(),
+    )
+    .await
+    {
         Ok(b) => b,
         Err(e) => {
             return error(
@@ -295,7 +314,7 @@ async fn put_manifest(
         );
     }
     for blob in &manifest.blobs {
-        if !blob_path(server, blob).exists() {
+        if !has_blob(server, blob).await {
             return error(
                 StatusCode::BAD_REQUEST,
                 "MANIFEST_BLOB_UNKNOWN",
@@ -303,9 +322,8 @@ async fn put_manifest(
             );
         }
     }
-    let path = blob_path(server, &digest);
-    if !path.exists()
-        && let Err(e) = write_atomically(&path, &bytes).await
+    if !has_blob(server, &digest).await
+        && let Err(e) = crate::keep_registry_file(server, &blob_path(&digest), bytes.to_vec()).await
     {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -412,9 +430,22 @@ async fn delete_manifest(server: &Shared, name: &str, reference: &str) -> Respon
 }
 
 async fn get_blob(server: &Shared, digest: &str, head: bool) -> Response {
-    let path = blob_path(server, digest);
-    let file = match tokio::fs::File::open(&path).await {
+    // From the folder, or else fetched from the bucket and checked first.
+    let files = server.registry_files.clone();
+    let (kept, sha256) = (blob_path(digest), hex_of(digest).to_owned());
+    let local = tokio::task::spawn_blocking(move || files.fetched(&kept, &sha256))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    let opened = match local {
+        Ok(path) => tokio::fs::File::open(path).await,
+        Err(e) => Err(e),
+    };
+    let file = match opened {
         Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
+        }
         Err(_) => {
             return error(
                 StatusCode::NOT_FOUND,
@@ -492,15 +523,6 @@ async fn digest_of(path: &std::path::Path) -> Result<String, String> {
     Ok(format!("sha256:{hex}"))
 }
 
-async fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let part = path.with_extension("part");
-    tokio::fs::write(&part, bytes).await?;
-    tokio::fs::rename(&part, path).await
-}
-
 fn range(size: u64) -> String {
     format!("0-{}", size.saturating_sub(1))
 }
@@ -542,7 +564,7 @@ async fn start_upload(server: &Shared, name: &str, params: &Params, body: Body) 
     // Mounted from another repository: the blob is kept once, so it is there already.
     if let (Some(digest), Some(_)) = (&params.mount, &params.from)
         && oci::valid_digest(digest)
-        && blob_path(server, digest).exists()
+        && has_blob(server, digest).await
     {
         return blob_created(name, digest);
     }
@@ -633,14 +655,14 @@ async fn finish_upload(
             format!("the blob uploaded is {actual}, not {digest}"),
         );
     }
-    let target = blob_path(server, digest);
-    let kept = async {
-        if let Some(dir) = target.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        tokio::fs::rename(&path, &target).await
-    };
-    if let Err(e) = kept.await {
+    let files = server.registry_files.clone();
+    let (kept, received) = (blob_path(digest), path.clone());
+    let placed = tokio::task::spawn_blocking(move || files.place(&kept, &received))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    if let Err(e) = placed {
+        let _ = tokio::fs::remove_file(&path).await;
         return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
     }
     blob_created(name, digest)
