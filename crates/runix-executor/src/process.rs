@@ -87,7 +87,7 @@ impl Shell {
                 let script = Script::write(
                     "ps1",
                     &format!(
-                        "\u{feff}$ErrorActionPreference = 'Stop'\n{command}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n"
+                        "\u{feff}$ErrorActionPreference = 'Stop'\n{LOCATION}\n{command}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) {{ exit $LASTEXITCODE }}\n"
                     ),
                 )?;
                 let mut args = owned(&[self.name(), "-NoLogo", "-NoProfile", "-NonInteractive"]);
@@ -113,6 +113,10 @@ impl Shell {
         })
     }
 }
+
+/// PowerShell in the folder of its process: where it could not read the folders above
+/// it (an AppContainer, on Windows), it starts at the root of the drive instead.
+const LOCATION: &str = "if ((Get-Location).ProviderPath -ne [Environment]::CurrentDirectory) { try { Set-Location -LiteralPath ([Environment]::CurrentDirectory) } catch { Write-Warning \"runix: its folder: $_\" } }";
 
 /// Whether a program of this name is in the `PATH`.
 pub fn on_path(program: &str) -> bool {

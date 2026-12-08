@@ -45,7 +45,13 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
       network: none
     steps:
       - run: |
-          Write-Output "location $(Get-Location)"
+          $ErrorActionPreference = 'Continue'
+          Write-Output "probe location $(Get-Location) process $([Environment]::CurrentDirectory) temp $env:TEMP"
+          foreach ($dir in @('C:\', 'C:\Users', $env:USERPROFILE, [Environment]::CurrentDirectory)) {{
+            try {{ Write-Output "probe list $dir $(([IO.Directory]::GetFileSystemEntries($dir)).Count)" }} catch {{ Write-Output "probe list $dir refused" }}
+          }}
+          exit 0
+      - run: |
           Set-Content -Path made.txt -Value made-in-workspace
           Get-Content made.txt
           Set-Content -Path (Join-Path $env:TEMP made.txt) -Value made-in-temp
@@ -94,7 +100,7 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
     ] {
         assert!(stdout.contains(written), "{written}: {stdout}");
     }
-    assert!(stdout.contains("✗ offline failed at step 2"), "{stdout}");
+    assert!(stdout.contains("✗ offline failed at step 3"), "{stdout}");
     assert!(
         stdout.contains("✗ offline-cmd failed at step 2"),
         "{stdout}"
