@@ -430,6 +430,63 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
         other => eprintln!("skipped the npm part: no npm here ({other:?})"),
     }
 
+    // Files streamed in (the generic and Maven registries): in the bucket too, fetched
+    // from it as a stream once the folder lacks them, checked before they are served.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    for (path, key) in [
+        (
+            "generic/tools/1.0.0/tool.bin",
+            "registry/generic/tools/1.0.0/tool.bin",
+        ),
+        (
+            "maven/com/acme/app/1.0.0/app-1.0.0.jar",
+            "registry/maven/com/acme/app/1.0.0/app-1.0.0.jar",
+        ),
+    ] {
+        let url = format!("{server}/registry/{path}");
+        let mut put = http()
+            .put(&url)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send(&big[..])
+            .unwrap();
+        assert!(
+            put.status().is_success(),
+            "{path}: {} {}",
+            put.status(),
+            put.body_mut().read_to_string().unwrap()
+        );
+        assert_eq!(
+            bucket.object_size(key).unwrap(),
+            Some(big.len() as u64),
+            "{path}"
+        );
+        let get = || {
+            let mut r = http()
+                .get(&url)
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .call()
+                .unwrap();
+            let status = r.status().as_u16();
+            (
+                status,
+                r.body_mut()
+                    .with_config()
+                    .limit(1 << 24)
+                    .read_to_vec()
+                    .unwrap(),
+            )
+        };
+        let local = data.join("registry").join(path);
+        std::fs::remove_file(&local).unwrap();
+        assert_eq!(get(), (200, big.clone()), "{path}");
+        assert_eq!(std::fs::read(&local).unwrap(), big, "{path}");
+        bucket.put_object(key, &damaged).unwrap();
+        std::fs::remove_file(&local).unwrap();
+        assert_eq!(get().0, 500, "{path}");
+        // Nothing damaged is left in the folder.
+        assert!(!local.exists(), "{path}");
+    }
+
     for dir in [data, repo, work, package, npm_dir, temp("other")] {
         let _ = std::fs::remove_dir_all(dir);
     }

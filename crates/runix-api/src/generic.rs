@@ -32,15 +32,9 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn file_path(server: &Shared, package: &str, version: &str, file: &str) -> std::path::PathBuf {
-    server
-        .config
-        .data
-        .join("registry")
-        .join("generic")
-        .join(package)
-        .join(version)
-        .join(file)
+/// Where a file is kept, under `data/registry` (and in the bucket).
+fn file_path(package: &str, version: &str, file: &str) -> String {
+    format!("generic/{package}/{version}/{file}")
 }
 
 /// `GET /registry/generic/`: every package.
@@ -168,7 +162,18 @@ async fn download(
     if head {
         return (file_headers(&found), Body::empty()).into_response();
     }
-    match tokio::fs::File::open(file_path(server, package, version, file)).await {
+    // From the folder, or else fetched from the bucket and checked first.
+    let files = server.registry_files.clone();
+    let (kept, sha256) = (file_path(package, version, file), found.sha256.clone());
+    let local = tokio::task::spawn_blocking(move || files.fetched(&kept, &sha256))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    let opened = match local {
+        Ok(local) => tokio::fs::File::open(local).await,
+        Err(e) => Err(e),
+    };
+    match opened {
         Ok(f) => (
             file_headers(&found),
             Body::from_stream(tokio_util::io::ReaderStream::new(f)),
@@ -247,7 +252,11 @@ async fn upload(
     if exists(&server.inner.lock().await.generic) {
         return taken(&package, &version, &file);
     }
-    let path = file_path(server, &package, &version, &file);
+    let kept = file_path(&package, &version, &file);
+    let path = match server.registry_files.path(&kept) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
     let mut nonce = [0u8; 8];
     let _ = getrandom::fill(&mut nonce);
     let part = path.with_file_name(format!(
@@ -279,7 +288,13 @@ async fn upload(
         let _ = tokio::fs::remove_file(&part).await;
         return taken(&package, &version, &file);
     }
-    if let Err(e) = tokio::fs::rename(&part, &path).await {
+    let files = server.registry_files.clone();
+    let (relative, received) = (kept.clone(), part.clone());
+    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r);
+    if let Err(e) = placed {
         let _ = tokio::fs::remove_file(&part).await;
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -298,7 +313,7 @@ async fn upload(
     if let Some(db) = &server.db
         && let Err(e) = db.save_generic_file(&stored).await
     {
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = server.registry_files.remove(&kept);
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     tracing::info!(

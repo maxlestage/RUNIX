@@ -378,8 +378,8 @@ export RUNIX_BUCKET_ACCESS_KEY=… RUNIX_BUCKET_SECRET_KEY=…
 runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucket-region eu-west-3
 ```
 
-With `--bucket`, every artifact file, every deliverable of a release and every package
-of the Cargo, npm, Python and RubyGems registries is also kept in a bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
+With `--bucket`, every artifact file, every deliverable of a release and every file of
+the Cargo, npm, Python, RubyGems, Maven and generic registries is also kept in a bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
 Garage…), addressed by path (`https://HOST[:PORT][/PREFIX]/BUCKET`), its requests signed
 with AWS Signature V4. The server checks at start that the bucket exists and that the
 keys may use it, and does not start otherwise. A file is in the bucket before the server
@@ -395,8 +395,11 @@ The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`
 package missing from `--data/registry`, or that no longer has there the digest recorded
 when it was published (the checksum of the Cargo index, the npm integrity, the SHA-256 of
 a Python file or a gem), is fetched again from the bucket, and refused when the copy of
-the bucket does not have it either. The Maven, generic and container registries still
-keep their files in `--data/registry` only.
+the bucket does not have it either. The files of the Maven and generic registries
+(`registry/maven/PATH`, `registry/generic/PACKAGE/VERSION/FILE`), served as a stream,
+are fetched from the bucket when `--data/registry` lacks them, and kept and served only
+once their SHA-256 is the one recorded. The container registry still keeps its blobs in
+`--data/registry` only.
 
 ## Observability
 

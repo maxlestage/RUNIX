@@ -122,6 +122,84 @@ impl Mirror {
         Ok(bytes)
     }
 
+    /// Keeps a file already written on the same disk (`part`, the file received as it
+    /// came): moved into place, then sent to the bucket. When the bucket cannot take it,
+    /// it is not kept at all.
+    pub fn place(&self, relative: &str, part: &Path) -> io::Result<PathBuf> {
+        let path = self.path(relative)?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::rename(part, &path)?;
+        if let Some(bucket) = &self.bucket
+            && let Err(e) = bucket.put_object(&self.key(relative), &path)
+        {
+            let _ = fs::remove_file(&path);
+            return Err(io::Error::other(format!("bucket {}: {e}", bucket.url())));
+        }
+        Ok(path)
+    }
+
+    /// The path of a kept file in the folder, to be read as a stream: when the folder
+    /// lacks it, it is fetched from the bucket first, and kept only if its SHA-256 is
+    /// `sha256`.
+    pub fn fetched(&self, relative: &str, sha256: &str) -> io::Result<PathBuf> {
+        let path = self.path(relative)?;
+        if path.is_file() {
+            return Ok(path);
+        }
+        let Some(bucket) = &self.bucket else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, relative.to_owned()));
+        };
+        let Some(mut content) = bucket.get_object(&self.key(relative))? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{relative}: neither here nor in the bucket"),
+            ));
+        };
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut part = path.as_os_str().to_owned();
+        part.push(format!(".{}.fetch", std::process::id()));
+        let part = PathBuf::from(part);
+        let written = (|| -> io::Result<String> {
+            use sha2::Digest;
+            let mut file = fs::File::create(&part)?;
+            let mut hasher = sha2::Sha256::new();
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let n = content.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..n]);
+                io::Write::write_all(&mut file, &buffer[..n])?;
+            }
+            file.sync_all()?;
+            Ok(crate::hex(&hasher.finalize()))
+        })();
+        match written {
+            Ok(actual) if actual == sha256 => {
+                fs::rename(&part, &path)?;
+                Ok(path)
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&part);
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{relative} is damaged in the bucket: its digest is not the one recorded"
+                    ),
+                ))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                Err(e)
+            }
+        }
+    }
+
     /// Removes a kept file, from the folder and the bucket.
     pub fn remove(&self, relative: &str) -> io::Result<()> {
         let path = self.path(relative)?;
