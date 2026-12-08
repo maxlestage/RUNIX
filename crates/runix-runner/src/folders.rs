@@ -1,6 +1,6 @@
 //! The folders a job keeps (`cache: { directories }`), shared through the server: before
-//! the job, the archive of its key the server keeps (or else its newest) is fetched
-//! when this machine has not that key; once it passed, the archive it kept is sent to
+//! the job, the archive of its key the server keeps (or else its newest), of its branch
+//! or else of its fallback branch, is fetched when this machine has not that key; once it passed, the archive it kept is sent to
 //! the server, unless the server had that key already. Never sent for a pull request
 //! from a fork, whose jobs only read them.
 
@@ -38,7 +38,7 @@ pub(crate) fn before(
     say: &dyn Fn(String),
 ) -> Shared {
     let job = &assignment.job.id;
-    let place = folders::place(cache, job);
+    let place = folders::place(cache, job, folders.branch.as_deref());
     let meta = folders::key(folders, job, project);
     let mut shared = Shared {
         place,
@@ -54,21 +54,30 @@ pub(crate) fn before(
             return shared;
         }
     };
-    shared.on_server = found.meta.key == shared.meta.key;
+    // Of another branch (the fallback), it is kept again for this one.
+    shared.on_server = found.meta.key == shared.meta.key && found.branch == folders.branch;
+    let into = folders::place(cache, job, found.branch.as_deref());
     // This machine has it already, or has the very key.
-    if folders::archive(&shared.place, &found.meta.key).is_file()
+    if folders::archive(&into, &found.meta.key).is_file()
         || folders::archive(&shared.place, &shared.meta.key).is_file()
     {
         return shared;
     }
-    let from = found.machine.as_deref().unwrap_or("another machine");
-    let fetched = folders::partial(&shared.place, &found.meta.key).and_then(|partial| match client
-        .folder_file(assignment.task, &found.sha256, &partial)
+    let mut from = found.machine.clone().unwrap_or("another machine".into());
+    if let Some(branch) = found
+        .branch
+        .as_deref()
+        .filter(|_| found.branch != folders.branch)
     {
-        Ok(_) => folders::adopt(&shared.place, &found.meta, &partial),
-        Err(e) => {
-            let _ = std::fs::remove_file(&partial);
-            Err(e.to_string())
+        from.push_str(&format!(" for branch {branch}"));
+    }
+    let fetched = folders::partial(&into, &found.meta.key).and_then(|partial| {
+        match client.folder_file(assignment.task, &found.sha256, &partial) {
+            Ok(_) => folders::adopt(&into, &found.meta, &partial),
+            Err(e) => {
+                let _ = std::fs::remove_file(&partial);
+                Err(e.to_string())
+            }
         }
     });
     say(match fetched {
@@ -106,6 +115,7 @@ pub(crate) fn after(client: &Client, task: Task, shared: &Shared, say: &dyn Fn(S
                     sha256,
                     size,
                     machine: None,
+                    branch: None,
                 },
             )
             .map_err(|e| e.to_string())?;

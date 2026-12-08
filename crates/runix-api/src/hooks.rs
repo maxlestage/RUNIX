@@ -70,6 +70,9 @@ struct Repository {
     /// The API address of the repository (Gitea, Forgejo: `…/api/v1/repos/…`).
     #[serde(default)]
     url: Option<String>,
+    /// Its default branch: the folders its other branches start from.
+    #[serde(default)]
+    default_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +237,8 @@ struct Pushed {
     status_url: Option<String>,
     /// The message of the commit it is at, when the forge says it.
     message: Option<String>,
+    /// The default branch of the repository, when the forge says it.
+    default_branch: Option<String>,
 }
 
 /// The message of the commit `after`, among those of a push (the last one otherwise).
@@ -272,6 +277,7 @@ async fn push(server: &Shared, body: &[u8]) -> Response {
             deleted: push.deleted,
             rewritten: push.created || push.forced,
             clone_url: push.repository.clone_url,
+            default_branch: push.repository.default_branch,
             commits: push.commits,
             complete: true,
             diff: false,
@@ -383,6 +389,7 @@ async fn pushed(server: &Shared, push: Pushed) -> Response {
     };
     let origin = Origin {
         status_url: push.status_url,
+        fallback: push.default_branch,
         ..Origin::default()
     };
     let source = Source {
@@ -539,6 +546,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
     }
     let origin = Origin {
         pull_request: Some(pr.number),
+        fallback: Some(pr.target.clone()),
         fork: pr.fork,
         isolated: pr.fork && server.rules().isolate_forks,
         network: server
@@ -674,6 +682,7 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
                 diff: false,
                 status_url: None,
                 message: None,
+                default_branch: None,
             },
             Some(new) => Pushed {
                 reference: match new.kind.as_str() {
@@ -686,6 +695,7 @@ async fn bitbucket_push(server: &Shared, body: &[u8]) -> Response {
                     .api()
                     .map(|api| format!("{api}/commit/{}/statuses/build", new.target.hash)),
                 message: new.target.message,
+                default_branch: None,
                 after: new.target.hash,
                 deleted: false,
                 rewritten: change.forced,
@@ -804,6 +814,8 @@ struct GitLabProject {
     git_http_url: String,
     web_url: String,
     path_with_namespace: String,
+    #[serde(default)]
+    default_branch: Option<String>,
 }
 
 impl GitLabProject {
@@ -858,6 +870,7 @@ async fn gitlab_push(server: &Shared, body: &[u8]) -> Response {
             before: push.before,
             after: push.after,
             clone_url: push.project.git_http_url,
+            default_branch: push.project.default_branch,
             commits: push.commits,
             complete,
             diff: false,
@@ -1244,6 +1257,7 @@ mod tests {
             git_http_url: String::new(),
             web_url: web_url.into(),
             path_with_namespace: "acme/tools/app".into(),
+            default_branch: None,
         };
         assert_eq!(
             project("https://gitlab.example.org/acme/tools/app")

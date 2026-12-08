@@ -24,9 +24,19 @@ pub struct Meta {
     pub directories: Vec<String>,
 }
 
-/// Where the archives of the folders of `job` are kept, under the cache of the machine.
-pub fn place(cache: &Path, job: &str) -> PathBuf {
-    cache.join("directories").join(crate::slug(job))
+/// Where the archives of the folders of `job` are kept, under the cache of the machine:
+/// apart for each branch, when the job runs for one.
+pub fn place(cache: &Path, job: &str, branch: Option<&str>) -> PathBuf {
+    let folder = cache.join("directories").join(crate::slug(job));
+    match branch {
+        // Two branches never share a folder, whatever their names (`a/b`, `a-b`).
+        Some(branch) => folder.join("branches").join(format!(
+            "{}.{}",
+            crate::slug(branch),
+            &hex(&Sha256::digest(branch.as_bytes()))[..8]
+        )),
+        None => folder,
+    }
 }
 
 /// The archive of `key` in `place`.
@@ -157,7 +167,8 @@ fn archives(folder: &Path) -> Vec<(PathBuf, Meta)> {
 }
 
 /// Restores the folders of `job` into `workdir`, from `cache`; what was restored, and a
-/// line for its log.
+/// line for its log. The archive of its key is looked for in its branch, then in its
+/// fallback branch; without one, the newest of its branch, else of its fallback.
 pub(crate) fn restore(
     folders: &Folders,
     job: &str,
@@ -165,22 +176,34 @@ pub(crate) fn restore(
     project: &Path,
     workdir: &Path,
 ) -> (Restored, String) {
-    let folder = place(cache, job);
+    let folder = place(cache, job, folders.branch.as_deref());
+    let fallback = folders
+        .fallback
+        .as_deref()
+        .filter(|f| Some(*f) != folders.branch.as_deref())
+        .map(|f| (f, place(cache, job, Some(f))));
     let Meta { key, files, .. } = self::key(folders, job, project);
-    let exact = archive(&folder, &key);
     let mut restored = Restored {
         folder,
         key: key.clone(),
         files,
         exact: false,
     };
-    if exact.is_file() {
+    // Said when what is restored comes from the fallback branch.
+    let of = |branch: Option<&str>| branch.map_or(String::new(), |b| format!(" of branch {b}"));
+    let exact = std::iter::once((None, restored.folder.clone()))
+        .chain(fallback.iter().map(|(b, f)| (Some(*b), f.clone())))
+        .map(|(branch, folder)| (branch, archive(&folder, &key)))
+        .find(|(_, archive)| archive.is_file());
+    if let Some((branch, exact)) = exact {
         return match unpack(&exact, workdir) {
             Ok(size) => {
-                restored.exact = true;
+                // From its own branch: nothing new to keep.
+                restored.exact = branch.is_none();
                 let line = format!(
-                    "cache directories: {} restored (key {key}, {})",
+                    "cache directories: {} restored (key {key}{}, {})",
                     names(folders),
+                    of(branch),
                     megabytes(size)
                 );
                 (restored, line)
@@ -191,7 +214,15 @@ pub(crate) fn restore(
             ),
         };
     }
-    let Some((archive, meta)) = archives(&restored.folder).into_iter().next() else {
+    let newest = archives(&restored.folder)
+        .into_iter()
+        .next()
+        .map(|found| (None, found))
+        .or_else(|| {
+            let (branch, folder) = fallback.as_ref()?;
+            Some((Some(*branch), archives(folder).into_iter().next()?))
+        });
+    let Some((branch, (archive, meta))) = newest else {
         let line = format!("cache directories: none kept yet for this job (key {key})");
         return (restored, line);
     };
@@ -218,8 +249,9 @@ pub(crate) fn restore(
     };
     let line = match unpack(&archive, workdir) {
         Ok(size) => format!(
-            "cache directories: no archive of key {key}; {} restored from the newest, of key {} ({why}; {})",
+            "cache directories: no archive of key {key}; {} restored from the newest{}, of key {} ({why}; {})",
             names(folders),
+            of(branch),
             meta.key,
             megabytes(size)
         ),
