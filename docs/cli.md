@@ -261,6 +261,7 @@ runix artifacts list --project acme/app --branch main --name dist --per-page 5 -
 runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
 runix artifact download --pipeline 12 --job build --artifact dist --to downloads --json --server http://127.0.0.1:7878
+runix artifacts archive --pipeline 12 --output release.tar.gz --server http://127.0.0.1:7878
 ```
 
 `runix runner` is another name of `runix agent`. `runix runner register` registers this
@@ -285,6 +286,13 @@ SHA-256 is the one the server recorded when it received it. A path that would le
 folder (`..`, a root) is refused, whatever the server says. `--json` lists each file
 with its artifact, size, SHA-256 and where it went. `runix artifacts verify` then checks
 the files against the signature of the server.
+
+`runix artifacts archive` downloads the artifacts of a whole pipeline as one archive
+(narrowed by `--job` and `--artifact`): ZIP or TAR.GZ as the name of `--output` says
+(`.zip`, `.tar.gz`, `.tgz`; `pipeline-ID-artifacts.zip` by default), each file at
+`JOB/ARTIFACT/PATH` with a `SHA256SUMS` beside them. It is written beside its place
+first, then every file in it is checked against `SHA256SUMS` (none missing, none more)
+before it takes its place; a server that finds one of its files damaged sends none.
 
 With `--oidc-issuer`, people sign in to the web interface with an identity provider
 too (OpenID Connect): the server is its client `--oidc-client-id` (a confidential one

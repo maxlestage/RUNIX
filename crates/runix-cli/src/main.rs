@@ -1025,6 +1025,29 @@ pub(crate) enum ArtifactsCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Download the artifacts of a pipeline (of a job, of a name) as one archive, ZIP
+    /// or TAR.GZ: each file at JOB/ARTIFACT/PATH and a SHA256SUMS beside them. The
+    /// archive is checked, file by file, against its SHA256SUMS before it takes its
+    /// place.
+    Archive {
+        /// The pipeline.
+        #[arg(long)]
+        pipeline: u64,
+        /// Only the artifacts of this job.
+        #[arg(long)]
+        job: Option<String>,
+        /// Only the artifacts of this name.
+        #[arg(long)]
+        artifact: Option<String>,
+        /// The archive to write: its format follows its extension (.zip, .tar.gz,
+        /// .tgz); by default pipeline-ID-artifacts.zip.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Checks the signature the server made of an artifact when it received it
     /// (repository, commit, pipeline, job, files), against a key you trust, and that
     /// the files given are files of it, byte for byte. Exit code 1 otherwise.
@@ -4136,6 +4159,27 @@ fn main() -> ExitCode {
                 artifact,
                 to,
                 json,
+            },
+            &paint,
+        ),
+        Command::Artifacts {
+            command:
+                ArtifactsCommand::Archive {
+                    pipeline,
+                    job,
+                    artifact,
+                    output,
+                    server,
+                    token,
+                },
+        } => remote::archive_artifacts(
+            &server,
+            token,
+            remote::Bundled {
+                pipeline,
+                job,
+                artifact,
+                output,
             },
             &paint,
         ),

@@ -1658,6 +1658,45 @@ fn an_artifact_signed_by_the_server_is_verified() {
         text(&sha.stdout).split_whitespace().next()
     );
     assert!(dir.join("again/dist/app").exists());
+    // All of the pipeline as one archive, checked against its SHA256SUMS.
+    for output in ["all.tar.gz", "all.zip"] {
+        let out = run(&[
+            "artifacts",
+            "archive",
+            "--pipeline",
+            "1",
+            "--output",
+            output,
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        let said = text(&out.stdout);
+        assert!(
+            said.starts_with(&format!(
+                "✓ {output} · 2 files (0.0 MB), each checked against its SHA-256 · "
+            )),
+            "{said}"
+        );
+        assert!(dir.join(output).exists());
+    }
+    let out = run(&["artifacts", "archive", "--pipeline", "1"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("pipeline-1-artifacts.zip").exists());
+    let out = run(&[
+        "artifacts",
+        "archive",
+        "--pipeline",
+        "1",
+        "--output",
+        "all.rar",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("name it .zip, .tar.gz or .tgz"),
+        "{out:?}"
+    );
+    let out = run(&["artifacts", "archive", "--pipeline", "1", "--job", "nope"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("refused (404)"), "{out:?}");
     let out = run(&["artifacts", "download", "--pipeline", "1", "--job", "nope"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(
@@ -1736,6 +1775,18 @@ fn an_artifact_signed_by_the_server_is_verified() {
             .any(|p| p.ends_with("app") || p.to_string_lossy().ends_with(".part")),
         "{left:?}"
     );
+    // No archive either, and nothing left of one.
+    let out = run(&[
+        "artifacts",
+        "archive",
+        "--pipeline",
+        "1",
+        "--output",
+        "bad.zip",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("refused (500)"), "{out:?}");
+    assert!(!dir.join("bad.zip").exists() && !dir.join(".bad.zip.part").exists());
 }
 
 /// `runix dast` against a small application that reflects its parameter: high, so the

@@ -307,3 +307,184 @@ pub(crate) async fn api_download(
     }
     download(&server, pipeline, job, &name, &path).await
 }
+
+/// What `GET /api/v1/pipelines/{pipeline}/archive` puts in its archive.
+#[derive(serde::Deserialize)]
+pub(crate) struct Bundle {
+    /// `zip` (by default) or `tar.gz`.
+    format: Option<String>,
+    /// Only the artifacts of this job (its id).
+    job: Option<String>,
+    /// Only the artifacts of this name.
+    name: Option<String>,
+}
+
+/// Bytes written on a thread, sent to the response a chunk at a time.
+struct Channel {
+    sender: tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
+    buffer: Vec<u8>,
+}
+
+impl Channel {
+    fn send(&mut self) -> std::io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = axum::body::Bytes::from(std::mem::take(&mut self.buffer));
+        self.sender
+            .blocking_send(Ok(chunk))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the client left"))
+    }
+}
+
+impl std::io::Write for Channel {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() >= 1 << 16 {
+            self.send()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
+    }
+}
+
+/// `GET /api/v1/pipelines/{pipeline}/archive?format=zip|tar.gz&job=JOB&name=NAME`: the
+/// artifacts of a pipeline (of a job, of a name) as one archive, each file at
+/// `JOB/ARTIFACT/PATH` and a `SHA256SUMS` beside them. Every file is checked against
+/// its SHA-256 before the archive starts: a damaged one, and there is no archive.
+pub(crate) async fn archive(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(pipeline): Path<u64>,
+    axum::extract::Query(bundle): axum::extract::Query<Bundle>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let zip = match bundle.format.as_deref().unwrap_or("zip") {
+        "zip" => true,
+        "tar.gz" | "tgz" => false,
+        other => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("format {other}: zip or tar.gz"),
+            )
+            .into_response();
+        }
+    };
+    let listed = {
+        let inner = server.inner.lock().await;
+        let Some(p) = inner.pipelines.iter().find(|p| p.id == pipeline) else {
+            return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+        };
+        let mut listed = Vec::new();
+        for (index, job) in p.jobs.iter().enumerate() {
+            let Some(planned) = p.plan.jobs.get(index) else {
+                continue;
+            };
+            if bundle.job.as_ref().is_some_and(|j| *j != planned.id) {
+                continue;
+            }
+            for artifact in &job.artifacts {
+                if bundle.name.as_ref().is_some_and(|n| *n != artifact.name) {
+                    continue;
+                }
+                // Under the policy, only what its signature still covers.
+                if server.rules().require_signed_artifacts
+                    && let Some(refusal) = unsigned(&server, &p.source, p.id, &planned.id, artifact)
+                {
+                    return refuse(StatusCode::CONFLICT, format!("policy: {refusal}"))
+                        .into_response();
+                }
+                for file in &artifact.files {
+                    listed.push((
+                        format!(
+                            "{}/{}/{}",
+                            runix_executor::slug(&planned.id),
+                            artifact.name,
+                            file.path
+                        ),
+                        file.sha256.clone(),
+                        file.size,
+                    ));
+                }
+            }
+        }
+        listed
+    };
+    if listed.is_empty() {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "no artifact of this pipeline is kept (or none of that job or name)",
+        )
+        .into_response();
+    }
+    // Each file checked first: the archive never holds a damaged one.
+    let store = server.store.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        listed
+            .into_iter()
+            .map(|(name, sha256, size)| match store.checked(&sha256) {
+                Ok(local) => Ok(runix_artifacts::bundle::Member {
+                    name,
+                    local,
+                    sha256,
+                    size,
+                }),
+                Err(e) => Err(format!("{name}: {e}")),
+            })
+            .collect::<Result<Vec<runix_artifacts::bundle::Member>, String>>()
+    })
+    .await;
+    let members = match checked {
+        Ok(Ok(members)) => members,
+        Ok(Err(e)) => {
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the archive is not made: {e}"),
+            )
+            .into_response();
+        }
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let out = Channel {
+        sender: sender.clone(),
+        buffer: Vec::with_capacity(1 << 16),
+    };
+    tokio::task::spawn_blocking(move || {
+        let made = if zip {
+            runix_artifacts::bundle::write_zip(&members, out)
+        } else {
+            runix_artifacts::bundle::write_tar_gz(&members, out)
+        };
+        // Cut short, the download fails rather than ending as if whole.
+        if let Err(e) = made {
+            let _ = sender.blocking_send(Err(e));
+        }
+    });
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    });
+    let mut response = Body::from_stream(stream).into_response();
+    let headers = response.headers_mut();
+    let (kind, extension) = if zip {
+        ("application/zip", "zip")
+    } else {
+        ("application/gzip", "tar.gz")
+    };
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"pipeline-{pipeline}-artifacts.{extension}\""
+    )) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}

@@ -271,6 +271,138 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     let blobs: usize = walk(&data.join("artifacts/blobs"));
     assert_eq!(blobs, 2, "two different contents, three files");
 
+    // All of them as one archive, ZIP or TAR.GZ, with the SHA256SUMS of what it holds.
+    let archive = |query: &str| {
+        let (code, body, _) = download(
+            &server,
+            &format!("{}/archive{query}", protocol::pipeline(id)),
+            Some(TOKEN),
+        );
+        (code, body)
+    };
+    let sha = |path: &str| {
+        all.iter()
+            .flat_map(|e| e.artifact.files.iter().map(move |f| (e, f)))
+            .find(|(e, f)| format!("{}/{}/{}", e.job_id, e.artifact.name, f.path) == path)
+            .map(|(_, f)| f.sha256.clone())
+            .unwrap()
+    };
+    let wanted = [
+        ("build/release build/NOTES.txt", "same notes\n"),
+        ("build/release build/bin/app", "the binary\n"),
+        ("docs/docs/NOTES.txt", "same notes\n"),
+    ];
+    let sums: String = wanted
+        .iter()
+        .map(|(path, _)| format!("{}  {path}\n", sha(path)))
+        .collect();
+    let unpacked = |zip: bool, body: Vec<u8>| -> Vec<(String, String)> {
+        use std::io::Read;
+        let mut found = Vec::new();
+        if zip {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+            for i in 0..archive.len() {
+                let mut file = archive.by_index(i).unwrap();
+                let mut text = String::new();
+                file.read_to_string(&mut text).unwrap();
+                found.push((file.name().unwrap().into_owned(), text));
+            }
+        } else {
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&body[..]));
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let mut text = String::new();
+                entry.read_to_string(&mut text).unwrap();
+                found.push((entry.path().unwrap().display().to_string(), text));
+            }
+        }
+        found.sort();
+        found
+    };
+    let mut expected: Vec<(String, String)> = wanted
+        .iter()
+        .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+        .collect();
+    expected.push(("SHA256SUMS".into(), sums.clone()));
+    expected.sort();
+    for (query, zip) in [
+        ("", true),
+        ("?format=tar.gz", false),
+        ("?format=tgz", false),
+    ] {
+        let (code, body) = archive(query);
+        assert_eq!(code, 200, "{query}");
+        // Checked as the command line checks it, once written.
+        let file = repo.join(if zip { "all.zip" } else { "all.tar.gz" });
+        std::fs::write(&file, &body).unwrap();
+        assert_eq!(
+            runix_artifacts::bundle::check(&file).unwrap(),
+            runix_artifacts::bundle::Checked {
+                files: 3,
+                bytes: 33
+            }
+        );
+        assert_eq!(unpacked(zip, body), expected, "{query}");
+    }
+    let mut response = http()
+        .get(format!("{server}{}/archive", protocol::pipeline(id)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(header("content-type"), "application/zip");
+    assert_eq!(
+        header("content-disposition"),
+        format!("attachment; filename=\"pipeline-{id}-artifacts.zip\"")
+    );
+    let _ = response.body_mut().read_to_vec();
+    // Of a job, of a name.
+    let names = |query: &str| -> Vec<String> {
+        let (code, body) = archive(query);
+        assert_eq!(code, 200, "{query}");
+        unpacked(true, body).into_iter().map(|(n, _)| n).collect()
+    };
+    assert_eq!(names("?job=docs"), ["SHA256SUMS", "docs/docs/NOTES.txt"]);
+    assert_eq!(
+        names("?name=release%20build&format=zip"),
+        [
+            "SHA256SUMS",
+            "build/release build/NOTES.txt",
+            "build/release build/bin/app"
+        ]
+    );
+    // Nothing of that name, another format, no token, no pipeline.
+    assert_eq!(archive("?name=nothing").0, 404);
+    let (code, body) = archive("?format=rar");
+    assert_eq!(code, 400);
+    assert!(String::from_utf8_lossy(&body).contains("zip or tar.gz"));
+    assert_eq!(
+        download(
+            &server,
+            &format!("{}/archive", protocol::pipeline(id)),
+            None
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        download(
+            &server,
+            &format!("{}/archive", protocol::pipeline(99)),
+            Some(TOKEN)
+        )
+        .0,
+        404
+    );
+
     // A stored file damaged on disk is refused, never served.
     let blob = data
         .join("artifacts/blobs")
@@ -280,6 +412,15 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     let (code, body, _) = download(&server, &url, Some(TOKEN));
     assert_eq!(code, 500);
     assert!(String::from_utf8_lossy(&body).contains("damaged"));
+    // Nor put in an archive: there is none.
+    let (code, body) = archive("");
+    assert_eq!(code, 500);
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("the archive is not made: build/release build/bin/app:"),
+        "{body}"
+    );
+    assert_eq!(names("?job=docs").len(), 2);
 
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
