@@ -36,6 +36,7 @@ fn entry(repository: &str, branch: &str, job: &str, key: &str, size: u64, used: 
         },
         "at": used,
         "used": used,
+        "encrypted": true,
     })
 }
 

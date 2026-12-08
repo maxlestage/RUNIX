@@ -198,7 +198,8 @@ fn run(server: &str, id: u64, name: &str) -> String {
 
 #[test]
 fn folders_kept_by_one_machine_are_fetched_by_another() {
-    let server = start(temp("data"));
+    let data = temp("data");
+    let server = start(data.clone());
     let repo = temp("repo");
     std::fs::create_dir_all(repo.join(".runix")).unwrap();
     std::fs::write(repo.join("deps.lock"), "v1\n").unwrap();
@@ -258,6 +259,25 @@ fn folders_kept_by_one_machine_are_fetched_by_another() {
         "{first}"
     );
 
+    assert!(
+        first.contains("encrypted with the key of the repository"),
+        "{first}"
+    );
+    // On the server, its file is encrypted: not the gzip the machine keeps.
+    let held: Vec<protocol::CacheView> = http()
+        .get(format!("{server}{}", protocol::CACHES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    let sha = &held[0].sha256;
+    let blob = std::fs::read(data.join("artifacts/blobs").join(&sha[..2]).join(sha)).unwrap();
+    assert!(blob.starts_with(b"RUNIXENC1"), "{:?}", &blob[..16]);
+    assert!(!blob[..64].windows(2).any(|w| w == [0x1f, 0x8b]));
+
     // Another machine, which never ran the job: the server's archive, restored.
     let second = run_on(&server, &repo, &commit, "beta");
     assert!(
@@ -266,7 +286,7 @@ fn folders_kept_by_one_machine_are_fetched_by_another() {
         )),
         "{second}"
     );
-    assert!(second.contains("): fetched"), "{second}");
+    assert!(second.contains("): fetched and decrypted"), "{second}");
     assert!(
         second.contains(&format!("cache directories: deps restored (key {key}, ")),
         "{second}"
@@ -663,5 +683,87 @@ fn folders_unused_for_longer_than_the_retention_are_forgotten() {
     let third = logs(&server, id);
     assert!(!third.contains("the server keeps"), "{third}");
     assert!(third.contains("deps made"), "{third}");
+    let _ = std::fs::remove_dir_all(repo);
+}
+
+#[test]
+fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
+    use sha2::Digest;
+    let server = start(temp("sealed-data"));
+    let (repo, commit) = quota_repo("sealed-repo");
+    let id = submit_text(&server, &repo, &commit, "main", workflow(&[("a", 1_000)]));
+    let work = temp("sealed-work");
+    let mut agent = runix_runner::Client::new(&server);
+    agent
+        .register(&protocol::Register {
+            token: TOKEN.into(),
+            name: "sealed".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: runix_runner_agent::detect(&work),
+        })
+        .unwrap();
+    let assignment = agent.next().unwrap().expect("the job");
+    assert_eq!(assignment.task.pipeline, id);
+    let key = assignment
+        .folders_key
+        .clone()
+        .expect("a key for its folders");
+    assert_eq!(key.0.len(), 64);
+    let digest = |path: &std::path::Path| -> String {
+        sha2::Sha256::digest(std::fs::read(path).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let archive = |file: &std::path::Path| protocol::FolderArchive {
+        meta: runix_executor::folders::Meta {
+            key: "0123456789abcdef".into(),
+            files: Default::default(),
+            directories: vec!["deps".into()],
+        },
+        sha256: digest(file),
+        size: 0,
+        machine: None,
+        branch: None,
+    };
+    // A gzip as it is on the machine: refused.
+    let clear = work.join("clear.tar.gz");
+    std::fs::write(&clear, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3]).unwrap();
+    agent.upload(&digest(&clear), &clear).unwrap();
+    let refused = agent
+        .keep_folders(assignment.task, &archive(&clear))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("refused (400)"), "{refused}");
+    assert!(
+        refused.contains("the folders are kept encrypted with the key of their repository"),
+        "{refused}"
+    );
+    // Encrypted with the key of its repository: kept, and found again.
+    let sealed = work.join("sealed");
+    runix_secrets::files::encrypt(&key.0, &clear, &sealed).unwrap();
+    agent.upload(&digest(&sealed), &sealed).unwrap();
+    agent
+        .keep_folders(assignment.task, &archive(&sealed))
+        .unwrap();
+    let found = agent
+        .folders(assignment.task, "0123456789abcdef")
+        .unwrap()
+        .expect("kept");
+    assert_eq!(found.sha256, digest(&sealed));
+    // What the server gives back opens only with that key.
+    let back = work.join("back");
+    agent
+        .folder_file(assignment.task, &found.sha256, &back)
+        .unwrap();
+    let opened = work.join("opened");
+    runix_secrets::files::decrypt(&key.0, &back, &opened).unwrap();
+    assert_eq!(
+        std::fs::read(&opened).unwrap(),
+        std::fs::read(&clear).unwrap()
+    );
+    assert!(runix_secrets::files::decrypt(&"00".repeat(32), &back, &opened).is_err());
+    let _ = std::fs::remove_dir_all(work);
     let _ = std::fs::remove_dir_all(repo);
 }

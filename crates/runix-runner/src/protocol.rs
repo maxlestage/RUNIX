@@ -405,6 +405,11 @@ pub struct Assignment {
     /// system and architecture, which it reuses when its steps and inputs are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<runix_cache::Entry>,
+    /// The key the folders of its repository are encrypted with on the server, when the
+    /// job keeps folders (`cache: { directories }`): they are sent encrypted, and opened
+    /// once fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders_key: Option<runix_secrets::Value>,
 }
 
 /// A line of a log as structured data: what `GET` [`log`]`?format=jsonl` gives, one a

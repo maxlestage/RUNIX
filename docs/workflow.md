@@ -198,8 +198,13 @@ architecture: an agent sends the archive it kept once the job passed (unless the
 has that key already), and an agent that runs the job without that archive fetches the
 server's (of that key, or else its newest) before the steps. The server keeps the three
 newest of each job and branch, by repository, in its store (`folders.json` in its data folder says
-which). The jobs of a pull request from a fork read the folders of their repository and
-never write them, on their machine or on the server.
+which). On the server they are encrypted: the agent encrypts an archive before it sends
+it, with AES-256-GCM a chunk at a time, under a key of the repository that the server
+derives from its secrets key and gives only with the jobs of that repository; it opens
+what it fetches with the same key. The server refuses an archive that is not encrypted,
+so the store and the bucket never hold one in clear. The jobs of a pull request from a
+fork read the folders of their repository and never write them, on their machine or on
+the server.
 
 Each branch keeps its own folders, as in Travis CI: a job restores those of the branch
 of its pipeline, and when that branch has none of its key, those of its fallback branch
