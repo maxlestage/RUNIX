@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(plan.jobs.len(), 1);
         // checkout, deploy, check.
         assert_eq!(plan.jobs[0].actions.len(), 3);
-        let runix_workflow::Action::Run { command, with } = &plan.jobs[0].actions[1] else {
+        let runix_workflow::Action::Run { command, with, .. } = &plan.jobs[0].actions[1] else {
             panic!()
         };
         assert_eq!(command, &e.deploy);
@@ -659,7 +659,7 @@ mod tests {
         let wf = runix_workflow::parse(&text).unwrap();
         assert_eq!(wf.name, "rollback 1.0.0-beta.1 to production");
         let plan = runix_workflow::plan(&wf, &Default::default());
-        let runix_workflow::Action::Run { command, with } = &plan.jobs[0].actions[1] else {
+        let runix_workflow::Action::Run { command, with, .. } = &plan.jobs[0].actions[1] else {
             panic!()
         };
         // The command comes back exactly as it was written.

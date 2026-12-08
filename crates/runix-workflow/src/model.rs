@@ -337,6 +337,11 @@ pub struct RunStep {
     pub name: Option<String>,
     #[serde(default)]
     pub with: IndexMap<String, Scalar>,
+    /// When it runs: `success` (only while every step before it passed: by default),
+    /// `failure` (only once one failed) or `always`, as Travis CI's `after_success`,
+    /// `after_failure` and `after_script`.
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
