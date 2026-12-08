@@ -111,7 +111,7 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
     }
     let workspace = stdout
         .lines()
-        .find_map(|l| l.split_once("probe workspace ").map(|(_, w)| w))
+        .find_map(|l| l.split_once("│ probe workspace ").map(|(_, w)| w))
         .unwrap_or_default();
     let root = workspace.split(' ').next().unwrap_or_default();
     assert!(
