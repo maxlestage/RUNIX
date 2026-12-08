@@ -883,7 +883,12 @@ pub fn serve_as(
                 if job.stored.is_none() {
                     // The files of its artifacts go to the server first.
                     let mut stored = Vec::new();
-                    if job.result.status == Status::Passed && !job.result.artifacts.is_empty() {
+                    // Those of a job that failed too: what it keeps to tell why.
+                    if matches!(
+                        job.result.status,
+                        Status::Passed | Status::Failed { .. } | Status::TimedOut { .. }
+                    ) && !job.result.artifacts.is_empty()
+                    {
                         let note = match upload(&client, &job.result.artifacts) {
                             Ok(artifacts) => {
                                 let files: usize = artifacts.iter().map(|a| a.files.len()).sum();

@@ -418,6 +418,10 @@ pub struct Artifact {
     /// How long the server keeps it, e.g. `7d` (its retention otherwise).
     #[serde(default)]
     pub expire_in: Option<String>,
+    /// `success` (by default: once every step before it passed), `failure` (only once
+    /// one failed: what tells why, kept from a job that failed) or `always`.
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 /// The resources a job is given, enforced by the runner.

@@ -1020,3 +1020,77 @@ fn folders_outside_the_workspace_are_refused_when_the_workflow_is_read() {
     }
     assert!(!error.contains("`target`"), "{error}");
 }
+
+/// A job that fails keeps only the artifacts that tell why: those `when: failure` or
+/// `always`; one that passes, those `success` and `always`.
+#[test]
+fn a_failed_job_keeps_its_diagnostic_artifacts() {
+    let dir = project("diagnostics");
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  fails:
+    runner: linux
+    steps:
+      - run: mkdir -p out logs && echo app > out/app && echo started > logs/run.log
+      - artifact: { upload: out, name: app }
+      - artifact: { upload: logs, name: early, when: always }
+      - run: echo "it broke" >> logs/run.log && exit 4
+      - artifact: { upload: out, name: never }
+      - artifact: { upload: logs, name: diagnostics, when: failure }
+      - artifact: { upload: missing, name: lost, when: failure }
+      - run: echo still here
+        when: always
+  passes:
+    runner: linux
+    steps:
+      - run: mkdir -p out && echo app > out/app
+      - artifact: { upload: out, name: app }
+      - artifact: { upload: out, name: diagnostics, when: failure }
+      - artifact: { upload: out, name: both, when: always }
+"#,
+        |_| {},
+    );
+    let job = |id: &str| report.jobs.iter().find(|j| j.id == id).unwrap();
+    // It fails at its own step, not at the artifact that could not be kept after it.
+    assert_eq!(
+        job("fails").status,
+        Status::Failed {
+            step: 4,
+            code: Some(4)
+        }
+    );
+    let names: Vec<&str> = job("fails")
+        .artifacts
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
+    assert_eq!(names, ["early", "diagnostics"]);
+    let diagnostics = &job("fails").artifacts[1];
+    assert_eq!(
+        std::fs::read_to_string(diagnostics.dir.join("run.log")).unwrap(),
+        "started\nit broke\n"
+    );
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/fails.log")).unwrap();
+    for line in [
+        "step 6 runs after the failure (when: failure)",
+        "step 7 runs after the failure (when: failure)",
+        "artifact failed:",
+    ] {
+        assert!(log.contains(line), "{line}\n{log}");
+    }
+    assert!(!log.contains("upload out as never"), "{log}");
+    assert_eq!(job("passes").status, Status::Passed);
+    let names: Vec<&str> = job("passes")
+        .artifacts
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
+    assert_eq!(names, ["app", "both"]);
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/passes.log")).unwrap();
+    assert!(
+        log.contains("step 3 skipped (when: failure): no step failed"),
+        "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
