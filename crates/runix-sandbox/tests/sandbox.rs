@@ -62,7 +62,8 @@ fn memory_beyond_the_limit_is_killed_and_said() {
         "{report:?}"
     );
     assert!(
-        !report.iter().any(|l| l.contains("not enforced")),
+        !report.iter().any(|l| l.contains("not enforced")
+            && !l.contains("not enforced: system calls: the agent is not root")),
         "{report:?}"
     );
     // Within the limit: fine.
@@ -231,7 +232,12 @@ fn too_many_processes_without_a_group_are_stopped_and_said() {
         );
         return;
     }
-    let report = sandbox.report();
+    // The system calls are not filtered where the agent is not root: said apart.
+    let report: Vec<String> = sandbox
+        .report()
+        .into_iter()
+        .filter(|l| !l.contains("not enforced: system calls: the agent is not root"))
+        .collect();
     assert_eq!(
         report,
         [
