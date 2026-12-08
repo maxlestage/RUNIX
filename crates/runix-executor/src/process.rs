@@ -148,7 +148,7 @@ impl Drop for Script {
 }
 
 /// The command that runs `command` in `shell`, in the sandbox of the job when it has
-/// one (not on Windows).
+/// one (its script given to it: on Windows, its AppContainer reads it).
 fn prepare(
     shell: Shell,
     command: &str,
@@ -158,8 +158,13 @@ fn prepare(
         .program(command)
         .map_err(|e| End::Error(format!("its script: {e}")))?;
     let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    if let (Some(sandbox), Some(script)) = (sandbox, &script) {
+        sandbox
+            .allow(&script.0)
+            .map_err(|e| End::Error(format!("its script: {e}")))?;
+    }
     let cmd = match sandbox {
-        Some(sandbox) if !cfg!(windows) => sandbox.command(&args[0], &rest),
+        Some(sandbox) => sandbox.command(&args[0], &rest),
         _ => {
             let mut c = Command::new(&args[0]);
             c.args(&rest);

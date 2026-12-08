@@ -97,8 +97,10 @@ jobs:
         run: cargo test -p runix-runner-agent -- --nocapture
       - name: runix agent status
         run: cargo run -p runix-cli -- agent status
-      - name: The sandbox of a job on Windows (a Job Object)
+      - name: The sandbox of a job on Windows (a Job Object, an AppContainer without network)
         run: cargo test -p runix-sandbox --test windows -- --nocapture
+      - name: A job without network in an AppContainer of its own, run by the binary
+        run: cargo test -p runix-cli --test windows -- --nocapture
       - name: The steps of a job in PowerShell and cmd, stopped with what they started
         run: cargo test -p runix-executor --test shells -- --nocapture
       - name: A server hands real jobs to the agent of a Windows machine
