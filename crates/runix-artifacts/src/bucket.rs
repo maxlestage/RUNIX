@@ -6,9 +6,12 @@
 //! Requests are signed with AWS Signature V4 (presigned URLs, path-style addressing:
 //! `ENDPOINT/BUCKET/blobs/ab/abcdef…`).
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use rusty_s3::{Credentials, S3Action, UrlStyle};
@@ -23,6 +26,39 @@ pub struct Bucket {
     bucket: rusty_s3::Bucket,
     credentials: Credentials,
     agent: ureq::Agent,
+    counts: Arc<Counts>,
+}
+
+/// What was asked of a bucket since the server started.
+#[derive(Debug, Default)]
+struct Counts {
+    /// Requests, by operation and result (`ok`, `missing`, `error`).
+    requests: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+/// What was asked of a bucket: requests by operation and result, bytes sent and
+/// received.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub requests: Vec<(&'static str, &'static str, u64)>,
+    pub sent: u64,
+    pub received: u64,
+}
+
+/// The content of an object, counted as it is read.
+struct Counted<R> {
+    inner: R,
+    counts: Arc<Counts>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.counts.received.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
 }
 
 impl std::fmt::Debug for Bucket {
@@ -93,7 +129,45 @@ impl Bucket {
             bucket,
             credentials: Credentials::new(access_key, secret_key),
             agent,
+            counts: Arc::default(),
         })
+    }
+
+    /// What was asked of it since it was made (its clones count together).
+    pub fn usage(&self) -> Usage {
+        Usage {
+            requests: self
+                .counts
+                .requests
+                .lock()
+                .map(|r| {
+                    r.iter()
+                        .map(|(&(op, result), &n)| (op, result, n))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            sent: self.counts.sent.load(Ordering::Relaxed),
+            received: self.counts.received.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Counts a request, by the result it had.
+    fn count<T>(
+        &self,
+        operation: &'static str,
+        result: io::Result<T>,
+        missing: impl Fn(&T) -> bool,
+    ) -> io::Result<T> {
+        let word = match &result {
+            Ok(t) if missing(t) => "missing",
+            Ok(_) => "ok",
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "missing",
+            Err(_) => "error",
+        };
+        if let Ok(mut r) = self.counts.requests.lock() {
+            *r.entry((operation, word)).or_default() += 1;
+        }
+        result
     }
 
     /// Its URL, without keys.
@@ -111,6 +185,10 @@ impl Bucket {
 
     /// The bucket exists and the keys may use it.
     pub fn check(&self) -> io::Result<()> {
+        self.count("check", self.check_uncounted(), |_| false)
+    }
+
+    fn check_uncounted(&self) -> io::Result<()> {
         let url = self
             .bucket
             .head_bucket(Some(&self.credentials))
@@ -127,6 +205,10 @@ impl Bucket {
 
     /// Creates the bucket.
     pub fn create(&self) -> io::Result<()> {
+        self.count("create", self.create_uncounted(), |_| false)
+    }
+
+    fn create_uncounted(&self) -> io::Result<()> {
         let url = self
             .bucket
             .create_bucket(&self.credentials)
@@ -142,6 +224,10 @@ impl Bucket {
 
     /// The size of an object, if the bucket has it.
     pub fn object_size(&self, key: &str) -> io::Result<Option<u64>> {
+        self.count("head", self.object_size_uncounted(key), Option::is_none)
+    }
+
+    fn object_size_uncounted(&self, key: &str) -> io::Result<Option<u64>> {
         let url = self
             .bucket
             .head_object(Some(&self.credentials), key)
@@ -163,6 +249,15 @@ impl Bucket {
 
     /// Sends a file to the bucket, as the object `key`.
     pub fn put_object(&self, key: &str, file: &Path) -> io::Result<()> {
+        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        let result = self.count("put", self.put_object_uncounted(key, file), |_| false);
+        if result.is_ok() {
+            self.counts.sent.fetch_add(size, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn put_object_uncounted(&self, key: &str, file: &Path) -> io::Result<()> {
         let size = std::fs::metadata(file)?.len();
         let url = self
             .bucket
@@ -189,6 +284,14 @@ impl Bucket {
 
     /// The content of an object, if the bucket has it.
     pub fn get_object(&self, key: &str) -> io::Result<Option<impl Read + use<>>> {
+        let content = self.count("get", self.get_object_uncounted(key), Option::is_none)?;
+        Ok(content.map(|inner| Counted {
+            inner,
+            counts: self.counts.clone(),
+        }))
+    }
+
+    fn get_object_uncounted(&self, key: &str) -> io::Result<Option<impl Read + use<>>> {
         let url = self
             .bucket
             .get_object(Some(&self.credentials), key)
@@ -207,6 +310,10 @@ impl Bucket {
 
     /// Deletes an object (none is not an error).
     pub fn delete_object(&self, key: &str) -> io::Result<()> {
+        self.count("delete", self.delete_object_uncounted(key), |_| false)
+    }
+
+    fn delete_object_uncounted(&self, key: &str) -> io::Result<()> {
         let url = self
             .bucket
             .delete_object(Some(&self.credentials), key)
@@ -217,6 +324,10 @@ impl Bucket {
 
     /// Every file of the bucket: its SHA-256, its size, and when it was written there.
     pub fn list(&self) -> io::Result<Vec<(String, u64, SystemTime)>> {
+        self.count("list", self.list_uncounted(), |_| false)
+    }
+
+    fn list_uncounted(&self) -> io::Result<Vec<(String, u64, SystemTime)>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {

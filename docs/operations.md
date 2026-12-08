@@ -403,6 +403,11 @@ once their SHA-256 is the one recorded. The blobs and manifests of the container
 (`registry/oci/blobs/sha256/HEX`) go the same way, checked against their digest; only the
 uploads under way stay on the node that receives them.
 
+`/metrics` counts the requests made to the bucket, by operation (`check`, `create`,
+`head`, `get`, `put`, `delete`, `list`) and result (`ok`, `missing` when the object is not
+there, `error`), in `runix_object_storage_requests_total`, and the bytes sent to it and
+received from it in `runix_object_storage_bytes_total{direction="sent"|"received"}`.
+
 ## Observability
 
 ```sh
@@ -423,7 +428,9 @@ runix status --server http://127.0.0.1:7878
   on its machine, reused from another machine through the shared cache, or missed;
   `runix_cache_saved_seconds`, `runix_cache_shared_entries`); what each registry holds
   (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, generic); the
-  deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); the
+  deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); with
+  `--bucket`, the requests to the bucket by operation and result and the bytes exchanged
+  with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`); the
   jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
   `runix_organisation_quota`); the agents paused; what the server process uses (the
   standard `process_cpu_seconds_total`, `process_resident_memory_bytes`,
