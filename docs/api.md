@@ -31,7 +31,7 @@ A token limited to projects (`projects`) holds its role only for the pipelines w
 repository is one of them: `GET /api/v1/pipelines` lists theirs alone, a pipeline of
 another project is refused (403), `POST /api/v1/pipelines` takes a source of its
 projects only, `/api/v1/secrets` lists, sets and removes the secrets of its projects only
-(as its role allows), and every route that belongs to all projects is refused to it.
+(as its role allows), `/api/v1/caches` lists and forgets the folders of its projects only, and every route that belongs to all projects is refused to it.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -82,6 +82,8 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/explain` | token | Why a failed job failed, from the assistant of the server when it has one (404 otherwise): the explanation, the model, the lines of the log it was sent |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | token | A file of an artifact, checked against its SHA-256 (409 under `--require-signed-artifacts` when the signature of the artifact no longer holds) |
 | `GET` | `/api/v1/tests` | token | The tests of the pipelines: `?runs=N&branch=…&runner=…&platform=…` |
+| `GET` | `/api/v1/caches` | token | The folders jobs keep (`cache: { directories }`) the server holds: repository, platform, job, branch, key, size, SHA-256, the machine that kept them, `kept_at` and `used_at`; `?repository=&branch=&job=` narrows the list |
+| `DELETE` | `/api/v1/caches` | token (run) | Forgets the folders of a repository, `?repository=URL` (`&branch=`, `&job=` narrow it), as `travis cache --delete`: the next run of their jobs starts without them; their files go with the next collection. Answers `forgotten`, what it forgot |
 | `GET` | `/api/v1/secrets` | token | The secrets, without their values |
 | `PUT` | `/api/v1/secrets/{name}` | token | Set or replace a secret: repository, branches, value |
 | `DELETE` | `/api/v1/secrets/{name}` | token | Remove a secret: `?repository=…` |

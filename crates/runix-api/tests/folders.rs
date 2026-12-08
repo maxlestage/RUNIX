@@ -456,6 +456,48 @@ fn each_branch_keeps_its_folders_and_starts_from_the_default_or_target_branch() 
     );
     assert!(!fifth.contains(" for branch "), "{fifth}");
     assert!(!fifth.contains("sent to the server"), "{fifth}");
+
+    // What the server holds: an archive for each branch that kept one.
+    let caches = |query: &str| -> Vec<protocol::CacheView> {
+        http()
+            .get(format!("{server}{}{query}", protocol::CACHES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    let all = caches("");
+    let mut branches: Vec<&str> = all.iter().filter_map(|c| c.branch.as_deref()).collect();
+    branches.sort_unstable();
+    assert_eq!(branches, ["lone", "main", "other", "topic"], "{all:?}");
+    assert!(
+        all.iter()
+            .all(|c| c.job == "build" && c.repository == clone_url)
+    );
+    assert_eq!(caches("?branch=main").len(), 1);
+    // Forgotten, `main`'s only: its next run starts without them.
+    let forget = |query: &str| {
+        http()
+            .delete(format!("{server}{}{query}", protocol::CACHES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+    };
+    assert_eq!(forget("?branch=main").status(), 400);
+    let mut r = forget(&format!(
+        "?repository={}&branch=main",
+        clone_url.replace('/', "%2F")
+    ));
+    assert_eq!(r.status(), 200);
+    let gone: protocol::CachesForgotten = r.body_mut().read_json().unwrap();
+    assert_eq!(gone.forgotten.len(), 1);
+    assert_eq!(gone.forgotten[0].key, key);
+    assert_eq!(caches("").len(), 3);
+    let sixth = run(&server, submit(&server, &repo, &main, "main"), "b-zeta");
+    assert!(!sixth.contains("the server keeps"), "{sixth}");
+    assert!(sixth.contains("deps fetched"), "{sixth}");
     let _ = std::fs::remove_dir_all(repo);
 }
 

@@ -18,7 +18,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use runix_runner::protocol::{FolderArchive, Task};
+use runix_runner::protocol::{CacheView, CachesForgotten, FolderArchive, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::{Refusal, Report, Shared, refuse, running_on};
@@ -451,4 +451,116 @@ pub(crate) async fn keep(
     } else {
         Json(runix_runner::protocol::FoldersKept { forgotten }).into_response()
     }
+}
+
+impl Entry {
+    fn view(&self) -> CacheView {
+        CacheView {
+            repository: self.repository.clone(),
+            platform: self.platform.clone(),
+            job: self.job.clone(),
+            branch: self.branch.clone(),
+            key: self.archive.meta.key.clone(),
+            size: self.archive.size,
+            sha256: self.archive.sha256.clone(),
+            machine: self.archive.machine.clone(),
+            kept_at: self.at,
+            used_at: self.used(),
+        }
+    }
+}
+
+/// Which archives a request is about.
+#[derive(Deserialize)]
+pub(crate) struct Which {
+    repository: Option<String>,
+    branch: Option<String>,
+    job: Option<String>,
+}
+
+impl Which {
+    fn matches(&self, e: &Entry) -> bool {
+        self.repository.as_ref().is_none_or(|r| *r == e.repository)
+            && self
+                .branch
+                .as_ref()
+                .is_none_or(|b| Some(b) == e.branch.as_ref())
+            && self.job.as_ref().is_none_or(|j| *j == e.job)
+    }
+}
+
+/// `GET /api/v1/caches`: the archives of folders the server holds, those of the
+/// projects of the token only; by repository, branch and job, the most recently used
+/// first.
+pub(crate) async fn list(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Query(which): Query<Which>,
+) -> Response {
+    let who = match crate::access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let Ok(mut kept) = server.folders.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    kept.evict(&server.config.retention, now());
+    let mut found: Vec<CacheView> = kept
+        .entries
+        .iter()
+        .filter(|e| who.covers(&e.repository) && which.matches(e))
+        .map(Entry::view)
+        .collect();
+    found.sort_by(|a, b| {
+        (
+            &a.repository,
+            &a.branch,
+            &a.job,
+            std::cmp::Reverse(a.used_at),
+        )
+            .cmp(&(
+                &b.repository,
+                &b.branch,
+                &b.job,
+                std::cmp::Reverse(b.used_at),
+            ))
+    });
+    Json(found).into_response()
+}
+
+/// `DELETE /api/v1/caches?repository=R`: forgets the archives of folders of a
+/// repository (of a branch, of a job); the next run of their jobs starts without them.
+/// Their files go with the next collection.
+pub(crate) async fn forget(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Query(which): Query<Which>,
+) -> Response {
+    let Some(repository) = which.repository.as_deref() else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "which repository: ?repository=URL (and &branch=, &job= to narrow it)",
+        )
+        .into_response();
+    };
+    if let Err(refusal) = crate::access::caller(&server, &headers)
+        .and_then(|who| crate::access::within(&who, repository))
+    {
+        return refusal.into_response();
+    }
+    let Ok(mut kept) = server.folders.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let (gone, stay): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut kept.entries)
+        .into_iter()
+        .partition(|e| which.matches(e));
+    kept.entries = stay;
+    kept.save();
+    for entry in &gone {
+        tracing::info!("folders forgotten: {entry}, on request");
+    }
+    Json(CachesForgotten {
+        forgotten: gone.iter().map(Entry::view).collect(),
+    })
+    .into_response()
 }

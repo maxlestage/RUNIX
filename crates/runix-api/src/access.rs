@@ -107,6 +107,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/releases/{version}/{action}" => Release,
         "/api/v1/secrets/{name}" => Secrets,
         protocol::POLICIES => Policies,
+        // Forgetting the folders kept costs only the time to make them again.
+        protocol::CACHES => Run,
         // Publishing a crate (or yanking one) is releasing it.
         "/registry/cargo/api/v1/crates/new"
         | "/registry/cargo/api/v1/crates/{name}/{version}/yank"
@@ -229,7 +231,7 @@ async fn beyond(
     // The lists, a new pipeline and the secrets of a repository are checked where they
     // are handled.
     let reached = match route {
-        protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS => true,
+        protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS | protocol::CACHES => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // The analytics count the pipelines of its projects only.
         // The events of the pipelines of its projects only; their artifacts too.
@@ -530,6 +532,8 @@ mod tests {
             Some(Release)
         );
         assert_eq!(required(&post, protocol::FAULTS), Some(Admin));
+        assert_eq!(required(&Method::GET, protocol::CACHES), Some(Read));
+        assert_eq!(required(&Method::DELETE, protocol::CACHES), Some(Run));
         assert_eq!(
             required(&Method::PUT, "/registry/cargo/api/v1/crates/new"),
             Some(Release)

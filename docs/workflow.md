@@ -210,7 +210,9 @@ for each branch. A pipeline submitted through the API, without a webhook, has no
 fallback: a new branch starts empty. The log says where an archive came from: `restored
 (key 3f2a… of branch main)`, `kept by build-1 for branch main`. The server forgets an
 archive no job used for 30 days, and keeps a repository under its cache quota, the
-archive unused the longest going first (see [operations](operations.md)).
+archive unused the longest going first (see [operations](operations.md)). `runix cache
+list` shows what the server holds, and `runix cache delete --repository URL [--branch B]`
+forgets it, as `travis cache --delete`.
 
 ```yaml
 jobs:
