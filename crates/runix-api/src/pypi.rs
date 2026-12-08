@@ -58,13 +58,9 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn file_path(server: &Shared, filename: &str) -> std::path::PathBuf {
-    server
-        .config
-        .data
-        .join("registry")
-        .join("pypi")
-        .join(filename)
+/// Where a file is kept, under `data/registry` (and in the bucket).
+fn file_path(filename: &str) -> String {
+    format!("pypi/{filename}")
 }
 
 fn html(page: String) -> Response {
@@ -126,11 +122,12 @@ pub(crate) async fn file(
         .await
         .pypi
         .iter()
-        .any(|f| f.filename == filename);
-    if !known {
+        .find(|f| f.filename == filename)
+        .map(|f| f.sha256.clone());
+    let Some(sha256) = known else {
         return error(StatusCode::NOT_FOUND, format!("no file {filename} here"));
-    }
-    match tokio::fs::read(file_path(&server, &filename)).await {
+    };
+    match crate::read_registry_file(&server, file_path(&filename), sha256).await {
         Ok(bytes) => (
             [(header::CONTENT_TYPE, "application/octet-stream")],
             Body::from(bytes),
@@ -222,16 +219,8 @@ async fn publish(server: &Shared, stored: Stored, bytes: &[u8]) -> Response {
             format!("File already exists: {} is never replaced", stored.filename),
         );
     }
-    let path = file_path(server, &stored.filename);
-    let written = async {
-        if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        let part = path.with_extension("part");
-        tokio::fs::write(&part, bytes).await?;
-        tokio::fs::rename(&part, &path).await
-    };
-    if let Err(e) = written.await {
+    let kept = file_path(&stored.filename);
+    if let Err(e) = crate::keep_registry_file(server, &kept, bytes.to_vec()).await {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("the file cannot be kept: {e}"),
@@ -240,7 +229,7 @@ async fn publish(server: &Shared, stored: Stored, bytes: &[u8]) -> Response {
     if let Some(db) = &server.db
         && let Err(e) = db.save_pypi_file(&stored).await
     {
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = server.registry_files.remove(&kept);
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     tracing::info!(

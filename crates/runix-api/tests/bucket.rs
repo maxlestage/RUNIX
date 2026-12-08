@@ -372,7 +372,65 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
         String::from_utf8_lossy(&said)
     );
 
-    for dir in [data, repo, work, package, temp("other")] {
+    // An npm package too: its tarball in the bucket, served from it once the folder
+    // is emptied, checked against the integrity it was published with.
+    let npm_dir = temp("npm");
+    std::fs::write(
+        npm_dir.join("package.json"),
+        r#"{ "name": "hello-bucket-npm", "version": "1.0.0", "main": "index.js" }"#,
+    )
+    .unwrap();
+    std::fs::write(npm_dir.join("index.js"), "module.exports = 1;\n").unwrap();
+    match Command::new("npm")
+        .args(["pack", "--offline", "--silent"])
+        .current_dir(&npm_dir)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            use base64::Engine;
+            let tarball = std::fs::read(npm_dir.join("hello-bucket-npm-1.0.0.tgz")).unwrap();
+            let document = serde_json::json!({
+                "name": "hello-bucket-npm",
+                "versions": { "1.0.0": { "name": "hello-bucket-npm", "version": "1.0.0" } },
+                "dist-tags": { "latest": "1.0.0" },
+                "_attachments": { "hello-bucket-npm-1.0.0.tgz": {
+                    "data": base64::engine::general_purpose::STANDARD.encode(&tarball),
+                } },
+            });
+            let mut put = http()
+                .put(format!("{server}/registry/npm/hello-bucket-npm"))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .send_json(&document)
+                .unwrap();
+            assert_eq!(
+                put.status(),
+                201,
+                "{}",
+                put.body_mut().read_to_string().unwrap()
+            );
+            let key = "registry/npm/hello-bucket-npm/hello-bucket-npm-1.0.0.tgz";
+            assert_eq!(bucket.object_size(key).unwrap(), Some(tarball.len() as u64));
+            std::fs::remove_dir_all(data.join("registry/npm")).unwrap();
+            let url =
+                format!("{server}/registry/npm/hello-bucket-npm/-/hello-bucket-npm-1.0.0.tgz");
+            let get = || {
+                let mut r = http()
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {TOKEN}"))
+                    .call()
+                    .unwrap();
+                (r.status().as_u16(), r.body_mut().read_to_vec().unwrap())
+            };
+            assert_eq!(get(), (200, tarball.clone()));
+            // Damaged in the bucket and gone from the folder: refused.
+            bucket.put_object(key, &damaged).unwrap();
+            std::fs::remove_dir_all(data.join("registry/npm")).unwrap();
+            assert_eq!(get().0, 500);
+        }
+        other => eprintln!("skipped the npm part: no npm here ({other:?})"),
+    }
+
+    for dir in [data, repo, work, package, npm_dir, temp("other")] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }

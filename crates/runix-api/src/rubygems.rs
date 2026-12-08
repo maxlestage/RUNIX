@@ -45,13 +45,9 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn file_path(server: &Shared, file: &str) -> std::path::PathBuf {
-    server
-        .config
-        .data
-        .join("registry")
-        .join("rubygems")
-        .join(file)
+/// Where a gem is kept, under `data/registry` (and in the bucket).
+fn file_path(file: &str) -> String {
+    format!("rubygems/{file}")
 }
 
 fn text(body: String) -> Response {
@@ -150,8 +146,8 @@ pub(crate) async fn download(
     else {
         return error(StatusCode::NOT_FOUND, format!("{file} is not here"));
     };
-    match tokio::fs::File::open(file_path(&server, &file)).await {
-        Ok(f) => (
+    match crate::read_registry_file(&server, file_path(&file), gem.sha256.clone()).await {
+        Ok(bytes) => (
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
                 (header::CONTENT_LENGTH, gem.size.to_string()),
@@ -160,7 +156,7 @@ pub(crate) async fn download(
                     gem.sha256,
                 ),
             ],
-            Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+            Body::from(bytes),
         )
             .into_response(),
         Err(e) => error(
@@ -196,16 +192,8 @@ pub(crate) async fn push(
             ),
         )
     } else {
-        let path = file_path(&server, &file);
-        let written = async {
-            if let Some(dir) = path.parent() {
-                tokio::fs::create_dir_all(dir).await?;
-            }
-            let part = path.with_extension("part");
-            tokio::fs::write(&part, &bytes).await?;
-            tokio::fs::rename(&part, &path).await
-        };
-        if let Err(e) = written.await {
+        let kept = file_path(&file);
+        if let Err(e) = crate::keep_registry_file(&server, &kept, bytes.to_vec()).await {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("the gem cannot be kept: {e}"),
@@ -213,7 +201,7 @@ pub(crate) async fn push(
         } else if let Some(db) = &server.db
             && let Err(e) = db.save_gem(&gem).await
         {
-            let _ = tokio::fs::remove_file(&path).await;
+            let _ = server.registry_files.remove(&kept);
             error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         } else {
             tracing::info!("registry: gem {} pushed by {}", gem.full_name(), gem.by);

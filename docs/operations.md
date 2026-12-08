@@ -378,8 +378,8 @@ export RUNIX_BUCKET_ACCESS_KEY=… RUNIX_BUCKET_SECRET_KEY=…
 runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucket-region eu-west-3
 ```
 
-With `--bucket`, every artifact file, every deliverable of a release and every crate of
-the Cargo registry is also kept in a bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
+With `--bucket`, every artifact file, every deliverable of a release and every package
+of the Cargo, npm, Python and RubyGems registries is also kept in a bucket of an S3-compatible object store (Amazon S3, RustFS, SeaweedFS, MinIO, Ceph,
 Garage…), addressed by path (`https://HOST[:PORT][/PREFIX]/BUCKET`), its requests signed
 with AWS Signature V4. The server checks at start that the bucket exists and that the
 keys may use it, and does not start otherwise. A file is in the bucket before the server
@@ -390,10 +390,12 @@ in the bucket is refused, never served. An agent does not send a file the bucket
 has, whichever node received it. The collection of files nothing references deletes them
 from the bucket too, and `GET /api/v1/health` says whether the bucket answers.
 
-The crates of the Cargo registry are kept as `registry/cargo/NAME/VERSION.crate`: a crate
-missing from `--data/registry`, or that no longer has the checksum of the index there, is
-fetched again from the bucket, and refused when the copy of the bucket does not have it
-either. The other registries (npm, Python, RubyGems, Maven, generic, containers) still
+The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
+`registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a
+package missing from `--data/registry`, or that no longer has there the digest recorded
+when it was published (the checksum of the Cargo index, the npm integrity, the SHA-256 of
+a Python file or a gem), is fetched again from the bucket, and refused when the copy of
+the bucket does not have it either. The Maven, generic and container registries still
 keep their files in `--data/registry` only.
 
 ## Observability

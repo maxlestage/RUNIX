@@ -45,15 +45,10 @@ fn base(headers: &HeaderMap) -> String {
     format!("{scheme}://{host}/registry/npm")
 }
 
-fn tarball_path(server: &Shared, name: &str, file: &str) -> std::path::PathBuf {
+/// Where a tarball is kept, under `data/registry` (and in the bucket).
+fn tarball_path(name: &str, file: &str) -> String {
     // `+` is in no package name: `@scope/name` is kept as `@scope+name`.
-    server
-        .config
-        .data
-        .join("registry")
-        .join("npm")
-        .join(name.replace('/', "+"))
-        .join(file)
+    format!("npm/{}/{file}", name.replace('/', "+"))
 }
 
 #[derive(Deserialize, Default)]
@@ -95,19 +90,36 @@ pub(crate) async fn any(
         }
         ("PUT", Route::Package(name)) => publish(&server, &who.name, &name, &body).await,
         ("GET", Route::Tarball(name, file)) => {
-            let known = server.inner.lock().await.npm.iter().any(|p| {
-                p.name == name
-                    && p.versions
-                        .keys()
-                        .any(|v| npm::tarball_name(&name, v) == file)
+            // The integrity it was published with: what the file is checked against.
+            let known = server.inner.lock().await.npm.iter().find_map(|p| {
+                (p.name == name).then_some(())?;
+                p.versions.iter().find_map(|(v, manifest)| {
+                    (npm::tarball_name(&name, v) == file).then(|| {
+                        manifest
+                            .pointer("/dist/integrity")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    })
+                })
             });
-            if !known {
+            let Some(integrity) = known else {
                 return error(
                     StatusCode::NOT_FOUND,
                     format!("no tarball {file} of {name}"),
                 );
-            }
-            match tokio::fs::read(tarball_path(&server, &name, &file)).await {
+            };
+            let files = server.registry_files.clone();
+            let kept = tarball_path(&name, &file);
+            let read = tokio::task::spawn_blocking(move || {
+                files.read_checked(&kept, &|bytes| {
+                    integrity.is_empty() || npm::integrity(bytes) == integrity
+                })
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|r| r);
+            match read {
                 Ok(bytes) => (
                     [(header::CONTENT_TYPE, "application/octet-stream")],
                     Body::from(bytes),
@@ -161,16 +173,8 @@ async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response
             ),
         );
     }
-    let path = tarball_path(server, &accepted.name, &accepted.file);
-    let written = async {
-        if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        let part = path.with_extension("tgz.part");
-        tokio::fs::write(&part, &accepted.tarball).await?;
-        tokio::fs::rename(&part, &path).await
-    };
-    if let Err(e) = written.await {
+    let kept = tarball_path(&accepted.name, &accepted.file);
+    if let Err(e) = crate::keep_registry_file(server, &kept, accepted.tarball.clone()).await {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("the tarball cannot be kept: {e}"),
@@ -205,7 +209,7 @@ async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response
         && let Err(e) = db.save_npm_package(&changed).await
     {
         inner.npm[at] = before;
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = server.registry_files.remove(&kept);
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     tracing::info!(
