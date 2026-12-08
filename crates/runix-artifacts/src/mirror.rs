@@ -73,14 +73,27 @@ impl Mirror {
     /// in the folder that differs is fetched again from the bucket, and a copy from the
     /// bucket that differs is refused.
     pub fn read(&self, relative: &str, sha256: Option<&str>) -> io::Result<Vec<u8>> {
+        self.read_checked(relative, &|bytes| {
+            sha256.is_none_or(|s| sha256_of_bytes(bytes) == s)
+        })
+    }
+
+    /// The content of a kept file, checked by `good` (the digest a registry recorded
+    /// of it): a copy in the folder it refuses is fetched again from the bucket, and a
+    /// copy from the bucket it refuses is refused.
+    pub fn read_checked(
+        &self,
+        relative: &str,
+        good: &dyn Fn(&[u8]) -> bool,
+    ) -> io::Result<Vec<u8>> {
         let path = self.path(relative)?;
-        let wrong = |bytes: &[u8]| sha256.is_some_and(|s| sha256_of_bytes(bytes) != s);
+        let wrong = |bytes: &[u8]| !good(bytes);
         match fs::read(&path) {
             Ok(bytes) if !wrong(&bytes) => return Ok(bytes),
             Ok(_) if self.bucket.is_none() => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("{relative} is damaged: its SHA-256 is not the one recorded"),
+                    format!("{relative} is damaged: its digest is not the one recorded"),
                 ));
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound || self.bucket.is_none() => {
@@ -102,7 +115,7 @@ impl Mirror {
         if wrong(&bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{relative} is damaged in the bucket: its SHA-256 is not the one recorded"),
+                format!("{relative} is damaged in the bucket: its digest is not the one recorded"),
             ));
         }
         self.write(&path, &bytes)?;

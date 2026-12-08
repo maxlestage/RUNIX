@@ -120,7 +120,7 @@ pub struct Config {
     pub oidc: Option<Oidc>,
     /// Signing in to the web interface with GitHub (OAuth2).
     pub github: Option<GitHubLogin>,
-    /// A bucket of an S3-compatible object store where the artifacts and the crates are also kept:
+    /// A bucket of an S3-compatible object store where the artifacts and the packages are also kept:
     /// the `data` folder is then their cache, refilled from the bucket.
     pub bucket: Option<runix_artifacts::Bucket>,
 }
@@ -670,6 +670,33 @@ struct Server {
 }
 
 type Shared = Arc<Server>;
+
+/// Keeps a file of a registry under `data/registry` (and in the bucket), off the
+/// threads that answer requests.
+pub(crate) async fn keep_registry_file(
+    server: &Server,
+    relative: &str,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
+    let files = server.registry_files.clone();
+    let relative = relative.to_owned();
+    tokio::task::spawn_blocking(move || files.keep(&relative, &bytes).map(|_| ()))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+}
+
+/// A file of a registry, checked against the SHA-256 recorded of it: from the folder,
+/// or else from the bucket.
+pub(crate) async fn read_registry_file(
+    server: &Server,
+    relative: String,
+    sha256: String,
+) -> std::io::Result<Vec<u8>> {
+    let files = server.registry_files.clone();
+    tokio::task::spawn_blocking(move || files.read(&relative, Some(&sha256)))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+}
 
 /// The artifact store of a server: its `data` folder, and its bucket if it has one.
 fn store(config: &Config) -> runix_artifacts::Store {
