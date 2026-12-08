@@ -480,6 +480,10 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
         std::fs::remove_file(&local).unwrap();
         assert_eq!(get(), (200, big.clone()), "{path}");
         assert_eq!(std::fs::read(&local).unwrap(), big, "{path}");
+        // Damaged in the folder: fetched again from the bucket, never served damaged.
+        std::fs::write(&local, b"damaged on this disk").unwrap();
+        assert_eq!(get(), (200, big.clone()), "{path}");
+        assert_eq!(std::fs::read(&local).unwrap(), big, "{path}");
         bucket.put_object(key, &damaged).unwrap();
         std::fs::remove_file(&local).unwrap();
         assert_eq!(get().0, 500, "{path}");
@@ -539,6 +543,14 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
         pull(&format!("blobs/{config_digest}")),
         (200, config.clone())
     );
+    // Damaged in the folder: fetched again from the bucket.
+    let config_local = data.join(format!("registry/oci/blobs/sha256/{}", &config_digest[7..]));
+    std::fs::write(&config_local, b"damaged on this disk").unwrap();
+    assert_eq!(
+        pull(&format!("blobs/{config_digest}")),
+        (200, config.clone())
+    );
+    assert_eq!(std::fs::read(&config_local).unwrap(), config);
     // Damaged in the bucket and gone from the folder: refused, never served.
     let config_key = format!("registry/oci/blobs/sha256/{}", &config_digest[7..]);
     bucket.put_object(&config_key, &damaged).unwrap();
