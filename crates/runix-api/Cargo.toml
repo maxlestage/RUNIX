@@ -12,6 +12,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry"] }
 runix-auth = { path = "../runix-auth" }
 axum = { version = "0.8", features = ["multipart", "ws"] }
+futures-util = { version = "0.3.34", default-features = false }
 base64 = "0.23"
 getrandom = "0.4"
 http-body-util = "0.1"

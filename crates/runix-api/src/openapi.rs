@@ -215,7 +215,7 @@ pub(crate) fn document() -> Value {
         "info": {
             "title": "RUNIX",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "The API of a RUNIX server: pipelines, jobs, agents, artifacts, releases, registries, secrets, environments, deployments, tokens, teams, projects. The events as they happen are a WebSocket: `GET /api/v1/events`.",
+            "description": "The API of a RUNIX server: pipelines, jobs, agents, artifacts, releases, registries, secrets, environments, deployments, tokens, teams, projects. The events as they happen are a WebSocket, or server-sent events with `Accept: text/event-stream`: `GET /api/v1/events`.",
         },
         "servers": [{ "url": "/" }],
         "components": { "securitySchemes": schemes() },

@@ -7,6 +7,10 @@
 //! pipelines and what was noticed of them only, and no agent (they belong to every
 //! project). A pipeline says its progress: how many of its jobs are done, of how many.
 //!
+//! The same events are sent as server-sent events (`text/event-stream`, spec §27:
+//! WebSocket / SSE) to a request that asks for them in its `Accept` header instead of
+//! a WebSocket: an event a `data:` line, its JSON, then an empty line.
+//!
 //! It looks at the server as it is, every [`EVERY`], and sends what changed since it
 //! last looked: whatever changed it (an agent, a retry, a cancellation, a restart), it
 //! is seen. At first it sends the pipelines that are not done (all of one pipeline when
@@ -18,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{self, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use runix_auth::Identity;
 use runix_runner::protocol::{Event, JobState};
@@ -56,7 +61,7 @@ pub(crate) async fn events(
     State(server): State<Shared>,
     headers: HeaderMap,
     Query(asked): Query<Asked>,
-    upgrade: WebSocketUpgrade,
+    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     let who = match crate::access::caller(&server, &headers) {
         Ok(who) => who,
@@ -77,27 +82,83 @@ pub(crate) async fn events(
             return refusal.into_response();
         }
     }
-    upgrade.on_upgrade(move |socket| stream(server, who, asked, socket))
+    match upgrade {
+        Ok(upgrade) => upgrade.on_upgrade(move |socket| stream(server, who, asked, socket)),
+        Err(rejection) if !wants_sse(&headers) => rejection.into_response(),
+        Err(_) => sse_stream(server, who, asked).await,
+    }
 }
 
-async fn stream(server: Shared, who: Identity, asked: Asked, mut socket: WebSocket) {
+/// The request asks for server-sent events.
+fn wants_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.split(';').next().unwrap_or("").trim() == "text/event-stream")
+}
+
+/// What is sent at first: nothing yet, and unless one pipeline is asked for, neither the
+/// pipelines already done nor the lines already written.
+async fn first(server: &Shared, asked: &Asked) -> Sent {
     let mut sent = Sent {
-        noticed: crate::notify::last_noticed(&server),
+        noticed: crate::notify::last_noticed(server),
         ..Sent::default()
     };
-    // Unless one pipeline is asked for: those already done are not news.
     if asked.pipeline.is_none() {
         let inner = server.inner.lock().await;
         for p in inner.pipelines.iter().filter(|p| p.done) {
             sent.finished.insert(p.id);
         }
-        // Nor the lines already written.
         for p in &inner.pipelines {
             for (i, job) in p.jobs.iter().enumerate() {
                 sent.lines.insert((p.id, i), job.log.len());
             }
         }
     }
+    sent
+}
+
+/// The events as server-sent events, until the other side goes away (the body is then
+/// dropped); a comment every 15 seconds keeps the connection open while nothing changes.
+async fn sse_stream(server: Shared, who: Identity, asked: Asked) -> Response {
+    let sent = first(&server, &asked).await;
+    let state = (
+        server,
+        who,
+        asked,
+        sent,
+        std::collections::VecDeque::new(),
+        true,
+    );
+    let events = futures_util::stream::unfold(
+        state,
+        |(server, who, asked, mut sent, mut queued, mut now)| async move {
+            loop {
+                if let Some(event) = queued.pop_front() {
+                    let data = serde_json::to_string(&event).unwrap_or_default();
+                    let event = sse::Event::default().data(data);
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(event),
+                        (server, who, asked, sent, queued, now),
+                    ));
+                }
+                if !now {
+                    tokio::time::sleep(EVERY).await;
+                }
+                now = false;
+                queued.extend(changes(&server, &who, &asked, &mut sent).await);
+            }
+        },
+    );
+    Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn stream(server: Shared, who: Identity, asked: Asked, mut socket: WebSocket) {
+    let mut sent = first(&server, &asked).await;
     loop {
         let news = changes(&server, &who, &asked, &mut sent).await;
         for event in news {
