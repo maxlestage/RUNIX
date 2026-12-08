@@ -197,7 +197,7 @@ On a server, the folders are shared between its machines of the same system and
 architecture: an agent sends the archive it kept once the job passed (unless the server
 has that key already), and an agent that runs the job without that archive fetches the
 server's (of that key, or else its newest) before the steps. The server keeps the three
-newest of each job, by repository, in its store (`folders.json` in its data folder says
+newest of each job and branch, by repository, in its store (`folders.json` in its data folder says
 which). The jobs of a pull request from a fork read the folders of their repository and
 never write them, on their machine or on the server.
 
@@ -208,7 +208,9 @@ of its pipeline, and when that branch has none of its key, those of its fallback
 own branch, so a branch never changes the folders of another, and the three newest stay
 for each branch. A pipeline submitted through the API, without a webhook, has no
 fallback: a new branch starts empty. The log says where an archive came from: `restored
-(key 3f2a… of branch main)`, `kept by build-1 for branch main`.
+(key 3f2a… of branch main)`, `kept by build-1 for branch main`. The server forgets an
+archive no job used for 30 days, and keeps a repository under its cache quota, the
+archive unused the longest going first (see [operations](operations.md)).
 
 ```yaml
 jobs:

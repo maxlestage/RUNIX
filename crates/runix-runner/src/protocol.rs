@@ -158,6 +158,14 @@ pub struct FolderArchive {
     pub branch: Option<String>,
 }
 
+/// What the server answers when it keeps an archive of folders: those it forgot to stay
+/// under the cache quota of the repository (`runix server --cache-quota`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldersKept {
+    #[serde(default)]
+    pub forgotten: Vec<String>,
+}
+
 /// `GET ?key=KEY`: of the folders of the job of `task` the server keeps for machines of
 /// the system and architecture of this agent, the archive of that key, or else the
 /// newest ([`FolderArchive`]; 404: none): of the branch of its pipeline, else of its

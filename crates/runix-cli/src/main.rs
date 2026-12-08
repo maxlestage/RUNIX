@@ -678,6 +678,14 @@ enum Command {
         /// The files of the releases are always kept.
         #[arg(long)]
         artifact_quota: Option<String>,
+        /// How long an archive of folders a job keeps (`cache: { directories }`) stays on
+        /// the server once no job used it: 30d, 12h…, or `never`.
+        #[arg(long, default_value = "30d")]
+        cache_retention: String,
+        /// The most the archives of folders of a repository may take on the server (e.g.
+        /// 5GB): beyond, the one unused the longest goes first.
+        #[arg(long)]
+        cache_quota: Option<String>,
         /// How long the actions of the audit trail are kept: 365d, 90d…, or `never`
         /// (they are then kept forever).
         #[arg(long, default_value = "never")]
@@ -4401,6 +4409,8 @@ fn main() -> ExitCode {
             auth_failures,
             artifact_retention,
             artifact_quota,
+            cache_retention,
+            cache_quota,
             audit_retention,
             audit_addresses,
             otlp_endpoint,
@@ -4454,6 +4464,8 @@ fn main() -> ExitCode {
                 },
                 artifact_retention,
                 artifact_quota,
+                cache_retention,
+                cache_quota,
                 audit_retention,
                 audit_addresses,
                 otlp_endpoint,

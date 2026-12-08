@@ -97,7 +97,7 @@ pub(crate) fn after(client: &Client, task: Task, shared: &Shared, say: &dyn Fn(S
     if shared.read_only || shared.on_server || !archive.is_file() {
         return;
     }
-    let sent = (|| -> Result<u64, String> {
+    let sent = (|| -> Result<(u64, Vec<String>), String> {
         let (sha256, size) = digest(&archive)?;
         let missing = client
             .missing(std::slice::from_ref(&sha256))
@@ -107,7 +107,7 @@ pub(crate) fn after(client: &Client, task: Task, shared: &Shared, say: &dyn Fn(S
                 .upload(&sha256, &archive)
                 .map_err(|e| e.to_string())?;
         }
-        client
+        let forgotten = client
             .keep_folders(
                 task,
                 &FolderArchive {
@@ -119,16 +119,21 @@ pub(crate) fn after(client: &Client, task: Task, shared: &Shared, say: &dyn Fn(S
                 },
             )
             .map_err(|e| e.to_string())?;
-        Ok(size)
+        Ok((size, forgotten))
     })();
-    say(match sent {
-        Ok(size) => format!(
-            "shared cache: the folders of key {} sent to the server ({}), for the other machines",
-            shared.meta.key,
-            megabytes(size)
-        ),
-        Err(e) => format!("shared cache: the folders were not sent: {e}"),
-    });
+    match sent {
+        Ok((size, forgotten)) => {
+            say(format!(
+                "shared cache: the folders of key {} sent to the server ({}), for the other machines",
+                shared.meta.key,
+                megabytes(size)
+            ));
+            for gone in forgotten {
+                say(format!("shared cache: the server forgot {gone}"));
+            }
+        }
+        Err(e) => say(format!("shared cache: the folders were not sent: {e}")),
+    }
 }
 
 fn digest(path: &Path) -> Result<(String, u64), String> {

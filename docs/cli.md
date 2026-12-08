@@ -227,6 +227,7 @@ runix token list --server http://127.0.0.1:7878
 runix token revoke ci-bot --server http://127.0.0.1:7878
 runix token whoami --server http://127.0.0.1:7878
 runix server --artifact-retention 7d --artifact-quota 50GB
+runix server --cache-retention 14d --cache-quota 5GB
 runix server --audit-retention 365d --audit-addresses masked
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --require-signed-artifacts

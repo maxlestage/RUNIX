@@ -365,10 +365,14 @@ impl Client {
     }
 
     /// Tells the server of the archive of folders this agent kept for the job of
-    /// `task`, its file sent first.
-    pub fn keep_folders(&self, task: Task, archive: &protocol::FolderArchive) -> Result<(), Error> {
-        self.post::<_, serde_json::Value>(&protocol::folders(task), archive)
-            .map(|_| ())
+    /// `task`, its file sent first; the archives the server forgot for it.
+    pub fn keep_folders(
+        &self,
+        task: Task,
+        archive: &protocol::FolderArchive,
+    ) -> Result<Vec<String>, Error> {
+        self.post::<_, protocol::FoldersKept>(&protocol::folders(task), archive)
+            .map(|kept| kept.unwrap_or_default().forgotten)
     }
 
     fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(

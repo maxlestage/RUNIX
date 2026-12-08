@@ -24,8 +24,16 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
   makes new signatures, and the old releases then check only with the old public key.
   And `folders.json`: the archives of the folders jobs keep (`cache: { directories }`),
-  shared between the machines, the three newest of each job; their files are in the
-  store with the artifacts, and are not collected while they are listed there.
+  shared between the machines, the three newest of each job and branch; their files are
+  in the store with the artifacts, and are not collected while they are listed there.
+- **Retention of the folders kept**: an archive of folders no job asked for or kept for
+  `--cache-retention` (30 days by default; `never` keeps them) is forgotten. With
+  `--cache-quota 5GB`, the archives of a repository take at most that much (a file two
+  archives share counts once): beyond, the one unused the longest goes first, and the
+  log of the job whose archive pushed it out says which (`the server forgot the folders
+  of test on branch main (key 3f2a…, 41.2 MB), unused the longest, to keep … under its
+  cache quota of 5.0 GB`); an archive larger than the quota by itself is refused (413),
+  and the job says it was not sent. Their files then go with the next collection.
 - **Retention of the artifacts**: an artifact expires after the `expire_in:` of its
   step, or `--artifact-retention` (30 days by default; `never` keeps them); with
   `--artifact-quota 50GB`, the oldest expire first beyond the quota. The artifacts of a

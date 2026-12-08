@@ -46,6 +46,8 @@ pub struct ServerOptions {
     pub limits: runix_api::Limits,
     pub artifact_retention: String,
     pub artifact_quota: Option<String>,
+    pub cache_retention: String,
+    pub cache_quota: Option<String>,
     pub audit_retention: String,
     pub audit_addresses: String,
     pub otlp_endpoint: Option<String>,
@@ -120,6 +122,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         limits,
         artifact_retention,
         artifact_quota,
+        cache_retention,
+        cache_quota,
         audit_retention,
         audit_addresses,
         otlp_endpoint,
@@ -257,6 +261,32 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let cache_keep = if cache_retention == "never" {
+        None
+    } else {
+        match runix_workflow::units::parse_duration(&cache_retention) {
+            Ok(seconds) if seconds > 0 => Some(Duration::from_secs(seconds)),
+            Ok(_) => {
+                eprintln!("{} --cache-retention: no time at all", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("{} --cache-retention: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let cache_quota = match cache_quota
+        .as_deref()
+        .map(runix_workflow::units::parse_size)
+    {
+        None => None,
+        Some(Ok(bytes)) => Some(bytes),
+        Some(Err(e)) => {
+            eprintln!("{} --cache-quota: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let audit = if audit_retention == "never" {
         None
     } else {
@@ -281,6 +311,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         quota,
         audit,
         audit_addresses,
+        cache_keep,
+        cache_quota,
         ..runix_api::Retention::default()
     };
     let listen = listen.as_str();
