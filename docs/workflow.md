@@ -193,6 +193,14 @@ is kept once the job passed. The three newest archives of a job stay. A path is 
 to the workspace, without `..`; a job in a `container:` cannot keep folders. Its steps
 still run: with `directories` alone, its result is not reused (add `inputs` for that).
 
+On a server, the folders are shared between its machines of the same system and
+architecture: an agent sends the archive it kept once the job passed (unless the server
+has that key already), and an agent that runs the job without that archive fetches the
+server's (of that key, or else its newest) before the steps. The server keeps the three
+newest of each job, by repository, in its store (`folders.json` in its data folder says
+which). The jobs of a pull request from a fork read the folders of their repository and
+never write them, on their machine or on the server.
+
 ```yaml
 jobs:
   build:

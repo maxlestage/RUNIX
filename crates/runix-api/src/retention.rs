@@ -183,6 +183,13 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             .flat_map(|j| j.artifacts.iter())
             .flat_map(|a| a.files.iter().map(|f| f.sha256.clone()))
             .chain(released)
+            .chain(
+                server
+                    .folders
+                    .lock()
+                    .map(|kept| kept.files().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
             .collect()
     };
     // The files nothing references any more.

@@ -13,7 +13,7 @@
 mod checkout;
 pub mod docker;
 pub mod federation;
-mod folders;
+pub mod folders;
 mod process;
 
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).

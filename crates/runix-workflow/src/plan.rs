@@ -126,6 +126,10 @@ pub struct Folders {
     pub directories: Vec<String>,
     #[serde(default)]
     pub key: Vec<String>,
+    /// Restored, never kept: the job of a pull request from a fork reads the cache and
+    /// never writes it (its code could put anything in it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// When a failed job runs again.
@@ -583,6 +587,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                         Some(Folders {
                             directories: spec.directories.clone(),
                             key: spec.key.clone(),
+                            read_only: false,
                         })
                     }
                     _ => None,

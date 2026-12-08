@@ -15,13 +15,51 @@ use sha2::{Digest, Sha256};
 /// The archives kept for a job, the newest first; older ones are removed.
 const KEPT: usize = 3;
 
-/// What an archive holds, beside it.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Meta {
-    key: String,
+/// What an archive holds, beside it (`KEY.json` next to `KEY.tar.gz`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Meta {
+    pub key: String,
     /// Each key file, with the SHA-256 of its content (`absent` when it is not there).
-    files: BTreeMap<String, String>,
-    directories: Vec<String>,
+    pub files: BTreeMap<String, String>,
+    pub directories: Vec<String>,
+}
+
+/// Where the archives of the folders of `job` are kept, under the cache of the machine.
+pub fn place(cache: &Path, job: &str) -> PathBuf {
+    cache.join("directories").join(crate::slug(job))
+}
+
+/// The archive of `key` in `place`.
+pub fn archive(place: &Path, key: &str) -> PathBuf {
+    place.join(format!("{key}.tar.gz"))
+}
+
+/// A file in `place` to receive an archive in, before [`adopt`].
+pub fn partial(place: &Path, key: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(place).map_err(|e| e.to_string())?;
+    Ok(place.join(format!(
+        ".{key}.{}.{}.part",
+        std::process::id(),
+        crate::ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )))
+}
+
+/// Makes `file` (from [`partial`]) the archive of `meta` in `place`, the newest one the
+/// job will find.
+pub fn adopt(place: &Path, meta: &Meta, file: &Path) -> Result<(), String> {
+    fs::rename(file, archive(place, &meta.key)).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
+    fs::write(place.join(format!("{}.json", meta.key)), json).map_err(|e| e.to_string())
+}
+
+/// The key of the folders of `job` in `project`, and what makes it.
+pub fn key(folders: &Folders, job: &str, project: &Path) -> Meta {
+    let files = digests(project, &folders.key);
+    Meta {
+        key: key_of(job, folders, &files),
+        files,
+        directories: folders.directories.clone(),
+    }
 }
 
 /// What was restored for a job, to know what to keep once it passed.
@@ -38,7 +76,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1e6)
+    if bytes < 1_000_000 {
+        format!("{:.1} kB", bytes as f64 / 1e3)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    }
 }
 
 /// The SHA-256 of each key file of the project.
@@ -123,10 +165,9 @@ pub(crate) fn restore(
     project: &Path,
     workdir: &Path,
 ) -> (Restored, String) {
-    let folder = cache.join("directories").join(crate::slug(job));
-    let files = digests(project, &folders.key);
-    let key = key_of(job, folders, &files);
-    let exact = folder.join(format!("{key}.tar.gz"));
+    let folder = place(cache, job);
+    let Meta { key, files, .. } = self::key(folders, job, project);
+    let exact = archive(&folder, &key);
     let mut restored = Restored {
         folder,
         key: key.clone(),
@@ -214,6 +255,9 @@ fn pack(folders: &Folders, workdir: &Path, target: &Path) -> Result<Vec<String>,
 /// Keeps the folders of a job that passed; a line for its log.
 pub(crate) fn keep(restored: &Restored, folders: &Folders, workdir: &Path) -> String {
     let key = &restored.key;
+    if folders.read_only {
+        return "cache directories: not kept: a pull request from a fork reads them, never writes them".into();
+    }
     if restored.exact {
         return format!("cache directories: key {key} already kept, unchanged");
     }

@@ -10,6 +10,7 @@ pub mod analytics;
 pub mod caching;
 pub mod credentials;
 pub mod efficiency;
+mod folders;
 pub mod phases;
 pub mod protocol;
 
@@ -49,6 +50,7 @@ pub struct Config {
 }
 
 /// A connection to the server, as one agent.
+#[derive(Clone)]
 pub struct Client {
     http: ureq::Agent,
     base: String,
@@ -281,6 +283,94 @@ impl Client {
         }
     }
 
+    /// Of the folders the server keeps for the job of `task`, the archive of `key`, or
+    /// else its newest; none when it keeps none.
+    pub fn folders(&self, task: Task, key: &str) -> Result<Option<protocol::FolderArchive>, Error> {
+        let mut request = self
+            .http
+            .get(format!("{}{}", self.base, protocol::folders(task)))
+            .query("key", key);
+        if let Some(secret) = &self.secret {
+            request = request.header("Authorization", format!("Bearer {secret}"));
+        }
+        let mut response = request
+            .call()
+            .map_err(|e| Error::Unreachable(e.to_string()))?;
+        match response.status().as_u16() {
+            200 => response
+                .body_mut()
+                .read_json()
+                .map(Some)
+                .map_err(|e| Error::Unreachable(e.to_string())),
+            404 => Ok(None),
+            401 => Err(Error::Unknown),
+            code => Err(Error::Refused(
+                code,
+                response.body_mut().read_to_string().unwrap_or_default(),
+            )),
+        }
+    }
+
+    /// Writes the file of an archive [`Client::folders`] gave to `target`, checked
+    /// against its SHA-256.
+    pub fn folder_file(&self, task: Task, sha256: &str, target: &Path) -> Result<u64, Error> {
+        use sha2::Digest;
+        let mut request = self
+            .http
+            .get(format!(
+                "{}{}",
+                self.base,
+                protocol::folder_file(task, sha256)
+            ))
+            .config()
+            .timeout_global(Some(Duration::from_secs(900)))
+            .build();
+        if let Some(secret) = &self.secret {
+            request = request.header("Authorization", format!("Bearer {secret}"));
+        }
+        let mut response = request
+            .call()
+            .map_err(|e| Error::Unreachable(e.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(Error::Refused(
+                response.status().as_u16(),
+                response.body_mut().read_to_string().unwrap_or_default(),
+            ));
+        }
+        let failed = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", target.display()));
+        let mut file = std::fs::File::create(target).map_err(failed)?;
+        let mut reader = response.body_mut().as_reader();
+        let mut hash = sha2::Sha256::new();
+        let mut buffer = vec![0; 1 << 16];
+        let mut size = 0u64;
+        loop {
+            let n = std::io::Read::read(&mut reader, &mut buffer)
+                .map_err(|e| Error::Unreachable(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+            std::io::Write::write_all(&mut file, &buffer[..n]).map_err(failed)?;
+            size += n as u64;
+        }
+        let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if got != sha256 {
+            let _ = std::fs::remove_file(target);
+            return Err(Error::Refused(
+                0,
+                format!("the archive received has the SHA-256 {got}, not {sha256}"),
+            ));
+        }
+        Ok(size)
+    }
+
+    /// Tells the server of the archive of folders this agent kept for the job of
+    /// `task`, its file sent first.
+    pub fn keep_folders(&self, task: Task, archive: &protocol::FolderArchive) -> Result<(), Error> {
+        self.post::<_, serde_json::Value>(&protocol::folders(task), archive)
+            .map(|_| ())
+    }
+
     fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
@@ -474,6 +564,7 @@ pub type Play = Arc<
             Arc<Mutex<Vec<Line>>>,
             Arc<AtomicBool>,
             Option<Arc<runix_executor::Input>>,
+            &Client,
         ) -> JobResult
         + Send
         + Sync,
@@ -916,7 +1007,10 @@ pub fn serve_as(
                     let keep = config.keep;
                     let play = play.clone();
                     let cancel = cancel.clone();
-                    std::thread::spawn(move || play(&assignment, &dir, keep, lines, cancel, input))
+                    let client = client.clone();
+                    std::thread::spawn(move || {
+                        play(&assignment, &dir, keep, lines, cancel, input, &client)
+                    })
                 };
                 running.insert(
                     task,
@@ -1034,6 +1128,7 @@ fn execute(
     lines: Arc<Mutex<Vec<Line>>>,
     cancel: Arc<AtomicBool>,
     input: Option<Arc<runix_executor::Input>>,
+    client: &Client,
 ) -> JobResult {
     let say = |stream: Stream, text: String| {
         if let Ok(mut lines) = lines.lock() {
@@ -1093,7 +1188,7 @@ fn execute(
         on_event,
         secrets: assignment.secrets.clone(),
         cancel,
-        cache: Some(cache),
+        cache: Some(cache.clone()),
         source: Some((
             assignment.source.repository.clone(),
             assignment.source.revision.clone(),
@@ -1103,8 +1198,25 @@ fn execute(
         // What the agent lets its jobs reach inside, from its environment.
         internal: runix_executor::internal_networks(),
     };
+    // The folders it keeps: from the server, when this machine has not their key.
+    let shared = assignment.job.folders.as_ref().map(|folders| {
+        folders::before(
+            client,
+            assignment,
+            folders,
+            &single.project,
+            &cache,
+            &|text| say(Stream::Runix, text),
+        )
+    });
     // The folder is removed by the agent, once the artifacts are sent; the cache stays.
-    runix_executor::run_one(&assignment.job, &single)
+    let result = runix_executor::run_one(&assignment.job, &single);
+    if let Some(shared) = shared
+        && result.status == Status::Passed
+    {
+        folders::after(client, task, &shared, &|text| say(Stream::Runix, text));
+    }
+    result
 }
 
 /// Where the agent keeps the cache of a repository, from one job to the next: next to
