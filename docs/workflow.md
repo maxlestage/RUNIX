@@ -402,7 +402,7 @@ on Windows.
 | `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
-| `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes |
+| `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |
 
 ```yaml
 jobs:
@@ -538,6 +538,11 @@ they end, with the machine that ran each, and passes when it passes; when it fai
 cancelled or waits for an approval there, the step fails. When the job is cancelled or
 runs out of time, the pipeline of the peer is cancelled too.
 
+With `artifacts`, the artifacts that pipeline kept come into the workspace of the job
+once it passed, for the steps after it: each in a folder of its name, its files at
+their paths in it, each checked against the SHA-256 the peer kept. An artifact it did
+not keep, or that several of its jobs kept, fails the step, and the log says which.
+
 ```yaml
 jobs:
   hardware:
@@ -549,6 +554,8 @@ jobs:
           workflow: ci/hardware.yml
           branch: main
           event: release
+          artifacts: [firmware]
+      - run: ./flash.sh firmware/firmware.bin
 ```
 
 The peers are declared where the job comes from, not in the workflow:

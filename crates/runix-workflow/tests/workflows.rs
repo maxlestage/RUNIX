@@ -442,6 +442,7 @@ fn a_federate_step_names_a_peer_and_a_workflow_of_the_project() {
           workflow: ci/hardware.yml
           branch: main
           event: release
+          artifacts: [firmware, "logs-${{ matrix.region }}"]
 "#,
     )
     .unwrap();
@@ -463,18 +464,20 @@ fn a_federate_step_names_a_peer_and_a_workflow_of_the_project() {
                 workflow: runix_workflow::FEDERATED_WORKFLOW.into(),
                 branch: None,
                 event: None,
+                artifacts: Vec::new(),
             },
             runix_workflow::Action::Federate {
                 peer: "lab-2".into(),
                 workflow: "ci/hardware.yml".into(),
                 branch: Some("main".into()),
                 event: Some("release".into()),
+                artifacts: vec!["firmware".into(), "logs-eu".into()],
             }
         ]
     );
 
     let found = problems(
-        "jobs:\n  a:\n    runner: linux\n    steps:\n      - federate: { peer: EU }\n      - federate: { peer: eu, workflow: ../other/ci.yml }\n      - federate: { peer: eu, workflow: /etc/ci.yml }\n      - federate: { peer: eu, shell: zsh }\n",
+        "jobs:\n  a:\n    runner: linux\n    steps:\n      - federate: { peer: EU }\n      - federate: { peer: eu, workflow: ../other/ci.yml }\n      - federate: { peer: eu, workflow: /etc/ci.yml }\n      - federate: { peer: eu, shell: zsh }\n      - federate: { peer: eu, artifacts: [../up, a, a] }\n",
     );
     assert!(
         found[0].contains("step 1: federate: `EU` is not the name of a peer"),
@@ -495,7 +498,17 @@ fn a_federate_step_names_a_peer_and_a_workflow_of_the_project() {
         found[3].contains("step 4: `federate` is not a step"),
         "{found:#?}"
     );
-    assert_eq!(found.len(), 4, "{found:#?}");
+    assert!(
+        found[4].contains(
+            "step 5: federate: artifacts: `../up` is not the name of an artifact (it is the folder it comes into)"
+        ),
+        "{found:#?}"
+    );
+    assert!(
+        found[5].contains("step 5: federate: artifacts: a name is given twice"),
+        "{found:#?}"
+    );
+    assert_eq!(found.len(), 6, "{found:#?}");
 }
 
 /// The matrix of Travis CI and more: combinations removed, added, allowed to fail.

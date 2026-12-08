@@ -156,6 +156,13 @@ fn a_job_runs_a_pipeline_on_a_peer_and_takes_its_result() {
     )
     .unwrap();
     std::fs::write(
+        repo.join("ci/firmware.yml"),
+        format!(
+            "jobs:\n  firmware:\n    runner: {os}\n    steps:\n      - run: mkdir -p out/nested && printf 'firmware of the peer' > out/firmware.bin && printf 'with a space' > 'out/nested/a b.txt'\n      - artifact: {{ upload: out, name: firmware }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
         repo.join("ci/failing.yml"),
         format!("jobs:\n  release:\n    runner: {os}\n    steps:\n      - run: exit 3\n"),
     )
@@ -237,6 +244,33 @@ fn a_job_runs_a_pipeline_on_a_peer_and_takes_its_result() {
     );
     assert!(log.contains("runix | pipeline #2 of eu failed"), "{log}");
     assert!(!log.contains("after the peer"), "{log}");
+
+    // Its artifacts come into the workspace, each file checked, for the steps after it.
+    let fetching = |artifacts: &str| {
+        format!(
+            "jobs:\n  federated:\n    runner: {os}\n    steps:\n      - checkout\n      - federate: {{ peer: eu, workflow: ci/firmware.yml, artifacts: [{artifacts}] }}\n      - run: cat firmware/firmware.bin && echo && cat 'firmware/nested/a b.txt' && echo\n"
+        )
+    };
+    let id = submit(&home, &fetching("firmware"), &source);
+    let (view, log) = finished(&home, HOME_TOKEN, id);
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed), "{log}");
+    assert!(
+        log.contains(
+            "runix | artifact firmware of eu (job firmware): 2 files, 32 bytes, in firmware/"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("  out | firmware of the peer"), "{log}");
+    assert!(log.contains("  out | with a space"), "{log}");
+    // One it did not keep: the step fails, and says so.
+    let id = submit(&home, &fetching("firmware, missing"), &source);
+    let (view, log) = finished(&home, HOME_TOKEN, id);
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Failed), "{log}");
+    assert!(
+        log.contains("runix | pipeline #4 of eu kept no artifact `missing`"),
+        "{log}"
+    );
+    assert!(!log.contains("firmware of the peer"), "{log}");
 
     // Another repository: the peer is not declared for it, its job gets no access.
     let other = Source {

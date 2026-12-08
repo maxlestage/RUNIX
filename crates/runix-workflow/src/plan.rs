@@ -60,6 +60,9 @@ pub enum Action {
         branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event: Option<String>,
+        /// Its artifacts brought into the workspace once it passed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifacts: Vec<String>,
     },
 }
 
@@ -331,6 +334,12 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
             ),
             branch: f.federate.branch.as_deref().map(|b| fill(b, values)),
             event: f.federate.event.as_deref().map(|e| fill(e, values)),
+            artifacts: f
+                .federate
+                .artifacts
+                .iter()
+                .map(|a| fill(a, values))
+                .collect(),
         },
         Step::Unknown(_) => return None,
     })
