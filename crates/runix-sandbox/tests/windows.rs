@@ -402,10 +402,11 @@ fn its_cpus_are_a_hard_cap() {
             .parse()
             .unwrap()
     };
-    // Free, its busy threads use their CPUs for the 2 seconds...
+    // Free, its busy threads use more than one CPU for the 2 seconds (less than all of
+    // theirs when other tests run beside them)...
     let (_, free) = run_child(None, &format!("cpu:{threads}"));
     let free = seconds(&free);
-    assert!(free > 1.5 * threads as f64 * 0.75, "{free} s of CPU free");
+    assert!(free > 3.0, "{free} s of CPU free");
     // ...held to one CPU, about 2 seconds of CPU in all.
     let sandbox = Sandbox::new(
         &name("cpu"),
