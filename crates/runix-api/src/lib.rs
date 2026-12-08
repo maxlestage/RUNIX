@@ -1130,6 +1130,7 @@ fn routes(server: Server) -> Router {
             post(releases::unpublish),
         )
         .route(protocol::SECRETS, get(secrets::list))
+        .route(protocol::CACHES, get(folders::list).delete(folders::forget))
         .route(
             "/api/v1/secrets/{name}",
             axum::routing::put(secrets::set).delete(secrets::remove),

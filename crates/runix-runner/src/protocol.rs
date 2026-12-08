@@ -158,6 +158,38 @@ pub struct FolderArchive {
     pub branch: Option<String>,
 }
 
+/// The folders jobs keep (`cache: { directories }`) that the server holds: `GET` lists
+/// them (`?repository=R&branch=B&job=J` narrows the list), `DELETE ?repository=R`
+/// forgets those of a repository (`&branch=B&job=J` narrows it) and answers
+/// [`CachesForgotten`]; as `travis cache --delete`.
+pub const CACHES: &str = "/api/v1/caches";
+
+/// An archive of folders the server holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheView {
+    pub repository: String,
+    /// `linux-x86_64`.
+    pub platform: String,
+    pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub key: String,
+    pub size: u64,
+    pub sha256: String,
+    /// The machine that kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// When it was kept, and when a job last asked for it: in milliseconds since 1970.
+    pub kept_at: u64,
+    pub used_at: u64,
+}
+
+/// What `DELETE` [`CACHES`] forgot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachesForgotten {
+    pub forgotten: Vec<CacheView>,
+}
+
 /// What the server answers when it keeps an archive of folders: those it forgot to stay
 /// under the cache quota of the repository (`runix server --cache-quota`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

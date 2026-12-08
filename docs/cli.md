@@ -201,6 +201,8 @@ runix status --server http://127.0.0.1:7878
 runix efficiency --server http://127.0.0.1:7878 --since 7d
 runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
 runix cache --server http://127.0.0.1:7878 --since 7d
+runix cache list --server http://127.0.0.1:7878 --repository https://github.com/acme/app.git
+runix cache delete --server http://127.0.0.1:7878 --repository https://github.com/acme/app.git --branch feature
 runix analytics --server http://127.0.0.1:7878 --since 7d --against previous
 runix analytics --server http://127.0.0.1:7878 --since 30d --branch main --against branch:develop --json
 runix analytics --server http://127.0.0.1:7878 --since 30d --by runner
@@ -381,6 +383,14 @@ invalidated the caches the most. For a job of 3 runs or more reused in fewer tha
 it says what keeps it from being reused: the file that changes the most, steps that are
 not the same from one run to the next, machines that never ran it. Each job keeps the
 decision of its cache in the database: the report survives a restart.
+
+`runix cache list` shows the folders jobs keep (`cache: { directories }`) that the server
+holds, by repository, branch and job: their key, size, the machine that kept them and
+when a job last used them (`--repository`, `--branch`, `--job` narrow it; `--json`).
+`runix cache delete --repository URL` forgets those of a repository, of a branch with
+`--branch`, of a job with `--job`, as `travis cache --delete`: the next run of their jobs
+starts without them. It needs the `run` permission; a token limited to projects sees and
+forgets those of its projects only.
 
 ## Pipelines on a server
 

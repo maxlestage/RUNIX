@@ -5229,6 +5229,151 @@ fn groups_text(
     out
 }
 
+/// Which folders kept on a server `runix cache list` and `delete` are about.
+pub struct CacheWhich {
+    pub repository: Option<String>,
+    pub branch: Option<String>,
+    pub job: Option<String>,
+}
+
+fn kilobytes(size: u64) -> String {
+    match size {
+        0..1_000 => format!("{size} B"),
+        1_000..1_000_000 => format!("{:.1} kB", size as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", size as f64 / 1e6),
+        _ => format!("{:.1} GB", size as f64 / 1e9),
+    }
+}
+
+fn cache_table(caches: &[protocol::CacheView], paint: &Paint) {
+    let mut rows = vec![[
+        "repository".to_owned(),
+        "branch".into(),
+        "job".into(),
+        "platform".into(),
+        "key".into(),
+        "size".into(),
+        "kept by".into(),
+        "used".into(),
+    ]];
+    for c in caches {
+        rows.push([
+            c.repository.clone(),
+            c.branch.clone().unwrap_or_else(|| "-".into()),
+            c.job.clone(),
+            c.platform.clone(),
+            c.key.clone(),
+            kilobytes(c.size),
+            c.machine.clone().unwrap_or_else(|| "-".into()),
+            crate::ago(c.used_at / 1000),
+        ]);
+    }
+    let widths: Vec<usize> = (0..8)
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    for (n, row) in rows.iter().enumerate() {
+        let line = row
+            .iter()
+            .zip(&widths)
+            .map(|(cell, w)| format!("{cell:<w$}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let line = line.trim_end();
+        println!(
+            "{}",
+            if n == 0 {
+                paint.dim(line)
+            } else {
+                line.to_owned()
+            }
+        );
+    }
+}
+
+/// `runix cache list` and `runix cache delete`: the folders jobs keep that a server
+/// holds, listed or forgotten.
+pub fn caches(
+    server: &str,
+    token: Option<String>,
+    which: CacheWhich,
+    delete: bool,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let mut query = Vec::new();
+    for (name, value) in [
+        ("repository", &which.repository),
+        ("branch", &which.branch),
+        ("job", &which.job),
+    ] {
+        if let Some(value) = value {
+            query.push(format!("{name}={}", query_value(value)));
+        }
+    }
+    let path = if query.is_empty() {
+        protocol::CACHES.to_owned()
+    } else {
+        format!("{}?{}", protocol::CACHES, query.join("&"))
+    };
+    let result = if delete {
+        calls
+            .delete(&path)
+            .and_then(parse::<protocol::CachesForgotten>)
+            .map(|f| f.forgotten)
+    } else {
+        calls.get(&path).and_then(parse::<Vec<protocol::CacheView>>)
+    };
+    let caches = match result {
+        Ok(caches) => caches,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        return match serde_json::to_string_pretty(&caches) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let total: u64 = caches.iter().map(|c| c.size).sum();
+    if delete {
+        if caches.is_empty() {
+            println!("{}", paint.dim("nothing to forget: no folders kept there"));
+            return ExitCode::SUCCESS;
+        }
+        println!(
+            "{} {} forgotten ({}): the next run of their jobs starts without them",
+            paint.ok("✓"),
+            crate::plural(caches.len(), "archive"),
+            kilobytes(total)
+        );
+    } else if caches.is_empty() {
+        println!(
+            "{}",
+            paint.dim("no folders kept (`cache: { directories }` in a workflow)")
+        );
+        return ExitCode::SUCCESS;
+    } else {
+        println!(
+            "{} · {}",
+            crate::plural(caches.len(), "archive"),
+            kilobytes(total)
+        );
+    }
+    cache_table(&caches, paint);
+    ExitCode::SUCCESS
+}
+
 /// `runix cache`: how the caches of the jobs did over a period.
 pub fn cache(
     server: &str,

@@ -2079,6 +2079,52 @@ enum CacheCommand {
         #[arg(long)]
         json: bool,
     },
+    /// The folders jobs keep (`cache: { directories }`) that a server holds: by
+    /// repository, branch and job, with their key, size, the machine that kept them,
+    /// and when a job last used them.
+    List {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: Option<String>,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// Those of this repository only (its address, as the pipelines give it).
+        #[arg(long)]
+        repository: Option<String>,
+        /// Those of this branch only.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Those of this job only.
+        #[arg(long)]
+        job: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forgets the folders a server holds for a repository (of a branch, of a job), as
+    /// `travis cache --delete`: the next run of their jobs starts without them. Needs
+    /// the `run` permission.
+    Delete {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: Option<String>,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// The repository (its address, as the pipelines give it).
+        #[arg(long)]
+        repository: String,
+        /// Those of this branch only.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Those of this job only.
+        #[arg(long)]
+        job: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4259,6 +4305,59 @@ fn main() -> ExitCode {
                 event: Some(event),
             };
             inspect_cache(&runix_workflow::plan(&workflow, &context), json, &paint)
+        }
+        Command::Cache {
+            command:
+                Some(CacheCommand::List {
+                    server: Some(server),
+                    token,
+                    repository,
+                    branch,
+                    job,
+                    json,
+                }),
+            ..
+        } => remote::caches(
+            &server,
+            token,
+            remote::CacheWhich {
+                repository,
+                branch,
+                job,
+            },
+            false,
+            json,
+            &paint,
+        ),
+        Command::Cache {
+            command:
+                Some(CacheCommand::Delete {
+                    server: Some(server),
+                    token,
+                    repository,
+                    branch,
+                    job,
+                    json,
+                }),
+            ..
+        } => remote::caches(
+            &server,
+            token,
+            remote::CacheWhich {
+                repository: Some(repository),
+                branch,
+                job,
+            },
+            true,
+            json,
+            &paint,
+        ),
+        Command::Cache {
+            command: Some(CacheCommand::List { .. } | CacheCommand::Delete { .. }),
+            ..
+        } => {
+            eprintln!("{} --server is needed", paint.err("✗"));
+            ExitCode::FAILURE
         }
         Command::Cache {
             command: None,
