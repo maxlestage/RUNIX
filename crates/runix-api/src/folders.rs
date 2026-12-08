@@ -6,7 +6,9 @@
 //! in `folders.json` of the data folder. A job gets those of the branch of its pipeline,
 //! else those of its fallback branch (the branch a pull request targets, or the default
 //! branch of the repository), never those of another branch. Never written by a pull
-//! request from a fork. An archive no job used for the retention of the server
+//! request from a fork. Their files are encrypted by the agents with the key of their
+//! repository (derived from the secrets key, given with the jobs): one in clear is
+//! refused. An archive no job used for the retention of the server
 //! (`--cache-retention`, 30 days) is forgotten, and beyond the quota of a repository
 //! (`--cache-quota`), the one unused the longest goes first.
 
@@ -64,6 +66,10 @@ pub(crate) struct Entry {
     /// When a job last asked for it, or kept it.
     #[serde(default)]
     used: u64,
+    /// Its file is encrypted with the key of the repository: those kept before were not,
+    /// and are forgotten.
+    #[serde(default)]
+    encrypted: bool,
 }
 
 impl Entry {
@@ -96,10 +102,12 @@ pub(crate) struct Kept {
 
 impl Kept {
     pub(crate) fn open(path: PathBuf) -> Kept {
-        let entries = std::fs::read(&path)
+        let entries: Vec<Entry> = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        // Only encrypted archives are kept: the others are forgotten.
+        let entries = entries.into_iter().filter(|e| e.encrypted).collect();
         Kept {
             path: Some(path),
             entries,
@@ -398,6 +406,28 @@ pub(crate) async fn keep(
             return refuse(StatusCode::CONFLICT, "its file was not sent first").into_response();
         }
     }
+    // Kept encrypted, with the key of the repository, whatever the agent says.
+    let store = server.store.clone();
+    let sha = archive.sha256.clone();
+    let encrypted = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut head = [0u8; 9];
+        store
+            .checked(&sha)
+            .ok()
+            .and_then(|path| std::fs::File::open(path).ok())
+            .and_then(|mut f| f.read_exact(&mut head).ok())
+            .is_some_and(|()| &head == b"RUNIXENC1")
+    })
+    .await
+    .unwrap_or(false);
+    if !encrypted {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "the folders are kept encrypted with the key of their repository: this file is not (an agent of an older version?)",
+        )
+        .into_response();
+    }
     let retention = server.config.retention;
     if let Some(quota) = retention.cache_quota.filter(|q| archive.size > *q) {
         return refuse(
@@ -428,6 +458,7 @@ pub(crate) async fn keep(
         archive,
         at: now(),
         used: now(),
+        encrypted: true,
     });
     // Only the newest of each job and branch stay.
     let mut of: Vec<u64> = kept

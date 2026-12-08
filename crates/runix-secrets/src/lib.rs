@@ -7,6 +7,11 @@
 //! - **Scoped** to a repository, and optionally to some of its branches (globs).
 //! - **Given only to the jobs that ask** for them by name (`secrets: [DEPLOY_TOKEN]`).
 //! - **Masked** in the logs: every line a job writes has their values replaced.
+//!
+//! The same key derives the key of the folders a repository keeps on the server
+//! ([`Vault::folders_key`]), which [`files`] encrypts them with.
+
+pub mod files;
 
 use std::path::Path;
 
@@ -63,6 +68,8 @@ pub fn valid_name(name: &str) -> bool {
 /// The key that seals and opens the secrets.
 pub struct Vault {
     cipher: Aes256Gcm,
+    /// The key itself, to derive others from.
+    key: [u8; 32],
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -88,12 +95,14 @@ impl Vault {
         let bytes = unhex(text).filter(|b| b.len() == 32).ok_or(
             "the secrets key must be 32 bytes in hexadecimal (64 digits): openssl rand -hex 32",
         )?;
-        let key: &Key<Aes256Gcm> = bytes
+        let raw: [u8; 32] = bytes
             .as_slice()
             .try_into()
             .map_err(|_| "the secrets key must be 32 bytes".to_owned())?;
+        let key: &Key<Aes256Gcm> = (&raw).into();
         Ok(Vault {
             cipher: Aes256Gcm::new(key),
+            key: raw,
         })
     }
 
@@ -116,6 +125,24 @@ impl Vault {
         }
         write_private(file, &text).map_err(|e| format!("{}: {e}", file.display()))?;
         Vault::from_hex(&text)
+    }
+
+    /// The key the folders of `repository` are encrypted with on the server (HMAC-SHA256
+    /// of the repository under the key of the server), in hexadecimal: another for each
+    /// repository, never written down, given to the agents with the jobs that keep them.
+    pub fn folders_key(&self, repository: &str) -> Value {
+        use hmac::{KeyInit as _, Mac};
+        let mut mac =
+            hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.key).expect("any key length");
+        mac.update(b"runix-folders\n");
+        mac.update(repository.as_bytes());
+        Value(
+            mac.finalize()
+                .into_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        )
     }
 
     fn aad(repository: &str, name: &str) -> Vec<u8> {
@@ -237,6 +264,20 @@ pub fn mask(text: &str, values: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_repository_has_its_own_key_of_folders() {
+        let vault = Vault::from_hex(&"ab".repeat(32)).unwrap();
+        let a = vault.folders_key("https://github.com/acme/app.git");
+        let b = vault.folders_key("https://github.com/acme/tool.git");
+        assert_eq!(a.0.len(), 64);
+        assert!(a.0.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a.0, b.0);
+        assert_eq!(a.0, vault.folders_key("https://github.com/acme/app.git").0);
+        // Another server, another key.
+        let other = Vault::from_hex(&"cd".repeat(32)).unwrap();
+        assert_ne!(a.0, other.folders_key("https://github.com/acme/app.git").0);
+    }
 
     fn vault() -> Vault {
         Vault::from_hex(&"2a".repeat(32)).unwrap()

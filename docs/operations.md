@@ -20,7 +20,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   server stops.
 - **Files** (`--data`): the artifacts, stored once by SHA-256 under `artifacts/`, and the
   key of the secrets, `secrets.key`, created on the first start. Keep it: without it,
-  the secrets cannot be decrypted. And the key the releases are signed with,
+  the secrets cannot be decrypted, nor the folders the jobs keep (each repository's are
+  encrypted under a key derived from it; a new key only means their jobs start without
+  them). And the key the releases are signed with,
   `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
   makes new signatures, and the old releases then check only with the old public key.
   And `folders.json`: the archives of the folders jobs keep (`cache: { directories }`),

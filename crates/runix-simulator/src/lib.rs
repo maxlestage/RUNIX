@@ -447,6 +447,7 @@ mod tests {
         .unwrap();
         let plan = runix_workflow::plan(&workflow, &Default::default());
         Assignment {
+            folders_key: None,
             task: Task {
                 pipeline: 1,
                 job: 0,

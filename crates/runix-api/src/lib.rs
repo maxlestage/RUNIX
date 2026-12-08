@@ -2416,6 +2416,11 @@ async fn next(
                         peers,
                         git,
                         cache: shared,
+                        folders_key: planned
+                            .folders
+                            .as_ref()
+                            .and(server.vault.as_ref().ok())
+                            .map(|vault| vault.folders_key(&pipeline.source.repository)),
                     };
                     let started = format!(
                         "job {} of pipeline {} (attempt {})",
