@@ -627,3 +627,151 @@ fn a_token_limited_to_projects_hears_of_their_pipelines_only() {
         "{events:#?}"
     );
 }
+
+/// The events of `server` as server-sent events, as `token`: each `data:` line read
+/// back as an [`Event`], sent on as it arrives.
+fn subscribe(server: &str, token: &str, query: &str) -> std::sync::mpsc::Receiver<Event> {
+    use std::io::BufRead;
+    let response = http()
+        .get(format!("{server}{}{query}", protocol::EVENTS))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "text/event-stream")
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-type"].to_str().unwrap(),
+        "text/event-stream"
+    );
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(response.into_body().into_reader());
+        for line in reader.lines() {
+            let Ok(line) = line else { return };
+            if let Some(data) = line.strip_prefix("data: ") {
+                let event: Event = serde_json::from_str(data).unwrap();
+                assert_eq!(serde_json::to_string(&event).unwrap(), data);
+                if send.send(event).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    receive
+}
+
+/// The events received until `done` says so (at most a minute).
+fn until(
+    events: &std::sync::mpsc::Receiver<Event>,
+    seen: &mut Vec<Event>,
+    done: impl Fn(&[Event]) -> bool,
+) {
+    let start = Instant::now();
+    while !done(seen) {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "timed out; received {seen:#?}"
+        );
+        if let Ok(event) = events.recv_timeout(Duration::from_millis(100)) {
+            seen.push(event);
+        }
+    }
+}
+
+#[test]
+fn the_same_events_are_sent_as_server_sent_events() {
+    let server = start("sse");
+    let workflow = "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n";
+    runix_runner::Client::new(&server)
+        .register(&Register {
+            token: TOKEN.into(),
+            name: "idle".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            profile: profile(),
+        })
+        .unwrap();
+    let ours = submit(
+        &server,
+        workflow,
+        "https://github.com/acme/app.git",
+        "abc123",
+    );
+    let pipelines = |events: &[Event]| -> Vec<u64> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Pipeline { pipeline, .. } => Some(*pipeline),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // At first the pipelines not done and the agent; then what changes, as it changes.
+    let owner = subscribe(&server, TOKEN, "");
+    let mut events = Vec::new();
+    until(&owner, &mut events, |e| {
+        pipelines(e) == [ours] && e.iter().any(|e| matches!(e, Event::Runner { .. }))
+    });
+    assert!(events.iter().any(|e| matches!(e,
+        Event::Job { pipeline, state: JobState::Queued, .. } if *pipeline == ours)));
+    let theirs = submit(&server, workflow, "git@github.com:other/app.git", "abc123");
+    until(&owner, &mut events, |e| {
+        e.iter().any(|e| {
+            matches!(e,
+            Event::Job { pipeline, state: JobState::Queued, .. } if *pipeline == theirs)
+        })
+    });
+    assert!(pipelines(&events).contains(&theirs));
+
+    // A token limited to a project: its pipeline only, and no agent.
+    let acme = post(
+        &server,
+        TOKEN,
+        protocol::TOKENS,
+        &json!({ "name": "acme-ci", "role": "developer", "projects": ["acme/*"] }),
+    )["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let limited = subscribe(&server, &acme, "");
+    let mut events = Vec::new();
+    until(&limited, &mut events, |e| pipelines(e) == [ours]);
+    std::thread::sleep(Duration::from_millis(600));
+    events.extend(limited.try_iter());
+    assert_eq!(pipelines(&events), [ours], "{events:#?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Runner { .. })),
+        "{events:#?}"
+    );
+
+    // One pipeline asked for: all of it.
+    let one = subscribe(&server, TOKEN, &format!("?pipeline={theirs}&logs=true"));
+    let mut events = Vec::new();
+    until(&one, &mut events, |e| {
+        e.iter()
+            .any(|e| matches!(e, Event::Job { pipeline, .. } if *pipeline == theirs))
+    });
+    assert_eq!(pipelines(&events), [theirs]);
+
+    // Neither a WebSocket nor server-sent events asked for, or no token: refused.
+    let plain = http()
+        .get(format!("{server}{}", protocol::EVENTS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert!(plain.status().is_client_error(), "{}", plain.status());
+    let anonymous = http()
+        .get(format!("{server}{}", protocol::EVENTS))
+        .header("Accept", "text/event-stream")
+        .call()
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    let other = http()
+        .get(format!("{server}{}?pipeline={theirs}", protocol::EVENTS))
+        .header("Authorization", format!("Bearer {acme}"))
+        .header("Accept", "text/event-stream")
+        .call()
+        .unwrap();
+    assert_eq!(other.status(), 403);
+}
