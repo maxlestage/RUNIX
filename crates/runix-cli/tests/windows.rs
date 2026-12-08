@@ -45,6 +45,7 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
       network: none
     steps:
       - run: |
+          Write-Output "location $(Get-Location)"
           Set-Content -Path made.txt -Value made-in-workspace
           Get-Content made.txt
           Set-Content -Path (Join-Path $env:TEMP made.txt) -Value made-in-temp

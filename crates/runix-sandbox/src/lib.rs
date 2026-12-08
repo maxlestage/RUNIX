@@ -2091,6 +2091,15 @@ mod imp {
                 *slot = handle;
             }
             let mut command = wide(line);
+            // Its folder by its long name: inside, a short one (`RUNNER~1`) cannot be read
+            // back, the folders above it being closed to it.
+            let folder = std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .ok()
+                .map(|dir| {
+                    let text = dir.display().to_string();
+                    wide(text.strip_prefix(r"\\?\").unwrap_or(&text))
+                });
             let mut process = PROCESS_INFORMATION::default();
             let created = updated != 0
                 && CreateProcessW(
@@ -2101,7 +2110,7 @@ mod imp {
                     1,
                     EXTENDED_STARTUPINFO_PRESENT,
                     std::ptr::null(),
-                    std::ptr::null(),
+                    folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
                     &info.StartupInfo,
                     &mut process,
                 ) != 0;
