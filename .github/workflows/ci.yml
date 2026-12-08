@@ -35,7 +35,7 @@ jobs:
         run: cargo test --workspace
       # The runner is not root: there, the network of a job cannot be cut by a namespace
       # of its own, and these tests say so and stop. Run again as root, they must run.
-      - name: Isolation as root (namespaces, allow-lists, the network of a fork)
+      - name: Isolation as root (namespaces, allow-lists, system calls, the network of a fork)
         run: |
           set -euo pipefail
           cargo test -p runix-sandbox -p runix-executor -p runix-api \

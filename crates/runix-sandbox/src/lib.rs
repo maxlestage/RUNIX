@@ -35,6 +35,10 @@
 //!   It is after the fact too, and only its workspace counts: what it writes elsewhere
 //!   (`/tmp`, a cache of its own) is not held.
 //!
+//! - **system calls** (Linux, an agent that is root): a seccomp filter ([`seccomp`]) on
+//!   each of its commands refuses those that reach beyond the job: mounts, namespaces,
+//!   kernel modules, reboot, the clock, BPF, the memory of other processes…
+//!
 //! - **on Windows**: a Job Object of its own, that every command of the job joins as
 //!   soon as it starts (and what it starts after): memory beyond its limit is refused,
 //!   a process beyond its limit is not created, its CPUs are a hard cap, and what it
@@ -44,6 +48,8 @@
 //! enforced, and why.
 
 pub mod egress;
+#[cfg(target_os = "linux")]
+pub mod seccomp;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -120,6 +126,8 @@ pub struct Sandbox {
     seen_full: u64,
     /// Where it has a limit of disk: the watcher of its workspace.
     disk: Option<Watch>,
+    /// Its commands start under the seccomp filter.
+    syscalls: bool,
 }
 
 /// The watcher of the process groups of a job: its memory and processes, read every
@@ -183,6 +191,7 @@ impl Sandbox {
             watch: None,
             seen_full: 0,
             disk: None,
+            syscalls: false,
         };
         let processes = limits.processes.unwrap_or(PROCESSES);
         let mut wanted = Vec::new();
@@ -283,6 +292,17 @@ impl Sandbox {
                 Err(why) => sandbox.missing.push(format!("no network: {why}")),
             }
         }
+        #[cfg(target_os = "linux")]
+        match seccomp::probe() {
+            Ok(refused) => {
+                sandbox.syscalls = true;
+                sandbox.enforced.push(format!(
+                    "{refused} system calls refused (a seccomp filter: mount, unshare, setns, \
+                     a clone into a namespace, kernel modules, reboot, BPF…)"
+                ));
+            }
+            Err(why) => sandbox.missing.push(format!("system calls: {why}")),
+        }
         if sandbox.groups.is_none() && cfg!(unix) {
             sandbox
                 .enforced
@@ -331,6 +351,11 @@ impl Sandbox {
             self.network,
             self.namespace.as_ref(),
         );
+        // Last, once in its group and its network.
+        #[cfg(target_os = "linux")]
+        if self.syscalls {
+            seccomp::apply(&mut command);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -812,6 +837,15 @@ pub fn capabilities() -> String {
         }
         Err(why) => {
             let _ = write!(text, "; no network: not enforced ({why})");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    match seccomp::probe() {
+        Ok(refused) => {
+            let _ = write!(text, "; system calls: {refused} refused (seccomp)");
+        }
+        Err(why) => {
+            let _ = write!(text, "; system calls: not filtered ({why})");
         }
     }
     text
@@ -1641,6 +1675,7 @@ mod tests {
             watch: None,
             seen_full: 0,
             disk: None,
+            syscalls: false,
         };
         assert_eq!(
             sandbox.report(),
