@@ -2,7 +2,8 @@
 //! network (`network: none`) runs its steps in an AppContainer of its own, each started by
 //! `runix` itself run again; a server of the machine is out of its reach, while the same
 //! step in a job with network reaches it, and it writes its workspace and its temporary
-//! folder, in PowerShell as in `cmd`.
+//! folder, in PowerShell as in `cmd`; PowerShell starts in its workspace, the root of a
+//! drive of its own.
 #![cfg(windows)]
 
 use std::io::{Read as _, Write as _};
@@ -101,6 +102,22 @@ fn a_job_without_network_runs_in_an_appcontainer_of_its_own() {
         assert!(stdout.contains(written), "{written}: {stdout}");
     }
     assert!(stdout.contains("✗ offline failed at step 3"), "{stdout}");
+    // PowerShell starts in its workspace, the root of a drive of its own, and cannot even
+    // list what is above it.
+    let probe = |what: &str| stdout.lines().any(|l| l.contains(&format!("probe {what}")));
+    let profile = std::env::var("USERPROFILE").unwrap();
+    for dir in ["C:\\", "C:\\Users", &profile] {
+        assert!(probe(&format!("list {dir} refused")), "{dir}: {stdout}");
+    }
+    let workspace = stdout
+        .lines()
+        .find_map(|l| l.split_once("probe workspace ").map(|(_, w)| w))
+        .unwrap_or_default();
+    let root = workspace.split(' ').next().unwrap_or_default();
+    assert!(
+        root.len() == 3 && root.ends_with(":\\") && workspace.contains(&format!("location {root}")),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("✗ offline-cmd failed at step 2"),
         "{stdout}"
