@@ -200,6 +200,18 @@ impl Mirror {
         }
     }
 
+    /// The file is kept, in the folder or in the bucket.
+    pub fn has(&self, relative: &str) -> bool {
+        let Ok(path) = self.path(relative) else {
+            return false;
+        };
+        path.is_file()
+            || self
+                .bucket
+                .as_ref()
+                .is_some_and(|b| matches!(b.object_size(&self.key(relative)), Ok(Some(_))))
+    }
+
     /// Removes a kept file, from the folder and the bucket.
     pub fn remove(&self, relative: &str) -> io::Result<()> {
         let path = self.path(relative)?;
