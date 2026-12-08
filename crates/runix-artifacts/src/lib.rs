@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod bucket;
+pub mod bundle;
 mod mirror;
 pub use bucket::{Bucket, Usage};
 pub use mirror::Mirror;

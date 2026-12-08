@@ -45,6 +45,9 @@ tower = { version = "0.5", features = ["util"] }
 ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]
+flate2 = "1.1"
+tar = "0.4"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 serde = { version = "1", features = ["derive"] }
 runix-plugin = { path = "../runix-plugin" }
 runix-simulator = { path = "../runix-simulator" }

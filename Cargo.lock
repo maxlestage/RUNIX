@@ -2680,6 +2680,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "hmac",
@@ -2710,6 +2711,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tokio",
  "tokio-util",
  "tower",
@@ -2717,18 +2719,22 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.30.0",
  "ureq",
+ "zip",
 ]
 
 [[package]]
 name = "runix-artifacts"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "jiff",
  "rusty-s3",
  "serde",
  "sha2",
+ "tar",
  "ureq",
  "url",
+ "zip",
 ]
 
 [[package]]

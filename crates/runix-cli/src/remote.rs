@@ -5962,9 +5962,133 @@ pub fn download_artifacts(
     done(result, paint)
 }
 
+/// What `runix artifacts archive` is asked for.
+pub struct Bundled {
+    pub pipeline: u64,
+    pub job: Option<String>,
+    pub artifact: Option<String>,
+    pub output: Option<PathBuf>,
+}
+
+/// The format of an archive, from its name: `zip` or `tar.gz`.
+fn bundle_format(output: &Path) -> Result<&'static str, String> {
+    let name = output
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.ends_with(".zip") {
+        Ok("zip")
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        Ok("tar.gz")
+    } else {
+        Err(format!(
+            "{}: name it .zip, .tar.gz or .tgz, its format follows",
+            output.display()
+        ))
+    }
+}
+
+/// `runix artifacts archive`.
+pub fn archive_artifacts(
+    server: &str,
+    token: Option<String>,
+    bundled: Bundled,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| -> Result<(), String> {
+        let Bundled {
+            pipeline,
+            job,
+            artifact,
+            output,
+        } = bundled;
+        let output =
+            output.unwrap_or_else(|| PathBuf::from(format!("pipeline-{pipeline}-artifacts.zip")));
+        let format = bundle_format(&output)?;
+        let mut url = format!(
+            "{}{}/archive?format={format}",
+            calls.server,
+            protocol::pipeline(pipeline)
+        );
+        if let Some(job) = &job {
+            url.push_str(&format!("&job={}", query_value(job)));
+        }
+        if let Some(name) = &artifact {
+            url.push_str(&format!("&name={}", query_value(name)));
+        }
+        // Read the body without a limit of time: an archive can be large.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(300)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent
+            .get(&url)
+            .header("Authorization", &calls.auth)
+            .call()
+            .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+        let code = response.status().as_u16();
+        if code != 200 {
+            let text = response.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!("refused ({code}): {}", text.trim()));
+        }
+        // Beside it first: an archive cut short or changed never takes its place.
+        let partial = output.with_file_name(format!(
+            ".{}.part",
+            output
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let made = std::fs::File::create(&partial)
+            .and_then(|mut out| {
+                std::io::copy(&mut response.body_mut().as_reader(), &mut out)?;
+                out.sync_all()
+            })
+            .map_err(|e| format!("{}: {e}", output.display()))
+            .and_then(|()| runix_artifacts::bundle::check(&partial))
+            .and_then(|checked| {
+                std::fs::rename(&partial, &output)
+                    .map_err(|e| format!("{}: {e}", output.display()))?;
+                Ok(checked)
+            });
+        let checked = match made {
+            Ok(checked) => checked,
+            Err(e) => {
+                let _ = std::fs::remove_file(&partial);
+                return Err(e);
+            }
+        };
+        let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "{} {} · {} file{} ({}), each checked against its SHA-256 · {}",
+            paint.ok("✓"),
+            output.display(),
+            checked.files,
+            if checked.files == 1 { "" } else { "s" },
+            crate::size(checked.bytes),
+            crate::size(size)
+        );
+        Ok(())
+    })();
+    done(result, paint)
+}
+
 #[cfg(test)]
 mod download_tests {
     use super::*;
+
+    #[test]
+    fn the_format_of_an_archive_follows_its_name() {
+        assert_eq!(bundle_format(Path::new("a/b.zip")), Ok("zip"));
+        assert_eq!(bundle_format(Path::new("B.TAR.GZ")), Ok("tar.gz"));
+        assert_eq!(bundle_format(Path::new("b.tgz")), Ok("tar.gz"));
+        assert!(bundle_format(Path::new("b.tar")).is_err());
+    }
 
     #[test]
     fn a_file_of_an_artifact_never_goes_outside_the_folder() {

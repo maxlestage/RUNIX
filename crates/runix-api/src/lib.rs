@@ -1083,6 +1083,10 @@ fn routes(server: Server) -> Router {
             axum::routing::put(artifacts::put).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(
+            "/api/v1/pipelines/{pipeline}/archive",
+            get(artifacts::archive),
+        )
+        .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}",
             get(artifacts::api_download),
         )
