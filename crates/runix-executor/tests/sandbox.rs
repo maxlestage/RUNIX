@@ -80,7 +80,17 @@ fn a_job_on_the_machine_is_held_to_its_resources() {
             && l.contains("; disk 1 GB in its workspace (measured every 1 s)")),
         "{lines:#?}"
     );
-    assert!(!said(&lines, "runix: sandbox: not enforced"), "{lines:#?}");
+    // All held, but the system calls where the agent is not root (they are not filtered
+    // there, and the log says so).
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("runix: sandbox: not enforced")
+                && !l.starts_with(
+                    "runix: sandbox: not enforced: system calls: the agent is not root"
+                )),
+        "{lines:#?}"
+    );
     // Held by a control group, or else watched.
     assert!(
         said(

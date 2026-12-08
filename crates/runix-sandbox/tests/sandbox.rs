@@ -62,7 +62,8 @@ fn memory_beyond_the_limit_is_killed_and_said() {
         "{report:?}"
     );
     assert!(
-        !report.iter().any(|l| l.contains("not enforced")),
+        !report.iter().any(|l| l.contains("not enforced")
+            && !l.contains("not enforced: system calls: the agent is not root")),
         "{report:?}"
     );
     // Within the limit: fine.
@@ -231,7 +232,12 @@ fn too_many_processes_without_a_group_are_stopped_and_said() {
         );
         return;
     }
-    let report = sandbox.report();
+    // The system calls are not filtered where the agent is not root: said apart.
+    let report: Vec<String> = sandbox
+        .report()
+        .into_iter()
+        .filter(|l| !l.contains("not enforced: system calls: the agent is not root"))
+        .collect();
     assert_eq!(
         report,
         [
@@ -659,4 +665,47 @@ fn a_host_of_the_internet_it_may_reach() {
         let (code, _, _) = run_fenced(&sandbox, "getent hosts github.com");
         assert_ne!(code, Some(0), "the job resolved a name");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_calls_beyond_the_job_are_refused() {
+    let sandbox = Sandbox::new(&name("syscalls"), &Limits::default());
+    let report = sandbox.report().join("\n");
+    if !report.contains("system calls refused (a seccomp filter") {
+        return skip(&report);
+    }
+    // Each command of the job, and what it starts, is under the filter.
+    let out = sh(&sandbox, "grep '^Seccomp:' /proc/self/status");
+    assert_eq!(text(&out.stdout).trim(), "Seccomp:\t2", "{out:?}");
+    // What a job does still works: processes, pipes, files, an exit code.
+    let out = sh(
+        &sandbox,
+        "echo hello | tr a-z A-Z; ls / > /dev/null; (exit 3); echo $?",
+    );
+    assert_eq!(text(&out.stdout), "HELLO\n3\n", "{out:?}");
+    // What reaches beyond it does not, even as root.
+    let dir = std::env::temp_dir().join(name("syscalls-mount"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for script in [
+        "unshare --net true".to_owned(),
+        "unshare --mount true".to_owned(),
+        format!("mount -t tmpfs none {}", dir.display()),
+        "nsenter --target 1 --net true".to_owned(),
+    ] {
+        let out = sh(&sandbox, &script);
+        assert!(!out.status.success(), "{script}: {out:?}");
+        let said = text(&out.stderr).to_lowercase();
+        assert!(
+            said.contains("not permitted") || said.contains("permission denied"),
+            "{script}: {said}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // Without the sandbox, the same root may.
+    let out = Command::new("unshare")
+        .args(["--net", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
 }

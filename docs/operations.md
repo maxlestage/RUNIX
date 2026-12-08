@@ -275,7 +275,16 @@ made under the agent's, an agent run as root makes it under `/sys/fs/cgroup/runi
 instead (a group that holds no process, as Docker does with its own); the sandbox
 checks that a process joins the group before the job starts; a network namespace of its own
 for `network: none` (a user namespace first, where the agent is not root and the system
-allows one); and every process it leaves running stopped at its end. What the system
+allows one); every process it leaves running stopped at its end; and, where the agent
+is root, a seccomp filter on each of its commands (and what they start) that refuses,
+with `EPERM`, the system calls that reach beyond the job: `mount` and the other calls of
+mounts, `unshare`, `setns`, a `clone` into a new namespace (`clone3` answers `ENOSYS`, so
+that the C library uses `clone`), kernel modules, `kexec`, `reboot`, the swap, the clock,
+the keyrings, `bpf`, `perf_event_open`, the memory of other processes
+(`process_vm_readv`), `userfaultfd`, the kernel log, opening by handle, `pivot_root`, the
+I/O ports, and any call of another architecture (32-bit calls on x86-64). It is set
+without `no_new_privs`, so `sudo` still works; an agent that is not root sets none, and
+the log says so. What the system
 does not allow is said in the log of the job (`sandbox: not enforced: …`), and the job
 runs anyway; `runix agent status` says what this machine can hold a job to. On a Mac,
 `network: none` runs every command of the job under a Seatbelt profile

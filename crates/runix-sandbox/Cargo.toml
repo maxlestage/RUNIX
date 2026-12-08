@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The sandbox of a RUNIX job that runs on its machine: its memory, CPUs and processes held in a cgroup of its own (v1 or v2), no network in a namespace of its own, or only the hosts of its allow-list through a proxy of its own, the processes it leaves behind stopped, on Windows a Job Object of its own, and what cannot be enforced said."
+description = "The sandbox of a RUNIX job that runs on its machine: its memory, CPUs and processes held in a cgroup of its own (v1 or v2), no network in a namespace of its own, or only the hosts of its allow-list through a proxy of its own, the system calls beyond the job refused by a seccomp filter, the processes it leaves behind stopped, on Windows a Job Object of its own, and what cannot be enforced said."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [target.'cfg(unix)'.dependencies]
