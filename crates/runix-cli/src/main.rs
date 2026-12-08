@@ -741,6 +741,11 @@ enum Command {
         /// everybody, without a token: for a public repository.
         #[arg(long)]
         public_badges: bool,
+        /// Policy: the hashes the files of the artifacts get beside their SHA-256,
+        /// computed by the server from the bytes it holds: sha512, sha3-256, blake3
+        /// (comma-separated). Given with each file, its downloads and the archives.
+        #[arg(long, value_name = "HASH,…", value_delimiter = ',')]
+        artifact_hashes: Vec<runix_artifacts::Hash>,
         /// A token of the Git forge allowed to set commit statuses (better:
         /// RUNIX_FORGE_TOKEN): the pipelines started by its webhooks report their state
         /// on their commit, and on their pull request.
@@ -4567,6 +4572,7 @@ fn main() -> ExitCode {
             fork_hosts,
             quotas,
             public_badges,
+            artifact_hashes,
             forge_token,
             public_url,
             notify,
@@ -4622,6 +4628,7 @@ fn main() -> ExitCode {
                 fork_hosts,
                 quotas,
                 public_badges,
+                artifact_hashes,
                 forge_token,
                 oidc: match (oidc_issuer, oidc_client_id) {
                     (Some(issuer), Some(client_id)) => {

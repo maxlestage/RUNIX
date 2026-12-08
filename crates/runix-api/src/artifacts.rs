@@ -111,11 +111,43 @@ fn put_error(e: PutError) -> Response {
 
 /// The artifacts an agent reports, kept only when every file is in the store with the
 /// size announced; the others are dropped, and the log says so.
+/// The SHA-256 of the files of `artifacts`, each with the other hashes the policy asks
+/// for, computed from the bytes the server holds (none asked: nothing read).
+pub(crate) async fn hash(server: &crate::Server, artifacts: &[StoredArtifact]) -> Hashed {
+    let wanted = server.config.policy.artifact_hashes.clone();
+    if wanted.is_empty() {
+        return Hashed::new();
+    }
+    let all: std::collections::BTreeSet<String> = artifacts
+        .iter()
+        .flat_map(|a| a.files.iter().map(|f| f.sha256.clone()))
+        .collect();
+    let store = server.store.clone();
+    tokio::task::spawn_blocking(move || {
+        all.into_iter()
+            .filter_map(|sha256| {
+                let local = store.checked(&sha256).ok()?;
+                let mut file = std::fs::File::open(local).ok()?;
+                let (read, _, hashes) = runix_artifacts::digests(&mut file, &wanted).ok()?;
+                (read == sha256).then_some((sha256, hashes))
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The other hashes of the files, by their SHA-256.
+pub(crate) type Hashed =
+    std::collections::HashMap<String, std::collections::BTreeMap<String, String>>;
+
 pub(crate) fn accept(
     server: &crate::Server,
     artifacts: Vec<StoredArtifact>,
+    hashed: &Hashed,
     log: &mut Vec<Line>,
 ) -> Vec<StoredArtifact> {
+    let wanted = &server.config.policy.artifact_hashes;
     artifacts
         .into_iter()
         .filter(|artifact| {
@@ -142,6 +174,34 @@ pub(crate) fn accept(
         .collect::<Vec<_>>()
         .into_iter()
         .map(|mut artifact| {
+            // Its other hashes are those the server computed, never what the agent says.
+            for file in &mut artifact.files {
+                file.hashes = hashed.get(&file.sha256).cloned().unwrap_or_default();
+            }
+            if !wanted.is_empty() {
+                let labels: Vec<&str> = wanted.iter().map(|h| h.label()).collect();
+                let without = artifact
+                    .files
+                    .iter()
+                    .filter(|f| f.hashes.len() < wanted.len())
+                    .count();
+                log.push(Line::now(
+                    Stream::Runix,
+                    if without == 0 {
+                        format!(
+                            "artifact {}: its files hashed with {} too, as the policy asks",
+                            artifact.name,
+                            labels.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "artifact {}: {without} of its files could not be hashed with {}",
+                            artifact.name,
+                            labels.join(", ")
+                        )
+                    },
+                ));
+            }
             artifact.leaks = leaks(server, &artifact);
             if !artifact.leaks.is_empty() {
                 log.push(Line::now(
@@ -289,6 +349,15 @@ pub(crate) async fn download(
     if let Ok(v) = HeaderValue::from_str(&file.sha256) {
         headers.insert("x-checksum-sha256", v);
     }
+    for hash in runix_artifacts::Hash::ALL {
+        if let Some(v) = file
+            .hashes
+            .get(hash.name())
+            .and_then(|v| HeaderValue::from_str(v).ok())
+        {
+            headers.insert(hash.header(), v);
+        }
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -409,6 +478,7 @@ pub(crate) async fn archive(
                         ),
                         file.sha256.clone(),
                         file.size,
+                        file.hashes.clone(),
                     ));
                 }
             }
@@ -427,15 +497,18 @@ pub(crate) async fn archive(
     let checked = tokio::task::spawn_blocking(move || {
         listed
             .into_iter()
-            .map(|(name, sha256, size)| match store.checked(&sha256) {
-                Ok(local) => Ok(runix_artifacts::bundle::Member {
-                    name,
-                    local,
-                    sha256,
-                    size,
-                }),
-                Err(e) => Err(format!("{name}: {e}")),
-            })
+            .map(
+                |(name, sha256, size, hashes)| match store.checked(&sha256) {
+                    Ok(local) => Ok(runix_artifacts::bundle::Member {
+                        name,
+                        local,
+                        sha256,
+                        size,
+                        hashes,
+                    }),
+                    Err(e) => Err(format!("{name}: {e}")),
+                },
+            )
             .collect::<Result<Vec<runix_artifacts::bundle::Member>, String>>()
     })
     .await;

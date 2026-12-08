@@ -64,6 +64,8 @@ pub struct ServerOptions {
     /// `--quota`.
     pub quotas: Vec<runix_api::Quota>,
     pub public_badges: bool,
+    /// `--artifact-hashes`.
+    pub artifact_hashes: Vec<runix_artifacts::Hash>,
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
     pub notify: Option<PathBuf>,
@@ -137,6 +139,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         fork_hosts,
         quotas,
         public_badges,
+        artifact_hashes,
         forge_token,
         public_url,
         notify,
@@ -229,6 +232,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         peers,
         git_credentials,
         quotas,
+        artifact_hashes,
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint
@@ -5811,6 +5815,32 @@ fn inside(to: &Path, artifact: &str, path: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// The other hashes the server gave a file (`--artifact-hashes`), checked against
+/// those of the bytes received.
+fn other_hashes(local: &Path, file: &runix_artifacts::StoredFile) -> Result<(), String> {
+    let hashes: Vec<runix_artifacts::Hash> = runix_artifacts::Hash::ALL
+        .into_iter()
+        .filter(|h| file.hashes.contains_key(h.name()))
+        .collect();
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let mut opened = std::fs::File::open(local).map_err(|e| e.to_string())?;
+    let (_, _, read) = runix_artifacts::digests(&mut opened, &hashes).map_err(|e| e.to_string())?;
+    for hash in hashes {
+        let (got, kept) = (&read[hash.name()], &file.hashes[hash.name()]);
+        if got != kept {
+            return Err(format!(
+                "its {} is {}, not {} as kept by the server",
+                hash.label(),
+                &got[..got.len().min(12)],
+                &kept[..kept.len().min(12)]
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `runix artifacts download`.
 pub fn download_artifacts(
     server: &str,
@@ -5906,7 +5936,8 @@ pub fn download_artifacts(
                     })
                     .and_then(|sha| {
                         if sha == file.sha256 {
-                            Ok(())
+                            other_hashes(&partial, file)
+                                .map_err(|e| format!("{}/{}: {e}", artifact.name, file.path))
                         } else {
                             Err(format!(
                                 "{}/{}: its SHA-256 is {}, not {} as kept by the server",
@@ -6064,8 +6095,15 @@ pub fn archive_artifacts(
             }
         };
         let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+        let mut labels = vec!["SHA-256"];
+        labels.extend(checked.hashes.iter().map(|h| h.label()));
+        let labels = match labels.split_last() {
+            Some((last, [])) => (*last).to_owned(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
         println!(
-            "{} {} · {} file{} ({}), each checked against its SHA-256 · {}",
+            "{} {} · {} file{} ({}), each checked against its {labels} · {}",
             paint.ok("✓"),
             output.display(),
             checked.files,
@@ -6081,6 +6119,30 @@ pub fn archive_artifacts(
 #[cfg(test)]
 mod download_tests {
     use super::*;
+
+    #[test]
+    fn a_file_downloaded_has_the_other_hashes_the_server_gave_it() {
+        let local = std::env::temp_dir().join(format!("runix-hashes-{}", std::process::id()));
+        std::fs::write(&local, "abc").unwrap();
+        let mut file = runix_artifacts::StoredFile {
+            path: "abc".into(),
+            sha256: runix_artifacts::sha256_of(&local).unwrap(),
+            size: 3,
+            hashes: Default::default(),
+        };
+        assert_eq!(other_hashes(&local, &file), Ok(()));
+        file.hashes.insert(
+            "blake3".into(),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85".into(),
+        );
+        assert_eq!(other_hashes(&local, &file), Ok(()));
+        file.hashes.insert("sha512".into(), "00".repeat(64));
+        assert_eq!(
+            other_hashes(&local, &file),
+            Err("its SHA-512 is ddaf35a19361, not 000000000000 as kept by the server".into())
+        );
+        let _ = std::fs::remove_file(local);
+    }
 
     #[test]
     fn the_format_of_an_archive_follows_its_name() {

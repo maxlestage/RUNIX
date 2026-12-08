@@ -170,6 +170,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         artifacts: vec![runix_runner::protocol::StoredArtifact {
             name: "logs".into(),
             files: vec![runix_runner::protocol::StoredFile {
+                hashes: Default::default(),
                 path: "build/report.txt".into(),
                 sha256: "ab".repeat(32),
                 size: 42,

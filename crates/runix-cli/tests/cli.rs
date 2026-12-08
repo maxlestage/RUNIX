@@ -1476,12 +1476,15 @@ fn an_artifact_signed_by_the_server_is_verified() {
         )
     };
     let data = dir.join("server-data");
+    // Its policy: SHA3-256 too, beside the SHA-256.
     let mut server = spawn(&[
         "server",
         "--listen",
         "127.0.0.1:0",
         "--data",
         data.to_str().unwrap(),
+        "--artifact-hashes",
+        "sha3-256",
     ]);
     let mut first = String::new();
     let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
@@ -1672,7 +1675,7 @@ fn an_artifact_signed_by_the_server_is_verified() {
         let said = text(&out.stdout);
         assert!(
             said.starts_with(&format!(
-                "✓ {output} · 2 files (0.0 MB), each checked against its SHA-256 · "
+                "✓ {output} · 2 files (0.0 MB), each checked against its SHA-256 and SHA3-256 · "
             )),
             "{said}"
         );

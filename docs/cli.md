@@ -233,6 +233,7 @@ runix server --cache-retention 14d --cache-quota 5GB
 runix server --audit-retention 365d --audit-addresses masked
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --require-signed-artifacts
+runix server --artifact-hashes sha512,blake3
 runix server --isolate-forks
 runix server --fork-network restricted --fork-hosts github.com,*.crates.io
 runix server --quota acme=4 --quota '*=8'
@@ -291,8 +292,9 @@ the files against the signature of the server.
 (narrowed by `--job` and `--artifact`): ZIP or TAR.GZ as the name of `--output` says
 (`.zip`, `.tar.gz`, `.tgz`; `pipeline-ID-artifacts.zip` by default), each file at
 `JOB/ARTIFACT/PATH` with a `SHA256SUMS` beside them. It is written beside its place
-first, then every file in it is checked against `SHA256SUMS` (none missing, none more)
-before it takes its place; a server that finds one of its files damaged sends none.
+first, then every file in it is checked against `SHA256SUMS` (none missing, none more),
+and against `SHA512SUMS`, `SHA3-256SUMS` and `B3SUMS` when the server's policy put them
+there (`--artifact-hashes`), before it takes its place; a server that finds one of its files damaged sends none.
 
 With `--oidc-issuer`, people sign in to the web interface with an identity provider
 too (OpenID Connect): the server is its client `--oidc-client-id` (a confidential one

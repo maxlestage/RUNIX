@@ -165,6 +165,10 @@ pub struct Policy {
     /// The most jobs of an organisation (the owner of the projects of their pipelines)
     /// that run at once (`--quota acme=4`, `--quota '*=8'` for every other one).
     pub quotas: Vec<Quota>,
+    /// The hashes the files of the artifacts get beside their SHA-256
+    /// (`--artifact-hashes sha512,blake3`): computed by the server from the bytes it
+    /// holds, given with each file, its downloads and the archives.
+    pub artifact_hashes: Vec<runix_artifacts::Hash>,
 }
 
 /// The most jobs of an organisation that run at once.
@@ -266,6 +270,7 @@ impl Default for Policy {
             peers: Vec::new(),
             git_credentials: Vec::new(),
             quotas: Vec::new(),
+            artifact_hashes: Vec::new(),
         }
     }
 }
@@ -2564,6 +2569,9 @@ async fn finish(
     }): Json<Finish>,
 ) -> Response {
     let task = Task { pipeline, job };
+    // The hashes the policy asks for, from the bytes the server holds: before the lock,
+    // a large file takes time.
+    let hashed = artifacts::hash(&server, &artifacts).await;
     let mut inner = server.inner.lock().await;
     let me = match running_on(&mut inner, &headers, task, attempt) {
         // A machine cut off by a fault of the lab: its result is lost.
@@ -2612,7 +2620,7 @@ async fn finish(
             }
         };
         if status == Status::Passed {
-            let mut kept = artifacts::accept(&server, artifacts, &mut p.jobs[job].log);
+            let mut kept = artifacts::accept(&server, artifacts, &hashed, &mut p.jobs[job].log);
             let at = retention::now();
             for artifact in &mut kept {
                 artifact.kept_at = Some(at);

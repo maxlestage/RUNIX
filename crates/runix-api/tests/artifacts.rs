@@ -18,7 +18,7 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
-fn start(data: PathBuf) -> String {
+fn start(data: PathBuf, hashes: Vec<runix_artifacts::Hash>) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -31,7 +31,10 @@ fn start(data: PathBuf) -> String {
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
         otlp: None,
-        policy: runix_api::Policy::default(),
+        policy: runix_api::Policy {
+            artifact_hashes: hashes,
+            ..runix_api::Policy::default()
+        },
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
@@ -90,7 +93,11 @@ fn download(server: &str, path: &str, token: Option<&str>) -> (u16, Vec<u8>, Opt
 #[test]
 fn artifacts_go_from_the_agent_to_the_server_and_back() {
     let data = temp("data");
-    let server = start(data.clone());
+    // The policy asks for SHA-512 and BLAKE3 too.
+    let server = start(
+        data.clone(),
+        vec![runix_artifacts::Hash::Sha512, runix_artifacts::Hash::Blake3],
+    );
 
     // A repository whose jobs build two artifacts, one file being the same in both.
     let repo = temp("repo");
@@ -201,6 +208,38 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     assert_eq!(body, b"the binary\n");
     assert_eq!(sha.as_deref(), Some(app.sha256.as_str()));
     assert_eq!(download(&server, &url, None).0, 401);
+    // With the other hashes of the policy, computed by the server.
+    let (_, _, expected) = runix_artifacts::digests(
+        &mut &b"the binary\n"[..],
+        &[runix_artifacts::Hash::Sha512, runix_artifacts::Hash::Blake3],
+    )
+    .unwrap();
+    assert_eq!(app.hashes, expected);
+    assert_eq!(app.hashes["blake3"].len(), 64);
+    assert_eq!(app.hashes["sha512"].len(), 128);
+    let response = http()
+        .get(format!("{server}{url}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    for (header, hash) in [
+        ("x-checksum-sha512", "sha512"),
+        ("x-checksum-blake3", "blake3"),
+    ] {
+        assert_eq!(
+            response.headers().get(header).unwrap().to_str().unwrap(),
+            app.hashes[hash]
+        );
+    }
+    assert!(response.headers().get("x-checksum-sha3-256").is_none());
+    let (_, log, _) = download(&server, &protocol::log(task), Some(TOKEN));
+    let log = String::from_utf8(log).unwrap();
+    assert!(
+        log.contains(
+            "artifact release build: its files hashed with SHA-512, BLAKE3 too, as the policy asks"
+        ),
+        "{log}"
+    );
     // Only recorded files: no way out of the artifact.
     for wrong in [
         protocol::artifact_file(task, "release build", "../docs/NOTES.txt"),
@@ -296,6 +335,17 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
         .iter()
         .map(|(path, _)| format!("{}  {path}\n", sha(path)))
         .collect();
+    let listed = |hash: &str| -> String {
+        wanted
+            .iter()
+            .map(|(path, text)| {
+                let (_, _, h) =
+                    runix_artifacts::digests(&mut text.as_bytes(), &[hash.parse().unwrap()])
+                        .unwrap();
+                format!("{}  {path}\n", h[hash])
+            })
+            .collect()
+    };
     let unpacked = |zip: bool, body: Vec<u8>| -> Vec<(String, String)> {
         use std::io::Read;
         let mut found = Vec::new();
@@ -324,6 +374,8 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
         .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
         .collect();
     expected.push(("SHA256SUMS".into(), sums.clone()));
+    expected.push(("SHA512SUMS".into(), listed("sha512")));
+    expected.push(("B3SUMS".into(), listed("blake3")));
     expected.sort();
     for (query, zip) in [
         ("", true),
@@ -339,7 +391,8 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
             runix_artifacts::bundle::check(&file).unwrap(),
             runix_artifacts::bundle::Checked {
                 files: 3,
-                bytes: 33
+                bytes: 33,
+                hashes: vec![runix_artifacts::Hash::Sha512, runix_artifacts::Hash::Blake3]
             }
         );
         assert_eq!(unpacked(zip, body), expected, "{query}");
@@ -370,11 +423,16 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
         assert_eq!(code, 200, "{query}");
         unpacked(true, body).into_iter().map(|(n, _)| n).collect()
     };
-    assert_eq!(names("?job=docs"), ["SHA256SUMS", "docs/docs/NOTES.txt"]);
+    assert_eq!(
+        names("?job=docs"),
+        ["B3SUMS", "SHA256SUMS", "SHA512SUMS", "docs/docs/NOTES.txt"]
+    );
     assert_eq!(
         names("?name=release%20build&format=zip"),
         [
+            "B3SUMS",
             "SHA256SUMS",
+            "SHA512SUMS",
             "build/release build/NOTES.txt",
             "build/release build/bin/app"
         ]
@@ -420,7 +478,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
         body.contains("the archive is not made: build/release build/bin/app:"),
         "{body}"
     );
-    assert_eq!(names("?job=docs").len(), 2);
+    assert_eq!(names("?job=docs").len(), 4);
 
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
@@ -444,7 +502,7 @@ fn walk(dir: &std::path::Path) -> usize {
 #[test]
 fn the_server_refuses_a_file_that_is_not_what_it_claims() {
     let data = temp("refuse");
-    let server = start(data.clone());
+    let server = start(data.clone(), Vec::new());
     let mut agent = runix_runner::Client::new(&server);
     let profile = runix_runner_agent::Profile {
         machine: runix_runner_agent::Machine {

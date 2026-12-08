@@ -511,6 +511,7 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
                 .len();
             paths.insert(sha256.clone(), full);
             files.push(StoredFile {
+                hashes: Default::default(),
                 path: path.clone(),
                 sha256: sha256.clone(),
                 size,

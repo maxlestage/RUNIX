@@ -699,6 +699,22 @@ artifact is served, and a release that holds it published, only when its signatu
 holds: one kept before signatures, or changed in the database since, is refused (409),
 and the refusal says which.
 
+## Other hashes of the artifacts
+
+```sh
+runix server --artifact-hashes sha512,blake3
+```
+
+Beside its SHA-256, each file of an artifact gets the hashes the policy names: `sha512`,
+`sha3-256`, `blake3`. The server computes them from the bytes it holds, when the job
+ends (never what the agent says), and the log of the job says so. They are given with
+each file (`hashes` in the API, `runix artifacts list --json`), in the headers of its
+download (`X-Checksum-Sha512`, `X-Checksum-Sha3-256`, `X-Checksum-Blake3`) and in the
+archives of the pipeline (`SHA512SUMS`, `SHA3-256SUMS`, `B3SUMS`, as `sha512sum`,
+`sha3sum -a 256` and `b3sum` read them). `runix artifacts download` and `runix artifacts
+archive` check every file against them too. The signature of an artifact still covers
+its SHA-256; the option is set when the server starts.
+
 ## Roles and tokens
 
 The tokens given to `runix server` (`--token`, `RUNIX_TOKEN`) are owner tokens. For

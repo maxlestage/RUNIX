@@ -19,8 +19,10 @@ use sha2::{Digest, Sha256};
 
 mod bucket;
 pub mod bundle;
+mod hashes;
 mod mirror;
 pub use bucket::{Bucket, Usage};
+pub use hashes::{Hash, digests};
 pub use mirror::Mirror;
 
 /// A file of an artifact.
@@ -30,6 +32,10 @@ pub struct StoredFile {
     pub path: String,
     pub sha256: String,
     pub size: u64,
+    /// Its other hashes, by their name (`sha512`, `sha3-256`, `blake3`), those the
+    /// policy of the server asks for: computed by the server from the bytes it holds.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hashes: std::collections::BTreeMap<String, String>,
 }
 
 /// An artifact kept by the server.
