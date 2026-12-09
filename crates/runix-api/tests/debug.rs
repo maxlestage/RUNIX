@@ -256,6 +256,7 @@ fn a_failed_job_is_debugged_in_a_shell_with_its_secrets_by_a_maintainer_only() {
         &protocol::secret("DEPLOY_TOKEN"),
         &serde_json::to_value(SetSecret {
             repository: lab.source.repository.clone(),
+            organisation: None,
             branches: Vec::new(),
             environment: None,
             expires_in: None,

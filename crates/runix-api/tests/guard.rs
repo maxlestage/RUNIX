@@ -136,6 +136,7 @@ fn every_action_is_in_the_audit_trail_and_answers_are_guarded() {
         .header("Authorization", format!("Bearer {TOKEN}"))
         .send_json(SetSecret {
             repository: "https://example.org/app.git".into(),
+            organisation: None,
             branches: Vec::new(),
             environment: None,
             expires_in: None,
@@ -250,6 +251,7 @@ fn the_audit_trail_says_what_on_what_is_narrowed_exported_and_expires() {
         .header("Authorization", &auth)
         .send_json(SetSecret {
             repository: "https://example.org/app.git".into(),
+            organisation: None,
             branches: Vec::new(),
             environment: None,
             expires_in: None,

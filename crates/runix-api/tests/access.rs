@@ -552,6 +552,63 @@ fn a_token_limited_to_projects_reaches_only_their_pipelines() {
         204
     );
     assert_eq!(names(OWNER), ["OTHER_KEY"]);
+    // A secret of the whole organisation: for a token that reaches acme/* only.
+    let of = |organisation: &str| json!({ "value": "s3cr3t", "organisation": organisation });
+    let (code, body) = api.send("PUT", &guard, "/api/v1/secrets/ACME_KEY", &of("acme"));
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["organisation"],
+        "acme"
+    );
+    let (code, body) = api.send("PUT", &guard, "/api/v1/secrets/ACME_KEY", &of("other"));
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("needs other/*"), "{body}");
+    let (code, body) = api.send(
+        "POST",
+        OWNER,
+        protocol::TOKENS,
+        &json!({ "name": "app-security", "role": "security-admin", "projects": ["acme/app"] }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let narrow = serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, body) = api.send("PUT", &narrow, "/api/v1/secrets/ACME_KEY", &of("acme"));
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("needs acme/*"), "{body}");
+    // It does not see it either; the one of its repository, it does.
+    assert_eq!(names(&narrow), Vec::<String>::new());
+    assert_eq!(names(&guard), ["ACME_KEY"]);
+    for bad in [
+        json!({ "value": "s3cr3t" }),
+        json!({ "value": "s3cr3t", "organisation": "acme", "repository": "https://github.com/acme/app.git" }),
+        json!({ "value": "s3cr3t", "organisation": "acme/app" }),
+    ] {
+        let (code, body) = api.send("PUT", OWNER, "/api/v1/secrets/ACME_KEY", &bad);
+        assert_eq!(code, 400, "{bad}: {body}");
+    }
+    assert_eq!(
+        api.send(
+            "DELETE",
+            &narrow,
+            "/api/v1/secrets/ACME_KEY?organisation=acme",
+            &json!(null),
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        api.send(
+            "DELETE",
+            &guard,
+            "/api/v1/secrets/ACME_KEY?organisation=acme",
+            &json!(null),
+        )
+        .0,
+        204
+    );
+    assert_eq!(names(OWNER), ["OTHER_KEY"]);
     let (code, _) = api.send(
         "POST",
         &acme,

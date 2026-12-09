@@ -1783,8 +1783,13 @@ pub(crate) enum SecretCommand {
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         /// The repository whose pipelines get it, as their source says.
-        #[arg(long)]
-        repository: String,
+        #[arg(long, required_unless_present = "organisation")]
+        repository: Option<String>,
+        /// For every repository of this organisation instead (`acme` for
+        /// github.com/acme/…), after a secret of the same name of the repository itself;
+        /// a token limited to projects needs `acme/*`.
+        #[arg(long, conflicts_with = "repository")]
+        organisation: Option<String>,
         /// Only for these branches (globs, repeatable); every branch otherwise.
         #[arg(long, conflicts_with = "environment")]
         branch: Vec<String>,
@@ -1819,8 +1824,11 @@ pub(crate) enum SecretCommand {
         yes: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
-        #[arg(long)]
-        repository: String,
+        #[arg(long, required_unless_present = "organisation")]
+        repository: Option<String>,
+        /// The secret of this organisation, not of a repository.
+        #[arg(long, conflicts_with = "repository")]
+        organisation: Option<String>,
         /// The secret of this environment, not the one of the whole repository.
         #[arg(long)]
         environment: Option<String>,

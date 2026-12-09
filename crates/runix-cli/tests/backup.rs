@@ -129,6 +129,7 @@ fn a_server_moves_to_another_database_and_carries_on() {
         .header("Authorization", format!("Bearer {TOKEN}"))
         .send_json(SetSecret {
             repository: source.repository.clone(),
+            organisation: None,
             branches: Vec::new(),
             environment: None,
             expires_in: None,

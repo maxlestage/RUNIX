@@ -13,5 +13,6 @@ hmac = "0.13"
 sha2 = "0.11"
 ed25519-dalek = "3"
 getrandom = "0.4"
+runix-auth = { path = "../runix-auth" }
 globset = "0.4"
 serde = { version = "1", features = ["derive"] }

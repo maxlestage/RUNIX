@@ -288,6 +288,28 @@ async fn secrets_are_kept_sealed_and_replaced() {
     );
     assert_eq!(vault.open_secret(&brief).unwrap().0, "brief");
     assert!(db.delete_secret("repo", "BRIEF", None).await.unwrap());
+    // One of an organisation: beside the one of a repository of the same name.
+    let acme = vault
+        .seal_scoped(
+            runix_secrets::Scope {
+                organisation: Some("acme".into()),
+                ..Default::default()
+            },
+            "DEPLOY_TOKEN",
+            "acme-value",
+        )
+        .unwrap();
+    db.save_secret(&acme).await.unwrap();
+    assert_eq!(
+        db.secrets().await.unwrap(),
+        vec![rotated.clone(), acme.clone()]
+    );
+    assert_eq!(vault.open_secret(&acme).unwrap().0, "acme-value");
+    assert!(
+        db.delete_secret_of("", Some("acme"), "DEPLOY_TOKEN", None)
+            .await
+            .unwrap()
+    );
     assert!(
         db.delete_secret("repo", "DEPLOY_TOKEN", None)
             .await

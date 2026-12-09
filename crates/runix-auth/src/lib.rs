@@ -259,6 +259,15 @@ pub fn within_organisation(projects: &[String], organisation: &str) -> Option<Ve
     (!ours.is_empty()).then_some(ours)
 }
 
+/// Whether `projects` reach every repository of `organisation`: all when empty, or
+/// `organisation/*` among them.
+pub fn covers_organisation(projects: &[String], organisation: &str) -> bool {
+    projects.is_empty()
+        || projects
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&format!("{organisation}/*")))
+}
+
 /// Whether `projects` reach `repository`: all when empty.
 pub fn covers(projects: &[String], repository: &str) -> bool {
     if projects.is_empty() {
@@ -518,6 +527,15 @@ fn random(prefix: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_organisation_is_covered_by_its_pattern_only() {
+        assert!(covers_organisation(&[], "acme"));
+        assert!(covers_organisation(&["ACME/*".into()], "acme"));
+        assert!(!covers_organisation(&["acme/app".into()], "acme"));
+        assert!(!covers_organisation(&["acme/group/*".into()], "acme"));
+        assert!(!covers_organisation(&["other/*".into()], "acme"));
+    }
 
     #[test]
     fn the_projects_of_an_organisation() {

@@ -112,8 +112,14 @@ pub const SECRETS: &str = "/api/v1/secrets";
 /// A secret to set, or to replace (rotation).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SetSecret {
-    /// The repository whose pipelines get it, as their source says.
+    /// The repository whose pipelines get it, as their source says; empty for a secret
+    /// of an organisation.
+    #[serde(default)]
     pub repository: String,
+    /// A secret of an organisation instead: given to the pipelines of all its
+    /// repositories, after a secret of the same name of the repository itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organisation: Option<String>,
     /// The branches it is given to (globs); every branch when empty.
     #[serde(default)]
     pub branches: Vec<String>,
@@ -131,6 +137,8 @@ pub struct SetSecret {
 pub struct SecretView {
     pub name: String,
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organisation: Option<String>,
     pub branches: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
