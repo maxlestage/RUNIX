@@ -1662,7 +1662,7 @@ fn an_artifact_signed_by_the_server_is_verified() {
     );
     assert!(dir.join("again/dist/app").exists());
     // All of the pipeline as one archive, checked against its SHA256SUMS.
-    for output in ["all.tar.gz", "all.zip"] {
+    for output in ["all.tar.gz", "all.tar", "all.zip"] {
         let out = run(&[
             "artifacts",
             "archive",
@@ -1681,6 +1681,24 @@ fn an_artifact_signed_by_the_server_is_verified() {
         );
         assert!(dir.join(output).exists());
     }
+    // The plain TAR, as the usual tools read it: unpacked by tar, checked by sha256sum.
+    let unpacked = dir.join("unpacked");
+    std::fs::create_dir_all(&unpacked).unwrap();
+    let out = Command::new("tar")
+        .arg("-xf")
+        .arg(dir.join("all.tar"))
+        .arg("-C")
+        .arg(&unpacked)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = Command::new("sha256sum")
+        .args(["--check", "SHA256SUMS"])
+        .current_dir(&unpacked)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout).matches(": OK").count(), 2, "{out:?}");
     let out = run(&["artifacts", "archive", "--pipeline", "1"]);
     assert!(out.status.success(), "{out:?}");
     assert!(dir.join("pipeline-1-artifacts.zip").exists());
@@ -1694,7 +1712,7 @@ fn an_artifact_signed_by_the_server_is_verified() {
     ]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(
-        text(&out.stderr).contains("name it .zip, .tar.gz or .tgz"),
+        text(&out.stderr).contains("name it .zip, .tar, .tar.gz or .tgz"),
         "{out:?}"
     );
     let out = run(&["artifacts", "archive", "--pipeline", "1", "--job", "nope"]);

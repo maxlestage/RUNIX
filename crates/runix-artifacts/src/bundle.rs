@@ -1,4 +1,4 @@
-//! Artifacts as one archive, ZIP or TAR.GZ (spec §8: download in bulk): each file at
+//! Artifacts as one archive, ZIP, TAR or TAR.GZ (spec §8: download in bulk): each file at
 //! `JOB/ARTIFACT/PATH`, and a `SHA256SUMS` beside them, as `sha256sum --check` reads it,
 //! written as a stream (never held whole in memory); and an archive checked against its
 //! `SHA256SUMS`, file by file, once downloaded.
@@ -69,10 +69,81 @@ pub fn write_zip<W: Write>(members: &[Member], out: W) -> std::io::Result<()> {
     zip.finish()?.into_inner().flush()
 }
 
+/// The format of an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    Tar,
+    TarGz,
+}
+
+impl Format {
+    /// The format a request names: `zip`, `tar`, `tar.gz` or `tgz`.
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "zip" => Some(Self::Zip),
+            "tar" => Some(Self::Tar),
+            "tar.gz" | "tgz" => Some(Self::TarGz),
+            _ => None,
+        }
+    }
+
+    /// The format of a file, from its name (`.zip`, `.tar`, `.tar.gz`, `.tgz`).
+    pub fn of_file(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        [
+            (".zip", Self::Zip),
+            (".tar.gz", Self::TarGz),
+            (".tgz", Self::TarGz),
+            (".tar", Self::Tar),
+        ]
+        .into_iter()
+        .find(|(end, _)| name.ends_with(end))
+        .map(|(_, format)| format)
+    }
+
+    /// How a request names it, and the extension of its file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+        }
+    }
+
+    /// Its media type.
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Zip => "application/zip",
+            Self::Tar => "application/x-tar",
+            Self::TarGz => "application/gzip",
+        }
+    }
+
+    /// `members` in this format, written to `out` as a stream.
+    pub fn write<W: Write>(self, members: &[Member], out: W) -> std::io::Result<()> {
+        match self {
+            Self::Zip => write_zip(members, out),
+            Self::Tar => write_tar(members, out),
+            Self::TarGz => write_tar_gz(members, out),
+        }
+    }
+}
+
+/// `members` as a TAR, written to `out` as a stream.
+pub fn write_tar<W: Write>(members: &[Member], out: W) -> std::io::Result<()> {
+    tar_into(members, out)?.flush()
+}
+
 /// `members` as a TAR.GZ, written to `out` as a stream.
 pub fn write_tar_gz<W: Write>(members: &[Member], out: W) -> std::io::Result<()> {
     let gz = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-    let mut tar = tar::Builder::new(gz);
+    tar_into(members, gz)?.finish()?.flush()
+}
+
+/// `members`, then their manifests, as a TAR written to `out`, given back once whole.
+fn tar_into<W: Write>(members: &[Member], out: W) -> std::io::Result<W> {
+    let mut tar = tar::Builder::new(out);
     let add = |tar: &mut tar::Builder<_>, name: &str, size: u64, from: &mut dyn Read| {
         let mut header = tar::Header::new_gnu();
         header.set_size(size);
@@ -91,7 +162,7 @@ pub fn write_tar_gz<W: Write>(members: &[Member], out: W) -> std::io::Result<()>
     for (name, text) in manifests(members) {
         add(&mut tar, name, text.len() as u64, &mut text.as_bytes())?;
     }
-    tar.into_inner()?.finish()?.flush()
+    tar.into_inner()
 }
 
 /// What a checked archive holds, and the hashes it was checked against beside the
@@ -171,7 +242,7 @@ fn is_manifest(name: &str) -> bool {
     name == SUMS || Hash::ALL.iter().any(|h| h.sums() == name)
 }
 
-/// Checks every file of the archive at `path` (ZIP, or else TAR.GZ) against its
+/// Checks every file of the archive at `path` (ZIP, TAR.GZ or else TAR) against its
 /// `SHA256SUMS`, and against `SHA512SUMS`, `SHA3-256SUMS` and `B3SUMS` when it holds
 /// them: none missing, none more, each with the hash they say.
 pub fn check(path: &Path) -> Result<Checked, String> {
@@ -202,7 +273,13 @@ pub fn check(path: &Path) -> Result<Checked, String> {
             take(name, &mut file)?;
         }
     } else {
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(open()?));
+        let file = open()?;
+        let from: Box<dyn Read> = if head == [0x1f, 0x8b] {
+            Box::new(flate2::read::GzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
+        let mut tar = tar::Archive::new(from);
         for entry in tar.entries().map_err(|e| e.to_string())? {
             let mut entry = entry.map_err(|e| e.to_string())?;
             let name = entry
@@ -251,16 +328,12 @@ mod tests {
     }
 
     #[test]
-    fn both_formats_hold_the_files_and_their_sums() {
+    fn every_format_holds_the_files_and_their_sums() {
         let d = dir("formats");
         let mut m = members(&d);
-        for (file, zip) in [("a.zip", true), ("a.tar.gz", false)] {
+        for file in ["a.zip", "a.tar", "a.tar.gz"] {
             let out = std::fs::File::create(d.join(file)).unwrap();
-            if zip {
-                write_zip(&m, out).unwrap();
-            } else {
-                write_tar_gz(&m, out).unwrap();
-            }
+            Format::of_file(file).unwrap().write(&m, out).unwrap();
             assert_eq!(
                 check(&d.join(file)).unwrap(),
                 Checked {
@@ -276,6 +349,18 @@ mod tests {
         assert_eq!(manifests, ["SHA256SUMS", "SHA512SUMS"]);
         assert_eq!(super::manifests(&[]).len(), 1);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_format_is_named_or_follows_the_file() {
+        assert_eq!(Format::named("tgz"), Some(Format::TarGz));
+        assert_eq!(Format::named("tar"), Some(Format::Tar));
+        assert_eq!(Format::named("rar"), None);
+        assert_eq!(Format::of_file("a/B.TAR.GZ"), Some(Format::TarGz));
+        assert_eq!(Format::of_file("b.tar"), Some(Format::Tar));
+        assert_eq!(Format::of_file("b.tgz"), Some(Format::TarGz));
+        assert_eq!(Format::of_file("b.zip"), Some(Format::Zip));
+        assert_eq!(Format::of_file("b.7z"), None);
     }
 
     #[test]

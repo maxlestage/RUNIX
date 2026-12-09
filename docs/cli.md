@@ -293,8 +293,8 @@ most recently (of `--branch`, `--project`, `--job`), and says which pipeline, jo
 commit it comes from.
 
 `runix artifacts archive` downloads the artifacts of a whole pipeline as one archive
-(narrowed by `--job` and `--artifact`): ZIP or TAR.GZ as the name of `--output` says
-(`.zip`, `.tar.gz`, `.tgz`; `pipeline-ID-artifacts.zip` by default), each file at
+(narrowed by `--job` and `--artifact`): ZIP, TAR or TAR.GZ as the name of `--output` says
+(`.zip`, `.tar`, `.tar.gz`, `.tgz`; `pipeline-ID-artifacts.zip` by default), each file at
 `JOB/ARTIFACT/PATH` with a `SHA256SUMS` beside them. It is written beside its place
 first, then every file in it is checked against `SHA256SUMS` (none missing, none more),
 and against `SHA512SUMS`, `SHA3-256SUMS` and `B3SUMS` when the server's policy put them
