@@ -4825,6 +4825,8 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
         "acme",
         "--job",
         "release-*",
+        "--pipeline",
+        "nightly",
         "--approval",
     ]);
     assert!(out.status.success(), "{out:?}");
@@ -4832,7 +4834,7 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     let listed = run(&["secret", "list"]);
     assert!(
         listed.contains(
-            "ACME_TOKEN  organisation acme · every branch · jobs release-* · after a person's approval"
+            "ACME_TOKEN  organisation acme · every branch · pipelines nightly · jobs release-* · after a person's approval"
         ),
         "{listed}"
     );
@@ -4842,7 +4844,9 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["name"] == "ACME_TOKEN" && s["approval"] == true),
+            .any(|s| s["name"] == "ACME_TOKEN"
+                && s["approval"] == true
+                && s["pipelines"] == serde_json::json!(["nightly"])),
         "{gated}"
     );
     let out = secret(&[

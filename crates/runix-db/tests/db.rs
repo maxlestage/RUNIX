@@ -319,6 +319,7 @@ async fn secrets_are_kept_sealed_and_replaced() {
             runix_secrets::Scope {
                 repository: "repo".into(),
                 approval: true,
+                pipelines: vec!["release-*".into()],
                 ..Default::default()
             },
             "PUBLISH_TOKEN",
@@ -330,6 +331,7 @@ async fn secrets_are_kept_sealed_and_replaced() {
     assert!(back.contains(&signing), "{back:?}");
     let gated_back = back.iter().find(|s| s.name == "PUBLISH_TOKEN").unwrap();
     assert!(gated_back.approval);
+    assert_eq!(gated_back.pipelines, ["release-*"]);
     assert_eq!(vault.open_secret(gated_back).unwrap().0, "publish");
     assert_eq!(
         vault

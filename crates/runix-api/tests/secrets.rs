@@ -73,6 +73,7 @@ fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &st
             environment: None,
             expires_in: None,
             approval: false,
+            pipelines: Vec::new(),
             value: Value(value.into()),
         })
         .unwrap()
@@ -308,6 +309,7 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
                 environment: None,
                 expires_in,
                 approval: false,
+                pipelines: Vec::new(),
                 value: Value("brief-5f4e3d2c".into()),
             })
             .unwrap()
@@ -466,6 +468,7 @@ fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
                 environment: None,
                 expires_in: None,
                 approval: false,
+                pipelines: Vec::new(),
                 value: Value(value.into()),
             })
             .unwrap()
@@ -555,6 +558,7 @@ fn a_secret_kept_for_some_jobs_is_kept_from_the_others() {
                 environment: None,
                 expires_in: None,
                 approval: false,
+                pipelines: Vec::new(),
                 value: Value("sign-9a8b7c6d".into()),
             })
             .unwrap()
@@ -682,6 +686,7 @@ fn a_secret_kept_for_approved_jobs_waits_for_a_person() {
             environment: None,
             expires_in: None,
             approval: true,
+            pipelines: Vec::new(),
             value: Value("publish-1a2b3c4d".into()),
         })
         .unwrap()
@@ -833,6 +838,131 @@ fn a_secret_kept_for_approved_jobs_waits_for_a_person() {
         .read_json()
         .unwrap();
     assert!(listed[0].approval);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// A secret kept for some pipelines: another pipeline of the same repository that
+/// names it does not get it, and says why.
+#[test]
+fn a_secret_kept_for_some_pipelines_is_kept_from_the_others() {
+    let data = temp("pipelines-data");
+    let server = start(data.clone());
+    let repo = temp("pipelines-repo");
+    let repository = repo.display().to_string();
+    let put = |pipelines: &[&str]| {
+        http()
+            .put(format!("{server}{}", protocol::secret("NIGHTLY_KEY")))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(SetSecret {
+                repository: repository.clone(),
+                organisation: None,
+                branches: Vec::new(),
+                jobs: Vec::new(),
+                pipelines: pipelines.iter().map(|p| p.to_string()).collect(),
+                environment: None,
+                expires_in: None,
+                approval: false,
+                value: Value("nightly-4e5f6a7b".into()),
+            })
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(put(&["a[b"]), 400);
+    assert_eq!(put(&["nightly"]), 201);
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let os = std::env::consts::OS;
+    let submit = |name: Option<&str>, run: &str| {
+        let jobs = format!(
+            "  jobs:\n    build:\n      runner: {os}\n      secrets: [NIGHTLY_KEY]\n      steps:\n        - run: '{run}'\n"
+        );
+        let workflow = match name {
+            Some(name) => format!("pipeline:\n  name: {name}\n{jobs}"),
+            None => format!("pipeline:\n{jobs}"),
+        };
+        http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow,
+                source: Source {
+                    repository: repository.clone(),
+                    revision: git(&["rev-parse", "HEAD"]),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: Some("push".into()),
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json::<protocol::Submitted>()
+            .unwrap()
+            .pipeline
+    };
+    let nightly = submit(Some("nightly"), "test \"$NIGHTLY_KEY\" = nightly-4e5f6a7b");
+    let main = submit(None, "echo \"$NIGHTLY_KEY\"");
+    let work = temp("pipelines-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "pipelines".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let started = Instant::now();
+    while view(&server, nightly).outcome.is_none() || view(&server, main).outcome.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    assert_eq!(
+        view(&server, nightly).jobs[0].state,
+        JobState::Done(Status::Passed),
+        "{}",
+        log(&server, nightly, 0)
+    );
+    match &view(&server, main).jobs[0].state {
+        JobState::Done(Status::Unavailable(why)) => assert_eq!(
+            why,
+            "secret NIGHTLY_KEY is kept from the pipeline main: it is given only to nightly"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let listed: Vec<SecretView> = http()
+        .get(format!("{server}{}", protocol::SECRETS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(listed[0].pipelines, ["nightly"]);
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);

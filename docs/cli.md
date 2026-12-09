@@ -497,7 +497,13 @@ printf %s "$NPM_TOKEN" | runix secret set NPM_TOKEN --server http://127.0.0.1:78
 runix secret delete NPM_TOKEN --server http://127.0.0.1:7878 --organisation acme
 printf %s "$SIGNING_KEY" | runix secret set SIGNING_KEY --server http://127.0.0.1:7878 --repository https://example.org/app.git --job "release-*"
 printf %s "$PUBLISH_TOKEN" | runix secret set PUBLISH_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git --approval
+printf %s "$BENCH_KEY" | runix secret set BENCH_KEY --server http://127.0.0.1:7878 --repository https://example.org/app.git --pipeline nightly
 ```
+
+With `--pipeline` (a glob on the name of the pipelines, `pipeline: name:` in the
+workflow, `main` when it names none; again for each), a secret is kept for those
+pipelines: a job of another pipeline of the repository that names it does not run, and
+says the secret is kept from its pipeline. The pipelines are sealed with it.
 
 With `--approval`, a secret waits for a person: it is given only to a manual job
 (`manual: true`) once someone with the `approve` permission approved it, on the

@@ -539,6 +539,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
                 environment: environment.map(str::to_owned),
                 expires_in: None,
                 approval: false,
+                pipelines: Vec::new(),
                 value: runix_secrets::Value(value.into()),
             },
         )

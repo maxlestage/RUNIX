@@ -38,6 +38,10 @@ pub struct Sealed {
     /// empty. Kept from the others, even when they name it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    /// The pipelines it is given to (globs on their name, `main` when the workflow
+    /// names none); every pipeline of its repository when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<String>,
     /// The environment it belongs to: given only to the deployments to it, never to
     /// another pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +68,7 @@ impl std::fmt::Debug for Sealed {
             .field("name", &self.name)
             .field("branches", &self.branches)
             .field("jobs", &self.jobs)
+            .field("pipelines", &self.pipelines)
             .field("environment", &self.environment)
             .field("expires_at", &self.expires_at)
             .field("approval", &self.approval)
@@ -174,18 +179,24 @@ impl Vault {
     /// What the ciphertext is bound to: its repository, its name, its environment and
     /// when it expires (a secret moved to another environment, or given more time
     /// behind the server's back, no longer opens).
-    fn aad(
-        repository: &str,
-        organisation: Option<&str>,
-        name: &str,
-        environment: Option<&str>,
-        expires_at: Option<u64>,
-        jobs: &[String],
-        approval: bool,
-    ) -> Vec<u8> {
+    fn aad(sealed: &Sealed) -> Vec<u8> {
+        let Sealed {
+            repository,
+            organisation,
+            name,
+            jobs,
+            pipelines,
+            environment,
+            expires_at,
+            approval,
+            ..
+        } = sealed;
         let mut aad = format!("runix-secret\n{repository}\n{name}");
         if !jobs.is_empty() {
             aad.push_str(&format!("\njobs {}", jobs.join("\n")));
+        }
+        if !pipelines.is_empty() {
+            aad.push_str(&format!("\npipelines {}", pipelines.join("\n")));
         }
         if let Some(organisation) = organisation {
             aad.push_str(&format!("\norganisation {organisation}"));
@@ -196,7 +207,7 @@ impl Vault {
         if let Some(at) = expires_at {
             aad.push_str(&format!("\nexpires {at}"));
         }
-        if approval {
+        if *approval {
             aad.push_str("\napproval");
         }
         aad.into_bytes()
@@ -241,6 +252,7 @@ impl Vault {
                 organisation: None,
                 branches,
                 jobs: Vec::new(),
+                pipelines: Vec::new(),
                 environment: environment.map(str::to_owned),
                 expires_at,
                 approval: false,
@@ -257,22 +269,29 @@ impl Vault {
             organisation,
             branches,
             jobs,
+            pipelines,
             environment,
             expires_at,
             approval,
         } = scope;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-        let aad = Vault::aad(
-            &repository,
-            organisation.as_deref(),
-            name,
-            environment.as_deref(),
+        let mut sealed = Sealed {
+            repository,
+            organisation,
+            name: name.to_owned(),
+            branches,
+            jobs,
+            pipelines,
+            environment,
             expires_at,
-            &jobs,
             approval,
-        );
-        let ciphertext = self
+            nonce: nonce.to_vec(),
+            ciphertext: Vec::new(),
+            updated_at: now(),
+        };
+        let aad = Vault::aad(&sealed);
+        sealed.ciphertext = self
             .cipher
             .encrypt(
                 &Nonce::from(nonce),
@@ -282,19 +301,7 @@ impl Vault {
                 },
             )
             .map_err(|_| "encryption failed".to_owned())?;
-        Ok(Sealed {
-            repository,
-            organisation,
-            name: name.to_owned(),
-            branches,
-            jobs,
-            environment,
-            expires_at,
-            approval,
-            nonce: nonce.to_vec(),
-            ciphertext,
-            updated_at: now(),
-        })
+        Ok(sealed)
     }
 
     /// Opens a sealed secret; an error if it was altered, moved or sealed with another key.
@@ -304,15 +311,7 @@ impl Vault {
             .as_slice()
             .try_into()
             .map_err(|_| "invalid nonce".to_owned())?;
-        let aad = Vault::aad(
-            &sealed.repository,
-            sealed.organisation.as_deref(),
-            &sealed.name,
-            sealed.environment.as_deref(),
-            sealed.expires_at,
-            &sealed.jobs,
-            sealed.approval,
-        );
+        let aad = Vault::aad(sealed);
         let clear = self
             .cipher
             .decrypt(
@@ -390,6 +389,7 @@ pub struct Scope {
     pub organisation: Option<String>,
     pub branches: Vec<String>,
     pub jobs: Vec<String>,
+    pub pipelines: Vec<String>,
     pub environment: Option<String>,
     pub expires_at: Option<u64>,
     pub approval: bool,
@@ -404,7 +404,16 @@ pub fn for_job(sealed: &Sealed, job: &str) -> bool {
         })
 }
 
-/// A pattern a secret can name its jobs with: a glob on their id.
+/// The secret may go to the pipeline named `pipeline`: it names no pipelines, or one
+/// of them matches.
+pub fn for_pipeline(sealed: &Sealed, pipeline: &str) -> bool {
+    sealed.pipelines.is_empty()
+        || sealed.pipelines.iter().any(|pattern| {
+            globset::Glob::new(pattern).is_ok_and(|g| g.compile_matcher().is_match(pipeline))
+        })
+}
+
+/// A pattern a secret can name its jobs (or its pipelines) with: a glob on their id.
 pub fn valid_job_pattern(pattern: &str) -> bool {
     !pattern.trim().is_empty() && globset::Glob::new(pattern).is_ok()
 }
@@ -631,6 +640,36 @@ mod tests {
         };
         assert!(v.open_secret(&wider).is_err());
         assert_eq!(v.open_secret(&deploy).unwrap().0, "x");
+    }
+
+    #[test]
+    fn a_secret_kept_for_some_pipelines() {
+        let v = vault();
+        let nightly = v
+            .seal_scoped(
+                Scope {
+                    repository: "repo".into(),
+                    pipelines: vec!["nightly".into(), "release-*".into()],
+                    ..Scope::default()
+                },
+                "A",
+                "x",
+            )
+            .unwrap();
+        assert!(for_pipeline(&nightly, "nightly"));
+        assert!(for_pipeline(&nightly, "release-mac"));
+        assert!(!for_pipeline(&nightly, "main"));
+        assert!(for_pipeline(
+            &v.seal("repo", "A", vec![], "x").unwrap(),
+            "main"
+        ));
+        // Given to more pipelines behind the server's back: it no longer opens.
+        let wider = Sealed {
+            pipelines: Vec::new(),
+            ..nightly.clone()
+        };
+        assert!(v.open_secret(&wider).is_err());
+        assert_eq!(v.open_secret(&nightly).unwrap().0, "x");
     }
 
     #[test]

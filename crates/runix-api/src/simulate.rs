@@ -155,6 +155,7 @@ pub(crate) async fn simulate(
                     repository: &request.source.repository,
                     branch: request.branch.as_deref(),
                     environment: None,
+                    pipeline: &plan.name,
                     job: &planned.id,
                     // A manual job gets it once a person approves it.
                     approved: planned.manual,
