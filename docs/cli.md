@@ -488,9 +488,19 @@ Its value is read from the standard input, never from the command line:
 
 ```sh
 printf %s "$REGISTRY_TOKEN" | runix secret set REGISTRY_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git --branch main
+printf %s "$PROD_DB_PASSWORD" | runix secret set DB_PASSWORD --server http://127.0.0.1:7878 --repository https://example.org/app.git --environment production
 runix secret list --server http://127.0.0.1:7878
 runix secret delete REGISTRY_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git
+runix secret delete DB_PASSWORD --server http://127.0.0.1:7878 --repository https://example.org/app.git --environment production
 ```
+
+With `--environment`, a secret belongs to an environment: it is given only to the jobs of
+the deployments (and rollbacks) to it, whatever their branch, and never to another
+pipeline, nor to a preview. The same name can be a secret of the repository and of each
+environment: a deployment gets the one of its environment first, and the one of the
+repository otherwise. The environment is sealed with it, so a secret moved to another
+environment no longer opens. `runix env set ENV --secret NAME` (again for each) names
+the secrets its deployments ask for.
 
 ## Releases and deployments
 
@@ -508,6 +518,7 @@ runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --strategy blue-green --switch "./switch.sh" --approval --published-only --auto-rollback
 runix env set edge --server http://127.0.0.1:7878 --plugin deployer@1 --input region=eu-west --strategy blue-green --instances 2
+runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --secret DEPLOY_TOKEN --secret DB_PASSWORD
 runix env list --server http://127.0.0.1:7878
 runix env show production --server http://127.0.0.1:7878
 runix deploy 1.2.0 --to staging --server http://127.0.0.1:7878 --wait
@@ -551,7 +562,8 @@ releases it is a file of, by its SHA-256, and their lineage.
 A deployment is a real pipeline at the commit of the release, cut by its strategy:
 `rolling`, `recreate`, `blue-green` or `canary`. The deploy and check commands get
 `RUNIX_WITH_VERSION`, `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_INSTANCE` and, in
-blue/green, `RUNIX_WITH_SLOT`.
+blue/green, `RUNIX_WITH_SLOT`; and the secrets named by `--secret`, as environment
+variables, masked in its log (a secret missing, and the job does not run).
 
 With `--plugin` instead of the commands, a [plugin](workflow.md#plugins) (of the
 project, or of the machine that runs the deployment) does every step of the strategy:

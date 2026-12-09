@@ -96,6 +96,15 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The environment a pipeline deploys to, when it is the pipeline of a deployment or a
+/// rollback: its secrets go to it. A preview, from a pull request, is not given them.
+pub(crate) fn deploying(deployments: &[Deployment], pipeline: u64) -> Option<&str> {
+    deployments
+        .iter()
+        .find(|d| d.pipeline == Some(pipeline) && matches!(d.kind, Kind::Deploy | Kind::Rollback))
+        .map(|d| d.environment.as_str())
+}
+
 /// A new deployment in the journal; its index.
 fn record(
     inner: &mut Inner,

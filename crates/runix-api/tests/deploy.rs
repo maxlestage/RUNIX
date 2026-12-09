@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use runix_deploy::{
     DeployRequest, DeploymentState, DeploymentView, Environment, EnvironmentView, Kind, Strategy,
 };
-use runix_runner::protocol::{self, NewRelease, PipelineView, Source, Submit, Submitted};
+use runix_executor::Status;
+use runix_runner::protocol::{
+    self, JobState, NewRelease, PipelineView, SecretView, SetSecret, Source, Submit, Submitted,
+};
 
 const TOKEN: &str = "deploy-test-token-0123456789";
 
@@ -23,6 +26,10 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn start() -> String {
+    start_in("data")
+}
+
+fn start_in(data: &str) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -30,7 +37,7 @@ fn start() -> String {
         tokens: vec![TOKEN.to_owned()],
         offline_after: Duration::from_secs(30),
         webhook_secret: None,
-        data: temp("data"),
+        data: temp(data),
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
@@ -253,6 +260,7 @@ esac
         preview: None,
         plugin: None,
         inputs: Default::default(),
+        secrets: Vec::new(),
     };
     let (code, body) = api.put(&protocol::environment("production"), &production);
     assert_eq!(code, 201, "{body}");
@@ -444,6 +452,266 @@ esac
     assert_eq!(
         read(&servers, "plugin-log"),
         "deploy 1.0.0 edge 1 green eu\ncheck 1.0.0 edge 1 green eu\nswitch 1.0.0 edge  green eu\ndeploy 1.1.0 edge 1 blue eu\ncheck 1.1.0 edge 1 blue eu\nswitch 1.1.0 edge  blue eu"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}
+
+/// A secret of an environment, set for it alone: its deployments get it before the
+/// secret of the same name of the repository, and no other pipeline gets it.
+#[test]
+fn an_environment_gives_its_secrets_to_its_deployments_only() {
+    let server = start_in("env-secrets-data");
+    let api = Api(server.clone());
+    let repo = temp("env-secrets-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let repository = repo.display().to_string();
+    let source = Source {
+        repository: repository.clone(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let os = std::env::consts::OS;
+    let work = temp("env-secrets-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let submit = |workflow: String| -> u64 {
+        let (code, body) = api.post(
+            protocol::PIPELINES,
+            &Submit {
+                workflow,
+                source: source.clone(),
+                branch: Some("main".into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            },
+        );
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Submitted>(&body).unwrap().pipeline
+    };
+    let ended = |id: u64| -> PipelineView {
+        let started = Instant::now();
+        loop {
+            let v: PipelineView = api.get(&protocol::pipeline(id));
+            if v.outcome.is_some() {
+                return v;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let set = |name: &str, environment: Option<&str>, branches: &[&str], value: &str| {
+        api.put(
+            &protocol::secret(name),
+            &SetSecret {
+                repository: repository.clone(),
+                branches: branches.iter().map(|b| b.to_string()).collect(),
+                environment: environment.map(str::to_owned),
+                value: runix_secrets::Value(value.into()),
+            },
+        )
+    };
+
+    let pipeline = submit(format!(
+        "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: 'true'\n"
+    ));
+    ended(pipeline);
+    for version in ["1.0.0", "1.1.0"] {
+        let release = NewRelease {
+            version: version.into(),
+            pipeline,
+            notes: None,
+            simulated: false,
+        };
+        assert_eq!(api.post(protocol::RELEASES, &release).0, 201);
+    }
+
+    // The token of the repository, and those of production.
+    assert_eq!(set("DEPLOY_TOKEN", None, &[], "repo-wide-token").0, 201);
+    assert_eq!(
+        set("DEPLOY_TOKEN", Some("production"), &[], "production-token").0,
+        201
+    );
+    assert_eq!(
+        set("DB_PASSWORD", Some("production"), &[], "production-db-pass").0,
+        201
+    );
+    // Replaced: the one of production, not the one of the repository.
+    assert_eq!(
+        set("DB_PASSWORD", Some("production"), &[], "prod-db-pass-2").0,
+        200
+    );
+    let (code, body) = set("DB_PASSWORD", Some("production"), &["main"], "x-value");
+    assert_eq!(code, 400);
+    assert!(body.contains("not to branches"), "{body}");
+    assert_eq!(set("DB_PASSWORD", Some("Prod"), &[], "x-value").0, 400);
+    let listed: Vec<SecretView> = api.get(protocol::SECRETS);
+    let mut scopes: Vec<(String, Option<String>)> = listed
+        .into_iter()
+        .map(|s| (s.name, s.environment))
+        .collect();
+    scopes.sort();
+    assert_eq!(
+        scopes,
+        [
+            ("DB_PASSWORD".to_owned(), Some("production".to_owned())),
+            ("DEPLOY_TOKEN".to_owned(), None),
+            ("DEPLOY_TOKEN".to_owned(), Some("production".to_owned())),
+        ]
+    );
+
+    // Each environment writes what its deployment was given.
+    let servers = temp("env-secrets-servers");
+    let s = servers.display();
+    let environment = |name: &str, secrets: &[&str]| Environment {
+        name: name.into(),
+        strategy: Strategy::Rolling,
+        instances: 1,
+        deploy: format!(
+            "printf '%s|%s' \"$DEPLOY_TOKEN\" \"$DB_PASSWORD\" > {s}/{name}; echo \"given $DEPLOY_TOKEN\""
+        ),
+        check: None,
+        stop: None,
+        switch: None,
+        runner: os.into(),
+        approval: false,
+        locked: false,
+        published_only: false,
+        auto_rollback: false,
+        active: None,
+        slot: None,
+        preview: None,
+        plugin: None,
+        inputs: Default::default(),
+        secrets: secrets.iter().map(|s| s.to_string()).collect(),
+    };
+    for (name, secrets) in [
+        ("production", &["DEPLOY_TOKEN", "DB_PASSWORD"][..]),
+        ("staging", &["DEPLOY_TOKEN"][..]),
+        ("edge", &["DB_PASSWORD"][..]),
+    ] {
+        let (code, body) = api.put(&protocol::environment(name), &environment(name, secrets));
+        assert_eq!(code, 201, "{body}");
+    }
+    let (code, body) = api.put(
+        &protocol::environment("broken"),
+        &environment("broken", &["deploy-token"]),
+    );
+    assert_eq!(code, 400);
+    assert!(body.contains("deploy-token is not a secret name"), "{body}");
+
+    let deployed = |env: &str, version: &str| -> DeploymentView {
+        let (code, d) = api.deploy(env, version);
+        assert_eq!(code, 201);
+        api.finished(d.unwrap().deployment.id)
+    };
+    // Production: its own token, before the one of the repository, and its password.
+    let done = deployed("production", "1.0.0");
+    assert_eq!(
+        done.deployment.state,
+        DeploymentState::Succeeded,
+        "{done:?}"
+    );
+    assert_eq!(
+        read(&servers, "production"),
+        "production-token|prod-db-pass-2"
+    );
+    // Masked in the log of the deployment.
+    let task = protocol::Task {
+        pipeline: done.deployment.pipeline.unwrap(),
+        job: 0,
+    };
+    let log = Api::http()
+        .get(format!("{server}{}", protocol::log(task)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(log.contains("given ***"), "{log}");
+    assert!(!log.contains("production-token"), "{log}");
+    // Staging: the token of the repository; the password of production is not its own.
+    let done = deployed("staging", "1.0.0");
+    assert_eq!(
+        done.deployment.state,
+        DeploymentState::Succeeded,
+        "{done:?}"
+    );
+    assert_eq!(read(&servers, "staging"), "repo-wide-token|");
+    // Edge asks for the password of production: its deployment is refused it.
+    let done = deployed("edge", "1.0.0");
+    assert_eq!(done.deployment.state, DeploymentState::Failed, "{done:?}");
+    let view: PipelineView = api.get(&protocol::pipeline(done.deployment.pipeline.unwrap()));
+    match &view.jobs[0].state {
+        JobState::Done(Status::Unavailable(why)) => assert!(
+            why.contains("secret DB_PASSWORD is not available")
+                && why.contains("deploying to edge"),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(!servers.join("edge").exists());
+    // Nor does a pipeline that deploys nothing, on any branch.
+    let id = submit(format!(
+        "jobs:\n  leak:\n    runner: {os}\n    secrets: [DB_PASSWORD]\n    steps:\n      - run: 'echo \"$DB_PASSWORD\" > {s}/leak'\n"
+    ));
+    let view = ended(id);
+    assert!(
+        matches!(&view.jobs[0].state, JobState::Done(Status::Unavailable(_))),
+        "{view:?}"
+    );
+    assert!(!servers.join("leak").exists());
+
+    // The token of production revoked: its next deployment falls back on the one of the
+    // repository.
+    let gone = Api::http()
+        .delete(format!(
+            "{server}{}?repository={}&environment=production",
+            protocol::secret("DEPLOY_TOKEN"),
+            protocol::encode(&repository)
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(gone.status().as_u16(), 204);
+    let done = deployed("production", "1.1.0");
+    assert_eq!(
+        done.deployment.state,
+        DeploymentState::Succeeded,
+        "{done:?}"
+    );
+    assert_eq!(
+        read(&servers, "production"),
+        "repo-wide-token|prod-db-pass-2"
     );
 
     stop.store(true, Ordering::Relaxed);

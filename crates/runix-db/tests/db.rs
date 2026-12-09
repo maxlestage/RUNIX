@@ -257,8 +257,36 @@ async fn secrets_are_kept_sealed_and_replaced() {
     let all = db.secrets().await.unwrap();
     assert_eq!(all, vec![rotated.clone()]);
     assert_eq!(vault.open_secret(&all[0]).unwrap().0, "second-value");
-    assert!(db.delete_secret("repo", "DEPLOY_TOKEN").await.unwrap());
-    assert!(!db.delete_secret("repo", "DEPLOY_TOKEN").await.unwrap());
+    // The same name for an environment: beside it, not in its place.
+    let production = vault
+        .seal_for(
+            "repo",
+            "DEPLOY_TOKEN",
+            vec![],
+            Some("production"),
+            "prod-value",
+        )
+        .unwrap();
+    db.save_secret(&production).await.unwrap();
+    let all = db.secrets().await.unwrap();
+    assert_eq!(all, vec![rotated.clone(), production.clone()]);
+    assert_eq!(vault.open_secret(&all[1]).unwrap().0, "prod-value");
+    assert!(
+        db.delete_secret("repo", "DEPLOY_TOKEN", Some("production"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(db.secrets().await.unwrap(), vec![rotated.clone()]);
+    assert!(
+        db.delete_secret("repo", "DEPLOY_TOKEN", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.delete_secret("repo", "DEPLOY_TOKEN", None)
+            .await
+            .unwrap()
+    );
     assert!(db.secrets().await.unwrap().is_empty());
 }
 
@@ -317,6 +345,7 @@ async fn environments_and_the_journal_are_kept() {
         preview: None,
         plugin: None,
         inputs: Default::default(),
+        secrets: Vec::new(),
     };
     db.save_environment(&env).await.unwrap();
     let d = runix_deploy::Deployment {

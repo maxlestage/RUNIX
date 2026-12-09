@@ -29,6 +29,10 @@ pub struct Sealed {
     pub name: String,
     /// The branches it is given to (globs); every branch and tag when empty.
     pub branches: Vec<String>,
+    /// The environment it belongs to: given only to the deployments to it, never to
+    /// another pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     pub nonce: Vec<u8>,
     pub ciphertext: Vec<u8>,
     /// When it was last set, in seconds since 1970.
@@ -41,6 +45,7 @@ impl std::fmt::Debug for Sealed {
             .field("repository", &self.repository)
             .field("name", &self.name)
             .field("branches", &self.branches)
+            .field("environment", &self.environment)
             .finish_non_exhaustive()
     }
 }
@@ -145,8 +150,14 @@ impl Vault {
         )
     }
 
-    fn aad(repository: &str, name: &str) -> Vec<u8> {
-        format!("runix-secret\n{repository}\n{name}").into_bytes()
+    /// What the ciphertext is bound to: its repository, its name and its environment
+    /// (a secret moved to another environment no longer opens).
+    fn aad(repository: &str, name: &str, environment: Option<&str>) -> Vec<u8> {
+        let mut aad = format!("runix-secret\n{repository}\n{name}");
+        if let Some(environment) = environment {
+            aad.push_str(&format!("\nenvironment {environment}"));
+        }
+        aad.into_bytes()
     }
 
     /// Seals a value.
@@ -157,9 +168,21 @@ impl Vault {
         branches: Vec<String>,
         value: &str,
     ) -> Result<Sealed, String> {
+        self.seal_for(repository, name, branches, None, value)
+    }
+
+    /// Seals a value, for the deployments to `environment` only when there is one.
+    pub fn seal_for(
+        &self,
+        repository: &str,
+        name: &str,
+        branches: Vec<String>,
+        environment: Option<&str>,
+        value: &str,
+    ) -> Result<Sealed, String> {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-        let aad = Vault::aad(repository, name);
+        let aad = Vault::aad(repository, name, environment);
         let ciphertext = self
             .cipher
             .encrypt(
@@ -174,6 +197,7 @@ impl Vault {
             repository: repository.to_owned(),
             name: name.to_owned(),
             branches,
+            environment: environment.map(str::to_owned),
             nonce: nonce.to_vec(),
             ciphertext,
             updated_at: now(),
@@ -187,7 +211,11 @@ impl Vault {
             .as_slice()
             .try_into()
             .map_err(|_| "invalid nonce".to_owned())?;
-        let aad = Vault::aad(&sealed.repository, &sealed.name);
+        let aad = Vault::aad(
+            &sealed.repository,
+            &sealed.name,
+            sealed.environment.as_deref(),
+        );
         let clear = self
             .cipher
             .decrypt(
@@ -221,10 +249,20 @@ fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(file, text)
 }
 
-/// The secret is given to a pipeline of `repository` for `branch` (or a tag).
-pub fn in_scope(sealed: &Sealed, repository: &str, branch: Option<&str>) -> bool {
+/// The secret is given to a pipeline of `repository` for `branch` (or a tag), which
+/// deploys to `environment` when it is a deployment. A secret of an environment goes to
+/// the deployments to it only, whatever their branch.
+pub fn in_scope(
+    sealed: &Sealed,
+    repository: &str,
+    branch: Option<&str>,
+    environment: Option<&str>,
+) -> bool {
     if sealed.repository != repository {
         return false;
+    }
+    if let Some(own) = &sealed.environment {
+        return environment == Some(own.as_str());
     }
     if sealed.branches.is_empty() {
         return true;
@@ -364,16 +402,41 @@ mod tests {
     fn scope_follows_the_repository_and_the_branches() {
         let v = vault();
         let all = v.seal("repo", "A", vec![], "x").unwrap();
-        assert!(in_scope(&all, "repo", Some("feature/x")));
-        assert!(in_scope(&all, "repo", None));
-        assert!(!in_scope(&all, "other", Some("main")));
+        assert!(in_scope(&all, "repo", Some("feature/x"), None));
+        assert!(in_scope(&all, "repo", None, None));
+        assert!(in_scope(&all, "repo", None, Some("production")));
+        assert!(!in_scope(&all, "other", Some("main"), None));
         let main = v
             .seal("repo", "A", vec!["main".into(), "release/*".into()], "x")
             .unwrap();
-        assert!(in_scope(&main, "repo", Some("main")));
-        assert!(in_scope(&main, "repo", Some("release/2.0")));
-        assert!(!in_scope(&main, "repo", Some("feature/x")));
-        assert!(!in_scope(&main, "repo", None));
+        assert!(in_scope(&main, "repo", Some("main"), None));
+        assert!(in_scope(&main, "repo", Some("release/2.0"), None));
+        assert!(!in_scope(&main, "repo", Some("feature/x"), None));
+        assert!(!in_scope(&main, "repo", None, None));
+    }
+
+    #[test]
+    fn a_secret_of_an_environment_goes_to_its_deployments_only() {
+        let v = vault();
+        let production = v
+            .seal_for("repo", "A", vec![], Some("production"), "x")
+            .unwrap();
+        assert!(in_scope(&production, "repo", None, Some("production")));
+        assert!(!in_scope(&production, "repo", None, Some("staging")));
+        assert!(!in_scope(&production, "repo", Some("main"), None));
+        assert!(!in_scope(&production, "other", None, Some("production")));
+        assert_eq!(v.open_secret(&production).unwrap().0, "x");
+        // Moved to another environment, or out of it: it no longer opens.
+        let moved = Sealed {
+            environment: Some("staging".into()),
+            ..production.clone()
+        };
+        assert!(v.open_secret(&moved).is_err());
+        let out = Sealed {
+            environment: None,
+            ..production
+        };
+        assert!(v.open_secret(&out).is_err());
     }
 
     #[test]

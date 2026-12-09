@@ -130,6 +130,7 @@ fn a_server_moves_to_another_database_and_carries_on() {
         .send_json(SetSecret {
             repository: source.repository.clone(),
             branches: Vec::new(),
+            environment: None,
             value: runix_secrets::Value("kept-across-backups".into()),
         })
         .unwrap();

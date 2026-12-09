@@ -243,6 +243,7 @@ fn a_pipeline_is_simulated_on_the_server_before_it_runs() {
         .send_json(SetSecret {
             repository: source.repository.clone(),
             branches: Vec::new(),
+            environment: None,
             value: runix_secrets::Value("s3cret".into()),
         })
         .unwrap();

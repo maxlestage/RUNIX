@@ -831,8 +831,13 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
             name,
             repository,
             branch,
+            environment,
             ..
         } => {
+            let of = environment
+                .as_ref()
+                .map(|e| format!(" of {e}"))
+                .unwrap_or_default();
             let mut value = String::new();
             if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut value) {
                 eprintln!("{} cannot read the value: {e}", paint.err("✗"));
@@ -850,6 +855,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                 .send_json(protocol::SetSecret {
                     repository,
                     branches: branch,
+                    environment,
                     value: runix_secrets::Value(value),
                 })
                 .map(|mut r| {
@@ -859,8 +865,8 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     )
                 })
                 .map(|(code, text)| match code {
-                    200 => Ok(format!("{} secret {name} replaced", paint.ok("✓"))),
-                    201 => Ok(format!("{} secret {name} set", paint.ok("✓"))),
+                    200 => Ok(format!("{} secret {name}{of} replaced", paint.ok("✓"))),
+                    201 => Ok(format!("{} secret {name}{of} set", paint.ok("✓"))),
                     _ => Err(format!("refused ({code}): {text}")),
                 })
         }
@@ -890,7 +896,9 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                 Ok(list
                     .iter()
                     .map(|s| {
-                        let branches = if s.branches.is_empty() {
+                        let branches = if let Some(e) = &s.environment {
+                            format!("deployments to {e}")
+                        } else if s.branches.is_empty() {
                             "every branch".to_owned()
                         } else {
                             s.branches.join(", ")
@@ -901,12 +909,19 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     .join("\n"))
             }),
         SecretCommand::Delete {
-            name, repository, ..
+            name,
+            repository,
+            environment,
+            ..
         } => http()
             .delete(format!(
-                "{server}{}?repository={}",
+                "{server}{}?repository={}{}",
                 protocol::secret(&name),
-                protocol::encode(&repository)
+                protocol::encode(&repository),
+                environment
+                    .as_ref()
+                    .map(|e| format!("&environment={}", protocol::encode(e)))
+                    .unwrap_or_default()
             ))
             .header("Authorization", &auth)
             .call()
@@ -4124,6 +4139,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             deploy,
             plugin,
             inputs,
+            secrets,
             check,
             strategy,
             instances,
@@ -4190,6 +4206,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 preview,
                 plugin,
                 inputs: given,
+                secrets,
             };
             api.put(&protocol::environment(&name), &env).map(|_| {
                 println!(
