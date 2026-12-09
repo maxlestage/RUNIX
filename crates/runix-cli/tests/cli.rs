@@ -130,7 +130,8 @@ fn runs_a_pipeline_on_this_machine() {
         "{stdout}"
     );
     assert!(dir.join(".runix/runs/2/deploy.log").is_file());
-    let sums = std::fs::read_to_string(dir.join(".runix/artifacts/2/build/SHA256SUMS")).unwrap();
+    let sums =
+        std::fs::read_to_string(dir.join(".runix/artifacts/2/build/build/SHA256SUMS")).unwrap();
     assert!(sums.ends_with("  input.txt\n"), "{sums}");
 
     std::fs::write(
