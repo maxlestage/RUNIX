@@ -320,6 +320,7 @@ async fn secrets_are_kept_sealed_and_replaced() {
                 repository: "repo".into(),
                 approval: true,
                 pipelines: vec!["release-*".into()],
+                external: Some("vault:secret/data/app#token".into()),
                 ..Default::default()
             },
             "PUBLISH_TOKEN",
@@ -332,6 +333,10 @@ async fn secrets_are_kept_sealed_and_replaced() {
     let gated_back = back.iter().find(|s| s.name == "PUBLISH_TOKEN").unwrap();
     assert!(gated_back.approval);
     assert_eq!(gated_back.pipelines, ["release-*"]);
+    assert_eq!(
+        gated_back.external.as_deref(),
+        Some("vault:secret/data/app#token")
+    );
     assert_eq!(vault.open_secret(gated_back).unwrap().0, "publish");
     assert_eq!(
         vault

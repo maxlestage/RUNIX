@@ -4838,6 +4838,33 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
         ),
         "{listed}"
     );
+    // One kept in Vault, on a server started without one: refused, and why.
+    let out = bin()
+        .args([
+            "secret",
+            "set",
+            "DB_PASSWORD",
+            "--repository",
+            "https://github.com/acme/app.git",
+        ])
+        .args([
+            "--from-vault",
+            "secret/data/app#password",
+            "--server",
+            &address,
+        ])
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .env("RUNIX_CONFIG", dir.join("no-profile.toml"))
+        .env_remove("RUNIX_PROFILE")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("no Vault on this server"),
+        "{out:?}"
+    );
     let gated = json(&["secret", "list", "--json"]);
     assert!(
         gated

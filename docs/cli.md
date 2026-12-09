@@ -498,7 +498,17 @@ runix secret delete NPM_TOKEN --server http://127.0.0.1:7878 --organisation acme
 printf %s "$SIGNING_KEY" | runix secret set SIGNING_KEY --server http://127.0.0.1:7878 --repository https://example.org/app.git --job "release-*"
 printf %s "$PUBLISH_TOKEN" | runix secret set PUBLISH_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git --approval
 printf %s "$BENCH_KEY" | runix secret set BENCH_KEY --server http://127.0.0.1:7878 --repository https://example.org/app.git --pipeline nightly
+runix secret set DB_PASSWORD --server http://127.0.0.1:7878 --repository https://example.org/app.git --from-vault secret/data/app#password
 ```
+
+With `--from-vault PATH#FIELD`, a secret is kept in HashiCorp Vault (or a server of
+the same API), the one the server was started with (`VAULT_ADDR`, `VAULT_TOKEN`): the
+path of the Vault API after `/v1/` (`secret/data/app` for a KV version 2 engine, or a
+version 1 one) and the field. The server reads the value there when it is set (refused
+when it cannot), seals it like any other, and reads it again every 5 seconds: a value
+rotated in Vault reaches the next jobs, and the old one is kept while Vault cannot be
+reached. No value is read on the standard input. `runix secret list` says where each
+one comes from. The place is sealed with it.
 
 With `--pipeline` (a glob on the name of the pipelines, `pipeline: name:` in the
 workflow, `main` when it names none; again for each), a secret is kept for those
