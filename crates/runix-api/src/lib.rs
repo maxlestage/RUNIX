@@ -2634,6 +2634,11 @@ async fn finish(
                     {
                         Some(name.as_str())
                     }
+                    // The reports of the tests, kept whether the job passes or not.
+                    runix_workflow::Action::Tests {
+                        artifact: Some(name),
+                        ..
+                    } => Some(name.as_str()),
                     _ => None,
                 })
                 .collect();

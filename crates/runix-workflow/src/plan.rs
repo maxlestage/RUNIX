@@ -49,7 +49,12 @@ pub enum Action {
         when: When,
     },
     /// A test report to read (JUnit XML): a file, or a folder of them.
-    Tests { report: String },
+    Tests {
+        report: String,
+        /// The artifact the reports are kept in too (whether the job passes or not).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<String>,
+    },
     /// A coverage report to read (LCOV or Cobertura XML).
     Coverage { report: String },
     /// A plugin (`greet`, `greet@1.2`), found in the project or on the machine, with
@@ -397,6 +402,7 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
         },
         Step::Tests(t) => Action::Tests {
             report: fill(&t.tests, values),
+            artifact: t.artifact.as_ref().map(|a| fill(a, values)),
         },
         Step::Coverage(c) => Action::Coverage {
             report: fill(&c.coverage, values),
@@ -483,7 +489,14 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
                 _ => String::new(),
             }
         ),
-        Step::Tests(t) => format!("tests {}", fill(&t.tests, values)),
+        Step::Tests(t) => match &t.artifact {
+            Some(artifact) => format!(
+                "tests {}, kept as {}",
+                fill(&t.tests, values),
+                fill(artifact, values)
+            ),
+            None => format!("tests {}", fill(&t.tests, values)),
+        },
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),
         Step::Plugin(p) => format!("plugin {}", fill(&p.plugin, values)),
         Step::Federate(f) => format!(

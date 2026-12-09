@@ -251,7 +251,10 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
                 texts.push(&a.artifact.upload);
                 texts.push(&a.artifact.name);
             }
-            Step::Tests(t) => texts.push(&t.tests),
+            Step::Tests(t) => {
+                texts.push(&t.tests);
+                texts.extend(t.artifact.as_deref());
+            }
             Step::Coverage(c) => texts.push(&c.coverage),
             Step::Federate(f) => {
                 texts.push(&f.federate.peer);
@@ -543,6 +546,11 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         Ok(0) => say(format!("step {n}: expire_in: `{text}` is no time at all")),
                         Ok(_) => {}
                     }
+                }
+                Step::Tests(t) if t.artifact.as_deref().is_some_and(|a| a.trim().is_empty()) => {
+                    say(format!(
+                        "step {n}: `artifact` of `tests` is empty: the name of the artifact the reports are kept in"
+                    ));
                 }
                 Step::Tests(t)
                     if t.tests.trim().is_empty()
@@ -838,6 +846,35 @@ mod expiry {
             let problems = crate::parse(&text).unwrap_err().problems().join("\n");
             assert!(problems.contains("expire_in"), "{bad}: {problems}");
         }
+    }
+
+    #[test]
+    fn the_reports_of_the_tests_can_be_kept_as_an_artifact() {
+        let text = "jobs:\n  b:\n    runner: linux\n    steps:\n      - tests: target/junit\n        artifact: reports\n      - tests: other.xml\n";
+        let plan = crate::plan(&crate::parse(text).unwrap(), &Default::default());
+        assert_eq!(
+            plan.jobs[0].actions[0],
+            crate::Action::Tests {
+                report: "target/junit".into(),
+                artifact: Some("reports".into())
+            }
+        );
+        assert_eq!(
+            plan.jobs[0].actions[1],
+            crate::Action::Tests {
+                report: "other.xml".into(),
+                artifact: None
+            }
+        );
+        assert_eq!(plan.jobs[0].steps[0], "tests target/junit, kept as reports");
+        let problems = crate::parse(&text.replace("artifact: reports", "artifact: ' '"))
+            .unwrap_err()
+            .problems()
+            .join("\n");
+        assert!(
+            problems.contains("step 1: `artifact` of `tests` is empty"),
+            "{problems}"
+        );
     }
 
     #[test]
