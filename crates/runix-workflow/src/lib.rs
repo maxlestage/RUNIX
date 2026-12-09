@@ -524,6 +524,18 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                         plan::When::NAMES.join(", ")
                     ));
                 }
+                Step::Artifact(a)
+                    if a.artifact
+                        .when
+                        .as_deref()
+                        .is_some_and(|w| plan::When::named(w).is_none()) =>
+                {
+                    say(format!(
+                        "step {n}: when: `{}` is not {}",
+                        a.artifact.when.as_deref().unwrap_or_default(),
+                        plan::When::NAMES.join(", ")
+                    ));
+                }
                 Step::Artifact(a) if a.artifact.expire_in.is_some() => {
                     let text = a.artifact.expire_in.as_deref().unwrap_or_default();
                     match units::parse_duration(text) {
@@ -826,6 +838,38 @@ mod expiry {
             let problems = crate::parse(&text).unwrap_err().problems().join("\n");
             assert!(problems.contains("expire_in"), "{bad}: {problems}");
         }
+    }
+
+    #[test]
+    fn an_artifact_kept_when_a_step_failed_is_read() {
+        let text = "jobs:\n  b:\n    runner: linux\n    steps:\n      - artifact: { upload: logs, name: diagnostics, when: failure }\n      - artifact: { upload: out, name: app }\n";
+        let plan = crate::plan(&crate::parse(text).unwrap(), &Default::default());
+        assert!(matches!(
+            plan.jobs[0].actions[0],
+            crate::Action::Artifact {
+                when: crate::plan::When::Failure,
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan.jobs[0].actions[1],
+            crate::Action::Artifact {
+                when: crate::plan::When::Success,
+                ..
+            }
+        ));
+        assert_eq!(
+            plan.jobs[0].steps[0],
+            "artifact upload logs as diagnostics (when: failure)"
+        );
+        let problems = crate::parse(&text.replace("when: failure", "when: never"))
+            .unwrap_err()
+            .problems()
+            .join("\n");
+        assert!(
+            problems.contains("step 1: when: `never` is not success, failure, always"),
+            "{problems}"
+        );
     }
 }
 

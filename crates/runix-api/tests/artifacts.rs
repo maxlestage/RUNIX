@@ -552,3 +552,128 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
     assert!(stranger.upload(&announced, &file).is_err());
     let _ = std::fs::remove_dir_all(data);
 }
+
+/// A job that fails sends the artifacts that tell why (`when: failure` or `always`),
+/// and the server keeps them, as it keeps those of a job that passed.
+#[test]
+fn a_failed_job_keeps_what_tells_why() {
+    let data = temp("diag-data");
+    let server = start(data.clone(), Vec::new());
+    let repo = temp("diag-repo");
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        repo.join(".runix/pipeline.yml"),
+        format!(
+            r#"jobs:
+  tests:
+    runner: {os}
+    steps:
+      - run: mkdir -p out logs && printf 'app\n' > out/app && printf 'step 1\n' > logs/run.log
+      - artifact: {{ upload: out, name: app }}
+      - run: printf 'it broke\n' >> logs/run.log && exit 2
+      - artifact: {{ upload: logs, name: diagnostics, when: failure }}
+"#
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "tests"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let workflow = std::fs::read_to_string(repo.join(".runix/pipeline.yml")).unwrap();
+    let id = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow,
+            source: Source {
+                repository: repo.display().to_string(),
+                revision: commit,
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json::<protocol::Submitted>()
+        .unwrap()
+        .pipeline;
+    let work = temp("diag-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let started = Instant::now();
+    while view(&server, id).outcome.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let v = view(&server, id);
+    assert_eq!(v.outcome, Some(Outcome::Failed));
+    // Only what tells why: not the build kept before it failed.
+    let kept: Vec<&str> = v.jobs[0]
+        .artifacts
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
+    assert_eq!(kept, ["diagnostics"]);
+    let diagnostics = &v.jobs[0].artifacts[0];
+    assert!(diagnostics.signature.is_some());
+    assert!(diagnostics.expires_at.is_some());
+    let task = Task {
+        pipeline: id,
+        job: 0,
+    };
+    let (code, body, _) = download(
+        &server,
+        &protocol::artifact_file(task, "diagnostics", "run.log"),
+        Some(TOKEN),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(body, b"step 1\nit broke\n");
+    let (_, log, _) = download(&server, &protocol::log(task), Some(TOKEN));
+    let log = String::from_utf8(log).unwrap();
+    for line in [
+        "step 4 runs after the failure (when: failure)",
+        "artifact diagnostics kept from the failed job, to tell why",
+    ] {
+        assert!(log.contains(line), "{line}\n{log}");
+    }
+    // In the archive of the pipeline too.
+    let (code, _, _) = download(
+        &server,
+        &format!("{}/archive", protocol::pipeline(id)),
+        Some(TOKEN),
+    );
+    assert_eq!(code, 200);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}

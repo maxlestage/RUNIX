@@ -43,6 +43,10 @@ pub enum Action {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expire_in: Option<u64>,
+        /// After which steps it is kept: with `failure` or `always`, from a job that
+        /// failed too (its diagnostics).
+        #[serde(default, skip_serializing_if = "When::is_success")]
+        when: When,
     },
     /// A test report to read (JUnit XML): a file, or a folder of them.
     Tests { report: String },
@@ -384,6 +388,12 @@ fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
                 .expire_in
                 .as_deref()
                 .and_then(|d| crate::units::parse_duration(d).ok()),
+            when: a
+                .artifact
+                .when
+                .as_deref()
+                .and_then(When::named)
+                .unwrap_or_default(),
         },
         Step::Tests(t) => Action::Tests {
             report: fill(&t.tests, values),
@@ -465,9 +475,13 @@ fn step_text(step: &Step, values: &IndexMap<String, String>) -> String {
         Step::Action(action) => action.clone(),
         Step::Run(run) => fill(&run.run, values),
         Step::Artifact(a) => format!(
-            "artifact upload {} as {}",
+            "artifact upload {} as {}{}",
             fill(&a.artifact.upload, values),
-            fill(&a.artifact.name, values)
+            fill(&a.artifact.name, values),
+            match a.artifact.when.as_deref().and_then(When::named) {
+                Some(when @ (When::Failure | When::Always)) => format!(" (when: {when})"),
+                _ => String::new(),
+            }
         ),
         Step::Tests(t) => format!("tests {}", fill(&t.tests, values)),
         Step::Coverage(c) => format!("coverage {}", fill(&c.coverage, values)),

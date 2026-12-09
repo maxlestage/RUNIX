@@ -456,7 +456,7 @@ on Windows.
 |---|---|
 | `checkout` | The built-in action: the source of the pipeline, at its commit |
 | `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
-| `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server |
+| `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
 | `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
@@ -536,6 +536,25 @@ jobs:
         when: always
       - run: echo "the tests ended with $RUNIX_JOB_STATUS"
         when: always
+```
+
+A job that failed keeps only the artifacts that tell why: those whose step says
+`when: failure` (kept only then) or `when: always`; the others, kept before the failure
+or not, are not. On a server, they are sent and kept as those of a job that passed
+(signed, expiring, in the archive of the pipeline), and the log of the job says so; the
+server takes from a failed job only the artifacts its plan keeps after a failure,
+whatever the agent sends. An artifact that cannot be kept after the failure is said in
+the log; the job still fails at its first failure.
+
+```yaml
+jobs:
+  test:
+    runner: linux
+    steps:
+      - checkout
+      - run: cargo test -- --nocapture > test-output.txt
+      - artifact: { upload: target/debug/deps, name: binaries }
+      - artifact: { upload: test-output.txt, name: test-output, when: failure }
 ```
 
 ### Levels of the lines of a log

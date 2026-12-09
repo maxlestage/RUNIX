@@ -2619,7 +2619,50 @@ async fn finish(
                 }
             }
         };
-        if status == Status::Passed {
+        // A job that failed or ran out of time keeps what tells why: only the
+        // artifacts its plan keeps after a failure (`when: failure` or `always`),
+        // whatever the agent sends.
+        let failed =
+            !simulated && matches!(status, Status::Failed { .. } | Status::TimedOut { .. });
+        let artifacts = if failed {
+            let diagnostic: Vec<&str> = p.plan.jobs[job]
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    runix_workflow::Action::Artifact { name, when, .. }
+                        if *when != runix_workflow::When::Success =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let (kept, refused): (Vec<_>, Vec<_>) = artifacts
+                .into_iter()
+                .partition(|a| diagnostic.contains(&a.name.as_str()));
+            for artifact in refused {
+                p.jobs[job].log.push(Line::now(
+                    Stream::Runix,
+                    format!(
+                        "artifact {} not kept: the job failed, and it is not kept after a failure (when: failure or always)",
+                        artifact.name
+                    ),
+                ));
+            }
+            for artifact in &kept {
+                p.jobs[job].log.push(Line::now(
+                    Stream::Runix,
+                    format!(
+                        "artifact {} kept from the failed job, to tell why",
+                        artifact.name
+                    ),
+                ));
+            }
+            kept
+        } else {
+            artifacts
+        };
+        if status == Status::Passed || failed {
             let mut kept = artifacts::accept(&server, artifacts, &hashed, &mut p.jobs[job].log);
             let at = retention::now();
             for artifact in &mut kept {

@@ -952,7 +952,8 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 &format!("attempt {attempt} of {max_attempts}"),
             );
         }
-        let result = run_attempt(job, context, &output, attempt);
+        let mut diagnostics = Vec::new();
+        let result = run_attempt(job, context, &output, attempt, &mut diagnostics);
         let reason = match &result {
             Attempt::Passed(artifacts) => {
                 break (Status::Passed, artifacts.clone());
@@ -972,9 +973,11 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .as_ref()
             .is_some_and(|r| r.on.is_empty() || r.on.contains(&reason));
         if !retry || attempt >= max_attempts {
+            // A job that failed keeps only what tells why: its artifacts `when: failure`
+            // or `always`.
             break match result {
-                Attempt::Failed { step, code } => (Status::Failed { step, code }, Vec::new()),
-                Attempt::TimedOut { step } => (Status::TimedOut { step }, Vec::new()),
+                Attempt::Failed { step, code } => (Status::Failed { step, code }, diagnostics),
+                Attempt::TimedOut { step } => (Status::TimedOut { step }, diagnostics),
                 Attempt::Passed(_) | Attempt::Cancelled { .. } => unreachable!(),
             };
         }
@@ -1140,7 +1143,15 @@ fn sandbox_limits(
 /// own, even when two agents of one process run jobs of the same name and number.
 pub(crate) static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt: u32) -> Attempt {
+/// Runs an attempt of `job`. When it does not pass, `diagnostics` gets the artifacts
+/// it kept all the same (those of its steps `when: failure` or `always`).
+fn run_attempt(
+    job: &PlannedJob,
+    context: &RunContext,
+    output: &Output,
+    attempt: u32,
+    diagnostics: &mut Vec<Artifact>,
+) -> Attempt {
     // Only the tests and the coverage of the last attempt are kept.
     if let Ok(mut tests) = output.tests.lock() {
         tests.clear();
@@ -1365,7 +1376,7 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
         }
         let report = matches!(action, Action::Tests { .. } | Action::Coverage { .. });
         let when = match action {
-            Action::Run { when, .. } => *when,
+            Action::Run { when, .. } | Action::Artifact { when, .. } => *when,
             _ => When::Success,
         };
         match &result {
@@ -1734,11 +1745,14 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
                                 artifact.dir.display()
                             ),
                         );
-                        artifacts.push(artifact);
+                        artifacts.push((artifact, when));
                     }
+                    // After a failure, the failure stays that of its step.
                     Err(e) => {
                         output.line(Stream::Runix, &format!("artifact failed: {e}"));
-                        result = Some(Attempt::Failed { step, code: None });
+                        if result.is_none() {
+                            result = Some(Attempt::Failed { step, code: None });
+                        }
                         continue;
                     }
                 }
@@ -1792,7 +1806,18 @@ fn run_attempt(job: &PlannedJob, context: &RunContext, output: &Output, attempt:
     } else {
         let _ = fs::remove_dir_all(&workdir);
     }
-    result.unwrap_or(Attempt::Passed(artifacts))
+    match result {
+        None => Attempt::Passed(artifacts.into_iter().map(|(a, _)| a).collect()),
+        Some(ended) => {
+            diagnostics.extend(
+                artifacts
+                    .into_iter()
+                    .filter(|(_, when)| *when != When::Success)
+                    .map(|(a, _)| a),
+            );
+            ended
+        }
+    }
 }
 
 /// The shell of a job run to be debugged: in its workspace (its container, its
