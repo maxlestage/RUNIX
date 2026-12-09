@@ -476,9 +476,9 @@ impl Db {
     /// Sets a secret, sealed; replaces it if it exists (rotation).
     pub async fn save_secret(&self, sealed: &Sealed) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at)
-             VALUES ($1, $2, $7, $3, $4, $5, $6, $8)
-             ON CONFLICT (repository, name, environment) DO UPDATE SET
+            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at, organisation)
+             VALUES ($1, $2, $7, $3, $4, $5, $6, $8, $9)
+             ON CONFLICT (repository, organisation, name, environment) DO UPDATE SET
                branches = $3, nonce = $4, ciphertext = $5, updated_at = $6, expires_at = $8",
         )
         .bind(&sealed.repository)
@@ -489,6 +489,7 @@ impl Db {
         .bind(int(sealed.updated_at))
         .bind(sealed.environment.as_deref().unwrap_or_default())
         .bind(sealed.expires_at.map(int))
+        .bind(sealed.organisation.as_deref().unwrap_or_default())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -501,12 +502,26 @@ impl Db {
         name: &str,
         environment: Option<&str>,
     ) -> Result<bool, Error> {
+        self.delete_secret_of(repository, None, name, environment)
+            .await
+    }
+
+    /// Removes a secret of a repository or of an organisation; whether it existed.
+    pub async fn delete_secret_of(
+        &self,
+        repository: &str,
+        organisation: Option<&str>,
+        name: &str,
+        environment: Option<&str>,
+    ) -> Result<bool, Error> {
         let done = sqlx::query(
-            "DELETE FROM secrets WHERE repository = $1 AND name = $2 AND environment = $3",
+            "DELETE FROM secrets
+             WHERE repository = $1 AND name = $2 AND environment = $3 AND organisation = $4",
         )
         .bind(repository)
         .bind(name)
         .bind(environment.unwrap_or_default())
+        .bind(organisation.unwrap_or_default())
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
@@ -1322,8 +1337,8 @@ impl Db {
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(
-            "SELECT repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at
-             FROM secrets ORDER BY repository, name, environment",
+            "SELECT repository, organisation, name, environment, branches, nonce, ciphertext, updated_at, expires_at
+             FROM secrets ORDER BY organisation, repository, name, environment",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1331,6 +1346,8 @@ impl Db {
             .map(|row| {
                 Ok(Sealed {
                     repository: row.try_get("repository")?,
+                    organisation: Some(row.try_get::<String, _>("organisation")?)
+                        .filter(|o| !o.is_empty()),
                     name: row.try_get("name")?,
                     branches: decode("branches", row.try_get("branches")?)?,
                     environment: Some(row.try_get::<String, _>("environment")?)

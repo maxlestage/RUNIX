@@ -41,11 +41,12 @@ pub(crate) fn given(
                     "secret {name} has expired: it is given to no job any more"
                 ));
             }
-            // The environment's own first.
+            // The environment's own first, then the repository's before the
+            // organisation's.
             let found = in_scope
                 .into_iter()
                 .filter(|s| !runix_secrets::expired(s, now))
-                .max_by_key(|s| s.environment.is_some())
+                .max_by_key(|s| (s.environment.is_some(), s.organisation.is_none()))
                 .ok_or_else(|| {
                     format!(
                         "secret {name} is not available to this pipeline ({repository}{}{})",
@@ -64,6 +65,7 @@ fn view(s: &Sealed) -> SecretView {
     SecretView {
         name: s.name.clone(),
         repository: s.repository.clone(),
+        organisation: s.organisation.clone(),
         branches: s.branches.clone(),
         environment: s.environment.clone(),
         expires_at: s.expires_at,
@@ -75,6 +77,43 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// The same secret: of the same repository or organisation, name and environment.
+fn same(
+    s: &Sealed,
+    repository: &str,
+    organisation: Option<&str>,
+    name: &str,
+    environment: Option<&str>,
+) -> bool {
+    s.repository == repository
+        && s.organisation.as_deref() == organisation
+        && s.name == name
+        && s.environment.as_deref() == environment
+}
+
+/// Refused (403) when `who` does not reach the repository, or every repository of the
+/// organisation (`acme/*`), the secret is for.
+fn may_hold(
+    who: &runix_auth::Identity,
+    repository: &str,
+    organisation: Option<&str>,
+) -> Result<(), crate::Refusal> {
+    match organisation {
+        None => crate::access::within(who, repository),
+        Some(organisation) if runix_auth::covers_organisation(&who.projects, organisation) => {
+            Ok(())
+        }
+        Some(organisation) => Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` is limited to the projects {}: a secret of the organisation {organisation} needs {organisation}/*",
+                who.name,
+                who.projects.join(", ")
+            ),
+        )),
+    }
 }
 
 /// How often the temporary secrets whose time is up are removed.
@@ -110,16 +149,25 @@ async fn sweep(server: &crate::Server) {
     for s in gone {
         if let Some(db) = &server.db
             && let Err(e) = db
-                .delete_secret(&s.repository, &s.name, s.environment.as_deref())
+                .delete_secret_of(
+                    &s.repository,
+                    s.organisation.as_deref(),
+                    &s.name,
+                    s.environment.as_deref(),
+                )
                 .await
         {
             tracing::warn!("secret {} of {}: not removed: {e}", s.name, s.repository);
             continue;
         }
         inner.secrets.retain(|kept| {
-            !(kept.repository == s.repository
-                && kept.name == s.name
-                && kept.environment == s.environment)
+            !same(
+                kept,
+                &s.repository,
+                s.organisation.as_deref(),
+                &s.name,
+                s.environment.as_deref(),
+            )
         });
         tracing::info!("secret {} of {} expired: removed", s.name, s.repository);
     }
@@ -136,7 +184,7 @@ pub(crate) async fn list(State(server): State<Shared>, headers: HeaderMap) -> Re
         inner
             .secrets
             .iter()
-            .filter(|s| who.covers(&s.repository))
+            .filter(|s| may_hold(&who, &s.repository, s.organisation.as_deref()).is_ok())
             .map(view)
             .collect::<Vec<_>>(),
     )
@@ -159,8 +207,29 @@ pub(crate) async fn set(
         )
         .into_response();
     }
-    if request.repository.is_empty() {
-        return refuse(StatusCode::BAD_REQUEST, "the repository is needed").into_response();
+    match (&request.organisation, request.repository.is_empty()) {
+        (None, true) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "the repository is needed, or the organisation",
+            )
+            .into_response();
+        }
+        (Some(_), false) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "a secret is of a repository or of an organisation, not both",
+            )
+            .into_response();
+        }
+        (Some(organisation), true) if !crate::teams::valid_organisation(organisation) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "an organisation is named in letters, digits, `-`, `_` and `.`",
+            )
+            .into_response();
+        }
+        _ => {}
     }
     if let Some(environment) = &request.environment {
         if !runix_deploy::valid_name(environment) {
@@ -179,7 +248,7 @@ pub(crate) async fn set(
         }
     }
     if let Err(refusal) = crate::access::caller(&server, &headers)
-        .and_then(|who| crate::access::within(&who, &request.repository))
+        .and_then(|who| may_hold(&who, &request.repository, request.organisation.as_deref()))
     {
         return refusal.into_response();
     }
@@ -203,14 +272,14 @@ pub(crate) async fn set(
     let expires_at = request
         .expires_in
         .map(|seconds| now().saturating_add(seconds));
-    let sealed = match vault.seal_until(
-        &request.repository,
-        &name,
-        request.branches,
-        request.environment.as_deref(),
+    let scope = runix_secrets::Scope {
+        repository: request.repository,
+        organisation: request.organisation,
+        branches: request.branches,
+        environment: request.environment,
         expires_at,
-        &request.value.0,
-    ) {
+    };
+    let sealed = match vault.seal_scoped(scope, &name, &request.value.0) {
         Ok(s) => s,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
@@ -221,9 +290,13 @@ pub(crate) async fn set(
         return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
     }
     let replaced = inner.secrets.iter().position(|s| {
-        s.repository == sealed.repository
-            && s.name == sealed.name
-            && s.environment == sealed.environment
+        same(
+            s,
+            &sealed.repository,
+            sealed.organisation.as_deref(),
+            &sealed.name,
+            sealed.environment.as_deref(),
+        )
     });
     let code = match replaced {
         Some(i) => {
@@ -240,7 +313,10 @@ pub(crate) async fn set(
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Which {
+    #[serde(default)]
     repository: String,
+    /// The secret of this organisation, instead of a repository.
+    organisation: Option<String>,
     /// The secret of this environment, not the one of the whole repository.
     environment: Option<String>,
 }
@@ -252,21 +328,32 @@ pub(crate) async fn remove(
     Query(which): Query<Which>,
 ) -> Response {
     if let Err(refusal) = crate::access::caller(&server, &headers)
-        .and_then(|who| crate::access::within(&who, &which.repository))
+        .and_then(|who| may_hold(&who, &which.repository, which.organisation.as_deref()))
     {
         return refusal.into_response();
     }
     let mut inner = server.inner.lock().await;
     if let Some(db) = &server.db
         && let Err(e) = db
-            .delete_secret(&which.repository, &name, which.environment.as_deref())
+            .delete_secret_of(
+                &which.repository,
+                which.organisation.as_deref(),
+                &name,
+                which.environment.as_deref(),
+            )
             .await
     {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
     }
     let before = inner.secrets.len();
     inner.secrets.retain(|s| {
-        !(s.repository == which.repository && s.name == name && s.environment == which.environment)
+        !same(
+            s,
+            &which.repository,
+            which.organisation.as_deref(),
+            &name,
+            which.environment.as_deref(),
+        )
     });
     if inner.secrets.len() < before {
         StatusCode::NO_CONTENT.into_response()

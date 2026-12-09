@@ -198,6 +198,7 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
             .header("Authorization", format!("Bearer {TOKEN}"))
             .send_json(SetSecret {
                 repository: repository.display().to_string(),
+                organisation: None,
                 branches: Vec::new(),
                 environment: None,
                 expires_in: None,

@@ -2988,6 +2988,7 @@ dependencies = [
  "getrandom 0.4.3",
  "globset",
  "hmac",
+ "runix-auth",
  "serde",
  "sha2",
 ]

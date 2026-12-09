@@ -67,6 +67,7 @@ fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &st
         .header("Authorization", format!("Bearer {TOKEN}"))
         .send_json(SetSecret {
             repository: repository.into(),
+            organisation: None,
             branches: branches.iter().map(|b| b.to_string()).collect(),
             environment: None,
             expires_in: None,
@@ -299,6 +300,7 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
             .header("Authorization", format!("Bearer {TOKEN}"))
             .send_json(SetSecret {
                 repository: repository.clone(),
+                organisation: None,
                 branches: Vec::new(),
                 environment: None,
                 expires_in,
@@ -415,6 +417,115 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
     agent.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// A secret of an organisation: given to the pipelines of all its repositories, after
+/// a secret of the same name of the repository itself.
+#[test]
+fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
+    let data = temp("org-data");
+    let server = start(data.clone());
+    let os = std::env::consts::OS;
+    // Two repositories side by side: the same organisation.
+    let repository = |name: &str| -> (String, String) {
+        let repo = temp(name);
+        std::fs::write(repo.join("README.md"), "app\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "app"]);
+        (repo.display().to_string(), git(&["rev-parse", "HEAD"]))
+    };
+    let (first, first_commit) = repository("org-first");
+    let (second, second_commit) = repository("org-second");
+    let organisation = runix_auth::organisation_of(&first);
+    assert_eq!(organisation, runix_auth::organisation_of(&second));
+    let put = |repository: &str, organisation: Option<&str>, value: &str| {
+        http()
+            .put(format!("{server}{}", protocol::secret("SHARED_TOKEN")))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(SetSecret {
+                repository: repository.into(),
+                organisation: organisation.map(str::to_owned),
+                branches: Vec::new(),
+                environment: None,
+                expires_in: None,
+                value: Value(value.into()),
+            })
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(put("", Some(&organisation), "org-wide-1234"), 201);
+    assert_eq!(put(&second, None, "second-own-5678"), 201);
+
+    let work = temp("org-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "org".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let run = |repository: &str, commit: &str, expected: &str| -> PipelineView {
+        let id = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!(
+                    "jobs:\n  use:\n    runner: {os}\n    secrets: [SHARED_TOKEN]\n    steps:\n      - run: 'echo \"got $SHARED_TOKEN\" && test \"$SHARED_TOKEN\" = {expected}'\n"
+                ),
+                source: Source {
+                    repository: repository.into(),
+                    revision: commit.into(),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: Some("push".into()),
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json::<protocol::Submitted>()
+            .unwrap()
+            .pipeline;
+        let started = Instant::now();
+        while view(&server, id).outcome.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let v = view(&server, id);
+        let said = log(&server, id, 0);
+        assert!(said.contains("got ***"), "{said}");
+        v
+    };
+    // The first has none of its own: the organisation's. The second, its own.
+    let v = run(&first, &first_commit, "org-wide-1234");
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed), "{v:?}");
+    let v = run(&second, &second_commit, "second-own-5678");
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed), "{v:?}");
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(work);
 }
 

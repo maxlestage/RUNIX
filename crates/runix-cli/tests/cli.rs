@@ -4773,8 +4773,7 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     // A temporary secret of an environment, its value on the standard input.
     let secret = |args: &[&str]| {
         let mut child = bin()
-            .args(["secret", "set", "DB_PASSWORD"])
-            .args(["--repository", "https://github.com/acme/app.git"])
+            .args(["secret", "set"])
             .args(args)
             .args(["--server", &address])
             .env("NO_COLOR", "1")
@@ -4789,13 +4788,27 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
         std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"pass-0123456789\n").unwrap();
         child.wait_with_output().unwrap()
     };
-    let out = secret(&["--environment", "production", "--expires", "30m"]);
+    let out = secret(&[
+        "DB_PASSWORD",
+        "--repository",
+        "https://github.com/acme/app.git",
+        "--environment",
+        "production",
+        "--expires",
+        "30m",
+    ]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         text(&out.stdout).trim(),
         "✓ secret DB_PASSWORD of production set, for 30m"
     );
-    let out = secret(&["--expires", "soon"]);
+    let out = secret(&[
+        "DB_PASSWORD",
+        "--repository",
+        "https://github.com/acme/app.git",
+        "--expires",
+        "soon",
+    ]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("--expires"), "{out:?}");
     let listed = run(&["secret", "list"]);
@@ -4805,7 +4818,33 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
         ))),
         "{listed}"
     );
+    // One of the whole organisation.
+    let out = secret(&["ACME_TOKEN", "--organisation", "acme"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout).trim(), "✓ secret ACME_TOKEN set");
+    let listed = run(&["secret", "list"]);
+    assert!(
+        listed.contains("ACME_TOKEN  organisation acme · every branch"),
+        "{listed}"
+    );
+    let out = secret(&[
+        "ACME_TOKEN",
+        "--organisation",
+        "acme",
+        "--repository",
+        "https://github.com/acme/app.git",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    run(&[
+        "secret",
+        "delete",
+        "ACME_TOKEN",
+        "--organisation",
+        "acme",
+        "--yes",
+    ]);
     let listed = json(&["secret", "list", "--json"]);
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
     assert!(listed[0]["expires_at"].is_u64(), "{listed}");
     assert!(!listed.to_string().contains("pass-0123456789"), "{listed}");
     // Composed: the name read from one command given to another.

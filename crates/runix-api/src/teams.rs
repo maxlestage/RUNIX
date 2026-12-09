@@ -181,7 +181,7 @@ pub(crate) async fn remove(
 }
 
 /// Whether `name` can be an organisation: the owner of projects, as their paths begin.
-fn valid_organisation(name: &str) -> bool {
+pub(crate) fn valid_organisation(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."

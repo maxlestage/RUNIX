@@ -25,7 +25,12 @@ pub const MASK: &str = "***";
 /// A secret as it is kept: never its value in clear.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sealed {
+    /// The repository whose pipelines get it; empty for a secret of an organisation.
     pub repository: String,
+    /// A secret of an organisation: given to the pipelines of all its repositories,
+    /// after a secret of the same name of the repository itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organisation: Option<String>,
     pub name: String,
     /// The branches it is given to (globs); every branch and tag when empty.
     pub branches: Vec<String>,
@@ -47,6 +52,7 @@ impl std::fmt::Debug for Sealed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sealed")
             .field("repository", &self.repository)
+            .field("organisation", &self.organisation)
             .field("name", &self.name)
             .field("branches", &self.branches)
             .field("environment", &self.environment)
@@ -160,11 +166,15 @@ impl Vault {
     /// behind the server's back, no longer opens).
     fn aad(
         repository: &str,
+        organisation: Option<&str>,
         name: &str,
         environment: Option<&str>,
         expires_at: Option<u64>,
     ) -> Vec<u8> {
         let mut aad = format!("runix-secret\n{repository}\n{name}");
+        if let Some(organisation) = organisation {
+            aad.push_str(&format!("\norganisation {organisation}"));
+        }
         if let Some(environment) = environment {
             aad.push_str(&format!("\nenvironment {environment}"));
         }
@@ -207,9 +217,37 @@ impl Vault {
         expires_at: Option<u64>,
         value: &str,
     ) -> Result<Sealed, String> {
+        self.seal_scoped(
+            Scope {
+                repository: repository.to_owned(),
+                organisation: None,
+                branches,
+                environment: environment.map(str::to_owned),
+                expires_at,
+            },
+            name,
+            value,
+        )
+    }
+
+    /// Seals a value for `scope`.
+    pub fn seal_scoped(&self, scope: Scope, name: &str, value: &str) -> Result<Sealed, String> {
+        let Scope {
+            repository,
+            organisation,
+            branches,
+            environment,
+            expires_at,
+        } = scope;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-        let aad = Vault::aad(repository, name, environment, expires_at);
+        let aad = Vault::aad(
+            &repository,
+            organisation.as_deref(),
+            name,
+            environment.as_deref(),
+            expires_at,
+        );
         let ciphertext = self
             .cipher
             .encrypt(
@@ -221,10 +259,11 @@ impl Vault {
             )
             .map_err(|_| "encryption failed".to_owned())?;
         Ok(Sealed {
-            repository: repository.to_owned(),
+            repository,
+            organisation,
             name: name.to_owned(),
             branches,
-            environment: environment.map(str::to_owned),
+            environment,
             expires_at,
             nonce: nonce.to_vec(),
             ciphertext,
@@ -241,6 +280,7 @@ impl Vault {
             .map_err(|_| "invalid nonce".to_owned())?;
         let aad = Vault::aad(
             &sealed.repository,
+            sealed.organisation.as_deref(),
             &sealed.name,
             sealed.environment.as_deref(),
             sealed.expires_at,
@@ -287,8 +327,17 @@ pub fn in_scope(
     branch: Option<&str>,
     environment: Option<&str>,
 ) -> bool {
-    if sealed.repository != repository {
-        return false;
+    match &sealed.organisation {
+        Some(organisation) => {
+            if !runix_auth::organisation_of(repository).eq_ignore_ascii_case(organisation) {
+                return false;
+            }
+        }
+        None => {
+            if sealed.repository != repository {
+                return false;
+            }
+        }
     }
     if let Some(own) = &sealed.environment {
         return environment == Some(own.as_str());
@@ -303,6 +352,17 @@ pub fn in_scope(
             .build()
             .is_ok_and(|g| g.compile_matcher().is_match(branch))
     })
+}
+
+/// Where a secret is given: a repository or every repository of an organisation, some
+/// of their branches or the deployments to an environment, until a time or not.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    pub repository: String,
+    pub organisation: Option<String>,
+    pub branches: Vec<String>,
+    pub environment: Option<String>,
+    pub expires_at: Option<u64>,
 }
 
 /// The secret is temporary, and its time is up at `now` (seconds since 1970).
@@ -447,6 +507,55 @@ mod tests {
         assert!(in_scope(&main, "repo", Some("release/2.0"), None));
         assert!(!in_scope(&main, "repo", Some("feature/x"), None));
         assert!(!in_scope(&main, "repo", None, None));
+    }
+
+    #[test]
+    fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
+        let v = vault();
+        let acme = v
+            .seal_scoped(
+                Scope {
+                    organisation: Some("acme".into()),
+                    ..Scope::default()
+                },
+                "A",
+                "x",
+            )
+            .unwrap();
+        for repository in [
+            "https://github.com/acme/app.git",
+            "git@github.com:ACME/site.git",
+            "https://gitlab.com/acme/group/tool",
+        ] {
+            assert!(
+                in_scope(&acme, repository, Some("main"), None),
+                "{repository}"
+            );
+        }
+        assert!(!in_scope(
+            &acme,
+            "https://github.com/other/app.git",
+            None,
+            None
+        ));
+        assert!(!in_scope(
+            &acme,
+            "https://github.com/acme-two/app.git",
+            None,
+            None
+        ));
+        assert_eq!(v.open_secret(&acme).unwrap().0, "x");
+        // Moved to another organisation, or to a repository: it no longer opens.
+        let moved = Sealed {
+            organisation: Some("other".into()),
+            ..acme.clone()
+        };
+        assert!(v.open_secret(&moved).is_err());
+        let narrowed = Sealed {
+            organisation: None,
+            ..acme
+        };
+        assert!(v.open_secret(&narrowed).is_err());
     }
 
     #[test]

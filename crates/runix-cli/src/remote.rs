@@ -803,12 +803,18 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
     if let crate::SecretCommand::Delete {
         name,
         repository,
+        organisation,
         yes,
         ..
     } = &command
         && !crate::ask::confirm(
             &format!(
-                "Remove the secret {name} of {repository}? The jobs that name it no longer run."
+                "Remove the secret {name} of {}? The jobs that name it no longer run.",
+                organisation
+                    .as_ref()
+                    .map(|o| format!("the organisation {o}"))
+                    .or_else(|| repository.clone())
+                    .unwrap_or_default()
             ),
             *yes,
         )
@@ -830,6 +836,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
         SecretCommand::Set {
             name,
             repository,
+            organisation,
             branch,
             environment,
             expires,
@@ -869,7 +876,8 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                 .put(format!("{server}{}", protocol::secret(&name)))
                 .header("Authorization", &auth)
                 .send_json(protocol::SetSecret {
-                    repository,
+                    repository: repository.unwrap_or_default(),
+                    organisation,
                     branches: branch,
                     environment,
                     expires_in,
@@ -930,7 +938,12 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                                 left => format!(" · expires {left}"),
                             })
                             .unwrap_or_default();
-                        format!("{}  {} · {branches}{expires}", s.name, s.repository)
+                        let of = s
+                            .organisation
+                            .as_ref()
+                            .map(|o| format!("organisation {o}"))
+                            .unwrap_or_else(|| s.repository.clone());
+                        format!("{}  {of} · {branches}{expires}", s.name)
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))
@@ -938,13 +951,20 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
         SecretCommand::Delete {
             name,
             repository,
+            organisation,
             environment,
             ..
         } => http()
             .delete(format!(
-                "{server}{}?repository={}{}",
+                "{server}{}?{}{}",
                 protocol::secret(&name),
-                protocol::encode(&repository),
+                match &organisation {
+                    Some(o) => format!("organisation={}", protocol::encode(o)),
+                    None => format!(
+                        "repository={}",
+                        protocol::encode(repository.as_deref().unwrap_or_default())
+                    ),
+                },
                 environment
                     .as_ref()
                     .map(|e| format!("&environment={}", protocol::encode(e)))

@@ -242,6 +242,7 @@ fn a_pipeline_is_simulated_on_the_server_before_it_runs() {
         .header("Authorization", format!("Bearer {TOKEN}"))
         .send_json(SetSecret {
             repository: source.repository.clone(),
+            organisation: None,
             branches: Vec::new(),
             environment: None,
             expires_in: None,

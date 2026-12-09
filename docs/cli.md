@@ -493,7 +493,16 @@ runix secret list --server http://127.0.0.1:7878
 runix secret delete REGISTRY_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git
 runix secret delete DB_PASSWORD --server http://127.0.0.1:7878 --repository https://example.org/app.git --environment production
 printf %s "$ONE_OFF_TOKEN" | runix secret set ONE_OFF_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git --expires 24h
+printf %s "$NPM_TOKEN" | runix secret set NPM_TOKEN --server http://127.0.0.1:7878 --organisation acme
+runix secret delete NPM_TOKEN --server http://127.0.0.1:7878 --organisation acme
 ```
+
+With `--organisation` instead of `--repository`, a secret belongs to an organisation
+(`acme` for `github.com/acme/…`): it is given to the jobs that name it in every
+repository of the organisation, after a secret of the same name of the repository
+itself (and of its environment, for a deployment). The organisation is sealed with it.
+Setting, listing or removing one needs a token that reaches the whole organisation: no
+limit to projects, or `acme/*`.
 
 With `--expires` (`30m`, `24h`, `7d`), a secret is temporary: once its time is up it is
 given to no job (a job that names it does not run, and says the secret has expired),
