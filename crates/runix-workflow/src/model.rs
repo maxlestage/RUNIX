@@ -402,6 +402,10 @@ pub struct CoverageStep {
 pub struct TestsStep {
     /// A report file, or a folder of `.xml` reports, in the working directory.
     pub tests: String,
+    /// The artifact the reports are kept in too, under this name: whether the job passes
+    /// or fails, as the reports are read after a failure.
+    #[serde(default)]
+    pub artifact: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

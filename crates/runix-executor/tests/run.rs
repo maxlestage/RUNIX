@@ -1094,3 +1094,65 @@ fn a_failed_job_keeps_its_diagnostic_artifacts() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The reports a `tests:` step reads, kept as an artifact when it says so: whether the
+/// job passes or fails.
+#[test]
+fn the_test_reports_are_kept_as_an_artifact() {
+    let dir = project("reports");
+    let junit =
+        r#"<testsuite name=\"unit\"><testcase classname=\"a\" name=\"works\"/></testsuite>"#;
+    let (report, _) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  passes:
+    runner: linux
+    steps:
+      - run: mkdir -p reports && echo "{junit}" > reports/unit.xml
+      - tests: reports
+        artifact: test-reports
+  fails:
+    runner: linux
+    steps:
+      - run: mkdir -p reports && echo "{junit}" > reports/unit.xml && exit 1
+      - tests: reports/unit.xml
+        artifact: test-reports
+  plain:
+    runner: linux
+    steps:
+      - run: mkdir -p reports && echo "{junit}" > reports/unit.xml
+      - tests: reports
+"#
+        ),
+        |_| {},
+    );
+    let job = |id: &str| report.jobs.iter().find(|j| j.id == id).unwrap();
+    for id in ["passes", "fails"] {
+        let kept = &job(id).artifacts;
+        assert_eq!(kept.len(), 1, "{id}");
+        assert_eq!(kept[0].name, "test-reports");
+        assert_eq!(kept[0].files.len(), 1);
+        let file = kept[0].dir.join(&kept[0].files[0].0);
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains(r#"name="works""#),
+            "{id}"
+        );
+        assert_eq!(job(id).tests.len(), 1, "{id}");
+    }
+    assert_eq!(job("passes").status, Status::Passed);
+    assert_eq!(job("passes").artifacts[0].files[0].0, "unit.xml");
+    assert!(matches!(
+        job("fails").status,
+        Status::Failed { step: 1, .. }
+    ));
+    assert!(job("plain").artifacts.is_empty());
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/fails.log")).unwrap();
+    assert!(
+        log.contains("tests: 1 report file kept as artifact test-reports"),
+        "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

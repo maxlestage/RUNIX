@@ -1620,19 +1620,23 @@ fn run_attempt(
                     }
                 }
             }
-            Action::Tests { report } => {
+            Action::Tests { report, artifact } => {
                 output.line(Stream::Runix, &format!("$ tests {report}"));
                 // From a container, the reports are copied out first.
+                let base = match &container {
+                    Some(_) => workdir.join(".runix-reports"),
+                    None => workdir.clone(),
+                };
                 let read = safe_relative(report).and_then(|relative| match &container {
                     Some(c) => {
-                        let target = workdir.join(".runix-reports").join(relative);
+                        let target = base.join(relative);
                         if let Some(parent) = target.parent() {
                             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                         }
                         c.copy_out(report, &target)?;
                         read_reports(&target)
                     }
-                    None => read_reports(&workdir.join(relative)),
+                    None => read_reports(&base.join(relative)),
                 });
                 match read {
                     Ok(cases) => {
@@ -1662,6 +1666,29 @@ fn run_attempt(
                         }
                         if let Ok(mut tests) = output.tests.lock() {
                             tests.extend(cases);
+                        }
+                        // The reports themselves, kept as an artifact whether the job
+                        // passes or not.
+                        if let Some(name) = artifact {
+                            match keep_artifact(&base, report, name, context) {
+                                Ok(kept) => {
+                                    output.line(
+                                        Stream::Runix,
+                                        &format!(
+                                            "tests: {} report file{} kept as artifact {name}",
+                                            kept.files.len(),
+                                            if kept.files.len() == 1 { "" } else { "s" }
+                                        ),
+                                    );
+                                    artifacts.push((kept, When::Always));
+                                }
+                                Err(e) => {
+                                    output.line(Stream::Runix, &format!("artifact failed: {e}"));
+                                    if result.is_none() {
+                                        result = Some(Attempt::Failed { step, code: None });
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(e) => {

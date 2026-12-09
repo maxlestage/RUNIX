@@ -316,7 +316,7 @@ pub fn play(
             Action::Coverage { report } => {
                 say(format!("$ coverage {report} (simulated: no report read)"));
             }
-            Action::Tests { report } => {
+            Action::Tests { report, .. } => {
                 say(format!("$ tests {report} (simulated: no report read)"));
             }
             Action::Plugin { plugin, .. } => {

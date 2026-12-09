@@ -578,9 +578,11 @@ fn a_failed_job_keeps_what_tells_why() {
   tests:
     runner: {os}
     steps:
-      - run: mkdir -p out logs && printf 'app\n' > out/app && printf 'step 1\n' > logs/run.log
+      - run: mkdir -p out logs reports && printf 'app\n' > out/app && printf 'step 1\n' > logs/run.log
       - artifact: {{ upload: out, name: app }}
-      - run: printf 'it broke\n' >> logs/run.log && exit 2
+      - run: printf '<testsuite name="unit"><testcase classname="a" name="broke"><failure message="no"/></testcase></testsuite>\n' > reports/unit.xml && printf 'it broke\n' >> logs/run.log && exit 2
+      - tests: reports
+        artifact: test-reports
       - artifact: {{ upload: logs, name: diagnostics, when: failure }}
 "#
         ),
@@ -652,8 +654,9 @@ fn a_failed_job_keeps_what_tells_why() {
         .iter()
         .map(|a| a.name.as_str())
         .collect();
-    assert_eq!(kept, ["diagnostics"]);
-    let diagnostics = &v.jobs[0].artifacts[0];
+    assert_eq!(kept, ["test-reports", "diagnostics"]);
+    let diagnostics = &v.jobs[0].artifacts[1];
+    assert_eq!(v.jobs[0].artifacts[0].files[0].path, "unit.xml");
     assert!(diagnostics.signature.is_some());
     assert!(diagnostics.expires_at.is_some());
     let task = Task {
@@ -670,7 +673,9 @@ fn a_failed_job_keeps_what_tells_why() {
     let (_, log, _) = download(&server, &protocol::log(task), Some(TOKEN));
     let log = String::from_utf8(log).unwrap();
     for line in [
-        "step 4 runs after the failure (when: failure)",
+        "step 5 runs after the failure (when: failure)",
+        "tests: 1 report file kept as artifact test-reports",
+        "artifact test-reports kept from the failed job, to tell why",
         "artifact diagnostics kept from the failed job, to tell why",
     ] {
         assert!(log.contains(line), "{line}\n{log}");
