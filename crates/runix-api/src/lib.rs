@@ -1041,6 +1041,8 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/agents/{agent}/resume", post(runners::resume))
         .route(protocol::PIPELINES, post(submit).get(pipelines))
         .route(protocol::ARTIFACTS, get(artifacts))
+        .route(protocol::LATEST_ARTIFACT, get(latest_artifact))
+        .route(protocol::LATEST_ARTIFACT_FILE, get(latest_artifact_file))
         .route(protocol::SIMULATE, post(simulate::simulate))
         .route("/api/v1/pipelines/{pipeline}", get(pipeline))
         .route("/api/v1/pipelines/{pipeline}/replay", post(replay::replay))
@@ -3406,6 +3408,135 @@ async fn artifacts(
     drop(inner);
     let (page, headers) = listed.page(protocol::ARTIFACTS, kept);
     (headers, Json(page)).into_response()
+}
+
+/// What the newest version of an artifact is looked for in.
+#[derive(serde::Deserialize)]
+struct Newest {
+    /// `owner/name`.
+    project: Option<String>,
+    branch: Option<String>,
+    /// The id of the job that kept it.
+    job: Option<String>,
+}
+
+/// The newest version of the artifact `name` kept by a job that passed, of the
+/// pipelines `who` reaches; 404 saying where it was looked for, otherwise.
+async fn newest(
+    server: &Shared,
+    who: &runix_auth::Identity,
+    name: &str,
+    newest: &Newest,
+) -> Result<protocol::ArtifactEntry, Refusal> {
+    let inner = server.inner.lock().await;
+    for p in inner.pipelines.iter().rev() {
+        if !who.covers(&p.source.repository)
+            || newest.project.as_deref().is_some_and(|project| {
+                runix_auth::project_of(&p.source.repository) != project.trim_matches('/')
+            })
+            || newest
+                .branch
+                .as_deref()
+                .is_some_and(|b| p.branch.as_deref() != Some(b))
+        {
+            continue;
+        }
+        for (index, job) in p.jobs.iter().enumerate() {
+            let id = &p.plan.jobs[index].id;
+            if job.state != JobState::Done(Status::Passed)
+                || newest.job.as_ref().is_some_and(|j| j != id)
+            {
+                continue;
+            }
+            if let Some(artifact) = job.artifacts.iter().find(|a| a.name == name) {
+                return Ok(protocol::ArtifactEntry {
+                    pipeline: p.id,
+                    pipeline_name: p.plan.name.clone(),
+                    job: index,
+                    job_id: id.clone(),
+                    repository: p.source.repository.clone(),
+                    commit: p.source.revision.clone(),
+                    branch: p.branch.clone(),
+                    artifact: artifact.clone(),
+                });
+            }
+        }
+    }
+    let mut place = Vec::new();
+    if let Some(project) = &newest.project {
+        place.push(format!("project {project}"));
+    }
+    if let Some(branch) = &newest.branch {
+        place.push(format!("branch {branch}"));
+    }
+    if let Some(job) = &newest.job {
+        place.push(format!("job {job}"));
+    }
+    Err(refuse(
+        StatusCode::NOT_FOUND,
+        format!(
+            "no artifact {name} kept by a job that passed{}",
+            if place.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", place.join(", "))
+            }
+        ),
+    ))
+}
+
+/// `GET /api/v1/artifacts/latest/{name}`: the newest version of an artifact.
+async fn latest_artifact(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(wanted): Query<Newest>,
+) -> Response {
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match newest(&server, &who, &name, &wanted).await {
+        Ok(entry) => Json(entry).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// `GET /api/v1/artifacts/latest/{name}/{*path}`: a file of the newest version of an
+/// artifact, at an address that does not change; which pipeline, job and commit it
+/// comes from in `X-Runix-Pipeline`, `X-Runix-Job` and `X-Runix-Commit`.
+async fn latest_artifact_file(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((name, path)): Path<(String, String)>,
+    Query(wanted): Query<Newest>,
+) -> Response {
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let entry = match newest(&server, &who, &name, &wanted).await {
+        Ok(entry) => entry,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let mut response =
+        artifacts::download(&server, &headers, entry.pipeline, entry.job, &name, &path).await;
+    if response.status() == StatusCode::OK {
+        let out = response.headers_mut();
+        out.insert(
+            "x-runix-pipeline",
+            axum::http::HeaderValue::from(entry.pipeline),
+        );
+        for (header, value) in [
+            ("x-runix-job", &entry.job_id),
+            ("x-runix-commit", &entry.commit),
+        ] {
+            if let Ok(v) = axum::http::HeaderValue::from_str(value) {
+                out.insert(header, v);
+            }
+        }
+    }
+    response
 }
 
 async fn pipeline(

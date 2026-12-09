@@ -5789,11 +5789,19 @@ pub fn profiles(command: crate::ProfileCommand, paint: &Paint) -> ExitCode {
 
 /// What `runix artifacts download` is asked for.
 pub struct Wanted {
-    pub pipeline: u64,
-    pub job: String,
+    pub pipeline: Option<u64>,
+    pub job: Option<String>,
     pub artifact: Option<String>,
+    /// The newest version of the artifact, where it is looked for.
+    pub latest: Option<Latest>,
     pub to: PathBuf,
     pub json: bool,
+}
+
+/// Where the newest version of an artifact is looked for.
+pub struct Latest {
+    pub branch: Option<String>,
+    pub project: Option<String>,
 }
 
 /// Where a file of an artifact goes under `to`: its path checked to stay there (plain
@@ -5856,9 +5864,42 @@ pub fn download_artifacts(
             pipeline,
             job,
             artifact,
+            latest,
             to,
             json,
         } = wanted;
+        // The newest version: which pipeline and job kept it, as the server says.
+        let (pipeline, job) = match (latest, &artifact) {
+            (Some(Latest { branch, project }), Some(name)) => {
+                let mut path = protocol::latest_artifact(name);
+                let query: Vec<String> = [("branch", branch), ("project", project), ("job", job)]
+                    .into_iter()
+                    .filter_map(|(key, value)| value.map(|v| format!("{key}={}", query_value(&v))))
+                    .collect();
+                if !query.is_empty() {
+                    path = format!("{path}?{}", query.join("&"));
+                }
+                let entry: protocol::ArtifactEntry = calls.get(&path).and_then(parse)?;
+                if !json {
+                    println!(
+                        "{name}: newest of pipeline #{} · job {} · commit {}{}",
+                        entry.pipeline,
+                        entry.job_id,
+                        &entry.commit[..entry.commit.len().min(12)],
+                        entry
+                            .branch
+                            .as_deref()
+                            .map(|b| format!(" · branch {b}"))
+                            .unwrap_or_default()
+                    );
+                }
+                (entry.pipeline, entry.job_id)
+            }
+            (_, _) => match (pipeline, job) {
+                (Some(pipeline), Some(job)) => (pipeline, job),
+                _ => return Err("--pipeline and --job, or --latest --artifact".into()),
+            },
+        };
         let view: protocol::PipelineView =
             calls.get(&protocol::pipeline(pipeline)).and_then(parse)?;
         let (index, kept) = view

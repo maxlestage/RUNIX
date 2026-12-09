@@ -1269,6 +1269,23 @@ pub struct PipelineView {
 /// `page=`, `per_page=`.
 pub const ARTIFACTS: &str = "/api/v1/artifacts";
 
+/// `GET`: the newest version of an artifact, kept by a job that passed, of the
+/// pipelines the token reaches (`?project=`, `branch=`, `job=` its id), answer
+/// [`ArtifactEntry`]; with `/{*path}`, a file of it, streamed as any file of an artifact.
+pub const LATEST_ARTIFACT: &str = "/api/v1/artifacts/latest/{name}";
+pub const LATEST_ARTIFACT_FILE: &str = "/api/v1/artifacts/latest/{name}/{*path}";
+
+/// The newest version of the artifact `name` (see [`LATEST_ARTIFACT`]).
+pub fn latest_artifact(name: &str) -> String {
+    format!("{ARTIFACTS}/latest/{}", encode(name))
+}
+
+/// A file of the newest version of the artifact `name`.
+pub fn latest_artifact_file(name: &str, path: &str) -> String {
+    let path: Vec<String> = path.split('/').map(encode).collect();
+    format!("{}/{}", latest_artifact(name), path.join("/"))
+}
+
 /// An artifact a job kept, with where it comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactEntry {

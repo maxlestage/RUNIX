@@ -865,3 +865,180 @@ fn artifacts_travel_compressed_when_they_shrink() {
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);
 }
+
+/// The newest version of an artifact, at an address that does not change: of a
+/// branch, of a job, kept by a job that passed.
+#[test]
+fn the_newest_version_of_an_artifact_has_a_stable_address() {
+    let data = temp("latest-data");
+    let server = start(data.clone(), Vec::new());
+    let repo = temp("latest-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let os = std::env::consts::OS;
+    // Version N of the app, on a branch; the last one fails, its artifact kept all the
+    // same (when: always).
+    let submit = |version: u32, branch: &str, fails: bool| -> u64 {
+        let workflow = format!(
+            r#"jobs:
+  build:
+    runner: {os}
+    steps:
+      - run: mkdir -p out && printf 'version {version}\n' > out/app{}
+      - artifact: {{ upload: out, name: app, when: always }}
+"#,
+            if fails { " && exit 1" } else { "" }
+        );
+        http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow,
+                source: Source {
+                    repository: repo.display().to_string(),
+                    revision: commit.clone(),
+                },
+                branch: Some(branch.into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json::<protocol::Submitted>()
+            .unwrap()
+            .pipeline
+    };
+    let work = temp("latest-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let mut ids = Vec::new();
+    for (version, branch, fails) in [
+        (1, "main", false),
+        (2, "main", false),
+        (3, "dev", false),
+        (4, "main", true),
+    ] {
+        let id = submit(version, branch, fails);
+        let started = Instant::now();
+        while view(&server, id).outcome.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        ids.push(id);
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    assert_eq!(view(&server, ids[3]).outcome, Some(Outcome::Failed));
+    assert_eq!(view(&server, ids[3]).jobs[0].artifacts.len(), 1);
+
+    let latest = |query: &str| -> (u16, String) {
+        let mut response = http()
+            .get(format!(
+                "{server}{}{query}",
+                protocol::latest_artifact("app")
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        (
+            response.status().as_u16(),
+            response.body_mut().read_to_string().unwrap(),
+        )
+    };
+    // Of main: the second (the fourth failed); of any branch: the third.
+    let (code, body) = latest("?branch=main");
+    assert_eq!(code, 200, "{body}");
+    let entry: protocol::ArtifactEntry = serde_json::from_str(&body).unwrap();
+    assert_eq!(entry.pipeline, ids[1]);
+    assert_eq!(entry.job_id, "build");
+    assert_eq!(entry.branch.as_deref(), Some("main"));
+    assert_eq!(entry.commit, commit);
+    let (_, body) = latest("");
+    let entry: protocol::ArtifactEntry = serde_json::from_str(&body).unwrap();
+    assert_eq!(entry.pipeline, ids[2]);
+    let (_, body) = latest("?job=build&project=nobody/else");
+    assert!(
+        body.contains("no artifact app kept by a job that passed (project nobody/else, job build)"),
+        "{body}"
+    );
+    let (code, body) = latest("?branch=nope&job=build");
+    assert_eq!(code, 404);
+    assert!(
+        body.contains("no artifact app kept by a job that passed (branch nope, job build)"),
+        "{body}"
+    );
+
+    // A file of it, at an address that does not change, saying where it comes from.
+    let file = |branch: &str| {
+        http()
+            .get(format!(
+                "{server}{}?branch={branch}",
+                protocol::latest_artifact_file("app", "app")
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+    };
+    let mut response = file("main");
+    assert_eq!(response.status(), 200);
+    let header = |r: &ureq::http::Response<ureq::Body>, name: &str| {
+        r.headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    assert_eq!(
+        header(&response, "x-runix-pipeline"),
+        Some(ids[1].to_string())
+    );
+    assert_eq!(header(&response, "x-runix-job").as_deref(), Some("build"));
+    assert_eq!(header(&response, "x-runix-commit"), Some(commit.clone()));
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "version 2\n");
+    let mut response = file("dev");
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "version 3\n");
+    let response = http()
+        .get(format!(
+            "{server}{}",
+            protocol::latest_artifact_file("app", "missing")
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert!(header(&response, "x-runix-pipeline").is_none());
+    assert_eq!(
+        download(&server, &protocol::latest_artifact("app"), None).0,
+        401
+    );
+
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}

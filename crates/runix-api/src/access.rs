@@ -238,6 +238,8 @@ async fn beyond(
         protocol::WHOAMI
         | protocol::EVENTS
         | protocol::ARTIFACTS
+        | protocol::LATEST_ARTIFACT
+        | protocol::LATEST_ARTIFACT_FILE
         | protocol::SCHEDULES
         | "/"
         | "/analytics"
