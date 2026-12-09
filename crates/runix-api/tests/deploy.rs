@@ -535,6 +535,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
                 repository: repository.clone(),
                 branches: branches.iter().map(|b| b.to_string()).collect(),
                 environment: environment.map(str::to_owned),
+                expires_in: None,
                 value: runix_secrets::Value(value.into()),
             },
         )

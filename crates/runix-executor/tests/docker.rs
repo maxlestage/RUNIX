@@ -104,7 +104,7 @@ fn runs_the_steps_inside_a_container_and_removes_it() {
         "{lines:#?}"
     );
     assert!(!dir.join("only-in-the-container").exists());
-    let kept = dir.join(".runix/artifacts/1/app");
+    let kept = dir.join(".runix/artifacts/1/inside/app");
     assert_eq!(
         std::fs::read_to_string(kept.join("app")).unwrap(),
         "built\n"

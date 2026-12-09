@@ -1670,7 +1670,7 @@ fn run_attempt(
                         // The reports themselves, kept as an artifact whether the job
                         // passes or not.
                         if let Some(name) = artifact {
-                            match keep_artifact(&base, report, name, context) {
+                            match keep_artifact(&base, report, &job.id, name, context) {
                                 Ok(kept) => {
                                     output.line(
                                         Stream::Runix,
@@ -1758,9 +1758,9 @@ fn run_attempt(
                             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                         }
                         c.copy_out(upload, &target)?;
-                        keep_artifact(&out, upload, name, context)
+                        keep_artifact(&out, upload, &job.id, name, context)
                     }),
-                    None => keep_artifact(&workdir, upload, name, context),
+                    None => keep_artifact(&workdir, upload, &job.id, name, context),
                 };
                 match kept {
                     Ok(artifact) => {
@@ -2050,6 +2050,7 @@ fn safe_relative(upload: &str) -> Result<&Path, String> {
 fn keep_artifact(
     workdir: &Path,
     upload: &str,
+    job: &str,
     name: &str,
     context: &RunContext,
 ) -> Result<Artifact, String> {
@@ -2062,6 +2063,9 @@ fn keep_artifact(
         .project
         .join(ARTIFACTS_DIR)
         .join(context.run.to_string())
+        // Each job its own: two jobs of a run that keep an artifact of the same name
+        // at the same time never take each other's files.
+        .join(slug(job))
         .join(slug(name));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

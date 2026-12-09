@@ -260,7 +260,7 @@ fn artifacts_are_kept_with_their_sha256() {
     assert_eq!(report.outcome, Outcome::Passed);
     let artifact = &report.jobs[0].artifacts[0];
     assert_eq!(artifact.files.len(), 2);
-    let kept = dir.join(".runix/artifacts/1/release-build");
+    let kept = dir.join(".runix/artifacts/1/release/release-build");
     assert_eq!(
         std::fs::read_to_string(kept.join("bin/app")).unwrap(),
         "hello"
@@ -288,7 +288,7 @@ fn an_artifact_outside_the_working_directory_is_refused() {
             code: None
         }
     );
-    assert!(!dir.join(".runix/artifacts/1/stolen").exists());
+    assert!(!dir.join(".runix/artifacts/1/a/stolen").exists());
 }
 
 #[test]
@@ -1146,6 +1146,12 @@ fn the_test_reports_are_kept_as_an_artifact() {
     }
     assert_eq!(job("passes").status, Status::Passed);
     assert_eq!(job("passes").artifacts[0].files[0].0, "unit.xml");
+    // Two jobs keep an artifact of the same name at the same time: each in its own
+    // folder, never one in place of the other.
+    assert_ne!(
+        job("passes").artifacts[0].dir,
+        job("fails").artifacts[0].dir
+    );
     assert!(matches!(
         job("fails").status,
         Status::Failed { step: 1, .. }

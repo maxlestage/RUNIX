@@ -69,6 +69,7 @@ fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &st
             repository: repository.into(),
             branches: branches.iter().map(|b| b.to_string()).collect(),
             environment: None,
+            expires_in: None,
             value: Value(value.into()),
         })
         .unwrap()
@@ -280,6 +281,138 @@ fn secrets_are_scoped_given_by_name_and_masked() {
         .call()
         .unwrap();
     assert_eq!(removed.status(), 204);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// A temporary secret: given while its time lasts, refused once it is up, then removed.
+#[test]
+fn a_temporary_secret_is_given_until_its_time_is_up() {
+    let data = temp("brief-data");
+    let server = start(data.clone());
+    let repo = temp("brief-repo");
+    let repository = repo.display().to_string();
+    let brief = |expires_in: Option<u64>| {
+        http()
+            .put(format!("{server}{}", protocol::secret("BRIEF_TOKEN")))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(SetSecret {
+                repository: repository.clone(),
+                branches: Vec::new(),
+                environment: None,
+                expires_in,
+                value: Value("brief-5f4e3d2c".into()),
+            })
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(brief(Some(0)), 400);
+    let set_at = Instant::now();
+    assert_eq!(brief(Some(8)), 201);
+    let listed = || -> Vec<SecretView> {
+        http()
+            .get(format!("{server}{}", protocol::SECRETS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let at = listed()[0].expires_at.unwrap();
+    assert!((now + 7..=now + 9).contains(&at), "{at} {now}");
+
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let work = temp("brief-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "brief".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let os = std::env::consts::OS;
+    let run = || -> PipelineView {
+        let id = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!(
+                    "jobs:\n  use:\n    runner: {os}\n    secrets: [BRIEF_TOKEN]\n    steps:\n      - run: 'test \"$BRIEF_TOKEN\" = brief-5f4e3d2c'\n"
+                ),
+                source: Source {
+                    repository: repository.clone(),
+                    revision: commit.clone(),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: Some("push".into()),
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json::<protocol::Submitted>()
+            .unwrap()
+            .pipeline;
+        let started = Instant::now();
+        while view(&server, id).outcome.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        view(&server, id)
+    };
+    // While its time lasts.
+    let v = run();
+    assert!(
+        set_at.elapsed() < Duration::from_secs(8),
+        "too slow to tell"
+    );
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed), "{v:?}");
+    // Its time up: refused, then removed.
+    std::thread::sleep(Duration::from_secs(9).saturating_sub(set_at.elapsed()));
+    let v = run();
+    match &v.jobs[0].state {
+        JobState::Done(Status::Unavailable(why)) => {
+            assert!(why.contains("secret BRIEF_TOKEN has expired"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let started = Instant::now();
+    while !listed().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(20), "never removed");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);

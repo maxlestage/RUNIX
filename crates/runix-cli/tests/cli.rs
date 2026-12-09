@@ -130,7 +130,8 @@ fn runs_a_pipeline_on_this_machine() {
         "{stdout}"
     );
     assert!(dir.join(".runix/runs/2/deploy.log").is_file());
-    let sums = std::fs::read_to_string(dir.join(".runix/artifacts/2/build/SHA256SUMS")).unwrap();
+    let sums =
+        std::fs::read_to_string(dir.join(".runix/artifacts/2/build/build/SHA256SUMS")).unwrap();
     assert!(sums.ends_with("  input.txt\n"), "{sums}");
 
     std::fs::write(
@@ -4769,6 +4770,44 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     ] {
         assert_eq!(json(empty), serde_json::json!([]), "{empty:?}");
     }
+    // A temporary secret of an environment, its value on the standard input.
+    let secret = |args: &[&str]| {
+        let mut child = bin()
+            .args(["secret", "set", "DB_PASSWORD"])
+            .args(["--repository", "https://github.com/acme/app.git"])
+            .args(args)
+            .args(["--server", &address])
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .env("RUNIX_CONFIG", dir.join("no-profile.toml"))
+            .env_remove("RUNIX_PROFILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"pass-0123456789\n").unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = secret(&["--environment", "production", "--expires", "30m"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout).trim(),
+        "✓ secret DB_PASSWORD of production set, for 30m"
+    );
+    let out = secret(&["--expires", "soon"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("--expires"), "{out:?}");
+    let listed = run(&["secret", "list"]);
+    assert!(
+        ["29 min", "30 min"].iter().any(|left| listed.contains(&format!(
+            "DB_PASSWORD  https://github.com/acme/app.git · deployments to production · expires in {left}"
+        ))),
+        "{listed}"
+    );
+    let listed = json(&["secret", "list", "--json"]);
+    assert!(listed[0]["expires_at"].is_u64(), "{listed}");
+    assert!(!listed.to_string().contains("pass-0123456789"), "{listed}");
     // Composed: the name read from one command given to another.
     let name = tokens
         .as_array()

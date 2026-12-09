@@ -25,15 +25,26 @@ pub(crate) fn given(
         return Ok(Vec::new());
     }
     let vault = vault.map_err(|e| format!("secrets unavailable on this server: {e}"))?;
+    let now = now();
     names
         .iter()
         .map(|name| {
-            // The environment's own first.
-            let found = sealed
+            let in_scope: Vec<&Sealed> = sealed
                 .iter()
                 .filter(|s| {
                     s.name == *name && runix_secrets::in_scope(s, repository, branch, environment)
                 })
+                .collect();
+            // A temporary secret whose time is up is given no more.
+            if !in_scope.is_empty() && in_scope.iter().all(|s| runix_secrets::expired(s, now)) {
+                return Err(format!(
+                    "secret {name} has expired: it is given to no job any more"
+                ));
+            }
+            // The environment's own first.
+            let found = in_scope
+                .into_iter()
+                .filter(|s| !runix_secrets::expired(s, now))
                 .max_by_key(|s| s.environment.is_some())
                 .ok_or_else(|| {
                     format!(
@@ -55,7 +66,62 @@ fn view(s: &Sealed) -> SecretView {
         repository: s.repository.clone(),
         branches: s.branches.clone(),
         environment: s.environment.clone(),
+        expires_at: s.expires_at,
         updated_at: s.updated_at,
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// How often the temporary secrets whose time is up are removed.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Removes the temporary secrets whose time is up, from the server and its database,
+/// now and then; until then they are already given to no job.
+pub(crate) fn schedule(server: std::sync::Weak<crate::Server>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_EVERY).await;
+            let Some(server) = server.upgrade() else {
+                break;
+            };
+            sweep(&server).await;
+        }
+    });
+}
+
+/// The temporary secrets whose time is up, removed.
+async fn sweep(server: &crate::Server) {
+    let now = now();
+    let mut inner = server.inner.lock().await;
+    let gone: Vec<Sealed> = inner
+        .secrets
+        .iter()
+        .filter(|s| runix_secrets::expired(s, now))
+        .cloned()
+        .collect();
+    for s in gone {
+        if let Some(db) = &server.db
+            && let Err(e) = db
+                .delete_secret(&s.repository, &s.name, s.environment.as_deref())
+                .await
+        {
+            tracing::warn!("secret {} of {}: not removed: {e}", s.name, s.repository);
+            continue;
+        }
+        inner.secrets.retain(|kept| {
+            !(kept.repository == s.repository
+                && kept.name == s.name
+                && kept.environment == s.environment)
+        });
+        tracing::info!("secret {} of {} expired: removed", s.name, s.repository);
     }
 }
 
@@ -127,11 +193,22 @@ pub(crate) async fn set(
             .into_response();
         }
     };
-    let sealed = match vault.seal_for(
+    if request.expires_in == Some(0) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "expires_in: a temporary secret lasts at least a second",
+        )
+        .into_response();
+    }
+    let expires_at = request
+        .expires_in
+        .map(|seconds| now().saturating_add(seconds));
+    let sealed = match vault.seal_until(
         &request.repository,
         &name,
         request.branches,
         request.environment.as_deref(),
+        expires_at,
         &request.value.0,
     ) {
         Ok(s) => s,
