@@ -476,10 +476,10 @@ impl Db {
     /// Sets a secret, sealed; replaces it if it exists (rotation).
     pub async fn save_secret(&self, sealed: &Sealed) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at, organisation)
-             VALUES ($1, $2, $7, $3, $4, $5, $6, $8, $9)
+            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at, organisation, jobs)
+             VALUES ($1, $2, $7, $3, $4, $5, $6, $8, $9, $10)
              ON CONFLICT (repository, organisation, name, environment) DO UPDATE SET
-               branches = $3, nonce = $4, ciphertext = $5, updated_at = $6, expires_at = $8",
+               branches = $3, nonce = $4, ciphertext = $5, updated_at = $6, expires_at = $8, jobs = $10",
         )
         .bind(&sealed.repository)
         .bind(&sealed.name)
@@ -490,6 +490,7 @@ impl Db {
         .bind(sealed.environment.as_deref().unwrap_or_default())
         .bind(sealed.expires_at.map(int))
         .bind(sealed.organisation.as_deref().unwrap_or_default())
+        .bind(Json(&sealed.jobs))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1337,7 +1338,7 @@ impl Db {
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(
-            "SELECT repository, organisation, name, environment, branches, nonce, ciphertext, updated_at, expires_at
+            "SELECT repository, organisation, name, environment, branches, jobs, nonce, ciphertext, updated_at, expires_at
              FROM secrets ORDER BY organisation, repository, name, environment",
         )
         .fetch_all(&self.pool)
@@ -1350,6 +1351,7 @@ impl Db {
                         .filter(|o| !o.is_empty()),
                     name: row.try_get("name")?,
                     branches: decode("branches", row.try_get("branches")?)?,
+                    jobs: decode("jobs", row.try_get("jobs")?)?,
                     environment: Some(row.try_get::<String, _>("environment")?)
                         .filter(|e| !e.is_empty()),
                     expires_at: row

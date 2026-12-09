@@ -838,6 +838,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
             repository,
             organisation,
             branch,
+            jobs,
             environment,
             expires,
             ..
@@ -879,6 +880,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     repository: repository.unwrap_or_default(),
                     organisation,
                     branches: branch,
+                    jobs,
                     environment,
                     expires_in,
                     value: runix_secrets::Value(value),
@@ -943,7 +945,12 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                             .as_ref()
                             .map(|o| format!("organisation {o}"))
                             .unwrap_or_else(|| s.repository.clone());
-                        format!("{}  {of} · {branches}{expires}", s.name)
+                        let jobs = if s.jobs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · jobs {}", s.jobs.join(", "))
+                        };
+                        format!("{}  {of} · {branches}{jobs}{expires}", s.name)
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))

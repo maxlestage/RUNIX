@@ -69,6 +69,7 @@ fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &st
             repository: repository.into(),
             organisation: None,
             branches: branches.iter().map(|b| b.to_string()).collect(),
+            jobs: Vec::new(),
             environment: None,
             expires_in: None,
             value: Value(value.into()),
@@ -302,6 +303,7 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
                 repository: repository.clone(),
                 organisation: None,
                 branches: Vec::new(),
+                jobs: Vec::new(),
                 environment: None,
                 expires_in,
                 value: Value("brief-5f4e3d2c".into()),
@@ -458,6 +460,7 @@ fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
                 repository: repository.into(),
                 organisation: organisation.map(str::to_owned),
                 branches: Vec::new(),
+                jobs: Vec::new(),
                 environment: None,
                 expires_in: None,
                 value: Value(value.into()),
@@ -526,6 +529,121 @@ fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// A secret kept for some jobs: another job of the same pipeline that names it does not
+/// run, and says why.
+#[test]
+fn a_secret_kept_for_some_jobs_is_kept_from_the_others() {
+    let data = temp("jobs-data");
+    let server = start(data.clone());
+    let repo = temp("jobs-repo");
+    let repository = repo.display().to_string();
+    let put = |jobs: &[&str]| {
+        http()
+            .put(format!("{server}{}", protocol::secret("SIGNING_KEY")))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(SetSecret {
+                repository: repository.clone(),
+                organisation: None,
+                branches: Vec::new(),
+                jobs: jobs.iter().map(|j| j.to_string()).collect(),
+                environment: None,
+                expires_in: None,
+                value: Value("sign-9a8b7c6d".into()),
+            })
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(put(&["a[b"]), 400);
+    assert_eq!(put(&["release-*"]), 201);
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let os = std::env::consts::OS;
+    let id = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: format!(
+                "jobs:\n  release-linux:\n    runner: {os}\n    secrets: [SIGNING_KEY]\n    steps:\n      - run: 'test \"$SIGNING_KEY\" = sign-9a8b7c6d'\n  test:\n    runner: {os}\n    secrets: [SIGNING_KEY]\n    steps:\n      - run: 'echo \"$SIGNING_KEY\"'\n"
+            ),
+            source: Source {
+                repository: repository.clone(),
+                revision: git(&["rev-parse", "HEAD"]),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: Some("push".into()),
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json::<protocol::Submitted>()
+        .unwrap()
+        .pipeline;
+    let work = temp("jobs-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "jobs".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let started = Instant::now();
+    while view(&server, id).outcome.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let v = view(&server, id);
+    let state = |job: &str| &v.jobs.iter().find(|j| j.id == job).unwrap().state;
+    assert_eq!(
+        state("release-linux"),
+        &JobState::Done(Status::Passed),
+        "{v:?}"
+    );
+    match state("test") {
+        JobState::Done(Status::Unavailable(why)) => assert_eq!(
+            why,
+            "secret SIGNING_KEY is kept from the job test: it is given only to release-*"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let listed: Vec<SecretView> = http()
+        .get(format!("{server}{}", protocol::SECRETS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(listed[0].jobs, ["release-*"]);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);
 }
 

@@ -896,12 +896,12 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             let packed = stored.packed.get(index).copied().flatten();
             // The values to mask in what a running job still sends.
             let masks = if row.state == JobState::Running {
-                let names = stored
+                let (job, names) = stored
                     .pipeline
                     .plan
                     .jobs
                     .get(index)
-                    .map(|j| j.secrets.clone())
+                    .map(|j| (j.id.clone(), j.secrets.clone()))
                     .unwrap_or_default();
                 secrets::given(
                     vault.as_ref(),
@@ -909,6 +909,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                     &stored.pipeline.source.repository,
                     stored.pipeline.branch.as_deref(),
                     deploys::deploying(&inner.deployments, id),
+                    &job,
                     &names,
                 )
                 .map(|given| given.into_iter().map(|(_, v)| v.0).collect())
@@ -2315,6 +2316,7 @@ async fn next(
                             &pipeline.source.repository,
                             pipeline.branch.as_deref(),
                             deploys::deploying(&inner.deployments, pipeline.id),
+                            &planned.id,
                             &planned.secrets,
                         )
                     });
