@@ -1814,6 +1814,12 @@ pub(crate) enum SecretCommand {
         /// `approve` permission: kept from every job that runs without one.
         #[arg(long)]
         approval: bool,
+        /// Kept in the HashiCorp Vault of the server (its `VAULT_ADDR` and
+        /// `VAULT_TOKEN`): `PATH#FIELD`, the path of the Vault API after `/v1/`
+        /// (`secret/data/app#password`). The server reads the value there, and again
+        /// when it changes; none is read on the standard input.
+        #[arg(long, value_name = "PATH#FIELD")]
+        from_vault: Option<String>,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,

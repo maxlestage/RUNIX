@@ -843,6 +843,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
             environment,
             expires,
             approval,
+            from_vault,
             ..
         } => {
             let expires_in = match expires
@@ -864,16 +865,20 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                 .as_ref()
                 .map(|e| format!(" of {e}"))
                 .unwrap_or_default();
+            // Kept in Vault: the server reads it there.
+            let from = from_vault.map(|reference| format!("vault:{reference}"));
             let mut value = String::new();
-            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut value) {
-                eprintln!("{} cannot read the value: {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
-            // A trailing new line typed or added by `echo` is not part of the value.
-            let value = value.strip_suffix('\n').unwrap_or(&value).to_owned();
-            if value.is_empty() {
-                eprintln!("{} no value on the standard input", paint.err("✗"));
-                return ExitCode::FAILURE;
+            if from.is_none() {
+                if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut value) {
+                    eprintln!("{} cannot read the value: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+                // A trailing new line typed or added by `echo` is not part of the value.
+                value = value.strip_suffix('\n').unwrap_or(&value).to_owned();
+                if value.is_empty() {
+                    eprintln!("{} no value on the standard input", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
             }
             http()
                 .put(format!("{server}{}", protocol::secret(&name)))
@@ -887,6 +892,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     environment,
                     expires_in,
                     approval,
+                    from,
                     value: runix_secrets::Value(value),
                 })
                 .map(|mut r| {
@@ -959,13 +965,21 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                         } else {
                             format!(" · pipelines {}", s.pipelines.join(", "))
                         };
+                        let from = s
+                            .from
+                            .as_deref()
+                            .map(|f| match f.strip_prefix("vault:") {
+                                Some(reference) => format!(" · from Vault {reference}"),
+                                None => format!(" · from {f}"),
+                            })
+                            .unwrap_or_default();
                         let approval = if s.approval {
                             " · after a person's approval"
                         } else {
                             ""
                         };
                         format!(
-                            "{}  {of} · {branches}{pipelines}{jobs}{approval}{expires}",
+                            "{}  {of} · {branches}{pipelines}{jobs}{approval}{from}{expires}",
                             s.name
                         )
                     })

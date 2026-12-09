@@ -74,6 +74,7 @@ fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &st
             expires_in: None,
             approval: false,
             pipelines: Vec::new(),
+            from: None,
             value: Value(value.into()),
         })
         .unwrap()
@@ -310,6 +311,7 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
                 expires_in,
                 approval: false,
                 pipelines: Vec::new(),
+                from: None,
                 value: Value("brief-5f4e3d2c".into()),
             })
             .unwrap()
@@ -469,6 +471,7 @@ fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
                 expires_in: None,
                 approval: false,
                 pipelines: Vec::new(),
+                from: None,
                 value: Value(value.into()),
             })
             .unwrap()
@@ -559,6 +562,7 @@ fn a_secret_kept_for_some_jobs_is_kept_from_the_others() {
                 expires_in: None,
                 approval: false,
                 pipelines: Vec::new(),
+                from: None,
                 value: Value("sign-9a8b7c6d".into()),
             })
             .unwrap()
@@ -687,6 +691,7 @@ fn a_secret_kept_for_approved_jobs_waits_for_a_person() {
             expires_in: None,
             approval: true,
             pipelines: Vec::new(),
+            from: None,
             value: Value("publish-1a2b3c4d".into()),
         })
         .unwrap()
@@ -861,6 +866,7 @@ fn a_secret_kept_for_some_pipelines_is_kept_from_the_others() {
                 branches: Vec::new(),
                 jobs: Vec::new(),
                 pipelines: pipelines.iter().map(|p| p.to_string()).collect(),
+                from: None,
                 environment: None,
                 expires_in: None,
                 approval: false,
@@ -963,6 +969,231 @@ fn a_secret_kept_for_some_pipelines_is_kept_from_the_others() {
         .read_json()
         .unwrap();
     assert_eq!(listed[0].pipelines, ["nightly"]);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+struct Container(String);
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "--force", &self.0])
+            .output();
+    }
+}
+
+const VAULT_TOKEN: &str = "root-runix-0123456789";
+
+/// A HashiCorp Vault in Docker (dev mode, KV version 2 at `secret/`), and its address.
+fn hashicorp_vault() -> Result<(Container, String), String> {
+    let out = Command::new("docker")
+        .args(["run", "--detach", "--rm", "--publish", "127.0.0.1::8200"])
+        .args(["--env", &format!("VAULT_DEV_ROOT_TOKEN_ID={VAULT_TOKEN}")])
+        .args(["--env", "SKIP_SETCAP=true", "hashicorp/vault:1.18"])
+        .output()
+        .map_err(|e| format!("docker: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let container = Container(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    let port = Command::new("docker")
+        .args(["port", &container.0, "8200/tcp"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let port = String::from_utf8_lossy(&port.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.rsplit(':').next().map(str::to_owned))
+        .ok_or("no port")?;
+    let address = format!("http://127.0.0.1:{port}");
+    let started = Instant::now();
+    while http()
+        .get(format!("{address}/v1/sys/health"))
+        .call()
+        .map_or(true, |r| r.status() != 200)
+    {
+        if started.elapsed() > Duration::from_secs(60) {
+            return Err("Vault did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Ok((container, address))
+}
+
+/// A secret kept in Vault: read there when it is set, given to the jobs like any
+/// other, and read again once changed there.
+#[test]
+fn a_secret_kept_in_vault_follows_its_value_there() {
+    let (_vault, address) = match hashicorp_vault() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("skipped: no Vault in Docker here ({e})");
+            return;
+        }
+    };
+    let write = |password: &str| {
+        let code = http()
+            .post(format!("{address}/v1/secret/data/app"))
+            .header("X-Vault-Token", VAULT_TOKEN)
+            .send_json(serde_json::json!({ "data": { "password": password } }))
+            .unwrap()
+            .status()
+            .as_u16();
+        assert_eq!(code, 200);
+    };
+    write("first-7c6b5a49");
+    // The Vault of the server, as it is started.
+    unsafe {
+        std::env::set_var("VAULT_ADDR", &address);
+        std::env::set_var("VAULT_TOKEN", VAULT_TOKEN);
+    }
+    let data = temp("vault-data");
+    let server = start(data.clone());
+    let repo = temp("vault-repo");
+    let repository = repo.display().to_string();
+    let put = |from: &str, value: &str| {
+        let mut response = http()
+            .put(format!("{server}{}", protocol::secret("DB_PASSWORD")))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(SetSecret {
+                repository: repository.clone(),
+                organisation: None,
+                branches: Vec::new(),
+                jobs: Vec::new(),
+                pipelines: Vec::new(),
+                environment: None,
+                expires_in: None,
+                approval: false,
+                from: Some(from.to_owned()),
+                value: Value(value.into()),
+            })
+            .unwrap();
+        let code = response.status().as_u16();
+        (code, response.body_mut().read_to_string().unwrap())
+    };
+    let (code, body) = put("vault:secret/data/app#password", "typed");
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = put("vault:secret/../sys/seal#password", "");
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = put("vault:secret/data/app#user", "");
+    assert_eq!(code, 502, "{body}");
+    assert!(body.contains("secret/data/app has no field user"), "{body}");
+    let (code, body) = put("vault:secret/data/missing#password", "");
+    assert_eq!(code, 502, "{body}");
+    assert!(body.contains("answered 404"), "{body}");
+    let (code, body) = put("vault:secret/data/app#password", "");
+    assert_eq!(code, 201, "{body}");
+    let listed = || -> Vec<SecretView> {
+        http()
+            .get(format!("{server}{}", protocol::SECRETS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    let first = listed();
+    assert_eq!(
+        first[0].from.as_deref(),
+        Some("vault:secret/data/app#password")
+    );
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let os = std::env::consts::OS;
+    let work = temp("vault-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "vault".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let run = |expected: &str| {
+        let id = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!(
+                    "jobs:\n  migrate:\n    runner: {os}\n    secrets: [DB_PASSWORD]\n    steps:\n      - run: 'test \"$DB_PASSWORD\" = {expected} && echo \"got $DB_PASSWORD\"'\n"
+                ),
+                source: Source {
+                    repository: repository.clone(),
+                    revision: git(&["rev-parse", "HEAD"]),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: Some("push".into()),
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json::<protocol::Submitted>()
+            .unwrap()
+            .pipeline;
+        let started = Instant::now();
+        while view(&server, id).outcome.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let said = log(&server, id, 0);
+        assert_eq!(
+            view(&server, id).jobs[0].state,
+            JobState::Done(Status::Passed),
+            "{said}"
+        );
+        // Masked like any other.
+        assert!(
+            said.contains("got ***") && !said.contains(expected),
+            "{said}"
+        );
+    };
+    run("first-7c6b5a49");
+    // Rotated in Vault: the server reads the new value, and the next job gets it. (In
+    // a later second than the first was read, for its time to show the change.)
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        <= first[0].updated_at
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    write("second-3d2e1f08");
+    let started = Instant::now();
+    while listed()[0].updated_at == first[0].updated_at {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the new value was not read"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    run("second-3d2e1f08");
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);

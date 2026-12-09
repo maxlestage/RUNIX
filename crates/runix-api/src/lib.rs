@@ -26,6 +26,7 @@ mod deliverables;
 mod deploys;
 mod diagnose;
 mod events;
+mod external;
 mod forge;
 mod generic;
 mod guard;
@@ -645,6 +646,8 @@ fn seconds_now() -> u64 {
 struct Server {
     /// The key of the secrets, or why there is none.
     vault: Result<runix_secrets::Vault, String>,
+    /// The external system of secrets some secrets are read from, if any.
+    external: Option<external::Vault>,
     /// The key the releases are signed with, or why there is none.
     signing: Result<runix_secrets::SigningKey, String>,
     config: Config,
@@ -738,6 +741,7 @@ pub fn router(config: Config) -> Router {
             config.bucket.clone(),
         ),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
+        external: external::Vault::from_env(),
         schedules: Default::default(),
         folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
@@ -996,6 +1000,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             config.bucket.clone(),
         ),
         vault,
+        external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),
         folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),

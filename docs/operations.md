@@ -138,7 +138,8 @@ Support/RUNIX` on a Mac, `/var/lib/runix` with `--system`, created readable by i
 only) and the other options of `runix server` given after `--`, checked first. Its
 secrets are never on its command line: `RUNIX_TOKEN` and, when they are set where it is
 installed, `RUNIX_DATABASE_URL`, `RUNIX_WEBHOOK_SECRET`, `RUNIX_FORGE_TOKEN`,
-`RUNIX_SECRETS_KEY`, `RUNIX_SIGNING_KEY` and `RUNIX_ASSISTANT_KEY` go in `~/.config/runix/server.env` (Linux)
+`RUNIX_SECRETS_KEY`, `RUNIX_SIGNING_KEY`, `RUNIX_ASSISTANT_KEY`, `VAULT_ADDR` and
+`VAULT_TOKEN` (a HashiCorp Vault the secrets set with `--from-vault` are read from) go in `~/.config/runix/server.env` (Linux)
 or in the property list (macOS), readable by its owner only; `--database`, `--token`
 and the like are refused after `--`. `runix server start` starts the service installed
 (`systemctl start`, or `launchctl bootstrap`). `runix server status` says it is

@@ -139,6 +139,12 @@ pub struct SetSecret {
     /// permission, on the pipeline or when submitting it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approval: bool,
+    /// Kept in an external system of secrets instead (`vault:PATH#FIELD`: the path of
+    /// the Vault API after `/v1/`, and the field): the server reads the value there,
+    /// and again when it changes. No value then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default)]
     pub value: runix_secrets::Value,
 }
 
@@ -162,6 +168,10 @@ pub struct SecretView {
     /// Given only to a manual job a person approved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approval: bool,
+    /// Where it is kept outside RUNIX (`vault:PATH#FIELD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// When its value last changed (set, or read again from where it is kept).
     pub updated_at: u64,
 }
 

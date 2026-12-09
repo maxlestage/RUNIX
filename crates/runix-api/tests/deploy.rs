@@ -540,6 +540,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
                 expires_in: None,
                 approval: false,
                 pipelines: Vec::new(),
+                from: None,
                 value: runix_secrets::Value(value.into()),
             },
         )

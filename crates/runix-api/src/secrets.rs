@@ -112,6 +112,7 @@ fn view(s: &Sealed) -> SecretView {
         environment: s.environment.clone(),
         expires_at: s.expires_at,
         approval: s.approval,
+        from: s.external.clone(),
         updated_at: s.updated_at,
     }
 }
@@ -159,11 +160,13 @@ fn may_hold(
     }
 }
 
-/// How often the temporary secrets whose time is up are removed.
+/// How often the temporary secrets whose time is up are removed, and the secrets kept
+/// in an external system read again.
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Removes the temporary secrets whose time is up, from the server and its database,
-/// now and then; until then they are already given to no job.
+/// now and then (until then they are already given to no job); and reads again those
+/// kept in an external system.
 pub(crate) fn schedule(server: std::sync::Weak<crate::Server>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -213,6 +216,79 @@ async fn sweep(server: &crate::Server) {
             )
         });
         tracing::info!("secret {} of {} expired: removed", s.name, s.repository);
+    }
+    drop(inner);
+    reread(server).await;
+}
+
+/// The secrets kept in an external system, read there again: a value changed there is
+/// sealed in place of the old one (and kept, the old one, when it cannot be read).
+async fn reread(server: &crate::Server) {
+    let (Some(external), Ok(vault)) = (server.external.clone(), &server.vault) else {
+        return;
+    };
+    let kept: Vec<Sealed> = server
+        .inner
+        .lock()
+        .await
+        .secrets
+        .iter()
+        .filter(|s| s.external.is_some())
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return;
+    }
+    // Read without holding the server: Vault may be slow.
+    let read = tokio::task::spawn_blocking(move || {
+        kept.into_iter()
+            .map(|s| {
+                let value = external.read(s.external.as_deref().unwrap_or_default());
+                (s, value)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    for (old, value) in read {
+        let value = match value {
+            Ok(value) => value,
+            Err(e) => {
+                tracing::warn!(
+                    "secret {} of {}: not read again: {e}",
+                    old.name,
+                    old.repository
+                );
+                continue;
+            }
+        };
+        if vault.open_secret(&old).is_ok_and(|v| v.0 == value) {
+            continue;
+        }
+        let sealed = match vault.seal_scoped(old.scope(), &old.name, &value) {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                tracing::warn!("secret {}: {e}", old.name);
+                continue;
+            }
+        };
+        let mut inner = server.inner.lock().await;
+        // Set or removed meanwhile: what was done meanwhile stands.
+        let Some(i) = inner.secrets.iter().position(|s| *s == old) else {
+            continue;
+        };
+        if let Some(db) = &server.db
+            && let Err(e) = db.save_secret(&sealed).await
+        {
+            tracing::warn!("secret {} of {}: not saved: {e}", old.name, old.repository);
+            continue;
+        }
+        inner.secrets[i] = sealed;
+        tracing::info!(
+            "secret {} of {}: changed in Vault, sealed again",
+            old.name,
+            old.repository
+        );
     }
 }
 
@@ -337,6 +413,42 @@ pub(crate) async fn set(
     let expires_at = request
         .expires_in
         .map(|seconds| now().saturating_add(seconds));
+    // Kept in an external system: its value is read there.
+    let value = match &request.from {
+        None => request.value.0,
+        Some(_) if !request.value.0.is_empty() => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "a secret has a value, or is read `from` an external system, not both",
+            )
+            .into_response();
+        }
+        Some(reference) if crate::external::parse(reference).is_none() => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("from: `{reference}` is not vault:PATH#FIELD (the path of the Vault API after /v1/)"),
+            )
+            .into_response();
+        }
+        Some(reference) => {
+            let Some(external) = server.external.clone() else {
+                return refuse(
+                    StatusCode::BAD_REQUEST,
+                    "no Vault on this server: it is started with VAULT_ADDR and VAULT_TOKEN",
+                )
+                .into_response();
+            };
+            let reference = reference.clone();
+            match tokio::task::spawn_blocking(move || external.read(&reference)).await {
+                Ok(Ok(value)) => value,
+                Ok(Err(e)) => return refuse(StatusCode::BAD_GATEWAY, e).into_response(),
+                Err(e) => {
+                    return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        .into_response();
+                }
+            }
+        }
+    };
     let scope = runix_secrets::Scope {
         repository: request.repository,
         organisation: request.organisation,
@@ -346,8 +458,9 @@ pub(crate) async fn set(
         environment: request.environment,
         expires_at,
         approval: request.approval,
+        external: request.from,
     };
-    let sealed = match vault.seal_scoped(scope, &name, &request.value.0) {
+    let sealed = match vault.seal_scoped(scope, &name, &value) {
         Ok(s) => s,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };

@@ -54,6 +54,10 @@ pub struct Sealed {
     /// permission): never to a job that runs without a person's look at it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approval: bool,
+    /// Kept in an external system of secrets (`vault:PATH#FIELD`, a HashiCorp Vault):
+    /// the value is read there, and read again by the server when it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<String>,
     pub nonce: Vec<u8>,
     pub ciphertext: Vec<u8>,
     /// When it was last set, in seconds since 1970.
@@ -72,12 +76,13 @@ impl std::fmt::Debug for Sealed {
             .field("environment", &self.environment)
             .field("expires_at", &self.expires_at)
             .field("approval", &self.approval)
+            .field("external", &self.external)
             .finish_non_exhaustive()
     }
 }
 
 /// A value that never shows in `Debug` output.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Value(pub String);
 
@@ -189,6 +194,7 @@ impl Vault {
             environment,
             expires_at,
             approval,
+            external,
             ..
         } = sealed;
         let mut aad = format!("runix-secret\n{repository}\n{name}");
@@ -209,6 +215,9 @@ impl Vault {
         }
         if *approval {
             aad.push_str("\napproval");
+        }
+        if let Some(external) = external {
+            aad.push_str(&format!("\nexternal {external}"));
         }
         aad.into_bytes()
     }
@@ -256,6 +265,7 @@ impl Vault {
                 environment: environment.map(str::to_owned),
                 expires_at,
                 approval: false,
+                external: None,
             },
             name,
             value,
@@ -273,6 +283,7 @@ impl Vault {
             environment,
             expires_at,
             approval,
+            external,
         } = scope;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
@@ -286,6 +297,7 @@ impl Vault {
             environment,
             expires_at,
             approval,
+            external,
             nonce: nonce.to_vec(),
             ciphertext: Vec::new(),
             updated_at: now(),
@@ -393,6 +405,24 @@ pub struct Scope {
     pub environment: Option<String>,
     pub expires_at: Option<u64>,
     pub approval: bool,
+    pub external: Option<String>,
+}
+
+impl Sealed {
+    /// Where it is given: to seal a new value of it there (a rotation).
+    pub fn scope(&self) -> Scope {
+        Scope {
+            repository: self.repository.clone(),
+            organisation: self.organisation.clone(),
+            branches: self.branches.clone(),
+            jobs: self.jobs.clone(),
+            pipelines: self.pipelines.clone(),
+            environment: self.environment.clone(),
+            expires_at: self.expires_at,
+            approval: self.approval,
+            external: self.external.clone(),
+        }
+    }
 }
 
 /// The secret may go to the job `job` (its id): it names no jobs, or one of them
@@ -741,6 +771,34 @@ mod tests {
             ..approved
         };
         assert!(v.open_secret(&freed).is_err());
+    }
+
+    #[test]
+    fn a_secret_of_an_external_system_keeps_its_place_and_its_scope() {
+        let v = vault();
+        let kept = v
+            .seal_scoped(
+                Scope {
+                    repository: "repo".into(),
+                    jobs: vec!["deploy".into()],
+                    external: Some("vault:secret/data/app#password".into()),
+                    ..Scope::default()
+                },
+                "A",
+                "first",
+            )
+            .unwrap();
+        // A new value read there, sealed where the old one was.
+        let rotated = v.seal_scoped(kept.scope(), "A", "second").unwrap();
+        assert_eq!(rotated.jobs, kept.jobs);
+        assert_eq!(rotated.external, kept.external);
+        assert_eq!(v.open_secret(&rotated).unwrap().0, "second");
+        // Pointed elsewhere behind the server's back: it no longer opens.
+        let moved = Sealed {
+            external: Some("vault:secret/data/other#password".into()),
+            ..kept
+        };
+        assert!(v.open_secret(&moved).is_err());
     }
 
     #[test]
