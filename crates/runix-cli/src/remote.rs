@@ -832,8 +832,24 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
             repository,
             branch,
             environment,
+            expires,
             ..
         } => {
+            let expires_in = match expires
+                .as_deref()
+                .map(runix_workflow::units::parse_duration)
+                .transpose()
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("{} --expires: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let until = expires
+                .as_ref()
+                .map(|e| format!(", for {e}"))
+                .unwrap_or_default();
             let of = environment
                 .as_ref()
                 .map(|e| format!(" of {e}"))
@@ -856,6 +872,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     repository,
                     branches: branch,
                     environment,
+                    expires_in,
                     value: runix_secrets::Value(value),
                 })
                 .map(|mut r| {
@@ -865,8 +882,11 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     )
                 })
                 .map(|(code, text)| match code {
-                    200 => Ok(format!("{} secret {name}{of} replaced", paint.ok("✓"))),
-                    201 => Ok(format!("{} secret {name}{of} set", paint.ok("✓"))),
+                    200 => Ok(format!(
+                        "{} secret {name}{of} replaced{until}",
+                        paint.ok("✓")
+                    )),
+                    201 => Ok(format!("{} secret {name}{of} set{until}", paint.ok("✓"))),
                     _ => Err(format!("refused ({code}): {text}")),
                 })
         }
@@ -903,7 +923,14 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                         } else {
                             s.branches.join(", ")
                         };
-                        format!("{}  {} · {branches}", s.name, s.repository)
+                        let expires = s
+                            .expires_at
+                            .map(|at| match crate::within(at).as_str() {
+                                "now" => " · expired".to_owned(),
+                                left => format!(" · expires {left}"),
+                            })
+                            .unwrap_or_default();
+                        format!("{}  {} · {branches}{expires}", s.name, s.repository)
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))

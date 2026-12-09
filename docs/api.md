@@ -88,7 +88,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/caches` | token | The folders jobs keep (`cache: { directories }`) the server holds: repository, platform, job, branch, key, size, SHA-256, the machine that kept them, `kept_at` and `used_at`; `?repository=&branch=&job=` narrows the list |
 | `DELETE` | `/api/v1/caches` | token (run) | Forgets the folders of a repository, `?repository=URL` (`&branch=`, `&job=` narrow it), as `travis cache --delete`: the next run of their jobs starts without them; their files go with the next collection. Answers `forgotten`, what it forgot |
 | `GET` | `/api/v1/secrets` | token | The secrets, without their values |
-| `PUT` | `/api/v1/secrets/{name}` | token | Set or replace a secret: repository, branches, value; or `environment`, for the deployments to it only (not with branches) |
+| `PUT` | `/api/v1/secrets/{name}` | token | Set or replace a secret: repository, branches, value; or `environment`, for the deployments to it only (not with branches); `expires_in` (seconds) for a temporary one, given to no job once its time is up, then removed |
 | `DELETE` | `/api/v1/secrets/{name}` | token | Remove a secret: `?repository=…`, and `&environment=…` for the one of an environment |
 | `GET` | `/api/v1/releases` | token | The releases |
 | `POST` | `/api/v1/releases` | token | Make a release (a draft) from a pipeline that is done |

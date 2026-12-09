@@ -33,6 +33,10 @@ pub struct Sealed {
     /// another pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    /// A temporary secret: given to no job from then on (seconds since 1970), and
+    /// removed by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     pub nonce: Vec<u8>,
     pub ciphertext: Vec<u8>,
     /// When it was last set, in seconds since 1970.
@@ -46,6 +50,7 @@ impl std::fmt::Debug for Sealed {
             .field("name", &self.name)
             .field("branches", &self.branches)
             .field("environment", &self.environment)
+            .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
 }
@@ -150,12 +155,21 @@ impl Vault {
         )
     }
 
-    /// What the ciphertext is bound to: its repository, its name and its environment
-    /// (a secret moved to another environment no longer opens).
-    fn aad(repository: &str, name: &str, environment: Option<&str>) -> Vec<u8> {
+    /// What the ciphertext is bound to: its repository, its name, its environment and
+    /// when it expires (a secret moved to another environment, or given more time
+    /// behind the server's back, no longer opens).
+    fn aad(
+        repository: &str,
+        name: &str,
+        environment: Option<&str>,
+        expires_at: Option<u64>,
+    ) -> Vec<u8> {
         let mut aad = format!("runix-secret\n{repository}\n{name}");
         if let Some(environment) = environment {
             aad.push_str(&format!("\nenvironment {environment}"));
+        }
+        if let Some(at) = expires_at {
+            aad.push_str(&format!("\nexpires {at}"));
         }
         aad.into_bytes()
     }
@@ -180,9 +194,22 @@ impl Vault {
         environment: Option<&str>,
         value: &str,
     ) -> Result<Sealed, String> {
+        self.seal_until(repository, name, branches, environment, None, value)
+    }
+
+    /// Seals a value that is given to no job from `expires_at` on, when there is one.
+    pub fn seal_until(
+        &self,
+        repository: &str,
+        name: &str,
+        branches: Vec<String>,
+        environment: Option<&str>,
+        expires_at: Option<u64>,
+        value: &str,
+    ) -> Result<Sealed, String> {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-        let aad = Vault::aad(repository, name, environment);
+        let aad = Vault::aad(repository, name, environment, expires_at);
         let ciphertext = self
             .cipher
             .encrypt(
@@ -198,6 +225,7 @@ impl Vault {
             name: name.to_owned(),
             branches,
             environment: environment.map(str::to_owned),
+            expires_at,
             nonce: nonce.to_vec(),
             ciphertext,
             updated_at: now(),
@@ -215,6 +243,7 @@ impl Vault {
             &sealed.repository,
             &sealed.name,
             sealed.environment.as_deref(),
+            sealed.expires_at,
         );
         let clear = self
             .cipher
@@ -274,6 +303,11 @@ pub fn in_scope(
             .build()
             .is_ok_and(|g| g.compile_matcher().is_match(branch))
     })
+}
+
+/// The secret is temporary, and its time is up at `now` (seconds since 1970).
+pub fn expired(sealed: &Sealed, now: u64) -> bool {
+    sealed.expires_at.is_some_and(|at| at <= now)
 }
 
 /// The text with every value replaced by [`MASK`]; the longest first, so that a value
@@ -413,6 +447,29 @@ mod tests {
         assert!(in_scope(&main, "repo", Some("release/2.0"), None));
         assert!(!in_scope(&main, "repo", Some("feature/x"), None));
         assert!(!in_scope(&main, "repo", None, None));
+    }
+
+    #[test]
+    fn a_temporary_secret_expires_and_keeps_its_time() {
+        let v = vault();
+        let brief = v
+            .seal_until("repo", "A", vec![], None, Some(1_000), "x")
+            .unwrap();
+        assert!(!expired(&brief, 999));
+        assert!(expired(&brief, 1_000));
+        assert!(!expired(
+            &v.seal("repo", "A", vec![], "x").unwrap(),
+            u64::MAX
+        ));
+        assert_eq!(v.open_secret(&brief).unwrap().0, "x");
+        // Given more time, or none, behind the server's back: it no longer opens.
+        for expires_at in [Some(2_000), None] {
+            let longer = Sealed {
+                expires_at,
+                ..brief.clone()
+            };
+            assert!(v.open_secret(&longer).is_err());
+        }
     }
 
     #[test]

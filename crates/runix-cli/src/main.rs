@@ -1793,6 +1793,10 @@ pub(crate) enum SecretCommand {
         /// pipeline.
         #[arg(long)]
         environment: Option<String>,
+        /// A temporary secret: given to no job once this time is up (`30m`, `24h`,
+        /// `7d`), then removed by the server.
+        #[arg(long, value_name = "DURATION")]
+        expires: Option<String>,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,

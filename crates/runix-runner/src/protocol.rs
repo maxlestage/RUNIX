@@ -120,6 +120,9 @@ pub struct SetSecret {
     /// The environment it belongs to: given only to the deployments to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    /// A temporary secret: given to no job this many seconds from now on, then removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
     pub value: runix_secrets::Value,
 }
 
@@ -131,6 +134,9 @@ pub struct SecretView {
     pub branches: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    /// When a temporary secret is given no more (seconds since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     pub updated_at: u64,
 }
 

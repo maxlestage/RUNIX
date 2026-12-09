@@ -1012,6 +1012,7 @@ fn routes(server: Server) -> Router {
     retention::schedule(Arc::downgrade(&server));
     notify::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
+    secrets::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::SCHEDULES, get(cron::list))

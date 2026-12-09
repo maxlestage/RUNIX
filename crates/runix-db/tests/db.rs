@@ -277,6 +277,17 @@ async fn secrets_are_kept_sealed_and_replaced() {
             .unwrap()
     );
     assert_eq!(db.secrets().await.unwrap(), vec![rotated.clone()]);
+    // A temporary one keeps its time.
+    let brief = vault
+        .seal_until("repo", "BRIEF", vec![], None, Some(1_900_000_000), "brief")
+        .unwrap();
+    db.save_secret(&brief).await.unwrap();
+    assert_eq!(
+        db.secrets().await.unwrap(),
+        vec![brief.clone(), rotated.clone()]
+    );
+    assert_eq!(vault.open_secret(&brief).unwrap().0, "brief");
+    assert!(db.delete_secret("repo", "BRIEF", None).await.unwrap());
     assert!(
         db.delete_secret("repo", "DEPLOY_TOKEN", None)
             .await
