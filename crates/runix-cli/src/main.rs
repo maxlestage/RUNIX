@@ -1292,6 +1292,11 @@ pub(crate) enum EnvCommand {
         /// A failed deployment goes back to the version before by itself.
         #[arg(long)]
         auto_rollback: bool,
+        /// A secret its deployments are given, by name (again for each): the secret of
+        /// this environment (`runix secret set NAME --environment ENV`), or else the one
+        /// of the repository; never to a preview.
+        #[arg(long = "secret", value_name = "NAME")]
+        secrets: Vec<String>,
         #[command(flatten)]
         preview: Box<PreviewArgs>,
         #[arg(long)]
@@ -1781,8 +1786,13 @@ pub(crate) enum SecretCommand {
         #[arg(long)]
         repository: String,
         /// Only for these branches (globs, repeatable); every branch otherwise.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "environment")]
         branch: Vec<String>,
+        /// Only for the deployments to this environment (that name it in `--secret`),
+        /// before a secret of the same name of the whole repository; never for another
+        /// pipeline.
+        #[arg(long)]
+        environment: Option<String>,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,
@@ -1807,6 +1817,9 @@ pub(crate) enum SecretCommand {
         server: String,
         #[arg(long)]
         repository: String,
+        /// The secret of this environment, not the one of the whole repository.
+        #[arg(long)]
+        environment: Option<String>,
         #[arg(long)]
         token: Option<String>,
     },

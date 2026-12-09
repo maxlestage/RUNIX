@@ -127,6 +127,11 @@ pub struct Environment {
     /// The inputs of its own given to the plugin.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    /// The secrets its deployments are given, by name, as environment variables (the
+    /// secret of this environment, or else the one of the repository); never to a
+    /// preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 /// How the preview environment of a pull request is made and destroyed.
@@ -150,6 +155,15 @@ impl Preview {
     }
 }
 
+/// A name a secret can have, as an environment variable (checked again when the job
+/// asks for it).
+fn secret_name(name: &str) -> bool {
+    name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// A name an environment can have.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -168,6 +182,13 @@ impl Environment {
         }
         if self.instances == 0 || self.instances > 100 {
             out.push("instances: from 1 to 100".into());
+        }
+        for name in &self.secrets {
+            if !secret_name(name) {
+                out.push(format!(
+                    "secrets: {name} is not a secret name (capitals, digits and `_`)"
+                ));
+            }
         }
         match &self.plugin {
             None => {
@@ -413,6 +434,9 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
     let mut out = format!("pipeline:\n  name: {}\n  jobs:\n", quote(&name));
     let job = |out: &mut String, id: &str, needs: &[String], steps: &[String]| {
         out.push_str(&format!("    {id}:\n      runner: {}\n", env.runner));
+        if !env.secrets.is_empty() {
+            out.push_str(&format!("      secrets: [{}]\n", env.secrets.join(", ")));
+        }
         if !needs.is_empty() {
             out.push_str(&format!("      needs: [{}]\n", needs.join(", ")));
         }
@@ -569,6 +593,7 @@ mod tests {
             preview: None,
             plugin: None,
             inputs: BTreeMap::new(),
+            secrets: Vec::new(),
         }
     }
 

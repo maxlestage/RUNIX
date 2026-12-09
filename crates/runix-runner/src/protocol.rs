@@ -117,6 +117,9 @@ pub struct SetSecret {
     /// The branches it is given to (globs); every branch when empty.
     #[serde(default)]
     pub branches: Vec<String>,
+    /// The environment it belongs to: given only to the deployments to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     pub value: runix_secrets::Value,
 }
 
@@ -126,6 +129,8 @@ pub struct SecretView {
     pub name: String,
     pub repository: String,
     pub branches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     pub updated_at: u64,
 }
 

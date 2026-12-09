@@ -153,6 +153,7 @@ pub(crate) async fn simulate(
                 &inner.secrets,
                 &request.source.repository,
                 request.branch.as_deref(),
+                None,
                 &planned.secrets,
             )
         {

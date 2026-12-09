@@ -68,6 +68,7 @@ fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &st
         .send_json(SetSecret {
             repository: repository.into(),
             branches: branches.iter().map(|b| b.to_string()).collect(),
+            environment: None,
             value: Value(value.into()),
         })
         .unwrap()

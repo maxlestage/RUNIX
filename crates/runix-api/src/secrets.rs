@@ -1,6 +1,7 @@
 //! The secrets of the server: set (or replaced, for a rotation), listed without their
 //! values, removed (revocation); given to a job only when it names them and its
-//! pipeline is in their scope.
+//! pipeline is in their scope. A secret of an environment goes to the deployments to
+//! it only, and comes before a secret of the same name of the whole repository.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -17,6 +18,7 @@ pub(crate) fn given(
     sealed: &[Sealed],
     repository: &str,
     branch: Option<&str>,
+    environment: Option<&str>,
     names: &[String],
 ) -> Result<Vec<(String, Value)>, String> {
     if names.is_empty() {
@@ -26,13 +28,20 @@ pub(crate) fn given(
     names
         .iter()
         .map(|name| {
+            // The environment's own first.
             let found = sealed
                 .iter()
-                .find(|s| s.name == *name && runix_secrets::in_scope(s, repository, branch))
+                .filter(|s| {
+                    s.name == *name && runix_secrets::in_scope(s, repository, branch, environment)
+                })
+                .max_by_key(|s| s.environment.is_some())
                 .ok_or_else(|| {
                     format!(
-                        "secret {name} is not available to this pipeline ({repository}{})",
-                        branch.map(|b| format!(", branch {b}")).unwrap_or_default()
+                        "secret {name} is not available to this pipeline ({repository}{}{})",
+                        branch.map(|b| format!(", branch {b}")).unwrap_or_default(),
+                        environment
+                            .map(|e| format!(", deploying to {e}"))
+                            .unwrap_or_default()
                     )
                 })?;
             Ok((name.clone(), vault.open_secret(found)?))
@@ -45,6 +54,7 @@ fn view(s: &Sealed) -> SecretView {
         name: s.name.clone(),
         repository: s.repository.clone(),
         branches: s.branches.clone(),
+        environment: s.environment.clone(),
         updated_at: s.updated_at,
     }
 }
@@ -86,6 +96,22 @@ pub(crate) async fn set(
     if request.repository.is_empty() {
         return refuse(StatusCode::BAD_REQUEST, "the repository is needed").into_response();
     }
+    if let Some(environment) = &request.environment {
+        if !runix_deploy::valid_name(environment) {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "an environment is named in lowercase letters, digits and `-`",
+            )
+            .into_response();
+        }
+        if !request.branches.is_empty() {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "a secret of an environment goes to the deployments to it, not to branches",
+            )
+            .into_response();
+        }
+    }
     if let Err(refusal) = crate::access::caller(&server, &headers)
         .and_then(|who| crate::access::within(&who, &request.repository))
     {
@@ -101,10 +127,11 @@ pub(crate) async fn set(
             .into_response();
         }
     };
-    let sealed = match vault.seal(
+    let sealed = match vault.seal_for(
         &request.repository,
         &name,
         request.branches,
+        request.environment.as_deref(),
         &request.value.0,
     ) {
         Ok(s) => s,
@@ -116,10 +143,11 @@ pub(crate) async fn set(
     {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
     }
-    let replaced = inner
-        .secrets
-        .iter()
-        .position(|s| s.repository == sealed.repository && s.name == sealed.name);
+    let replaced = inner.secrets.iter().position(|s| {
+        s.repository == sealed.repository
+            && s.name == sealed.name
+            && s.environment == sealed.environment
+    });
     let code = match replaced {
         Some(i) => {
             inner.secrets[i] = sealed.clone();
@@ -136,6 +164,8 @@ pub(crate) async fn set(
 #[derive(serde::Deserialize)]
 pub(crate) struct Which {
     repository: String,
+    /// The secret of this environment, not the one of the whole repository.
+    environment: Option<String>,
 }
 
 pub(crate) async fn remove(
@@ -151,14 +181,16 @@ pub(crate) async fn remove(
     }
     let mut inner = server.inner.lock().await;
     if let Some(db) = &server.db
-        && let Err(e) = db.delete_secret(&which.repository, &name).await
+        && let Err(e) = db
+            .delete_secret(&which.repository, &name, which.environment.as_deref())
+            .await
     {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
     }
     let before = inner.secrets.len();
-    inner
-        .secrets
-        .retain(|s| !(s.repository == which.repository && s.name == name));
+    inner.secrets.retain(|s| {
+        !(s.repository == which.repository && s.name == name && s.environment == which.environment)
+    });
     if inner.secrets.len() < before {
         StatusCode::NO_CONTENT.into_response()
     } else {

@@ -908,6 +908,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                     &inner.secrets,
                     &stored.pipeline.source.repository,
                     stored.pipeline.branch.as_deref(),
+                    deploys::deploying(&inner.deployments, id),
                     &names,
                 )
                 .map(|given| given.into_iter().map(|(_, v)| v.0).collect())
@@ -2312,6 +2313,7 @@ async fn next(
                             &inner.secrets,
                             &pipeline.source.repository,
                             pipeline.branch.as_deref(),
+                            deploys::deploying(&inner.deployments, pipeline.id),
                             &planned.secrets,
                         )
                     });

@@ -1052,13 +1052,15 @@ fn a_failed_job_keeps_its_diagnostic_artifacts() {
         |_| {},
     );
     let job = |id: &str| report.jobs.iter().find(|j| j.id == id).unwrap();
+    let log = std::fs::read_to_string(dir.join(".runix/runs/1/fails.log")).unwrap_or_default();
     // It fails at its own step, not at the artifact that could not be kept after it.
     assert_eq!(
         job("fails").status,
         Status::Failed {
             step: 4,
             code: Some(4)
-        }
+        },
+        "{log}"
     );
     let names: Vec<&str> = job("fails")
         .artifacts
