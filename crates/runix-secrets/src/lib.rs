@@ -34,6 +34,10 @@ pub struct Sealed {
     pub name: String,
     /// The branches it is given to (globs); every branch and tag when empty.
     pub branches: Vec<String>,
+    /// The jobs it is given to (globs on their id); every job that names it when
+    /// empty. Kept from the others, even when they name it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
     /// The environment it belongs to: given only to the deployments to it, never to
     /// another pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +59,7 @@ impl std::fmt::Debug for Sealed {
             .field("organisation", &self.organisation)
             .field("name", &self.name)
             .field("branches", &self.branches)
+            .field("jobs", &self.jobs)
             .field("environment", &self.environment)
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
@@ -170,8 +175,12 @@ impl Vault {
         name: &str,
         environment: Option<&str>,
         expires_at: Option<u64>,
+        jobs: &[String],
     ) -> Vec<u8> {
         let mut aad = format!("runix-secret\n{repository}\n{name}");
+        if !jobs.is_empty() {
+            aad.push_str(&format!("\njobs {}", jobs.join("\n")));
+        }
         if let Some(organisation) = organisation {
             aad.push_str(&format!("\norganisation {organisation}"));
         }
@@ -222,6 +231,7 @@ impl Vault {
                 repository: repository.to_owned(),
                 organisation: None,
                 branches,
+                jobs: Vec::new(),
                 environment: environment.map(str::to_owned),
                 expires_at,
             },
@@ -236,6 +246,7 @@ impl Vault {
             repository,
             organisation,
             branches,
+            jobs,
             environment,
             expires_at,
         } = scope;
@@ -247,6 +258,7 @@ impl Vault {
             name,
             environment.as_deref(),
             expires_at,
+            &jobs,
         );
         let ciphertext = self
             .cipher
@@ -263,6 +275,7 @@ impl Vault {
             organisation,
             name: name.to_owned(),
             branches,
+            jobs,
             environment,
             expires_at,
             nonce: nonce.to_vec(),
@@ -284,6 +297,7 @@ impl Vault {
             &sealed.name,
             sealed.environment.as_deref(),
             sealed.expires_at,
+            &sealed.jobs,
         );
         let clear = self
             .cipher
@@ -361,8 +375,23 @@ pub struct Scope {
     pub repository: String,
     pub organisation: Option<String>,
     pub branches: Vec<String>,
+    pub jobs: Vec<String>,
     pub environment: Option<String>,
     pub expires_at: Option<u64>,
+}
+
+/// The secret may go to the job `job` (its id): it names no jobs, or one of them
+/// matches.
+pub fn for_job(sealed: &Sealed, job: &str) -> bool {
+    sealed.jobs.is_empty()
+        || sealed.jobs.iter().any(|pattern| {
+            globset::Glob::new(pattern).is_ok_and(|g| g.compile_matcher().is_match(job))
+        })
+}
+
+/// A pattern a secret can name its jobs with: a glob on their id.
+pub fn valid_job_pattern(pattern: &str) -> bool {
+    !pattern.trim().is_empty() && globset::Glob::new(pattern).is_ok()
 }
 
 /// The secret is temporary, and its time is up at `now` (seconds since 1970).
@@ -556,6 +585,37 @@ mod tests {
             ..acme
         };
         assert!(v.open_secret(&narrowed).is_err());
+    }
+
+    #[test]
+    fn a_secret_kept_for_some_jobs() {
+        let v = vault();
+        let deploy = v
+            .seal_scoped(
+                Scope {
+                    repository: "repo".into(),
+                    jobs: vec!["deploy".into(), "release-*".into()],
+                    ..Scope::default()
+                },
+                "A",
+                "x",
+            )
+            .unwrap();
+        assert!(for_job(&deploy, "deploy"));
+        assert!(for_job(&deploy, "release-linux"));
+        assert!(!for_job(&deploy, "build"));
+        assert!(!for_job(&deploy, "deploy-preview"));
+        assert!(for_job(&v.seal("repo", "A", vec![], "x").unwrap(), "build"));
+        assert!(
+            valid_job_pattern("test (*)") && !valid_job_pattern(" ") && !valid_job_pattern("a[b")
+        );
+        // Given to more jobs behind the server's back: it no longer opens.
+        let wider = Sealed {
+            jobs: Vec::new(),
+            ..deploy.clone()
+        };
+        assert!(v.open_secret(&wider).is_err());
+        assert_eq!(v.open_secret(&deploy).unwrap().0, "x");
     }
 
     #[test]

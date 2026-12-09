@@ -131,6 +131,7 @@ fn a_server_moves_to_another_database_and_carries_on() {
             repository: source.repository.clone(),
             organisation: None,
             branches: Vec::new(),
+            jobs: Vec::new(),
             environment: None,
             expires_in: None,
             value: runix_secrets::Value("kept-across-backups".into()),

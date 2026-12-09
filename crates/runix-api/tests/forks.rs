@@ -200,6 +200,7 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
                 repository: repository.display().to_string(),
                 organisation: None,
                 branches: Vec::new(),
+                jobs: Vec::new(),
                 environment: None,
                 expires_in: None,
                 value: runix_secrets::Value("s3cr3t-value".into()),

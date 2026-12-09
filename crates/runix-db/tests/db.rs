@@ -300,6 +300,29 @@ async fn secrets_are_kept_sealed_and_replaced() {
         )
         .unwrap();
     db.save_secret(&acme).await.unwrap();
+    // Kept for some jobs: they come back as they were sealed.
+    let signing = vault
+        .seal_scoped(
+            runix_secrets::Scope {
+                repository: "repo".into(),
+                jobs: vec!["release-*".into()],
+                ..Default::default()
+            },
+            "SIGNING_KEY",
+            "sign",
+        )
+        .unwrap();
+    db.save_secret(&signing).await.unwrap();
+    let back = db.secrets().await.unwrap();
+    assert!(back.contains(&signing), "{back:?}");
+    assert_eq!(
+        vault
+            .open_secret(back.iter().find(|s| s.name == "SIGNING_KEY").unwrap())
+            .unwrap()
+            .0,
+        "sign"
+    );
+    assert!(db.delete_secret("repo", "SIGNING_KEY", None).await.unwrap());
     assert_eq!(
         db.secrets().await.unwrap(),
         vec![rotated.clone(), acme.clone()]

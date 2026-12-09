@@ -19,6 +19,7 @@ pub(crate) fn given(
     repository: &str,
     branch: Option<&str>,
     environment: Option<&str>,
+    job: &str,
     names: &[String],
 ) -> Result<Vec<(String, Value)>, String> {
     if names.is_empty() {
@@ -56,6 +57,13 @@ pub(crate) fn given(
                             .unwrap_or_default()
                     )
                 })?;
+            // Kept for other jobs: this one does not get it, nor a wider one instead.
+            if !runix_secrets::for_job(found, job) {
+                return Err(format!(
+                    "secret {name} is kept from the job {job}: it is given only to {}",
+                    found.jobs.join(", ")
+                ));
+            }
             Ok((name.clone(), vault.open_secret(found)?))
         })
         .collect()
@@ -67,6 +75,7 @@ fn view(s: &Sealed) -> SecretView {
         repository: s.repository.clone(),
         organisation: s.organisation.clone(),
         branches: s.branches.clone(),
+        jobs: s.jobs.clone(),
         environment: s.environment.clone(),
         expires_at: s.expires_at,
         updated_at: s.updated_at,
@@ -231,6 +240,17 @@ pub(crate) async fn set(
         }
         _ => {}
     }
+    if let Some(bad) = request
+        .jobs
+        .iter()
+        .find(|p| !runix_secrets::valid_job_pattern(p))
+    {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("jobs: `{bad}` is not a pattern of job ids"),
+        )
+        .into_response();
+    }
     if let Some(environment) = &request.environment {
         if !runix_deploy::valid_name(environment) {
             return refuse(
@@ -276,6 +296,7 @@ pub(crate) async fn set(
         repository: request.repository,
         organisation: request.organisation,
         branches: request.branches,
+        jobs: request.jobs,
         environment: request.environment,
         expires_at,
     };

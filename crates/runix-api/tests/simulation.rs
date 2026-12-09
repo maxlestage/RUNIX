@@ -244,6 +244,7 @@ fn a_pipeline_is_simulated_on_the_server_before_it_runs() {
             repository: source.repository.clone(),
             organisation: None,
             branches: Vec::new(),
+            jobs: Vec::new(),
             environment: None,
             expires_in: None,
             value: runix_secrets::Value("s3cret".into()),

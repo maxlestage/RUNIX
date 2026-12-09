@@ -154,6 +154,7 @@ pub(crate) async fn simulate(
                 &request.source.repository,
                 request.branch.as_deref(),
                 None,
+                &planned.id,
                 &planned.secrets,
             )
         {

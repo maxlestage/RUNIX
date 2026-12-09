@@ -1793,6 +1793,10 @@ pub(crate) enum SecretCommand {
         /// Only for these branches (globs, repeatable); every branch otherwise.
         #[arg(long, conflicts_with = "environment")]
         branch: Vec<String>,
+        /// Only for these jobs (globs on their id, repeatable): kept from every other
+        /// job, even one that names it.
+        #[arg(long = "job", value_name = "JOB")]
+        jobs: Vec<String>,
         /// Only for the deployments to this environment (that name it in `--secret`),
         /// before a secret of the same name of the whole repository; never for another
         /// pipeline.
