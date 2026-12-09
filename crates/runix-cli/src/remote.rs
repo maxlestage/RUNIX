@@ -6042,22 +6042,18 @@ pub struct Bundled {
     pub output: Option<PathBuf>,
 }
 
-/// The format of an archive, from its name: `zip` or `tar.gz`.
+/// The format of an archive, from its name: `zip`, `tar` or `tar.gz`.
 fn bundle_format(output: &Path) -> Result<&'static str, String> {
-    let name = output
+    output
         .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if name.ends_with(".zip") {
-        Ok("zip")
-    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        Ok("tar.gz")
-    } else {
-        Err(format!(
-            "{}: name it .zip, .tar.gz or .tgz, its format follows",
-            output.display()
-        ))
-    }
+        .and_then(|n| runix_artifacts::bundle::Format::of_file(&n.to_string_lossy()))
+        .map(runix_artifacts::bundle::Format::name)
+        .ok_or_else(|| {
+            format!(
+                "{}: name it .zip, .tar, .tar.gz or .tgz, its format follows",
+                output.display()
+            )
+        })
 }
 
 /// `runix artifacts archive`.
@@ -6190,7 +6186,8 @@ mod download_tests {
         assert_eq!(bundle_format(Path::new("a/b.zip")), Ok("zip"));
         assert_eq!(bundle_format(Path::new("B.TAR.GZ")), Ok("tar.gz"));
         assert_eq!(bundle_format(Path::new("b.tgz")), Ok("tar.gz"));
-        assert!(bundle_format(Path::new("b.tar")).is_err());
+        assert_eq!(bundle_format(Path::new("b.tar")), Ok("tar"));
+        assert!(bundle_format(Path::new("b.rar")).is_err());
     }
 
     #[test]

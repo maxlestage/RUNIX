@@ -464,7 +464,7 @@ pub(crate) async fn api_download(
 /// What `GET /api/v1/pipelines/{pipeline}/archive` puts in its archive.
 #[derive(serde::Deserialize)]
 pub(crate) struct Bundle {
-    /// `zip` (by default) or `tar.gz`.
+    /// `zip` (by default), `tar` or `tar.gz`.
     format: Option<String>,
     /// Only the artifacts of this job (its id).
     job: Option<String>,
@@ -523,7 +523,7 @@ impl std::io::Write for Channel {
     }
 }
 
-/// `GET /api/v1/pipelines/{pipeline}/archive?format=zip|tar.gz&job=JOB&name=NAME`: the
+/// `GET /api/v1/pipelines/{pipeline}/archive?format=zip|tar|tar.gz&job=JOB&name=NAME`: the
 /// artifacts of a pipeline (of a job, of a name) as one archive, each file at
 /// `JOB/ARTIFACT/PATH` and a `SHA256SUMS` beside them. Every file is checked against
 /// its SHA-256 before the archive starts: a damaged one, and there is no archive.
@@ -536,16 +536,13 @@ pub(crate) async fn archive(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let zip = match bundle.format.as_deref().unwrap_or("zip") {
-        "zip" => true,
-        "tar.gz" | "tgz" => false,
-        other => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                format!("format {other}: zip or tar.gz"),
-            )
-            .into_response();
-        }
+    let wanted = bundle.format.as_deref().unwrap_or("zip");
+    let Some(format) = runix_artifacts::bundle::Format::named(wanted) else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("format {wanted}: zip, tar or tar.gz"),
+        )
+        .into_response();
     };
     let listed = {
         let inner = server.inner.lock().await;
@@ -626,23 +623,16 @@ pub(crate) async fn archive(
         }
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let body = streamed(move |out| {
-        if zip {
-            runix_artifacts::bundle::write_zip(&members, out)
-        } else {
-            runix_artifacts::bundle::write_tar_gz(&members, out)
-        }
-    });
+    let body = streamed(move |out| format.write(&members, out));
     let mut response = body.into_response();
     let headers = response.headers_mut();
-    let (kind, extension) = if zip {
-        ("application/zip", "zip")
-    } else {
-        ("application/gzip", "tar.gz")
-    };
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(format.content_type()),
+    );
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "attachment; filename=\"pipeline-{pipeline}-artifacts.{extension}\""
+        "attachment; filename=\"pipeline-{pipeline}-artifacts.{}\"",
+        format.name()
     )) {
         headers.insert(header::CONTENT_DISPOSITION, v);
     }

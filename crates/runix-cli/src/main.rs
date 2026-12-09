@@ -1054,8 +1054,8 @@ pub(crate) enum ArtifactsCommand {
         /// Only the artifacts of this name.
         #[arg(long)]
         artifact: Option<String>,
-        /// The archive to write: its format follows its extension (.zip, .tar.gz,
-        /// .tgz); by default pipeline-ID-artifacts.zip.
+        /// The archive to write: its format follows its extension (.zip, .tar,
+        /// .tar.gz, .tgz); by default pipeline-ID-artifacts.zip.
         #[arg(long)]
         output: Option<PathBuf>,
         #[arg(long, default_value = profile::server(), required = profile::required())]

@@ -310,7 +310,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     let blobs: usize = walk(&data.join("artifacts/blobs"));
     assert_eq!(blobs, 2, "two different contents, three files");
 
-    // All of them as one archive, ZIP or TAR.GZ, with the SHA256SUMS of what it holds.
+    // All of them as one archive, ZIP, TAR or TAR.GZ, with the SHA256SUMS of what it holds.
     let archive = |query: &str| {
         let (code, body, _) = download(
             &server,
@@ -346,10 +346,10 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
             })
             .collect()
     };
-    let unpacked = |zip: bool, body: Vec<u8>| -> Vec<(String, String)> {
+    let unpacked = |format: &str, body: Vec<u8>| -> Vec<(String, String)> {
         use std::io::Read;
         let mut found = Vec::new();
-        if zip {
+        if format == "zip" {
             let mut archive = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
             for i in 0..archive.len() {
                 let mut file = archive.by_index(i).unwrap();
@@ -358,7 +358,12 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
                 found.push((file.name().unwrap().into_owned(), text));
             }
         } else {
-            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&body[..]));
+            let from: Box<dyn Read + '_> = if format == "tar" {
+                Box::new(&body[..])
+            } else {
+                Box::new(flate2::read::GzDecoder::new(&body[..]))
+            };
+            let mut archive = tar::Archive::new(from);
             for entry in archive.entries().unwrap() {
                 let mut entry = entry.unwrap();
                 let mut text = String::new();
@@ -377,15 +382,18 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     expected.push(("SHA512SUMS".into(), listed("sha512")));
     expected.push(("B3SUMS".into(), listed("blake3")));
     expected.sort();
-    for (query, zip) in [
-        ("", true),
-        ("?format=tar.gz", false),
-        ("?format=tgz", false),
+    for (query, format) in [
+        ("", "zip"),
+        ("?format=tar", "tar"),
+        ("?format=tar.gz", "tar.gz"),
+        ("?format=tgz", "tar.gz"),
     ] {
         let (code, body) = archive(query);
         assert_eq!(code, 200, "{query}");
+        // A plain TAR is not compressed: its first header is there as it is.
+        assert_eq!(&body[257..262] == b"ustar", format == "tar", "{query}");
         // Checked as the command line checks it, once written.
-        let file = repo.join(if zip { "all.zip" } else { "all.tar.gz" });
+        let file = repo.join(format!("all.{format}"));
         std::fs::write(&file, &body).unwrap();
         assert_eq!(
             runix_artifacts::bundle::check(&file).unwrap(),
@@ -395,7 +403,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
                 hashes: vec![runix_artifacts::Hash::Sha512, runix_artifacts::Hash::Blake3]
             }
         );
-        assert_eq!(unpacked(zip, body), expected, "{query}");
+        assert_eq!(unpacked(format, body), expected, "{query}");
     }
     let mut response = http()
         .get(format!("{server}{}/archive", protocol::pipeline(id)))
@@ -421,7 +429,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     let names = |query: &str| -> Vec<String> {
         let (code, body) = archive(query);
         assert_eq!(code, 200, "{query}");
-        unpacked(true, body).into_iter().map(|(n, _)| n).collect()
+        unpacked("zip", body).into_iter().map(|(n, _)| n).collect()
     };
     assert_eq!(
         names("?job=docs"),
@@ -441,7 +449,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     assert_eq!(archive("?name=nothing").0, 404);
     let (code, body) = archive("?format=rar");
     assert_eq!(code, 400);
-    assert!(String::from_utf8_lossy(&body).contains("zip or tar.gz"));
+    assert!(String::from_utf8_lossy(&body).contains("zip, tar or tar.gz"));
     assert_eq!(
         download(
             &server,
