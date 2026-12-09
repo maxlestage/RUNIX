@@ -78,9 +78,23 @@ async fn receive(
         )
         .into_response();
     }
-    let mut incoming = match server.store.receive(sha256) {
+    // Sent as it is, or compressed (inflated as it arrives, checked on what it is).
+    let gzip = match sent_gzip(headers) {
+        Ok(gzip) => gzip,
+        Err(why) => return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, why).into_response(),
+    };
+    let incoming = match server.store.receive(sha256) {
         Ok(i) => i,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    enum Into {
+        Plain(Box<runix_artifacts::Incoming>),
+        Gzip(Box<runix_artifacts::transfer::Inflating>),
+    }
+    let mut into = if gzip {
+        Into::Gzip(Box::new(incoming.gzip()))
+    } else {
+        Into::Plain(Box::new(incoming))
     };
     let mut body = body;
     while let Some(frame) = body.frame().await {
@@ -88,22 +102,47 @@ async fn receive(
             Ok(f) => f,
             Err(e) => return refuse(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         };
-        if let Ok(data) = frame.into_data()
-            && let Err(e) = incoming.write(&data)
-        {
-            return put_error(e);
+        if let Ok(data) = frame.into_data() {
+            let written = match &mut into {
+                Into::Plain(i) => i.write(&data),
+                Into::Gzip(i) => i.write(&data),
+            };
+            if let Err(e) = written {
+                return put_error(e);
+            }
         }
     }
-    match incoming.finish() {
+    let finished = match into {
+        Into::Plain(i) => (*i).finish(),
+        Into::Gzip(i) => (*i).finish().map(|(size, _)| size),
+    };
+    match finished {
         Ok(_) => StatusCode::CREATED.into_response(),
         Err(e) => put_error(e),
     }
 }
 
+/// Whether a body comes as gzip (`Content-Encoding`), or as it is; another encoding is
+/// refused.
+fn sent_gzip(headers: &HeaderMap) -> Result<bool, String> {
+    match headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("" | "identity") => Ok(false),
+        Some(runix_artifacts::transfer::GZIP) => Ok(true),
+        Some(other) => Err(format!("content encoding {other}: gzip, or none")),
+    }
+}
+
 fn put_error(e: PutError) -> Response {
-    let code = match e {
+    let code = match &e {
         PutError::Mismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         PutError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        // A body that is not the gzip it says.
+        PutError::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
         PutError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     refuse(code, e.to_string()).into_response()
@@ -271,8 +310,28 @@ pub(crate) fn unsigned(
 }
 
 /// A file of an artifact of a job, checked, as a download.
+/// Whether the client takes gzip (`Accept-Encoding`, its weight not zero).
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            parts
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(runix_artifacts::transfer::GZIP))
+                && parts.all(|p| {
+                    p.strip_prefix("q=")
+                        .is_none_or(|q| q.parse::<f32>().is_ok_and(|q| q > 0.0))
+                })
+        })
+}
+
 pub(crate) async fn download(
     server: &crate::Server,
+    request: &HeaderMap,
     pipeline: u64,
     job: usize,
     name: &str,
@@ -318,9 +377,26 @@ pub(crate) async fn download(
         Ok(Err(e)) => return refuse(StatusCode::NOT_FOUND, e.to_string()).into_response(),
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let opened = match tokio::fs::File::open(&local).await {
-        Ok(f) => f,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    // Compressed on its way when the client takes it and it shrinks.
+    let gzip = accepts_gzip(request) && {
+        let sample = local.clone();
+        tokio::task::spawn_blocking(move || runix_artifacts::transfer::compressible(&sample))
+            .await
+            .is_ok_and(|c| c.unwrap_or(false))
+    };
+    let body = if gzip {
+        streamed(move |mut out| {
+            let mut packed = runix_artifacts::transfer::gzip(&local)?;
+            std::io::copy(&mut packed, &mut out)?;
+            std::io::Write::flush(&mut out)
+        })
+    } else {
+        match tokio::fs::File::open(&local).await {
+            Ok(f) => Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+            Err(e) => {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+        }
     };
     let base: String = file
         .path
@@ -336,13 +412,21 @@ pub(crate) async fn download(
             }
         })
         .collect();
-    let mut response = Body::from_stream(tokio_util::io::ReaderStream::new(opened)).into_response();
+    let mut response = body.into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(file.size));
+    if gzip {
+        headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static(runix_artifacts::transfer::GZIP),
+        );
+    } else {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(file.size));
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{base}\"")) {
         headers.insert(header::CONTENT_DISPOSITION, v);
     }
@@ -374,7 +458,7 @@ pub(crate) async fn api_download(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    download(&server, pipeline, job, &name, &path).await
+    download(&server, &headers, pipeline, job, &name, &path).await
 }
 
 /// What `GET /api/v1/pipelines/{pipeline}/archive` puts in its archive.
@@ -386,6 +470,25 @@ pub(crate) struct Bundle {
     job: Option<String>,
     /// Only the artifacts of this name.
     name: Option<String>,
+}
+
+/// A body written by `write` on a thread, sent a chunk at a time; cut short, the
+/// download fails rather than ending as if whole.
+fn streamed(write: impl FnOnce(Channel) -> std::io::Result<()> + Send + 'static) -> Body {
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let out = Channel {
+        sender: sender.clone(),
+        buffer: Vec::with_capacity(1 << 16),
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = write(out) {
+            let _ = sender.blocking_send(Err(e));
+        }
+    });
+    Body::from_stream(futures_util::stream::unfold(
+        receiver,
+        |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
+    ))
 }
 
 /// Bytes written on a thread, sent to the response a chunk at a time.
@@ -523,26 +626,14 @@ pub(crate) async fn archive(
         }
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let (sender, receiver) = tokio::sync::mpsc::channel(8);
-    let out = Channel {
-        sender: sender.clone(),
-        buffer: Vec::with_capacity(1 << 16),
-    };
-    tokio::task::spawn_blocking(move || {
-        let made = if zip {
+    let body = streamed(move |out| {
+        if zip {
             runix_artifacts::bundle::write_zip(&members, out)
         } else {
             runix_artifacts::bundle::write_tar_gz(&members, out)
-        };
-        // Cut short, the download fails rather than ending as if whole.
-        if let Err(e) = made {
-            let _ = sender.blocking_send(Err(e));
         }
     });
-    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|item| (item, receiver))
-    });
-    let mut response = Body::from_stream(stream).into_response();
+    let mut response = body.into_response();
     let headers = response.headers_mut();
     let (kind, extension) = if zip {
         ("application/zip", "zip")
@@ -560,4 +651,58 @@ pub(crate) async fn archive(
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+#[cfg(test)]
+mod encodings {
+    use super::*;
+
+    fn with(name: header::HeaderName, value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn gzip_is_sent_only_to_whoever_takes_it() {
+        for (accept, gzip) in [
+            ("gzip", true),
+            ("deflate, GZIP;q=0.5", true),
+            ("br, gzip;q=1.0", true),
+            ("gzip;q=0", false),
+            ("gzip;q=0.0", false),
+            ("identity", false),
+            ("x-gzip-not", false),
+        ] {
+            assert_eq!(
+                accepts_gzip(&with(header::ACCEPT_ENCODING, accept)),
+                gzip,
+                "{accept}"
+            );
+        }
+        assert!(!accepts_gzip(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn a_body_comes_as_gzip_or_as_it_is() {
+        assert_eq!(sent_gzip(&HeaderMap::new()), Ok(false));
+        assert_eq!(
+            sent_gzip(&with(header::CONTENT_ENCODING, "identity")),
+            Ok(false)
+        );
+        assert_eq!(
+            sent_gzip(&with(header::CONTENT_ENCODING, " Gzip ")),
+            Ok(true)
+        );
+        assert_eq!(
+            sent_gzip(&with(header::CONTENT_ENCODING, "br")),
+            Err("content encoding br: gzip, or none".into())
+        );
+        // A body that is not the gzip it says: the client is wrong, not the server.
+        let e = PutError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a whole gzip",
+        ));
+        assert_eq!(put_error(e).status(), StatusCode::BAD_REQUEST);
+    }
 }

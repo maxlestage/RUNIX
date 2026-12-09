@@ -699,6 +699,18 @@ artifact is served, and a release that holds it published, only when its signatu
 holds: one kept before signatures, or changed in the database since, is refused (409),
 and the refusal says which.
 
+## Artifacts compressed on their way
+
+The files of the artifacts travel compressed when that makes them smaller: an agent
+sends a file as gzip when it is 1 KiB at least and the gzip of its first 64 KiB is a
+tenth smaller at least (a log, a report, a bundle of text), and as it is otherwise (an
+image, an archive, a binary already compressed). The server inflates it as it arrives,
+checks its SHA-256 and the largest size it takes on what it inflates to, and keeps it
+as it is. The log of the job says what went: the files the server did not have yet,
+their size, and the bytes sent when fewer (`… new, … sent compressed`). A download is compressed the same
+way for a client that takes gzip (`Accept-Encoding`); its `X-Checksum-Sha256` is that
+of the file.
+
 ## Other hashes of the artifacts
 
 ```sh
