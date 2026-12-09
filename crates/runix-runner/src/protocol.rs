@@ -126,6 +126,9 @@ pub struct SetSecret {
     /// The jobs it is given to (globs on their id); every job that names it when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    /// The pipelines it is given to (globs on their name); every pipeline when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<String>,
     /// The environment it belongs to: given only to the deployments to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
@@ -149,6 +152,8 @@ pub struct SecretView {
     pub branches: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
     /// When a temporary secret is given no more (seconds since 1970).

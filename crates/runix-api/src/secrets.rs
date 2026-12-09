@@ -18,6 +18,8 @@ pub(crate) struct Asking<'a> {
     pub branch: Option<&'a str>,
     /// The environment its pipeline deploys to.
     pub environment: Option<&'a str>,
+    /// The name of its pipeline.
+    pub pipeline: &'a str,
     /// Its id.
     pub job: &'a str,
     /// A manual job a person approved.
@@ -35,6 +37,7 @@ pub(crate) fn given(
         repository,
         branch,
         environment,
+        pipeline,
         job,
         approved,
     } = *asking;
@@ -73,6 +76,13 @@ pub(crate) fn given(
                             .unwrap_or_default()
                     )
                 })?;
+            // Kept for other pipelines, like for other jobs below.
+            if !runix_secrets::for_pipeline(found, pipeline) {
+                return Err(format!(
+                    "secret {name} is kept from the pipeline {pipeline}: it is given only to {}",
+                    found.pipelines.join(", ")
+                ));
+            }
             // Kept for other jobs: this one does not get it, nor a wider one instead.
             if !runix_secrets::for_job(found, job) {
                 return Err(format!(
@@ -98,6 +108,7 @@ fn view(s: &Sealed) -> SecretView {
         organisation: s.organisation.clone(),
         branches: s.branches.clone(),
         jobs: s.jobs.clone(),
+        pipelines: s.pipelines.clone(),
         environment: s.environment.clone(),
         expires_at: s.expires_at,
         approval: s.approval,
@@ -274,6 +285,17 @@ pub(crate) async fn set(
         )
         .into_response();
     }
+    if let Some(bad) = request
+        .pipelines
+        .iter()
+        .find(|p| !runix_secrets::valid_job_pattern(p))
+    {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("pipelines: `{bad}` is not a pattern of pipeline names"),
+        )
+        .into_response();
+    }
     if let Some(environment) = &request.environment {
         if !runix_deploy::valid_name(environment) {
             return refuse(
@@ -320,6 +342,7 @@ pub(crate) async fn set(
         organisation: request.organisation,
         branches: request.branches,
         jobs: request.jobs,
+        pipelines: request.pipelines,
         environment: request.environment,
         expires_at,
         approval: request.approval,

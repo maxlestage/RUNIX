@@ -476,11 +476,11 @@ impl Db {
     /// Sets a secret, sealed; replaces it if it exists (rotation).
     pub async fn save_secret(&self, sealed: &Sealed) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at, organisation, jobs, approval)
-             VALUES ($1, $2, $7, $3, $4, $5, $6, $8, $9, $10, $11)
+            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at, organisation, jobs, approval, pipelines)
+             VALUES ($1, $2, $7, $3, $4, $5, $6, $8, $9, $10, $11, $12)
              ON CONFLICT (repository, organisation, name, environment) DO UPDATE SET
                branches = $3, nonce = $4, ciphertext = $5, updated_at = $6, expires_at = $8, jobs = $10,
-               approval = $11",
+               approval = $11, pipelines = $12",
         )
         .bind(&sealed.repository)
         .bind(&sealed.name)
@@ -493,6 +493,7 @@ impl Db {
         .bind(sealed.organisation.as_deref().unwrap_or_default())
         .bind(Json(&sealed.jobs))
         .bind(sealed.approval)
+        .bind(Json(&sealed.pipelines))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1340,7 +1341,7 @@ impl Db {
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(
-            "SELECT repository, organisation, name, environment, branches, jobs, nonce, ciphertext, updated_at, expires_at, approval
+            "SELECT repository, organisation, name, environment, branches, jobs, nonce, ciphertext, updated_at, expires_at, approval, pipelines
              FROM secrets ORDER BY organisation, repository, name, environment",
         )
         .fetch_all(&self.pool)
@@ -1354,6 +1355,7 @@ impl Db {
                     name: row.try_get("name")?,
                     branches: decode("branches", row.try_get("branches")?)?,
                     jobs: decode("jobs", row.try_get("jobs")?)?,
+                    pipelines: decode("pipelines", row.try_get("pipelines")?)?,
                     environment: Some(row.try_get::<String, _>("environment")?)
                         .filter(|e| !e.is_empty()),
                     expires_at: row

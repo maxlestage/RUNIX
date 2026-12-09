@@ -262,6 +262,7 @@ fn a_failed_job_is_debugged_in_a_shell_with_its_secrets_by_a_maintainer_only() {
             environment: None,
             expires_in: None,
             approval: false,
+            pipelines: Vec::new(),
             value: runix_secrets::Value(SECRET.into()),
         })
         .unwrap(),

@@ -1797,6 +1797,10 @@ pub(crate) enum SecretCommand {
         /// job, even one that names it.
         #[arg(long = "job", value_name = "JOB")]
         jobs: Vec<String>,
+        /// Only for these pipelines (globs on their name, `main` when the workflow names
+        /// none; repeatable): kept from the other pipelines of the repository.
+        #[arg(long = "pipeline", value_name = "PIPELINE")]
+        pipelines: Vec<String>,
         /// Only for the deployments to this environment (that name it in `--secret`),
         /// before a secret of the same name of the whole repository; never for another
         /// pipeline.

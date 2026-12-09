@@ -839,6 +839,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
             organisation,
             branch,
             jobs,
+            pipelines,
             environment,
             expires,
             approval,
@@ -882,6 +883,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     organisation,
                     branches: branch,
                     jobs,
+                    pipelines,
                     environment,
                     expires_in,
                     approval,
@@ -952,12 +954,20 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                         } else {
                             format!(" · jobs {}", s.jobs.join(", "))
                         };
+                        let pipelines = if s.pipelines.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · pipelines {}", s.pipelines.join(", "))
+                        };
                         let approval = if s.approval {
                             " · after a person's approval"
                         } else {
                             ""
                         };
-                        format!("{}  {of} · {branches}{jobs}{approval}{expires}", s.name)
+                        format!(
+                            "{}  {of} · {branches}{pipelines}{jobs}{approval}{expires}",
+                            s.name
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))
