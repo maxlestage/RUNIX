@@ -203,6 +203,7 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
                 jobs: Vec::new(),
                 environment: None,
                 expires_in: None,
+                approval: false,
                 value: runix_secrets::Value("s3cr3t-value".into()),
             })
             .unwrap();

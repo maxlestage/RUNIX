@@ -4819,13 +4819,31 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
         "{listed}"
     );
     // One of the whole organisation.
-    let out = secret(&["ACME_TOKEN", "--organisation", "acme", "--job", "release-*"]);
+    let out = secret(&[
+        "ACME_TOKEN",
+        "--organisation",
+        "acme",
+        "--job",
+        "release-*",
+        "--approval",
+    ]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(text(&out.stdout).trim(), "✓ secret ACME_TOKEN set");
     let listed = run(&["secret", "list"]);
     assert!(
-        listed.contains("ACME_TOKEN  organisation acme · every branch · jobs release-*"),
+        listed.contains(
+            "ACME_TOKEN  organisation acme · every branch · jobs release-* · after a person's approval"
+        ),
         "{listed}"
+    );
+    let gated = json(&["secret", "list", "--json"]);
+    assert!(
+        gated
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "ACME_TOKEN" && s["approval"] == true),
+        "{gated}"
     );
     let out = secret(&[
         "ACME_TOKEN",

@@ -134,6 +134,7 @@ fn a_server_moves_to_another_database_and_carries_on() {
             jobs: Vec::new(),
             environment: None,
             expires_in: None,
+            approval: false,
             value: runix_secrets::Value("kept-across-backups".into()),
         })
         .unwrap();

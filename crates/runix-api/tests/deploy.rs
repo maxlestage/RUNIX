@@ -538,6 +538,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
                 jobs: Vec::new(),
                 environment: environment.map(str::to_owned),
                 expires_in: None,
+                approval: false,
                 value: runix_secrets::Value(value.into()),
             },
         )

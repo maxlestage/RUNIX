@@ -476,10 +476,11 @@ impl Db {
     /// Sets a secret, sealed; replaces it if it exists (rotation).
     pub async fn save_secret(&self, sealed: &Sealed) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at, organisation, jobs)
-             VALUES ($1, $2, $7, $3, $4, $5, $6, $8, $9, $10)
+            "INSERT INTO secrets (repository, name, environment, branches, nonce, ciphertext, updated_at, expires_at, organisation, jobs, approval)
+             VALUES ($1, $2, $7, $3, $4, $5, $6, $8, $9, $10, $11)
              ON CONFLICT (repository, organisation, name, environment) DO UPDATE SET
-               branches = $3, nonce = $4, ciphertext = $5, updated_at = $6, expires_at = $8, jobs = $10",
+               branches = $3, nonce = $4, ciphertext = $5, updated_at = $6, expires_at = $8, jobs = $10,
+               approval = $11",
         )
         .bind(&sealed.repository)
         .bind(&sealed.name)
@@ -491,6 +492,7 @@ impl Db {
         .bind(sealed.expires_at.map(int))
         .bind(sealed.organisation.as_deref().unwrap_or_default())
         .bind(Json(&sealed.jobs))
+        .bind(sealed.approval)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1338,7 +1340,7 @@ impl Db {
     /// Every secret, sealed.
     pub async fn secrets(&self) -> Result<Vec<Sealed>, Error> {
         let rows = sqlx::query(
-            "SELECT repository, organisation, name, environment, branches, jobs, nonce, ciphertext, updated_at, expires_at
+            "SELECT repository, organisation, name, environment, branches, jobs, nonce, ciphertext, updated_at, expires_at, approval
              FROM secrets ORDER BY organisation, repository, name, environment",
         )
         .fetch_all(&self.pool)
@@ -1357,6 +1359,7 @@ impl Db {
                     expires_at: row
                         .try_get::<Option<i64>, _>("expires_at")?
                         .map(|at| u64::try_from(at).unwrap_or(0)),
+                    approval: row.try_get("approval")?,
                     nonce: row.try_get("nonce")?,
                     ciphertext: row.try_get("ciphertext")?,
                     updated_at: u64::try_from(row.try_get::<i64, _>("updated_at")?).unwrap_or(0),

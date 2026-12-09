@@ -141,6 +141,7 @@ fn every_action_is_in_the_audit_trail_and_answers_are_guarded() {
             jobs: Vec::new(),
             environment: None,
             expires_in: None,
+            approval: false,
             value: runix_secrets::Value("s3cr3t-value".into()),
         })
         .unwrap();
@@ -257,6 +258,7 @@ fn the_audit_trail_says_what_on_what_is_narrowed_exported_and_expires() {
             jobs: Vec::new(),
             environment: None,
             expires_in: None,
+            approval: false,
             value: runix_secrets::Value("s3cr3t-value".into()),
         })
         .unwrap();

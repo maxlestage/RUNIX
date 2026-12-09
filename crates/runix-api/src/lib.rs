@@ -896,20 +896,29 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             let packed = stored.packed.get(index).copied().flatten();
             // The values to mask in what a running job still sends.
             let masks = if row.state == JobState::Running {
-                let (job, names) = stored
+                let (job, names, approved) = stored
                     .pipeline
                     .plan
                     .jobs
                     .get(index)
-                    .map(|j| (j.id.clone(), j.secrets.clone()))
+                    .map(|j| {
+                        (
+                            j.id.clone(),
+                            j.secrets.clone(),
+                            approved(&stored.pipeline.approve, j),
+                        )
+                    })
                     .unwrap_or_default();
                 secrets::given(
                     vault.as_ref(),
                     &inner.secrets,
-                    &stored.pipeline.source.repository,
-                    stored.pipeline.branch.as_deref(),
-                    deploys::deploying(&inner.deployments, id),
-                    &job,
+                    &secrets::Asking {
+                        repository: &stored.pipeline.source.repository,
+                        branch: stored.pipeline.branch.as_deref(),
+                        environment: deploys::deploying(&inner.deployments, id),
+                        job: &job,
+                        approved,
+                    },
                     &names,
                 )
                 .map(|given| given.into_iter().map(|(_, v)| v.0).collect())
@@ -1938,6 +1947,15 @@ fn tools_of(profile: &Profile) -> Vec<protocol::Tool> {
     tools
 }
 
+/// A manual job a person approved: on the pipeline, or in advance when submitting it
+/// (`all` approves every one). A job that is not manual is approved by nobody.
+pub(crate) fn approved(approve: &[String], planned: &runix_workflow::PlannedJob) -> bool {
+    planned.manual
+        && approve
+            .iter()
+            .any(|a| a == "all" || *a == planned.job || *a == planned.id)
+}
+
 /// Every job of the pipeline whose fate is known without running it.
 fn settle(pipeline: &mut Pipeline) {
     let mut changed = true;
@@ -1959,13 +1977,7 @@ fn settle(pipeline: &mut Pipeline) {
                 None => match needs(pipeline, i) {
                     Needs::NotYet => None,
                     Needs::Blocked(status) => Some(status),
-                    Needs::Met
-                        if planned.manual
-                            && !pipeline
-                                .approve
-                                .iter()
-                                .any(|a| a == "all" || *a == planned.job || *a == planned.id) =>
-                    {
+                    Needs::Met if planned.manual && !approved(&pipeline.approve, planned) => {
                         Some(Status::WaitingApproval)
                     }
                     Needs::Met => None,
@@ -2313,10 +2325,13 @@ async fn next(
                         secrets::given(
                             server.vault.as_ref(),
                             &inner.secrets,
-                            &pipeline.source.repository,
-                            pipeline.branch.as_deref(),
-                            deploys::deploying(&inner.deployments, pipeline.id),
-                            &planned.id,
+                            &secrets::Asking {
+                                repository: &pipeline.source.repository,
+                                branch: pipeline.branch.as_deref(),
+                                environment: deploys::deploying(&inner.deployments, pipeline.id),
+                                job: &planned.id,
+                                approved: approved(&pipeline.approve, planned),
+                            },
                             &planned.secrets,
                         )
                     });
@@ -2860,10 +2875,23 @@ async fn submit(
     headers: HeaderMap,
     Json(request): Json<Submit>,
 ) -> Response {
-    if let Err(refusal) = access::caller(&server, &headers)
-        .and_then(|who| access::within(&who, &request.source.repository))
+    let who = match access::caller(&server, &headers)
+        .and_then(|who| access::within(&who, &request.source.repository).map(|()| who))
     {
-        return refusal.into_response();
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    // An approval given in advance is an approval: only who may approve gives one.
+    if !request.approve.is_empty() && !who.role.can(runix_auth::Permission::Approve) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "approving jobs in advance ({}) needs the approve permission, which the role {} does not have",
+                request.approve.join(", "),
+                who.role.name()
+            ),
+        )
+        .into_response();
     }
     let workflow = match runix_workflow::parse(&request.workflow) {
         Ok(w) => w,

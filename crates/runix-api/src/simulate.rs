@@ -151,10 +151,14 @@ pub(crate) async fn simulate(
             && let Err(why) = crate::secrets::given(
                 server.vault.as_ref(),
                 &inner.secrets,
-                &request.source.repository,
-                request.branch.as_deref(),
-                None,
-                &planned.id,
+                &crate::secrets::Asking {
+                    repository: &request.source.repository,
+                    branch: request.branch.as_deref(),
+                    environment: None,
+                    job: &planned.id,
+                    // A manual job gets it once a person approves it.
+                    approved: planned.manual,
+                },
                 &planned.secrets,
             )
         {

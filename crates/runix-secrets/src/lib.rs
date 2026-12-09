@@ -46,6 +46,10 @@ pub struct Sealed {
     /// removed by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Given only to a manual job a person approved (one with the `approve`
+    /// permission): never to a job that runs without a person's look at it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval: bool,
     pub nonce: Vec<u8>,
     pub ciphertext: Vec<u8>,
     /// When it was last set, in seconds since 1970.
@@ -62,6 +66,7 @@ impl std::fmt::Debug for Sealed {
             .field("jobs", &self.jobs)
             .field("environment", &self.environment)
             .field("expires_at", &self.expires_at)
+            .field("approval", &self.approval)
             .finish_non_exhaustive()
     }
 }
@@ -176,6 +181,7 @@ impl Vault {
         environment: Option<&str>,
         expires_at: Option<u64>,
         jobs: &[String],
+        approval: bool,
     ) -> Vec<u8> {
         let mut aad = format!("runix-secret\n{repository}\n{name}");
         if !jobs.is_empty() {
@@ -189,6 +195,9 @@ impl Vault {
         }
         if let Some(at) = expires_at {
             aad.push_str(&format!("\nexpires {at}"));
+        }
+        if approval {
+            aad.push_str("\napproval");
         }
         aad.into_bytes()
     }
@@ -234,6 +243,7 @@ impl Vault {
                 jobs: Vec::new(),
                 environment: environment.map(str::to_owned),
                 expires_at,
+                approval: false,
             },
             name,
             value,
@@ -249,6 +259,7 @@ impl Vault {
             jobs,
             environment,
             expires_at,
+            approval,
         } = scope;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
@@ -259,6 +270,7 @@ impl Vault {
             environment.as_deref(),
             expires_at,
             &jobs,
+            approval,
         );
         let ciphertext = self
             .cipher
@@ -278,6 +290,7 @@ impl Vault {
             jobs,
             environment,
             expires_at,
+            approval,
             nonce: nonce.to_vec(),
             ciphertext,
             updated_at: now(),
@@ -298,6 +311,7 @@ impl Vault {
             sealed.environment.as_deref(),
             sealed.expires_at,
             &sealed.jobs,
+            sealed.approval,
         );
         let clear = self
             .cipher
@@ -378,6 +392,7 @@ pub struct Scope {
     pub jobs: Vec<String>,
     pub environment: Option<String>,
     pub expires_at: Option<u64>,
+    pub approval: bool,
 }
 
 /// The secret may go to the job `job` (its id): it names no jobs, or one of them
@@ -663,6 +678,30 @@ mod tests {
             ..production
         };
         assert!(v.open_secret(&out).is_err());
+    }
+
+    #[test]
+    fn a_secret_kept_for_approved_jobs_cannot_lose_it_behind_the_servers_back() {
+        let v = vault();
+        let approved = v
+            .seal_scoped(
+                Scope {
+                    repository: "repo".into(),
+                    approval: true,
+                    ..Scope::default()
+                },
+                "A",
+                "x",
+            )
+            .unwrap();
+        assert!(approved.approval);
+        assert_eq!(v.open_secret(&approved).unwrap().0, "x");
+        // Freed of the approval it needs, it no longer opens.
+        let freed = Sealed {
+            approval: false,
+            ..approved
+        };
+        assert!(v.open_secret(&freed).is_err());
     }
 
     #[test]
