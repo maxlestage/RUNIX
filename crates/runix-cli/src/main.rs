@@ -1806,6 +1806,10 @@ pub(crate) enum SecretCommand {
         /// `7d`), then removed by the server.
         #[arg(long, value_name = "DURATION")]
         expires: Option<String>,
+        /// Only for a manual job (`manual: true`) a person approved, one with the
+        /// `approve` permission: kept from every job that runs without one.
+        #[arg(long)]
+        approval: bool,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,

@@ -12,16 +12,32 @@ use runix_secrets::{Sealed, Value, Vault};
 
 use crate::{Shared, refuse};
 
+/// The job that asks for secrets, and where it runs.
+pub(crate) struct Asking<'a> {
+    pub repository: &'a str,
+    pub branch: Option<&'a str>,
+    /// The environment its pipeline deploys to.
+    pub environment: Option<&'a str>,
+    /// Its id.
+    pub job: &'a str,
+    /// A manual job a person approved.
+    pub approved: bool,
+}
+
 /// The values of the secrets a job asked for, or why one is missing.
 pub(crate) fn given(
     vault: Result<&Vault, &String>,
     sealed: &[Sealed],
-    repository: &str,
-    branch: Option<&str>,
-    environment: Option<&str>,
-    job: &str,
+    asking: &Asking,
     names: &[String],
 ) -> Result<Vec<(String, Value)>, String> {
+    let Asking {
+        repository,
+        branch,
+        environment,
+        job,
+        approved,
+    } = *asking;
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -64,6 +80,12 @@ pub(crate) fn given(
                     found.jobs.join(", ")
                 ));
             }
+            // Kept until a person has looked: a job nobody approved does not get it.
+            if found.approval && !approved {
+                return Err(format!(
+                    "secret {name} is given only to a manual job a person approved: {job} was not"
+                ));
+            }
             Ok((name.clone(), vault.open_secret(found)?))
         })
         .collect()
@@ -78,6 +100,7 @@ fn view(s: &Sealed) -> SecretView {
         jobs: s.jobs.clone(),
         environment: s.environment.clone(),
         expires_at: s.expires_at,
+        approval: s.approval,
         updated_at: s.updated_at,
     }
 }
@@ -299,6 +322,7 @@ pub(crate) async fn set(
         jobs: request.jobs,
         environment: request.environment,
         expires_at,
+        approval: request.approval,
     };
     let sealed = match vault.seal_scoped(scope, &name, &request.value.0) {
         Ok(s) => s,

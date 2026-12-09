@@ -72,6 +72,7 @@ fn set(server: &str, name: &str, repository: &str, branches: &[&str], value: &st
             jobs: Vec::new(),
             environment: None,
             expires_in: None,
+            approval: false,
             value: Value(value.into()),
         })
         .unwrap()
@@ -306,6 +307,7 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
                 jobs: Vec::new(),
                 environment: None,
                 expires_in,
+                approval: false,
                 value: Value("brief-5f4e3d2c".into()),
             })
             .unwrap()
@@ -463,6 +465,7 @@ fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
                 jobs: Vec::new(),
                 environment: None,
                 expires_in: None,
+                approval: false,
                 value: Value(value.into()),
             })
             .unwrap()
@@ -551,6 +554,7 @@ fn a_secret_kept_for_some_jobs_is_kept_from_the_others() {
                 jobs: jobs.iter().map(|j| j.to_string()).collect(),
                 environment: None,
                 expires_in: None,
+                approval: false,
                 value: Value("sign-9a8b7c6d".into()),
             })
             .unwrap()
@@ -657,4 +661,179 @@ fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// A secret given only after a person's approval: a job that runs on its own does not
+/// get it, a manual one gets it once approved; a developer cannot approve in advance.
+#[test]
+fn a_secret_kept_for_approved_jobs_waits_for_a_person() {
+    let data = temp("approval-data");
+    let server = start(data.clone());
+    let repo = temp("approval-repo");
+    let repository = repo.display().to_string();
+    let put = http()
+        .put(format!("{server}{}", protocol::secret("PUBLISH_TOKEN")))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(SetSecret {
+            repository: repository.clone(),
+            organisation: None,
+            branches: Vec::new(),
+            jobs: Vec::new(),
+            environment: None,
+            expires_in: None,
+            approval: true,
+            value: Value("publish-1a2b3c4d".into()),
+        })
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(put, 201);
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let os = std::env::consts::OS;
+    let submit = |token: &str, approve: Vec<String>| {
+        let mut response = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(Submit {
+                workflow: format!(
+                    "jobs:\n  publish:\n    runner: {os}\n    manual: true\n    secrets: [PUBLISH_TOKEN]\n    steps:\n      - run: 'test \"$PUBLISH_TOKEN\" = publish-1a2b3c4d'\n  check:\n    runner: {os}\n    secrets: [PUBLISH_TOKEN]\n    steps:\n      - run: 'echo \"$PUBLISH_TOKEN\"'\n"
+                ),
+                source: Source {
+                    repository: repository.clone(),
+                    revision: git(&["rev-parse", "HEAD"]),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: Some("push".into()),
+                approve,
+            })
+            .unwrap();
+        let code = response.status().as_u16();
+        (code, response.body_mut().read_to_string().unwrap())
+    };
+    // A developer may run pipelines, not approve their jobs in advance.
+    let (code, body) = http()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "name": "dev", "role": "developer" }))
+        .map(|mut r| (r.status().as_u16(), r.body_mut().read_to_string().unwrap()))
+        .unwrap();
+    assert_eq!(code, 201, "{body}");
+    let developer = serde_json::from_str::<serde_json::Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, body) = submit(&developer, vec!["publish".into()]);
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("approving jobs in advance (publish) needs the approve permission"),
+        "{body}"
+    );
+    let (code, body) = submit(&developer, Vec::new());
+    assert_eq!(code, 200, "{body}");
+    let id = serde_json::from_str::<protocol::Submitted>(&body)
+        .unwrap()
+        .pipeline;
+    let work = temp("approval-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "approval".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let state = |job: &str| {
+        view(&server, id)
+            .jobs
+            .into_iter()
+            .find(|j| j.id == job)
+            .unwrap()
+            .state
+    };
+    // The job that runs on its own does not get it; the manual one waits.
+    let started = Instant::now();
+    while !matches!(state("check"), JobState::Done(_)) {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    match state("check") {
+        JobState::Done(Status::Unavailable(why)) => assert_eq!(
+            why,
+            "secret PUBLISH_TOKEN is given only to a manual job a person approved: check was not"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        state("publish"),
+        JobState::Done(Status::WaitingApproval),
+        "{:?}",
+        view(&server, id)
+    );
+    // Approved by a person: it gets it.
+    let index = view(&server, id)
+        .jobs
+        .iter()
+        .position(|j| j.id == "publish")
+        .unwrap();
+    let approved = http()
+        .post(format!(
+            "{server}{}/jobs/{index}/approve",
+            protocol::pipeline(id)
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_empty()
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(approved, 200);
+    let started = Instant::now();
+    while !matches!(
+        state("publish"),
+        JobState::Done(s) if s != Status::WaitingApproval
+    ) {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    assert_eq!(
+        state("publish"),
+        JobState::Done(Status::Passed),
+        "{}",
+        log(&server, id, index)
+    );
+    let listed: Vec<SecretView> = http()
+        .get(format!("{server}{}", protocol::SECRETS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert!(listed[0].approval);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
 }

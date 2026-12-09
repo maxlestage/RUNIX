@@ -132,6 +132,10 @@ pub struct SetSecret {
     /// A temporary secret: given to no job this many seconds from now on, then removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<u64>,
+    /// Given only to a manual job a person approved (one with the `approve`
+    /// permission, on the pipeline or when submitting it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval: bool,
     pub value: runix_secrets::Value,
 }
 
@@ -150,6 +154,9 @@ pub struct SecretView {
     /// When a temporary secret is given no more (seconds since 1970).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Given only to a manual job a person approved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval: bool,
     pub updated_at: u64,
 }
 

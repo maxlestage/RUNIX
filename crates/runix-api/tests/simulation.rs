@@ -247,6 +247,7 @@ fn a_pipeline_is_simulated_on_the_server_before_it_runs() {
             jobs: Vec::new(),
             environment: None,
             expires_in: None,
+            approval: false,
             value: runix_secrets::Value("s3cret".into()),
         })
         .unwrap();

@@ -841,6 +841,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
             jobs,
             environment,
             expires,
+            approval,
             ..
         } => {
             let expires_in = match expires
@@ -883,6 +884,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                     jobs,
                     environment,
                     expires_in,
+                    approval,
                     value: runix_secrets::Value(value),
                 })
                 .map(|mut r| {
@@ -950,7 +952,12 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                         } else {
                             format!(" · jobs {}", s.jobs.join(", "))
                         };
-                        format!("{}  {of} · {branches}{jobs}{expires}", s.name)
+                        let approval = if s.approval {
+                            " · after a person's approval"
+                        } else {
+                            ""
+                        };
+                        format!("{}  {of} · {branches}{jobs}{approval}{expires}", s.name)
                     })
                     .collect::<Vec<_>>()
                     .join("\n"))

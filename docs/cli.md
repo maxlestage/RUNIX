@@ -496,7 +496,15 @@ printf %s "$ONE_OFF_TOKEN" | runix secret set ONE_OFF_TOKEN --server http://127.
 printf %s "$NPM_TOKEN" | runix secret set NPM_TOKEN --server http://127.0.0.1:7878 --organisation acme
 runix secret delete NPM_TOKEN --server http://127.0.0.1:7878 --organisation acme
 printf %s "$SIGNING_KEY" | runix secret set SIGNING_KEY --server http://127.0.0.1:7878 --repository https://example.org/app.git --job "release-*"
+printf %s "$PUBLISH_TOKEN" | runix secret set PUBLISH_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git --approval
 ```
+
+With `--approval`, a secret waits for a person: it is given only to a manual job
+(`manual: true`) once someone with the `approve` permission approved it, on the
+pipeline (`runix job approve`) or in advance when submitting it. A job that runs on
+its own and names it does not run, and says why. A developer, who may run pipelines but
+not approve, cannot approve a job in advance either (403). The approval is sealed with
+the secret, so it cannot be lifted behind the server's back.
 
 With `--job` (a glob on the id of the jobs, again for each), a secret is kept for those
 jobs: another job that names it does not run, and says the secret is kept from it; it

@@ -313,8 +313,24 @@ async fn secrets_are_kept_sealed_and_replaced() {
         )
         .unwrap();
     db.save_secret(&signing).await.unwrap();
+    // Given only after a person's approval: it comes back so, and still opens.
+    let gated = vault
+        .seal_scoped(
+            runix_secrets::Scope {
+                repository: "repo".into(),
+                approval: true,
+                ..Default::default()
+            },
+            "PUBLISH_TOKEN",
+            "publish",
+        )
+        .unwrap();
+    db.save_secret(&gated).await.unwrap();
     let back = db.secrets().await.unwrap();
     assert!(back.contains(&signing), "{back:?}");
+    let gated_back = back.iter().find(|s| s.name == "PUBLISH_TOKEN").unwrap();
+    assert!(gated_back.approval);
+    assert_eq!(vault.open_secret(gated_back).unwrap().0, "publish");
     assert_eq!(
         vault
             .open_secret(back.iter().find(|s| s.name == "SIGNING_KEY").unwrap())
@@ -323,6 +339,11 @@ async fn secrets_are_kept_sealed_and_replaced() {
         "sign"
     );
     assert!(db.delete_secret("repo", "SIGNING_KEY", None).await.unwrap());
+    assert!(
+        db.delete_secret("repo", "PUBLISH_TOKEN", None)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         db.secrets().await.unwrap(),
         vec![rotated.clone(), acme.clone()]
