@@ -257,21 +257,35 @@ impl Client {
     }
 
     /// Sends a file, under its SHA-256.
-    pub fn upload(&self, sha256: &str, path: &Path) -> Result<(), Error> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| Error::Refused(0, format!("{}: {e}", path.display())))?;
+    /// Sends a file of an artifact: compressed (gzip) when that makes it smaller. The
+    /// bytes that went.
+    pub fn upload(&self, sha256: &str, path: &Path) -> Result<u64, Error> {
+        let unreadable = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", path.display()));
+        let gzip = runix_artifacts::transfer::compressible(path).map_err(unreadable)?;
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let body: Box<dyn std::io::Read + Send> = if gzip {
+            Box::new(runix_artifacts::transfer::gzip(path).map_err(unreadable)?)
+        } else {
+            Box::new(std::fs::File::open(path).map_err(unreadable)?)
+        };
         let mut request = self
             .http
             .put(format!("{}{}", self.base, protocol::blob(sha256)))
             .header("Content-Type", "application/octet-stream");
+        if gzip {
+            request = request.header("Content-Encoding", runix_artifacts::transfer::GZIP);
+        }
         if let Some(secret) = &self.secret {
             request = request.header("Authorization", format!("Bearer {secret}"));
         }
         let mut response = request
-            .send(file)
+            .send(ureq::SendBody::from_owned_reader(Counted {
+                inner: body,
+                sent: sent.clone(),
+            }))
             .map_err(|e| Error::Unreachable(e.to_string()))?;
         match response.status().as_u16() {
-            200..=299 => Ok(()),
+            200..=299 => Ok(sent.load(Ordering::Relaxed)),
             401 => Err(Error::Unknown),
             code @ (429 | 502..=504) => {
                 Err(Error::Unreachable(format!("{} answers {code}", self.base)))
@@ -497,9 +511,32 @@ struct Ended {
     share: Option<Share>,
 }
 
+/// What is read of a body, counted as it goes.
+struct Counted {
+    inner: Box<dyn std::io::Read + Send>,
+    sent: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        self.sent.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// The files of artifacts that went to the server: how many, their size, and the bytes
+/// that went (less when compressed).
+#[derive(Default)]
+struct Sent {
+    files: usize,
+    size: u64,
+    wire: u64,
+}
+
 /// Sends the files of the artifacts the server does not have yet; the artifacts as
-/// the server keeps them.
-fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>, Error> {
+/// the server keeps them, and what went.
+fn upload(client: &Client, artifacts: &[Artifact]) -> Result<(Vec<StoredArtifact>, Sent), Error> {
     let mut stored = Vec::new();
     let mut paths: HashMap<String, PathBuf> = HashMap::new();
     for artifact in artifacts {
@@ -528,13 +565,45 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<Vec<StoredArtifact>
     }
     let all: Vec<String> = paths.keys().cloned().collect();
     let missing = client.missing(&all)?;
+    let mut sent = Sent::default();
     for sha256 in &missing {
         let path = paths.get(sha256).ok_or_else(|| {
             Error::Refused(0, format!("the server asked for an unknown file {sha256}"))
         })?;
-        client.upload(sha256, path)?;
+        sent.wire += client.upload(sha256, path)?;
+        sent.files += 1;
+        sent.size += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     }
-    Ok(stored)
+    Ok((stored, sent))
+}
+
+/// A size, as a person reads it.
+fn size(bytes: u64) -> String {
+    match bytes {
+        b if b < 1 << 10 => format!("{b} B"),
+        b if b < 1 << 20 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
+    }
+}
+
+/// What went of them: nothing new, as it was, or compressed.
+fn went(sent: &Sent) -> String {
+    match sent {
+        Sent { files: 0, .. } => "the server had them all".into(),
+        Sent {
+            size: whole, wire, ..
+        } if wire < whole => format!("{} new, {} sent compressed", new(sent), size(*wire)),
+        _ => format!("{} new", new(sent)),
+    }
+}
+
+fn new(sent: &Sent) -> String {
+    format!(
+        "{} file{} of {}",
+        sent.files,
+        if sent.files == 1 { "" } else { "s" },
+        size(sent.size)
+    )
 }
 
 /// The longest an agent waits before it tries again to reach a server that does not
@@ -890,17 +959,18 @@ pub fn serve_as(
                     ) && !job.result.artifacts.is_empty()
                     {
                         let note = match upload(&client, &job.result.artifacts) {
-                            Ok(artifacts) => {
+                            Ok((artifacts, sent)) => {
                                 let files: usize = artifacts.iter().map(|a| a.files.len()).sum();
                                 stored = artifacts;
                                 format!(
-                                    "{} sent to the server ({files} file{})",
+                                    "{} sent to the server ({files} file{}; {})",
                                     if stored.len() == 1 {
                                         "1 artifact".to_owned()
                                     } else {
                                         format!("{} artifacts", stored.len())
                                     },
-                                    if files == 1 { "" } else { "s" }
+                                    if files == 1 { "" } else { "s" },
+                                    went(&sent)
                                 )
                             }
                             // Sent again when the server answers.

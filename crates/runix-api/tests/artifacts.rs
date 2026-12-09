@@ -547,6 +547,15 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
             .len(),
         1
     );
+    // Sent compressed (a large text), it is checked on what it inflates to: refused too.
+    let text = data.join("liar.log");
+    std::fs::write(&text, "a line of a log that lies\n".repeat(4000)).unwrap();
+    assert!(runix_artifacts::transfer::compressible(&text).unwrap());
+    let refused = agent.upload(&announced, &text);
+    assert!(
+        matches!(&refused, Err(runix_runner::Error::Refused(422, why)) if why.contains("SHA-256")),
+        "{refused:?}"
+    );
     // An unknown agent cannot send files.
     let stranger = runix_runner::Client::resume(&server, "made-up");
     assert!(stranger.upload(&announced, &file).is_err());
@@ -673,6 +682,180 @@ fn a_failed_job_keeps_what_tells_why() {
         Some(TOKEN),
     );
     assert_eq!(code, 200);
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+}
+
+/// A GET in HTTP/1.0, as it comes: its head and its body, not decoded.
+fn raw(server: &str, path: &str, accept: &str) -> (String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let address = server.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.0\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nAccept-Encoding: {accept}\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&answer[..end]).to_lowercase();
+    (head, answer[end + 4..].to_vec())
+}
+
+/// The files of the artifacts travel compressed when that makes them smaller: sent by
+/// the agent, served to whoever takes gzip; checked against their SHA-256 all the same.
+#[test]
+fn artifacts_travel_compressed_when_they_shrink() {
+    use std::io::Read;
+    let data = temp("gzip-data");
+    let server = start(data.clone(), Vec::new());
+    let repo = temp("gzip-repo");
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        repo.join(".runix/pipeline.yml"),
+        format!(
+            r#"jobs:
+  build:
+    runner: {os}
+    steps:
+      - run: mkdir -p out && for i in $(seq 1 4000); do echo "line $i of the build log"; done > out/build.log && head -c 65536 /dev/urandom > out/noise.bin
+      - artifact: {{ upload: out, name: out }}
+"#
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "build"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let workflow = std::fs::read_to_string(repo.join(".runix/pipeline.yml")).unwrap();
+    let id = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow,
+            source: Source {
+                repository: repo.display().to_string(),
+                revision: commit,
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json::<protocol::Submitted>()
+        .unwrap()
+        .pipeline;
+    let work = temp("gzip-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let started = Instant::now();
+    while view(&server, id).outcome.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(60), "timed out");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let v = view(&server, id);
+    assert_eq!(v.outcome, Some(Outcome::Passed));
+    let files = &v.jobs[0].artifacts[0].files;
+    let log_file = files.iter().find(|f| f.path == "build.log").unwrap();
+    let noise = files.iter().find(|f| f.path == "noise.bin").unwrap();
+    let task = Task {
+        pipeline: id,
+        job: 0,
+    };
+    // The log of the job says what went: the text compressed, the noise as it was.
+    let (_, log, _) = download(&server, &protocol::log(task), Some(TOKEN));
+    let log = String::from_utf8(log).unwrap();
+    let line = log
+        .lines()
+        .find(|l| l.contains("1 artifact sent to the server"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("(2 files; 2 files of "), "{line}");
+    let sent: f64 = line
+        .rsplit_once(" new, ")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"));
+    // About 64 KB of noise and 100 KB of text: a good deal less than both.
+    assert!(line.ends_with("KB sent compressed)"), "{line}");
+    assert!(sent < 100.0, "{line}");
+    let kept = std::fs::read(
+        data.join("artifacts/blobs")
+            .join(&log_file.sha256[..2])
+            .join(&log_file.sha256),
+    )
+    .unwrap();
+    assert_eq!(kept.len() as u64, log_file.size);
+    assert!(kept.starts_with(b"line 1 of the build log\n"));
+
+    // Served as gzip to whoever takes it, when it shrinks; as it is otherwise.
+    let path = protocol::artifact_file(task, "out", "build.log");
+    let (head, body) = raw(&server, &path, "gzip, deflate");
+    assert!(
+        head.starts_with("http/1.0 200") || head.starts_with("http/1.1 200"),
+        "{head}"
+    );
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    assert!(head.contains("vary: accept-encoding"), "{head}");
+    assert!(
+        head.contains(&format!("x-checksum-sha256: {}", log_file.sha256)),
+        "{head}"
+    );
+    assert!((body.len() as u64) * 5 < log_file.size, "{}", body.len());
+    let mut inflated = Vec::new();
+    flate2::read::GzDecoder::new(&body[..])
+        .read_to_end(&mut inflated)
+        .unwrap();
+    assert_eq!(inflated, kept);
+    let (head, body) = raw(&server, &path, "identity");
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert!(
+        head.contains(&format!("content-length: {}", log_file.size)),
+        "{head}"
+    );
+    assert_eq!(body, kept);
+    let (head, _) = raw(&server, &path, "gzip;q=0");
+    assert!(!head.contains("content-encoding"), "{head}");
+    let noisy = protocol::artifact_file(task, "out", "noise.bin");
+    let (head, body) = raw(&server, &noisy, "gzip");
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert_eq!(body.len() as u64, noise.size);
+    // A client that decodes gzip gets the file, whole.
+    let (code, body, _) = download(&server, &path, Some(TOKEN));
+    assert_eq!(code, 200);
+    assert_eq!(body, kept);
+
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);

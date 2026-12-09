@@ -363,7 +363,7 @@ pub(crate) async fn download(
     if !signed_in(&mut *server.inner.lock().await, &headers) {
         return to_login();
     }
-    crate::artifacts::download(&server, pipeline, job, &name, &path).await
+    crate::artifacts::download(&server, &headers, pipeline, job, &name, &path).await
 }
 
 fn release_badge(release: &runix_runner::protocol::Release) -> (&'static str, &'static str) {

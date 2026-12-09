@@ -21,6 +21,7 @@ mod bucket;
 pub mod bundle;
 mod hashes;
 mod mirror;
+pub mod transfer;
 pub use bucket::{Bucket, Usage};
 pub use hashes::{Hash, digests};
 pub use mirror::Mirror;
