@@ -1011,14 +1011,24 @@ pub(crate) enum ArtifactsCommand {
     /// received it, never written outside DIR.
     Download {
         /// The pipeline.
-        #[arg(long)]
-        pipeline: u64,
-        /// The job that kept them.
-        #[arg(long)]
-        job: String,
+        #[arg(long, required_unless_present = "latest", conflicts_with = "latest")]
+        pipeline: Option<u64>,
+        /// The job that kept them (with --latest: only a version this job kept).
+        #[arg(long, required_unless_present = "latest")]
+        job: Option<String>,
         /// Only this artifact.
         #[arg(long)]
         artifact: Option<String>,
+        /// The newest version of --artifact, kept by a job that passed, of the
+        /// pipelines the token reaches (of --branch, of --project).
+        #[arg(long, requires = "artifact")]
+        latest: bool,
+        /// With --latest: of this branch.
+        #[arg(long, requires = "latest")]
+        branch: Option<String>,
+        /// With --latest: of this project (owner/name).
+        #[arg(long, requires = "latest")]
+        project: Option<String>,
         /// Where to put them.
         #[arg(long, default_value = ".")]
         to: PathBuf,
@@ -4150,6 +4160,9 @@ fn main() -> ExitCode {
                     pipeline,
                     job,
                     artifact,
+                    latest,
+                    branch,
+                    project,
                     to,
                     json,
                     server,
@@ -4162,6 +4175,7 @@ fn main() -> ExitCode {
                 pipeline,
                 job,
                 artifact,
+                latest: latest.then_some(remote::Latest { branch, project }),
                 to,
                 json,
             },

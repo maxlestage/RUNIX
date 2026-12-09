@@ -1700,6 +1700,45 @@ fn an_artifact_signed_by_the_server_is_verified() {
     let out = run(&["artifacts", "archive", "--pipeline", "1", "--job", "nope"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("refused (404)"), "{out:?}");
+    // The newest version, without knowing the pipeline.
+    let out = run(&[
+        "artifacts",
+        "download",
+        "--latest",
+        "--artifact",
+        "dist",
+        "--to",
+        "newest",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let said = text(&out.stdout);
+    assert!(
+        said.starts_with(&format!(
+            "dist: newest of pipeline #1 · job build · commit {} · branch ",
+            &commit[..12]
+        )) && said.contains("\n✓ dist · 2 files"),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("newest/dist/app")).unwrap(),
+        "binary\n"
+    );
+    let out = run(&[
+        "artifacts",
+        "download",
+        "--latest",
+        "--artifact",
+        "dist",
+        "--branch",
+        "nope",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("no artifact dist kept by a job that passed (branch nope)"),
+        "{out:?}"
+    );
+    let out = run(&["artifacts", "download", "--latest"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
     let out = run(&["artifacts", "download", "--pipeline", "1", "--job", "nope"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(

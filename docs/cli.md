@@ -263,6 +263,7 @@ runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pu
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
 runix artifact download --pipeline 12 --job build --artifact dist --to downloads --json --server http://127.0.0.1:7878
 runix artifacts archive --pipeline 12 --output release.tar.gz --server http://127.0.0.1:7878
+runix artifacts download --latest --artifact dist --branch main --server http://127.0.0.1:7878
 ```
 
 `runix runner` is another name of `runix agent`. `runix runner register` registers this
@@ -286,7 +287,10 @@ current folder by default), written beside it first and moved into place only on
 SHA-256 is the one the server recorded when it received it. A path that would leave the
 folder (`..`, a root) is refused, whatever the server says. `--json` lists each file
 with its artifact, size, SHA-256 and where it went. `runix artifacts verify` then checks
-the files against the signature of the server.
+the files against the signature of the server. With `--latest --artifact NAME` instead of
+`--pipeline`, it fetches the newest version of that artifact, kept by the job that passed
+most recently (of `--branch`, `--project`, `--job`), and says which pipeline, job and
+commit it comes from.
 
 `runix artifacts archive` downloads the artifacts of a whole pipeline as one archive
 (narrowed by `--job` and `--artifact`): ZIP or TAR.GZ as the name of `--output` says
