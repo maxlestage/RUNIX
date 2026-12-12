@@ -84,7 +84,16 @@ jobs:
       - name: The agent installed as a LaunchAgent
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
-        run: cargo test -p runix-api -p runix-runner
+        run: cargo test -p runix-api -p runix-runner -- --skip a_mac_agent_runs_xctest_on_a_real_ios_simulator
+      - name: "iOS: XCTest on a real iOS simulator, in a job of the pool mac-ios"
+        timeout-minutes: 30
+        env:
+          RUNIX_REQUIRE_IOS: "1"
+        run: |
+          command -v xcbeautify || brew install xcbeautify
+          xcodebuild -version
+          xcrun simctl list runtimes
+          cargo test -p runix-api --test ios -- --nocapture
 
   windows-agent:
     name: Windows agent
