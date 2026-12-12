@@ -46,6 +46,10 @@ pub struct Inventory {
     pub components: Vec<Component>,
     /// The lockfiles read.
     pub lockfiles: Vec<String>,
+    /// The licences of its packages (SPDX expressions, as the packages write them), by
+    /// package URL, when they were looked up ([`licenses::licenses`]): written in its
+    /// SBOM.
+    pub licenses: BTreeMap<String, String>,
 }
 
 fn purl_cargo(name: &str, version: &str) -> String {
@@ -242,6 +246,7 @@ pub fn inventory(project: &Path) -> Result<Inventory, String> {
         version,
         components,
         lockfiles,
+        licenses: BTreeMap::new(),
     })
 }
 
@@ -313,6 +318,14 @@ pub fn cyclonedx(inventory: &Inventory) -> Value {
             {
                 component["externalReferences"] =
                     json!([{ "type": "distribution", "url": source }]);
+            }
+            // An SPDX expression as such; anything else, by its name.
+            if let Some(license) = inventory.licenses.get(&c.purl) {
+                component["licenses"] = if licenses::parse(license).is_ok() {
+                    json!([{ "expression": license }])
+                } else {
+                    json!([{ "license": { "name": license } }])
+                };
             }
             component
         })
@@ -398,6 +411,16 @@ pub fn spdx(inventory: &Inventory) -> Value {
         if let Some((alg, value)) = &c.hash {
             package["checksums"] =
                 json!([{ "algorithm": alg.replace('-', ""), "checksumValue": value }]);
+        }
+        // Declared when looked up: an SPDX expression, or no assertion.
+        if !inventory.licenses.is_empty() {
+            package["licenseDeclared"] = json!(
+                inventory
+                    .licenses
+                    .get(&c.purl)
+                    .filter(|l| licenses::parse(l).is_ok())
+                    .map_or("NOASSERTION", String::as_str)
+            );
         }
         packages.push(package);
         relationships.push(json!({
@@ -529,6 +552,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             version: "0.1.0".into(),
             components: cargo_lock(CARGO).unwrap(),
             lockfiles: vec!["Cargo.lock".into()],
+            licenses: BTreeMap::new(),
         };
         let bom = cyclonedx(&inventory);
         assert_eq!(bom["specVersion"], "1.6");
@@ -539,6 +563,64 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         // DESCRIBES, three DEPENDS_ON from the root, one from serde.
         assert_eq!(doc["relationships"].as_array().unwrap().len(), 5);
     }
+}
+
+/// The licences an SBOM declares, by package URL: the expression (or the id, or the
+/// name) of each CycloneDX component, the `licenseDeclared` of each SPDX package.
+pub fn sbom_licenses(text: &str) -> BTreeMap<String, String> {
+    let Ok(document) = serde_json::from_str::<Value>(text) else {
+        return BTreeMap::new();
+    };
+    let mut found = BTreeMap::new();
+    if document["bomFormat"] == "CycloneDX" {
+        for c in document["components"].as_array().into_iter().flatten() {
+            let Some(purl) = c["purl"].as_str() else {
+                continue;
+            };
+            let named: Vec<String> = c["licenses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| {
+                    l["expression"]
+                        .as_str()
+                        .or_else(|| l["license"]["id"].as_str())
+                        .or_else(|| l["license"]["name"].as_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            // Several licences listed apart all apply.
+            let license = match named.len() {
+                0 => continue,
+                1 => named[0].clone(),
+                _ => named
+                    .iter()
+                    .map(|l| format!("({l})"))
+                    .collect::<Vec<_>>()
+                    .join(" AND "),
+            };
+            found.insert(purl.to_owned(), license);
+        }
+    } else {
+        for p in document["packages"].as_array().into_iter().flatten() {
+            let Some(license) = p["licenseDeclared"]
+                .as_str()
+                .filter(|l| !matches!(*l, "NOASSERTION" | "NONE" | ""))
+            else {
+                continue;
+            };
+            let purl = p["externalRefs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["referenceType"] == "purl")
+                .and_then(|r| r["referenceLocator"].as_str());
+            if let Some(purl) = purl {
+                found.insert(purl.to_owned(), license.to_owned());
+            }
+        }
+    }
+    found
 }
 
 /// The ecosystem of a package URL type.
@@ -623,6 +705,11 @@ mod reading {
             )
             .unwrap(),
             lockfiles: Vec::new(),
+            licenses: [
+                ("pkg:npm/%40scope/a@1.0.0".to_owned(), "MIT OR Apache-2.0".to_owned()),
+                ("pkg:npm/b@2.0.0".to_owned(), "SEE LICENSE IN LICENSE.md".to_owned()),
+            ]
+            .into(),
         };
         for (document, format) in [
             (cyclonedx(&inventory), "cyclonedx"),
@@ -636,7 +723,25 @@ mod reading {
                 .collect();
             assert_eq!(names, [("@scope/a", "1.0.0"), ("b", "2.0.0")]);
             assert_eq!(components[0].purl, "pkg:npm/%40scope/a@1.0.0");
+            // The licences too: an SPDX expression as such; what is not one, kept by
+            // its name in CycloneDX, and not asserted in SPDX.
+            let licenses = sbom_licenses(&document.to_string());
+            assert_eq!(
+                licenses.get("pkg:npm/%40scope/a@1.0.0").map(String::as_str),
+                Some("MIT OR Apache-2.0")
+            );
+            assert_eq!(
+                licenses.get("pkg:npm/b@2.0.0").map(String::as_str),
+                (format == "cyclonedx").then_some("SEE LICENSE IN LICENSE.md")
+            );
         }
+        // Without licences looked up, none is declared.
+        let bare = Inventory {
+            licenses: BTreeMap::new(),
+            ..inventory
+        };
+        assert!(sbom_licenses(&cyclonedx(&bare).to_string()).is_empty());
+        assert!(spdx(&bare)["packages"][1].get("licenseDeclared").is_none());
         assert!(read_sbom("{\"name\": \"not an sbom\"}").is_none());
         assert!(read_sbom("not json").is_none());
     }
