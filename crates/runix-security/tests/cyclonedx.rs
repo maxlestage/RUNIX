@@ -1,4 +1,5 @@
-//! The SBOM of this very repository, checked by the official CycloneDX tool (in Docker).
+//! The SBOM of this very repository, with licences, checked by the official CycloneDX
+//! tool (in Docker).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,7 +10,7 @@ const VALIDATOR: &str = "cyclonedx/cyclonedx-cli:0.33.1";
 #[test]
 fn the_sbom_of_this_repository_is_valid_cyclonedx() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let inventory = runix_security::inventory(&root).unwrap();
+    let mut inventory = runix_security::inventory(&root).unwrap();
     assert_eq!(inventory.lockfiles, ["Cargo.lock"]);
     // Every crate of the lockfile with a source, and serde among them.
     assert!(inventory.components.len() > 100);
@@ -19,6 +20,19 @@ fn the_sbom_of_this_repository_is_valid_cyclonedx() {
             .iter()
             .any(|c| c.purl.starts_with("pkg:cargo/serde@") && c.hash.is_some())
     );
+    // With licences of each kind: an expression, one with an exception, and a text that
+    // is not an SPDX expression (written by its name).
+    let kinds = [
+        "MIT OR Apache-2.0",
+        "Apache-2.0 WITH LLVM-exception",
+        "SEE LICENSE IN LICENSE.md",
+    ];
+    inventory.licenses = inventory
+        .components
+        .iter()
+        .zip(kinds.iter().cycle())
+        .map(|(c, l)| (c.purl.clone(), (*l).to_owned()))
+        .collect();
     let dir = std::env::temp_dir().join(format!("runix-sbom-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -91,6 +91,7 @@ runix doctor
 runix doctor --server http://127.0.0.1:7878 --database postgres://runix@localhost/runix --json
 runix sbom
 runix sbom --format spdx --output sbom.spdx.json
+runix sbom --licenses --output sbom.cdx.json
 runix vulns
 runix vulns --fail-on high --json
 runix vulns --image alpine:3.19.0
@@ -118,7 +119,11 @@ manifest of a plugin (see [workflows](workflow.md#plugins)).
 `runix sbom` writes the software bill of materials of the project, from its lockfiles
 (`Cargo.lock`, `package-lock.json`): every third-party package, its exact version,
 package URL, checksum and dependencies, as CycloneDX 1.6 (by default) or SPDX 2.3, in
-JSON. `runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm and
+JSON. With `--licenses`, the licence of each package too, looked up as `runix licenses`
+does: its SPDX expression in CycloneDX (`licenses: [{expression}]`, or the
+licence by its name when what the package writes is not an expression), its
+`licenseDeclared` in SPDX (`NOASSERTION` for a package whose licence is not found).
+`runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm and
 other advisories) about those packages: each known vulnerability once (under all its
 ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
 it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by

@@ -169,6 +169,13 @@ enum Command {
         /// Where to write it (the standard output otherwise).
         #[arg(long)]
         output: Option<PathBuf>,
+        /// With the licence of each package (its SPDX expression), looked up like
+        /// `runix licenses` does: from package-lock.json, the Cargo registry, crates.io.
+        #[arg(long)]
+        licenses: bool,
+        /// The API of crates.io (or RUNIX_CRATES_URL), with --licenses.
+        #[arg(long, requires = "licenses")]
+        crates_io: Option<String>,
     },
     /// The known vulnerabilities of the packages of the project (its lockfiles), from
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
@@ -2806,7 +2813,7 @@ fn licenses(
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
-    use runix_security::licenses::{CratesIo, Policy, refused};
+    use runix_security::licenses::{Policy, refused};
     let policy = Policy { allow, deny };
     let inventory = match runix_security::inventory(project) {
         Ok(i) => i,
@@ -2815,14 +2822,7 @@ fn licenses(
             return ExitCode::FAILURE;
         }
     };
-    let crates = match crates_io.or_else(|| std::env::var("RUNIX_CRATES_URL").ok()) {
-        // Another registry than crates.io itself is not held to its pace.
-        Some(url) => CratesIo {
-            url,
-            pace: std::time::Duration::ZERO,
-        },
-        None => CratesIo::default(),
-    };
+    let crates = crates_io_of(crates_io);
     let packages = match runix_security::licenses::licenses(project, &inventory.components, &crates)
     {
         Ok(p) => p,
@@ -3003,14 +3003,49 @@ fn vulns(
 }
 
 /// `runix sbom`.
-fn sbom(project: &Path, format: &str, output: Option<&Path>, paint: &Paint) -> ExitCode {
-    let inventory = match runix_security::inventory(project) {
+/// The crates.io the licences of crates are asked from.
+fn crates_io_of(crates_io: Option<String>) -> runix_security::licenses::CratesIo {
+    match crates_io.or_else(|| std::env::var("RUNIX_CRATES_URL").ok()) {
+        // Another registry than crates.io itself is not held to its pace.
+        Some(url) => runix_security::licenses::CratesIo {
+            url,
+            pace: std::time::Duration::ZERO,
+        },
+        None => runix_security::licenses::CratesIo::default(),
+    }
+}
+
+/// `licenses`: looked up, with this crates.io, and written in the SBOM.
+fn sbom(
+    project: &Path,
+    format: &str,
+    output: Option<&Path>,
+    licenses: Option<Option<String>>,
+    paint: &Paint,
+) -> ExitCode {
+    let mut inventory = match runix_security::inventory(project) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };
+    let looked = licenses.is_some();
+    if let Some(crates_io) = licenses {
+        let crates = crates_io_of(crates_io);
+        match runix_security::licenses::licenses(project, &inventory.components, &crates) {
+            Ok(found) => {
+                inventory.licenses = found
+                    .into_iter()
+                    .filter_map(|p| Some((p.purl, p.license?)))
+                    .collect();
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let document = match format {
         "cyclonedx" => runix_security::cyclonedx(&inventory),
         "spdx" => runix_security::spdx(&inventory),
@@ -3029,8 +3064,13 @@ fn sbom(project: &Path, format: &str, output: Option<&Path>, paint: &Paint) -> E
                 eprintln!("{} {}: {e}", paint.err("✗"), path.display());
                 return ExitCode::FAILURE;
             }
+            let licensed = if looked {
+                format!(" · {} with a licence", inventory.licenses.len())
+            } else {
+                String::new()
+            };
             eprintln!(
-                "{} {} packages from {} · {format} · {}",
+                "{} {} packages from {}{licensed} · {format} · {}",
                 paint.ok("✓"),
                 inventory.components.len(),
                 inventory.lockfiles.join(", "),
@@ -4270,7 +4310,15 @@ fn main() -> ExitCode {
             project,
             format,
             output,
-        } => sbom(&project, &format, output.as_deref(), &paint),
+            licenses,
+            crates_io,
+        } => sbom(
+            &project,
+            &format,
+            output.as_deref(),
+            licenses.then_some(crates_io),
+            &paint,
+        ),
         Command::Vulns {
             project,
             image,

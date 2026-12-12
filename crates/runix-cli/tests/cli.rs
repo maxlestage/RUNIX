@@ -1452,6 +1452,85 @@ fn the_licences_of_the_packages_and_a_policy() {
             { "package": "pkg:npm/left-pad@1.3.0", "license": "WTFPL", "from": "package-lock.json", "refused": "WTFPL: not allowed" },
         ])
     );
+    // The same licences, written in the SBOM: in CycloneDX, an expression for each
+    // package that has one; in SPDX, declared, and not asserted for the one without.
+    let sbom = |format: &str| {
+        let out = bin()
+            .args(["sbom", "--licenses", "--format", format])
+            .args(["--crates-io", &crates, "--output", "bom.json"])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("CARGO_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            text(&out.stderr)
+                .starts_with("✓ 4 packages from Cargo.lock, package-lock.json · 3 with a licence"),
+            "{out:?}"
+        );
+        serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(dir.join("bom.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let bom = sbom("cyclonedx");
+    let licensed: Vec<(String, serde_json::Value)> = bom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["purl"].as_str().unwrap().to_owned(),
+                c["licenses"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        licensed,
+        [
+            (
+                "pkg:cargo/copyleft@1.2.3".to_owned(),
+                serde_json::json!([{ "expression": "GPL-3.0-only OR (MIT AND ISC)" }])
+            ),
+            ("pkg:cargo/gone@0.0.1".to_owned(), serde_json::Value::Null),
+            (
+                "pkg:npm/%40scope/ui@2.0.0".to_owned(),
+                serde_json::json!([{ "expression": "MIT OR Apache-2.0" }])
+            ),
+            (
+                "pkg:npm/left-pad@1.3.0".to_owned(),
+                serde_json::json!([{ "expression": "WTFPL" }])
+            ),
+        ]
+    );
+    let doc = sbom("spdx");
+    let declared: Vec<&str> = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|p| p["licenseDeclared"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            "GPL-3.0-only OR (MIT AND ISC)",
+            "NOASSERTION",
+            "MIT OR Apache-2.0",
+            "WTFPL"
+        ]
+    );
+    // Without --licenses, none is looked up, nor written.
+    let out = bin()
+        .args(["sbom", "--output", "bare.json"])
+        .current_dir(&dir)
+        .env("CARGO_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let bare = std::fs::read_to_string(dir.join("bare.json")).unwrap();
+    assert!(!bare.contains("\"licenses\":"), "{bare}");
 }
 
 /// An artifact kept by a server, its signature checked from the command line against
