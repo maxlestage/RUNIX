@@ -573,9 +573,19 @@ impl Pipeline {
     }
 }
 
+/// A lease of Vault under which a dynamic secret was issued for a job, at an attempt:
+/// revoked once that attempt is no longer running.
+struct Lease {
+    task: Task,
+    attempt: u32,
+    id: String,
+}
+
 #[derive(Default)]
 struct Inner {
     agents: Vec<Agent>,
+    /// The leases of the dynamic secrets given to the running jobs.
+    leases: Vec<Lease>,
     /// The agents revoked.
     revoked: Vec<Revoked>,
     pipelines: Vec<Pipeline>,
@@ -926,7 +936,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                     },
                     &names,
                 )
-                .map(|given| given.into_iter().map(|(_, v)| v.0).collect())
+                .map(|(given, _)| given.into_iter().map(|(_, v)| v.0).collect())
                 .unwrap_or_default()
             } else {
                 Vec::new()
@@ -2342,7 +2352,13 @@ async fn next(
                             &planned.secrets,
                         )
                     });
-                    let given = match given {
+                    let given = given.and_then(|(given, issued)| match issued.first() {
+                        Some((name, _)) if server.external.is_none() => Err(format!(
+                            "secret {name} is issued by Vault for each job, and there is no Vault on this server"
+                        )),
+                        _ => Ok((given, issued)),
+                    });
+                    let (given, issued) = match given {
                         Ok(given) => given,
                         Err(reason) => {
                             pipeline.jobs[i].state = JobState::Done(Status::Unavailable(reason));
@@ -2466,6 +2482,17 @@ async fn next(
                     );
                     let agent = agent.name.clone();
                     server.persist(inner).await;
+                    // The dynamic secrets: issued by Vault for it, without holding the
+                    // server meanwhile.
+                    let assignment = if issued.is_empty() {
+                        assignment
+                    } else {
+                        drop(guard);
+                        match issue(&server, assignment, issued).await {
+                            Some(assignment) => assignment,
+                            None => return StatusCode::NO_CONTENT.into_response(),
+                        }
+                    };
                     let mut response = Json(assignment).into_response();
                     response.extensions_mut().insert(guard::AgentActions {
                         agent,
@@ -2483,6 +2510,91 @@ async fn next(
     }
     server.persist(inner).await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The dynamic secrets of a job just handed out, issued by Vault and added to what it
+/// is given (and masked in its log); `None` when it cannot be, the job then ending
+/// unavailable, or when it stopped meanwhile.
+async fn issue(
+    server: &Server,
+    mut assignment: Assignment,
+    issued: Vec<(String, String)>,
+) -> Option<Assignment> {
+    let external = server.external.clone()?;
+    let asked: Vec<String> = issued.iter().map(|(name, _)| name.clone()).collect();
+    let (leases, values) = tokio::task::spawn_blocking(move || {
+        let mut leases = Vec::new();
+        let mut values = Vec::new();
+        for (name, reference) in issued {
+            match external.issue(&name, &reference) {
+                Ok((lease, given)) => {
+                    leases.extend(lease);
+                    values.extend(given);
+                }
+                Err(e) => return (leases, Err(format!("secret {name} was not issued: {e}"))),
+            }
+        }
+        (leases, Ok(values))
+    })
+    .await
+    .unwrap_or_else(|e| (Vec::new(), Err(e.to_string())));
+    let (task, attempt) = (assignment.task, assignment.attempt);
+    let mut guard = server.inner.lock().await;
+    let inner = &mut *guard;
+    inner
+        .leases
+        .extend(leases.into_iter().map(|id| Lease { task, attempt, id }));
+    let pipeline = inner.pipeline(task.pipeline)?;
+    let job = pipeline.jobs.get_mut(task.job)?;
+    if job.state != JobState::Running || job.attempts != attempt {
+        return None;
+    }
+    match values {
+        Ok(values) => {
+            job.masks.extend(values.iter().map(|(_, v)| v.clone()));
+            // What it asked for (`DB`) is what it is given (`DB_USERNAME`, `DB_PASSWORD`).
+            let names = &mut assignment.job.secrets;
+            names.retain(|n| !asked.contains(n));
+            names.extend(values.iter().map(|(n, _)| n.clone()));
+            assignment.secrets.extend(
+                values
+                    .into_iter()
+                    .map(|(n, v)| (n, runix_secrets::Value(v))),
+            );
+            Some(assignment)
+        }
+        Err(reason) => {
+            job.state = JobState::Done(Status::Unavailable(reason));
+            job.waiting = None;
+            let agent = job.agent_id.clone();
+            settle(pipeline);
+            if let Some(agent) = inner
+                .agents
+                .iter_mut()
+                .find(|a| Some(&a.id) == agent.as_ref())
+            {
+                agent.running.retain(|t| *t != task);
+            }
+            server.persist(inner).await;
+            None
+        }
+    }
+}
+
+/// The leases of the jobs no longer running (ended, cancelled, given back), taken out
+/// to be revoked.
+fn ended_leases(inner: &mut Inner) -> Vec<String> {
+    let leases = std::mem::take(&mut inner.leases);
+    let (running, ended): (Vec<Lease>, Vec<Lease>) = leases.into_iter().partition(|l| {
+        inner
+            .pipelines
+            .iter()
+            .find(|p| p.id == l.task.pipeline)
+            .and_then(|p| p.jobs.get(l.task.job))
+            .is_some_and(|j| j.state == JobState::Running && j.attempts == l.attempt)
+    });
+    inner.leases = running;
+    ended.into_iter().map(|l| l.id).collect()
 }
 
 /// A job of a pipeline, from one run to the next: what the scheduler remembers.

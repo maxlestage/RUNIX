@@ -4865,6 +4865,34 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
         text(&out.stderr).contains("no Vault on this server"),
         "{out:?}"
     );
+    // A dynamic one too, and not both at once.
+    for from in [
+        &["--dynamic-from-vault", "database/creds/ci"][..],
+        &[
+            "--dynamic-from-vault",
+            "database/creds/ci",
+            "--from-vault",
+            "secret/data/app#password",
+        ][..],
+    ] {
+        let out = bin()
+            .args(["secret", "set", "DB", "--repository"])
+            .args(["https://github.com/acme/app.git", "--server", &address])
+            .args(from)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .env("RUNIX_CONFIG", dir.join("no-profile.toml"))
+            .env_remove("RUNIX_PROFILE")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let said = text(&out.stderr);
+        assert!(
+            said.contains("no Vault on this server") || said.contains("cannot be used with"),
+            "{out:?}"
+        );
+    }
     let gated = json(&["secret", "list", "--json"]);
     assert!(
         gated

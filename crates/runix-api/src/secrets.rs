@@ -26,13 +26,17 @@ pub(crate) struct Asking<'a> {
     pub approved: bool,
 }
 
-/// The values of the secrets a job asked for, or why one is missing.
+/// The secrets a job asked for: the values of those kept, and the names and the
+/// references of the dynamic ones, which Vault issues for it.
+pub(crate) type Given = (Vec<(String, Value)>, Vec<(String, String)>);
+
+/// The secrets a job asked for, or why one is missing.
 pub(crate) fn given(
     vault: Result<&Vault, &String>,
     sealed: &[Sealed],
     asking: &Asking,
     names: &[String],
-) -> Result<Vec<(String, Value)>, String> {
+) -> Result<Given, String> {
     let Asking {
         repository,
         branch,
@@ -42,7 +46,7 @@ pub(crate) fn given(
         approved,
     } = *asking;
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let vault = vault.map_err(|e| format!("secrets unavailable on this server: {e}"))?;
     let now = now();
@@ -96,9 +100,24 @@ pub(crate) fn given(
                     "secret {name} is given only to a manual job a person approved: {job} was not"
                 ));
             }
-            Ok((name.clone(), vault.open_secret(found)?))
+            // Issued for each job: nothing kept to open.
+            if let Some(reference) = found
+                .external
+                .as_deref()
+                .filter(|r| crate::external::is_dynamic(r))
+            {
+                return Ok(Err((name.clone(), reference.to_owned())));
+            }
+            Ok(Ok((name.clone(), vault.open_secret(found)?)))
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()
+        .map(|all| {
+            let (kept, issued): (Vec<_>, Vec<_>) = all.into_iter().partition(Result::is_ok);
+            (
+                kept.into_iter().filter_map(Result::ok).collect(),
+                issued.into_iter().filter_map(Result::err).collect(),
+            )
+        })
 }
 
 fn view(s: &Sealed) -> SecretView {
@@ -160,13 +179,14 @@ fn may_hold(
     }
 }
 
-/// How often the temporary secrets whose time is up are removed, and the secrets kept
-/// in an external system read again.
+/// How often the temporary secrets whose time is up are removed, the secrets kept in an
+/// external system read again, and the leases of the jobs that ended revoked.
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Removes the temporary secrets whose time is up, from the server and its database,
-/// now and then (until then they are already given to no job); and reads again those
-/// kept in an external system.
+/// now and then (until then they are already given to no job); reads again those kept
+/// in an external system; and revokes the leases of the dynamic secrets of the jobs
+/// that ended.
 pub(crate) fn schedule(server: std::sync::Weak<crate::Server>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -182,7 +202,8 @@ pub(crate) fn schedule(server: std::sync::Weak<crate::Server>) {
     });
 }
 
-/// The temporary secrets whose time is up, removed.
+/// The temporary secrets whose time is up, removed; the leases of the jobs that ended,
+/// revoked; the secrets of Vault, read again.
 async fn sweep(server: &crate::Server) {
     let now = now();
     let mut inner = server.inner.lock().await;
@@ -217,8 +238,31 @@ async fn sweep(server: &crate::Server) {
         });
         tracing::info!("secret {} of {} expired: removed", s.name, s.repository);
     }
+    let ended = crate::ended_leases(&mut inner);
     drop(inner);
+    revoke(server, ended).await;
     reread(server).await;
+}
+
+/// The leases of the dynamic secrets of jobs that ended, revoked: what Vault issued for
+/// them stops working.
+async fn revoke(server: &crate::Server, leases: Vec<String>) {
+    let Some(external) = server.external.clone() else {
+        return;
+    };
+    if leases.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for lease in leases {
+            match external.revoke(&lease) {
+                Ok(()) => tracing::info!("lease {lease} of a job that ended: revoked"),
+                // Not revoked: it ends at its time in Vault.
+                Err(e) => tracing::warn!("{e}"),
+            }
+        }
+    })
+    .await;
 }
 
 /// The secrets kept in an external system, read there again: a value changed there is
@@ -233,7 +277,11 @@ async fn reread(server: &crate::Server) {
         .await
         .secrets
         .iter()
-        .filter(|s| s.external.is_some())
+        .filter(|s| {
+            s.external
+                .as_deref()
+                .is_some_and(|r| !crate::external::is_dynamic(r))
+        })
         .cloned()
         .collect();
     if kept.is_empty() {
@@ -423,10 +471,13 @@ pub(crate) async fn set(
             )
             .into_response();
         }
-        Some(reference) if crate::external::parse(reference).is_none() => {
+        Some(reference)
+            if crate::external::parse(reference).is_none()
+                && crate::external::dynamic(reference).is_none() =>
+        {
             return refuse(
                 StatusCode::BAD_REQUEST,
-                format!("from: `{reference}` is not vault:PATH#FIELD (the path of the Vault API after /v1/)"),
+                format!("from: `{reference}` is not vault:PATH#FIELD, nor vault-dynamic:PATH[#FIELD] (the path of the Vault API after /v1/)"),
             )
             .into_response();
         }
@@ -439,7 +490,21 @@ pub(crate) async fn set(
                 .into_response();
             };
             let reference = reference.clone();
-            match tokio::task::spawn_blocking(move || external.read(&reference)).await {
+            let named = name.clone();
+            // Dynamic: issued once to see that it can be, taken back at once, and kept
+            // without a value.
+            let read = move || {
+                if crate::external::is_dynamic(&reference) {
+                    let (lease, _) = external.issue(&named, &reference)?;
+                    if let Some(lease) = lease {
+                        external.revoke(&lease)?;
+                    }
+                    Ok(String::new())
+                } else {
+                    external.read(&reference)
+                }
+            };
+            match tokio::task::spawn_blocking(read).await {
                 Ok(Ok(value)) => value,
                 Ok(Err(e)) => return refuse(StatusCode::BAD_GATEWAY, e).into_response(),
                 Err(e) => {

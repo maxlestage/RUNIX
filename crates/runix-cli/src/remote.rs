@@ -844,6 +844,7 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
             expires,
             approval,
             from_vault,
+            dynamic_from_vault,
             ..
         } => {
             let expires_in = match expires
@@ -866,7 +867,9 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                 .map(|e| format!(" of {e}"))
                 .unwrap_or_default();
             // Kept in Vault: the server reads it there.
-            let from = from_vault.map(|reference| format!("vault:{reference}"));
+            let from = from_vault
+                .map(|reference| format!("vault:{reference}"))
+                .or_else(|| dynamic_from_vault.map(|r| format!("vault-dynamic:{r}")));
             let mut value = String::new();
             if from.is_none() {
                 if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut value) {
@@ -968,9 +971,14 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
                         let from = s
                             .from
                             .as_deref()
-                            .map(|f| match f.strip_prefix("vault:") {
-                                Some(reference) => format!(" · from Vault {reference}"),
-                                None => format!(" · from {f}"),
+                            .map(|f| {
+                                if let Some(reference) = f.strip_prefix("vault:") {
+                                    format!(" · from Vault {reference}")
+                                } else if let Some(reference) = f.strip_prefix("vault-dynamic:") {
+                                    format!(" · issued by Vault {reference} for each job")
+                                } else {
+                                    format!(" · from {f}")
+                                }
                             })
                             .unwrap_or_default();
                         let approval = if s.approval {
