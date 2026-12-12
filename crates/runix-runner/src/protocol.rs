@@ -973,6 +973,13 @@ pub struct Policies {
     pub isolate_forks: bool,
     /// The badges of the branches are served to everybody.
     pub public_badges: bool,
+    /// A release is published only when each package of its SBOM has a licence among
+    /// these (SPDX ids; an `OR` needs one of its sides): empty, any licence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_licenses: Vec<String>,
+    /// Nor with a package under one of these licences.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_licenses: Vec<String>,
 }
 
 /// A change of the security policies: only those it names change.
@@ -991,6 +998,12 @@ pub struct SetPolicies {
     pub isolate_forks: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_badges: Option<bool>,
+    /// The licences allowed; an empty list: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_licenses: Option<Vec<String>>,
+    /// The licences refused; an empty list: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_licenses: Option<Vec<String>>,
 }
 
 /// The quota of an organisation, set while the server runs (`PUT

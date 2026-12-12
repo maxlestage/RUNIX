@@ -303,6 +303,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
         && policy.block_vulnerabilities.is_none()
         && !policy.block_leaks
         && !policy.require_signed_artifacts
+        && policy.licenses.is_empty()
     {
         return Ok(());
     }
@@ -368,7 +369,8 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
             ),
         ));
     }
-    if !policy.require_sbom && policy.block_vulnerabilities.is_none() {
+    if !policy.require_sbom && policy.block_vulnerabilities.is_none() && policy.licenses.is_empty()
+    {
         return Ok(());
     }
     let Some(sbom) = sbom else {
@@ -379,22 +381,60 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
             ),
         ));
     };
-    let Some(level) = policy.block_vulnerabilities else {
-        return Ok(());
+    let unreadable = || {
+        refuse(
+            StatusCode::CONFLICT,
+            format!("the SBOM {} cannot be read", sbom.file),
+        )
     };
-    let packages = server
+    let text = server
         .store
         .checked(&sbom.sha256)
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| runix_security::read_sbom(&t))
+        .ok_or_else(unreadable)?;
+    let packages = runix_security::read_sbom(&text)
         .map(|(_, c)| c)
-        .ok_or_else(|| {
-            refuse(
+        .ok_or_else(unreadable)?;
+    // The licences of its packages, as the SBOM declares them (`runix sbom --licenses`).
+    if !policy.licenses.is_empty() {
+        let declared = runix_security::sbom_licenses(&text);
+        let refused: Vec<String> = packages
+            .iter()
+            .filter_map(|c| {
+                let licensed = runix_security::licenses::Licensed {
+                    purl: c.purl.clone(),
+                    name: c.name.clone(),
+                    version: c.version.clone(),
+                    license: declared.get(&c.purl).cloned(),
+                    from: "not in the SBOM".into(),
+                };
+                runix_security::licenses::refused(&policy.licenses, &licensed)
+                    .map(|why| format!("{} ({why})", c.purl))
+            })
+            .collect();
+        if !refused.is_empty() {
+            const SHOWN: usize = 20;
+            let more = refused.len().saturating_sub(SHOWN);
+            return Err(refuse(
                 StatusCode::CONFLICT,
-                format!("the SBOM {} cannot be read", sbom.file),
-            )
-        })?;
+                format!(
+                    "policy: release {version} has {} package{} whose licence is not allowed: {}{}",
+                    refused.len(),
+                    if refused.len() == 1 { "" } else { "s" },
+                    refused[..refused.len().min(SHOWN)].join(", "),
+                    if more > 0 {
+                        format!(", and {more} more")
+                    } else {
+                        String::new()
+                    }
+                ),
+            ));
+        }
+    }
+    let Some(level) = policy.block_vulnerabilities else {
+        return Ok(());
+    };
     let osv = osv.clone();
     let findings = tokio::task::spawn_blocking(move || {
         runix_security::vulns::scan(&osv, &packages)

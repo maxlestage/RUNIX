@@ -55,6 +55,9 @@ pub struct ServerOptions {
     pub block_vulnerabilities: Option<String>,
     pub osv: String,
     pub block_leaks: bool,
+    /// `--allow-licenses`, `--deny-licenses`.
+    pub allow_licenses: Vec<String>,
+    pub deny_licenses: Vec<String>,
     pub require_signed_artifacts: bool,
     pub isolate_forks: bool,
     /// `--fork-network`: `none` or `restricted`.
@@ -84,6 +87,19 @@ pub struct ServerOptions {
     pub log_format: String,
     /// `--log-level`, or RUNIX_LOG: a level or directives.
     pub log_level: String,
+}
+
+/// SPDX licence ids, each an id and not an expression (`MIT`, `LicenseRef-…`).
+fn license_ids(option: &str, given: &[String]) -> Result<Vec<String>, String> {
+    given
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| match runix_security::licenses::parse(id) {
+            Ok(runix_security::licenses::Expr::License(id)) => Ok(id),
+            _ => Err(format!("{option}: `{id}` is not an SPDX licence id")),
+        })
+        .collect()
 }
 
 /// The log of the server, on the standard error: as text, or one JSON object a line.
@@ -133,6 +149,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         block_vulnerabilities,
         osv,
         block_leaks,
+        allow_licenses,
+        deny_licenses,
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -218,11 +236,22 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let licenses = match (
+        license_ids("--allow-licenses", &allow_licenses),
+        license_ids("--deny-licenses", &deny_licenses),
+    ) {
+        (Ok(allow), Ok(deny)) => runix_security::licenses::Policy { allow, deny },
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let policy = runix_api::Policy {
         require_sbom,
         block_vulnerabilities: block,
         osv,
         block_leaks,
+        licenses,
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -3692,6 +3721,22 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
         );
         println!("isolate-forks             {}", on(p.isolate_forks));
         println!("public-badges             {}", on(p.public_badges));
+        let ids = |l: &[String]| {
+            if l.is_empty() {
+                "none".to_owned()
+            } else {
+                l.join(", ")
+            }
+        };
+        println!(
+            "allow-licenses            {}",
+            if p.allow_licenses.is_empty() {
+                "any".to_owned()
+            } else {
+                ids(&p.allow_licenses)
+            }
+        );
+        println!("deny-licenses             {}", ids(&p.deny_licenses));
     };
     let result = match command {
         C::List { json: true, .. } => api.get(protocol::POLICIES).and_then(print_json),
@@ -3706,8 +3751,31 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             require_signed_artifacts,
             isolate_forks,
             public_badges,
+            allow_licenses,
+            deny_licenses,
             ..
         } => {
+            let list =
+                |option: &str, given: Option<String>| -> Result<Option<Vec<String>>, String> {
+                    match given.as_deref().map(str::trim) {
+                        None => Ok(None),
+                        Some("none") => Ok(Some(Vec::new())),
+                        Some(text) => {
+                            let given: Vec<String> = text.split(',').map(str::to_owned).collect();
+                            license_ids(option, &given).map(Some)
+                        }
+                    }
+                };
+            let (allow_licenses, deny_licenses) = match (
+                list("--allow-licenses", allow_licenses),
+                list("--deny-licenses", deny_licenses),
+            ) {
+                (Ok(a), Ok(d)) => (a, d),
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
             let set = protocol::SetPolicies {
                 require_sbom,
                 block_vulnerabilities,
@@ -3715,6 +3783,8 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                 require_signed_artifacts,
                 isolate_forks,
                 public_badges,
+                allow_licenses,
+                deny_licenses,
             };
             if set == protocol::SetPolicies::default() {
                 eprintln!(
