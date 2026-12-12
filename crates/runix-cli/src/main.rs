@@ -1818,8 +1818,15 @@ pub(crate) enum SecretCommand {
         /// `VAULT_TOKEN`): `PATH#FIELD`, the path of the Vault API after `/v1/`
         /// (`secret/data/app#password`). The server reads the value there, and again
         /// when it changes; none is read on the standard input.
-        #[arg(long, value_name = "PATH#FIELD")]
+        #[arg(long, value_name = "PATH#FIELD", conflicts_with = "dynamic_from_vault")]
         from_vault: Option<String>,
+        /// Issued by the HashiCorp Vault of the server for each job that asks for it,
+        /// under a lease revoked when the job ends (a user of a database made for the
+        /// job: `database/creds/ci`): `PATH`, each field of the answer given as
+        /// `NAME_FIELD` (`DB_USERNAME`, `DB_PASSWORD`), or `PATH#FIELD`, that field as
+        /// `NAME`. Nothing is kept; none is read on the standard input.
+        #[arg(long, value_name = "PATH[#FIELD]")]
+        dynamic_from_vault: Option<String>,
         /// The token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,

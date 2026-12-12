@@ -499,6 +499,7 @@ printf %s "$SIGNING_KEY" | runix secret set SIGNING_KEY --server http://127.0.0.
 printf %s "$PUBLISH_TOKEN" | runix secret set PUBLISH_TOKEN --server http://127.0.0.1:7878 --repository https://example.org/app.git --approval
 printf %s "$BENCH_KEY" | runix secret set BENCH_KEY --server http://127.0.0.1:7878 --repository https://example.org/app.git --pipeline nightly
 runix secret set DB_PASSWORD --server http://127.0.0.1:7878 --repository https://example.org/app.git --from-vault secret/data/app#password
+runix secret set DB --server http://127.0.0.1:7878 --repository https://example.org/app.git --dynamic-from-vault database/creds/ci
 ```
 
 With `--from-vault PATH#FIELD`, a secret is kept in HashiCorp Vault (or a server of
@@ -509,6 +510,16 @@ when it cannot), seals it like any other, and reads it again every 5 seconds: a 
 rotated in Vault reaches the next jobs, and the old one is kept while Vault cannot be
 reached. No value is read on the standard input. `runix secret list` says where each
 one comes from. The place is sealed with it.
+
+With `--dynamic-from-vault PATH[#FIELD]`, a secret is dynamic: nothing is kept, Vault
+issues a new value for each job that asks for it (with the database engine, a user of
+the database made for that job: `database/creds/ci`), under a lease the server revokes
+once the job has ended (passed, failed, cancelled or given back), within 5 seconds: the
+user is dropped. Without a field, each field of the answer is given as `NAME_FIELD`
+(`DB_USERNAME`, `DB_PASSWORD`); with one, that field as `NAME`. The values are masked
+in the log like any other. The server issues one when it is set, to see that it can,
+and revokes it at once; a job it cannot issue one for ends unavailable. A lease the
+server could not revoke (it stopped meanwhile) ends at its time in Vault.
 
 With `--pipeline` (a glob on the name of the pipelines, `pipeline: name:` in the
 workflow, `main` when it names none; again for each), a secret is kept for those

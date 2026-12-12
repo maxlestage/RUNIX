@@ -986,10 +986,20 @@ impl Drop for Container {
 
 const VAULT_TOKEN: &str = "root-runix-0123456789";
 
+/// The tests of Vault, one at a time: the server finds its Vault in the environment,
+/// the same for every test of this file.
+static VAULT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A HashiCorp Vault in Docker (dev mode, KV version 2 at `secret/`), and its address.
 fn hashicorp_vault() -> Result<(Container, String), String> {
+    hashicorp_vault_on(None)
+}
+
+/// A Vault, on a network of Docker when one is named.
+fn hashicorp_vault_on(network: Option<&str>) -> Result<(Container, String), String> {
     let out = Command::new("docker")
         .args(["run", "--detach", "--rm", "--publish", "127.0.0.1::8200"])
+        .args(network.map(|n| format!("--network={n}")))
         .args(["--env", &format!("VAULT_DEV_ROOT_TOKEN_ID={VAULT_TOKEN}")])
         .args(["--env", "SKIP_SETCAP=true", "hashicorp/vault:1.18"])
         .output()
@@ -1026,6 +1036,9 @@ fn hashicorp_vault() -> Result<(Container, String), String> {
 /// other, and read again once changed there.
 #[test]
 fn a_secret_kept_in_vault_follows_its_value_there() {
+    let _one = VAULT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_vault, address) = match hashicorp_vault() {
         Ok(v) => v,
         Err(e) => {
@@ -1197,4 +1210,303 @@ fn a_secret_kept_in_vault_follows_its_value_there() {
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);
+}
+
+/// A network of Docker, removed when dropped (after its containers).
+struct Network(String);
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["network", "rm", &self.0])
+            .output();
+    }
+}
+
+/// A dynamic secret: Vault issues a user of PostgreSQL for each job that asks for it,
+/// a new one each time, which stops existing once the job has ended.
+#[test]
+fn a_dynamic_secret_is_issued_for_each_job_and_revoked_after_it() {
+    let _one = VAULT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = format!("runix-dynamic-{}", std::process::id());
+    let network = match Command::new("docker")
+        .args(["network", "create", &name])
+        .output()
+    {
+        Ok(out) if out.status.success() => Network(name.clone()),
+        other => {
+            eprintln!("skipped: no network of Docker here ({other:?})");
+            return;
+        }
+    };
+    let pg = format!("{name}-pg");
+    let out = Command::new("docker")
+        .args(["run", "--detach", "--rm", "--name", &pg])
+        .arg(format!("--network={}", network.0))
+        .args(["--env", "POSTGRES_PASSWORD=pg-6d1e", "postgres:18-alpine"])
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        eprintln!(
+            "skipped: no PostgreSQL in Docker here ({})",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return;
+    }
+    let _pg = Container(pg.clone());
+    let (_vault, address) = match hashicorp_vault_on(Some(&network.0)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("skipped: no Vault in Docker here ({e})");
+            return;
+        }
+    };
+    let vault = |path: &str, body: serde_json::Value| {
+        http()
+            .post(format!("{address}/v1/{path}"))
+            .header("X-Vault-Token", VAULT_TOKEN)
+            .send_json(body)
+            .map(|r| r.status().as_u16())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        vault(
+            "sys/mounts/database",
+            serde_json::json!({ "type": "database" })
+        ),
+        204
+    );
+    // The database engine, connected to PostgreSQL once it accepts connections.
+    let started = Instant::now();
+    while !matches!(
+        vault(
+            "database/config/pg",
+            serde_json::json!({
+                "plugin_name": "postgresql-database-plugin",
+                "connection_url": format!("postgresql://{{{{username}}}}:{{{{password}}}}@{pg}:5432/postgres?sslmode=disable"),
+                "allowed_roles": ["ci"],
+                "username": "postgres",
+                "password": "pg-6d1e",
+            }),
+        ),
+        200 | 204
+    ) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "PostgreSQL did not start"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(
+        vault(
+            "database/roles/ci",
+            serde_json::json!({
+                "db_name": "pg",
+                "creation_statements": ["CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}';"],
+                "default_ttl": "1h",
+                "max_ttl": "2h",
+            }),
+        ),
+        204
+    );
+    // The users Vault made in PostgreSQL, and whether one can sign in.
+    let psql = |args: &[&str], sql: &str| {
+        let out = Command::new("docker")
+            .args(["exec", &pg, "psql", "-h", "127.0.0.1", "-d", "postgres"])
+            .args(args)
+            .args(["-tAc", sql])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        )
+    };
+    let made = || {
+        psql(
+            &["-U", "postgres"],
+            "select count(*) from pg_roles where rolname like 'v-%'",
+        )
+        .1
+    };
+    unsafe {
+        std::env::set_var("VAULT_ADDR", &address);
+        std::env::set_var("VAULT_TOKEN", VAULT_TOKEN);
+    }
+    let data = temp("dynamic-data");
+    let server = start(data.clone());
+    let repo = temp("dynamic-repo");
+    let repository = repo.display().to_string();
+    let put = |from: &str, value: &str| {
+        let mut response = http()
+            .put(format!("{server}{}", protocol::secret("DB")))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(SetSecret {
+                repository: repository.clone(),
+                organisation: None,
+                branches: Vec::new(),
+                jobs: Vec::new(),
+                pipelines: Vec::new(),
+                environment: None,
+                expires_in: None,
+                approval: false,
+                from: Some(from.to_owned()),
+                value: Value(value.into()),
+            })
+            .unwrap();
+        let code = response.status().as_u16();
+        (code, response.body_mut().read_to_string().unwrap())
+    };
+    let (code, body) = put("vault-dynamic:database/creds/ci", "typed");
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = put("vault-dynamic:database/../sys/seal", "");
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = put("vault-dynamic:database/creds/missing", "");
+    assert_eq!(code, 502, "{body}");
+    let (code, body) = put("vault-dynamic:database/creds/ci#token", "");
+    assert_eq!(code, 502, "{body}");
+    assert!(
+        body.contains("database/creds/ci has no field token"),
+        "{body}"
+    );
+    let (code, body) = put("vault-dynamic:database/creds/ci", "");
+    assert_eq!(code, 201, "{body}");
+    // Issued once to see that it can be, and taken back at once.
+    assert_eq!(made(), "0");
+    let listed: Vec<SecretView> = http()
+        .get(format!("{server}{}", protocol::SECRETS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(
+        listed[0].from.as_deref(),
+        Some("vault-dynamic:database/creds/ci")
+    );
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let os = std::env::consts::OS;
+    let work = temp("dynamic-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "dynamic".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let meeting = temp("dynamic-meeting");
+    std::fs::create_dir_all(&meeting).unwrap();
+    let run = || -> String {
+        let _ = std::fs::remove_file(meeting.join("given"));
+        let _ = std::fs::remove_file(meeting.join("seen"));
+        let at = meeting.display();
+        let id = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: format!(
+                    "jobs:\n  migrate:\n    runner: {os}\n    secrets: [DB]\n    steps:\n      - run: 'printf \"%s %s\" \"$DB_USERNAME\" \"$DB_PASSWORD\" > {at}/given.part && mv {at}/given.part {at}/given && echo \"signed in as $DB_USERNAME\" && for i in $(seq 600); do test -f {at}/seen && exit 0; sleep 0.1; done; exit 1'\n"
+                ),
+                source: Source {
+                    repository: repository.clone(),
+                    revision: git(&["rev-parse", "HEAD"]),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: Some("push".into()),
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json::<protocol::Submitted>()
+            .unwrap()
+            .pipeline;
+        // While the job runs, its user exists and signs in.
+        let started = Instant::now();
+        let given = loop {
+            if let Ok(given) = std::fs::read_to_string(meeting.join("given")) {
+                break given;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "no user given: {}",
+                log(&server, id, 0)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let (user, password) = given.split_once(' ').unwrap();
+        assert!(user.starts_with("v-") && !password.is_empty(), "{given}");
+        let signed = Command::new("docker")
+            .args(["exec", "--env", &format!("PGPASSWORD={password}"), &pg])
+            // By its name on the network: with its password, not trusted as local.
+            .args(["psql", "-h", &pg, "-d", "postgres", "-U", user])
+            .args(["-tAc", "select current_user"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&signed.stdout).trim(),
+            user,
+            "{user} cannot sign in: {signed:?}"
+        );
+        std::fs::write(meeting.join("seen"), "").unwrap();
+        while view(&server, id).outcome.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(90), "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let said = log(&server, id, 0);
+        assert_eq!(
+            view(&server, id).jobs[0].state,
+            JobState::Done(Status::Passed),
+            "{said}"
+        );
+        // Masked like any other.
+        assert!(
+            said.contains("signed in as ***") && !said.contains(user),
+            "{said}"
+        );
+        // Once it ended, its lease is revoked: the user is no more.
+        let ended = Instant::now();
+        while made() != "0" {
+            assert!(
+                ended.elapsed() < Duration::from_secs(30),
+                "{user} was not dropped"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        user.to_owned()
+    };
+    let first = run();
+    let second = run();
+    assert_ne!(first, second, "each job its own user");
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(data);
+    let _ = std::fs::remove_dir_all(repo);
+    let _ = std::fs::remove_dir_all(work);
+    let _ = std::fs::remove_dir_all(meeting);
 }
