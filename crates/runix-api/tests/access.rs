@@ -334,10 +334,11 @@ fn each_role_does_what_it_may_and_no_more() {
         409
     );
 
-    // Expired: refused once its time is up.
-    let brief = api.token(&admin, "one-second", "viewer", Some(1));
+    // Expired: refused once its time is up. (Long enough to be used once on a slow
+    // machine: the time is counted in whole seconds.)
+    let brief = api.token(&admin, "brief", "viewer", Some(3));
     assert_eq!(api.get(&brief, protocol::PIPELINES).0, 200);
-    std::thread::sleep(Duration::from_millis(2100));
+    std::thread::sleep(Duration::from_millis(4100));
     assert_eq!(api.get(&brief, protocol::PIPELINES).0, 401);
 }
 
