@@ -1,8 +1,8 @@
 //! The memory of the tests on a real server: reports from a real agent, flaky tests
 //! found across pipelines of the same commit, filtered by branch and runner; and the
 //! coverage of the last pipeline against the one before, its drop and where, and
-//! the tests to run first, the duration of its tests estimated, and the shards they
-//! would split into.
+//! the tests to run first, those possibly useless, the duration of its tests
+//! estimated, and the shards they would split into.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -79,7 +79,7 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     let repo = temp("repo");
     std::fs::create_dir_all(repo.join(".runix")).unwrap();
     let os = std::env::consts::OS;
-    // `login` fails in even pipelines, on the same commit: flaky.
+    // `login` fails in even pipelines, on the same commit: flaky; `legacy` never runs.
     let workflow = format!(
         r#"jobs:
   test:
@@ -87,7 +87,7 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     steps:
       - run: |
           if [ $((RUNIX_RUN % 2)) -eq 0 ]; then login='<testcase classname="app" name="login" time="0.4"><failure message="timeout"/></testcase>'; code=1; else login='<testcase classname="app" name="login" time="0.3"/>'; code=0; fi
-          printf '<testsuites><testsuite name="app"><testcase classname="app" name="health" time="0.01"/>%s</testsuite></testsuites>' "$login" > junit.xml
+          printf '<testsuites><testsuite name="app"><testcase classname="app" name="health" time="0.01"/>%s<testcase classname="app" name="legacy" time="0"><skipped/></testcase></testsuite></testsuites>' "$login" > junit.xml
           if [ "$RUNIX_RUN" -ge 3 ]; then hit=4; else hit=8; fi
           {{ echo SF:src/app.rs; i=1; while [ $i -le 10 ]; do if [ $i -le $hit ]; then echo "DA:$i,1"; else echo "DA:$i,0"; fi; i=$((i+1)); done; echo end_of_record
             echo SF:src/util.rs; for i in 1 2 3 4 5; do echo "DA:$i,1"; done; echo end_of_record; }} > lcov.info
@@ -163,12 +163,13 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
 
     // The failed pipeline kept the tests of its report.
     let second: PipelineView = get_json(&server, &protocol::pipeline(2));
-    assert_eq!(second.jobs[0].tests.len(), 2);
+    assert_eq!(second.jobs[0].tests.len(), 3);
 
     let report: runix_tests::Report = get_json(&server, protocol::TESTS);
     assert_eq!(report.runs, 3);
     assert_eq!(report.run, Some(3));
     assert_eq!(report.summary.passed, 2);
+    assert_eq!(report.summary.skipped, 1);
     assert_eq!(report.flaky.len(), 1, "{report:?}");
     let flaky = &report.flaky[0];
     assert_eq!(flaky.test, "test › app::login");
@@ -188,6 +189,14 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     assert!((dropped - 4.0 / 15.0 * 100.0).abs() < 1e-9, "{dropped}");
     assert_eq!(coverage.files, [("src/app.rs".to_owned(), 80.0, 40.0)]);
     // Two tests, one taking nearly all the time: no split worth it.
+    // `legacy` was skipped in each of the 3 pipelines: possibly useless.
+    assert_eq!(
+        report.unneeded,
+        [runix_tests::Unneeded {
+            test: "test › app::legacy".into(),
+            why: runix_tests::Why::Skipped { runs: 3, since: 1 },
+        }]
+    );
     // `login` failed in #2: it comes first; `health` always passed.
     assert_eq!(report.first.len(), 1, "{:?}", report.first);
     let first = &report.first[0];
@@ -282,6 +291,12 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
             && html.contains("down 26.7 points since #2")
             && html.contains("src/app.rs")
             && html.contains("80.0% → 40.0%"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Possibly useless")
+            && html.contains("test › app::legacy")
+            && html.contains("skipped in each of its 3 runs since #1"),
         "{html}"
     );
     assert!(

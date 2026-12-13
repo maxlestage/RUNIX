@@ -5289,6 +5289,15 @@ pub(crate) fn print_tests(report: &runix_tests::Report, first: bool, paint: &Pai
             println!("  {:>8} {} · {why}", seconds(f.duration), f.test);
         }
     }
+    if !report.unneeded.is_empty() {
+        println!(
+            "{} possibly useless: to look at, RUNIX removes nothing",
+            paint.dim("?")
+        );
+        for u in &report.unneeded {
+            println!("  {} · {}", u.test, u.why);
+        }
+    }
     if let Some(e) = &report.estimate {
         let new = match e.new {
             0 => String::new(),

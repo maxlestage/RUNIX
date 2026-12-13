@@ -16,6 +16,8 @@
 //! - **tests to run first**: those most likely to reveal a regression, the ones that
 //!   failed lately (the most recent weighing most) and the new ones, the fastest first
 //!   between equals;
+//! - **tests potentially useless**: skipped in every run they appear in (3 at least),
+//!   or reported twice in the same run;
 //! - **parallelism**: how many shards those tests would split into with a real gain,
 //!   at their usual durations, how long each would take, and which tests go in which.
 
@@ -498,6 +500,83 @@ pub fn first(runs: &[Run]) -> Vec<First> {
     out
 }
 
+/// The runs a test must have been skipped in, all of those it appears in, to be said
+/// potentially useless.
+pub const SKIPPED_RUNS: usize = 3;
+
+/// Why a test may be useless.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Why {
+    /// Skipped in every run it appears in: `runs` of them, since run `since`.
+    Skipped { runs: usize, since: u32 },
+    /// Reported `times` times in the latest run, under the same suite and name.
+    Duplicate { times: usize },
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Skipped { runs, since } => {
+                write!(f, "skipped in each of its {runs} runs since #{since}")
+            }
+            Why::Duplicate { times } => write!(f, "reported {times} times in the same run"),
+        }
+    }
+}
+
+/// A test of the latest run that may be useless.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unneeded {
+    pub test: String,
+    pub why: Why,
+}
+
+/// The tests of the latest of `runs` (the latest first) that may be useless: never
+/// run (skipped in every run they appear in, [`SKIPPED_RUNS`] at least), or reported
+/// twice or more in the latest run. RUNIX only says so: removing one is a decision.
+pub fn unneeded(runs: &[Run]) -> Vec<Unneeded> {
+    let Some(latest) = runs.first() else {
+        return Vec::new();
+    };
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for case in &latest.cases {
+        *counts.entry(case.key()).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for (key, times) in counts {
+        if times > 1 {
+            out.push(Unneeded {
+                test: key.clone(),
+                why: Why::Duplicate { times },
+            });
+        }
+        let appearances: Vec<(u32, Outcome)> = runs
+            .iter()
+            .filter_map(|r| {
+                r.cases
+                    .iter()
+                    .filter(|c| c.key() == key)
+                    .map(|c| c.outcome)
+                    .reduce(|a, b| if a == Outcome::Skipped { b } else { a })
+                    .map(|o| (r.run, o))
+            })
+            .collect();
+        if appearances.len() >= SKIPPED_RUNS
+            && appearances.iter().all(|(_, o)| *o == Outcome::Skipped)
+        {
+            out.push(Unneeded {
+                test: key,
+                why: Why::Skipped {
+                    runs: appearances.len(),
+                    since: appearances.last().map_or(latest.run, |a| a.0),
+                },
+            });
+        }
+    }
+    out
+}
+
 /// The most shards a suggestion of parallelism looks at.
 pub const MAX_SHARDS: usize = 8;
 
@@ -632,6 +711,9 @@ pub struct Report {
     /// The tests to run first, the most likely to reveal a regression.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub first: Vec<First>,
+    /// The tests of the latest run that may be useless.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unneeded: Vec<Unneeded>,
     /// How the tests of the latest run would split into shards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallelism: Option<Parallelism>,
@@ -657,6 +739,7 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
         coverage: None,
         estimate: estimate(runs),
         first: first(runs),
+        unneeded: unneeded(runs),
         parallelism: parallelism(runs),
         regressions: regressions(runs),
     }
@@ -869,6 +952,70 @@ more</error></testcase></testsuite></testsuites>"#;
         assert_eq!(alone.len(), 1);
         assert_eq!(alone[0].name, "broke_now");
         assert!(super::first(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_tests_that_may_be_useless() {
+        let run = |run, cases| Run {
+            run,
+            commit: None,
+            cases,
+        };
+        let skipped = |name| case(name, Outcome::Skipped, 0);
+        // The latest first.
+        let runs = [
+            run(
+                9,
+                vec![
+                    skipped("never"),
+                    skipped("lately"),
+                    skipped("young"),
+                    case("twice", Outcome::Passed, 5),
+                    case("twice", Outcome::Passed, 5),
+                    case("ok", Outcome::Passed, 5),
+                ],
+            ),
+            run(
+                8,
+                vec![
+                    skipped("never"),
+                    skipped("lately"),
+                    skipped("young"),
+                    case("ok", Outcome::Passed, 5),
+                ],
+            ),
+            run(7, vec![case("ok", Outcome::Passed, 5)]),
+            run(
+                6,
+                vec![skipped("never"), case("lately", Outcome::Passed, 5)],
+            ),
+        ];
+        let found = unneeded(&runs);
+        // `lately` ran in #6, `young` was skipped in two runs only.
+        assert_eq!(
+            found,
+            vec![
+                Unneeded {
+                    test: "s::never".into(),
+                    why: Why::Skipped { runs: 3, since: 6 },
+                },
+                Unneeded {
+                    test: "s::twice".into(),
+                    why: Why::Duplicate { times: 2 },
+                },
+            ]
+        );
+        assert_eq!(
+            found[0].why.to_string(),
+            "skipped in each of its 3 runs since #6"
+        );
+        assert_eq!(found[1].why.to_string(), "reported 2 times in the same run");
+        assert_eq!(
+            serde_json::to_value(&found[0].why).unwrap(),
+            serde_json::json!({"kind": "skipped", "runs": 3, "since": 6})
+        );
+        assert_eq!(analyze(&runs, 3).unneeded, found);
+        assert!(unneeded(&[]).is_empty());
     }
 
     #[test]
