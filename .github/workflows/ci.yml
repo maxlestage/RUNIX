@@ -84,7 +84,7 @@ jobs:
       - name: The agent installed as a LaunchAgent
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
-        run: cargo test -p runix-api -p runix-runner -- --skip a_mac_agent_runs_xctest_on_a_real_ios_simulator
+        run: cargo test -p runix-api -p runix-runner -- --skip a_mac_agent_runs_xctest_on_a_real_ios_simulator --skip a_mac_agent_tests_every_platform_of_apple
       - name: "iOS: XCTest on a real iOS simulator, in a job of the pool mac-ios"
         timeout-minutes: 30
         env:
@@ -94,6 +94,29 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
           cargo test -p runix-api --test ios -- --nocapture
+      - name: "Apple: iOS, iPadOS, tvOS, watchOS, visionOS, XCUITest and a macOS app, through the agent"
+        timeout-minutes: 150
+        env:
+          RUNIX_REQUIRE_APPLE: all
+          RUNIX_APPLE_SCREENSHOTS: ${{ runner.temp }}/apple-screenshots
+        run: |
+          command -v xcbeautify || brew install xcbeautify
+          command -v xcodegen || brew install xcodegen
+          xcodebuild -version
+          # A platform without a simulator runtime on this Mac: downloaded once.
+          for platform in tvOS watchOS visionOS; do
+            xcrun simctl list runtimes | grep -q "^$platform " || xcodebuild -downloadPlatform "$platform" || true
+          done
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+          cargo test -p runix-api --test apple -- --nocapture
+      - name: The screenshots of the simulators and of the Mac
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-screenshots
+          path: ${{ runner.temp }}/apple-screenshots
+          if-no-files-found: ignore
 
   windows-agent:
     name: Windows agent
