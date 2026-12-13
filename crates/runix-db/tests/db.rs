@@ -423,6 +423,7 @@ async fn environments_and_the_journal_are_kept() {
         docker: None,
         ssh: None,
         kubernetes: None,
+        service: None,
         check: Some("./check.sh".into()),
         stop: None,
         switch: None,

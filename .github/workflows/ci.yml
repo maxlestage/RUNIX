@@ -31,11 +31,21 @@ jobs:
         run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
       - name: twine, for the tests of the Python package index
         run: pipx install twine
-      - name: sshd, for the deployments to servers through ssh
-        run: sudo apt-get install -y -q openssh-server
+      - name: sshd, and a manager of systemd for the user (deployments to servers and to services)
+        run: |
+          sudo apt-get install -y -q openssh-server
+          sudo loginctl enable-linger "$USER"
+          runtime="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            XDG_RUNTIME_DIR="$runtime" systemctl --user show-environment > /dev/null 2>&1 && break
+            sleep 1
+          done
+          XDG_RUNTIME_DIR="$runtime" systemctl --user show-environment > /dev/null
       - name: Tests (website and platform)
         env:
           RUNIX_REQUIRE_SSH: "1"
+          RUNIX_REQUIRE_SYSTEMD: "1"
         run: cargo test --workspace
       # The runner is not root: there, the network of a job cannot be cut by a namespace
       # of its own, and these tests say so and stop. Run again as root, they must run.

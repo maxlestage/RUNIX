@@ -266,6 +266,7 @@ esac
         docker: None,
         ssh: None,
         kubernetes: None,
+        service: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -519,6 +520,7 @@ esac
         docker: None,
         ssh: None,
         kubernetes: None,
+        service: None,
         check: None,
         switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
         stop: None,
@@ -562,6 +564,7 @@ esac
         docker: None,
         ssh: None,
         kubernetes: None,
+        service: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) exit 1;; esac; test \"$(cat {s}/fleet-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -640,6 +643,7 @@ esac
         docker: None,
         ssh: None,
         kubernetes: None,
+        service: None,
         check: None,
         approval: false,
         auto_rollback: false,
@@ -948,6 +952,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         docker: None,
         ssh: None,
         kubernetes: None,
+        service: None,
         check: None,
         stop: None,
         switch: None,
@@ -1226,6 +1231,7 @@ fn a_docker_environment_runs_one_container_per_instance() {
         }),
         ssh: None,
         kubernetes: None,
+        service: None,
         check: None,
         stop: None,
         switch: None,
@@ -1548,6 +1554,7 @@ fn servers_are_deployed_through_ssh() {
             known_hosts: Some("KNOWN_HOSTS".into()),
         }),
         kubernetes: None,
+        service: None,
         check: Some(format!(
             "test -n \"$SSH_CONNECTION\" && grep -q \"^$RUNIX_WITH_VERSION \" {}/$RUNIX_WITH_INSTANCE",
             served.display()
@@ -1815,6 +1822,7 @@ fn a_kubernetes_deployment_is_rolled_out_and_back() {
             timeout: Some(45),
             kubeconfig: Some("KUBECONFIG_CI".into()),
         }),
+        service: None,
         // Its own check, with the kubeconfig too: both pods ready.
         check: Some(format!(
             "test \"$(kubectl get deployment/{name} -o jsonpath='{{.status.readyReplicas}}')\" = 2"
@@ -1878,6 +1886,229 @@ fn a_kubernetes_deployment_is_rolled_out_and_back() {
         &format!("deployment/{name}"),
         "--timeout=60s",
     ]);
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}
+
+/// The units of a test, stopped and removed when dropped.
+struct Units {
+    template: String,
+    file: PathBuf,
+}
+
+impl Drop for Units {
+    fn drop(&mut self) {
+        let systemctl = |args: &[&str]| {
+            let _ = Command::new("systemctl").arg("--user").args(args).output();
+        };
+        systemctl(&["stop", &format!("{}@*.service", self.template)]);
+        let _ = std::fs::remove_file(&self.file);
+        systemctl(&["daemon-reload"]);
+        systemctl(&["reset-failed"]);
+    }
+}
+
+#[test]
+fn a_service_of_systemd_is_deployed_restarted_and_rolled_back() {
+    let required = std::env::var_os("RUNIX_REQUIRE_SYSTEMD").is_some();
+    let manager = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !manager {
+        assert!(!required, "no manager of systemd for this user");
+        eprintln!("skipped: no manager of systemd for this user");
+        return;
+    }
+    let systemctl = |args: &[&str]| {
+        Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+    let dir = temp("unit");
+    let template = format!("runix-test-{}", std::process::id());
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config"));
+    let units = config.join("systemd/user");
+    std::fs::create_dir_all(&units).unwrap();
+    let file = units.join(format!("{template}@.service"));
+    // An instance runs the version put in place for it; a bad one stops at once.
+    std::fs::write(
+        &file,
+        format!(
+            "[Service]\nExecStart=/bin/sh -c 'v=$(cat {d}/%i.version); case \"$v\" in *bad*) exit 1;; esac; echo \"$v\" > {d}/%i.running; exec sleep 600'\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _cleanup = Units {
+        template: template.clone(),
+        file,
+    };
+
+    let server = start_in("unit-data");
+    let api = Api(server.clone());
+    let repo = temp("unit-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let work = temp("unit-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let (_, body) = api.post(
+        protocol::PIPELINES,
+        &Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: 'true'\n"
+                .into(),
+            source: Source {
+                repository: repo.display().to_string(),
+                revision: git(&["rev-parse", "HEAD"]),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        },
+    );
+    let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+    let started = Instant::now();
+    while api
+        .get::<PipelineView>(&protocol::pipeline(pipeline))
+        .outcome
+        .is_none()
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for version in ["1.0.0", "1.1.0", "2.0.0-bad"] {
+        let release = NewRelease {
+            version: version.into(),
+            pipeline,
+            notes: None,
+            simulated: false,
+        };
+        assert_eq!(api.post(protocol::RELEASES, &release).0, 201);
+    }
+    let mut env = Environment {
+        name: "services".into(),
+        strategy: Strategy::Rolling,
+        instances: 2,
+        waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
+        deploy: format!(
+            "echo \"$RUNIX_WITH_VERSION\" > {}/$RUNIX_WITH_INSTANCE.version",
+            dir.display()
+        ),
+        verify: None,
+        docker: None,
+        ssh: None,
+        kubernetes: None,
+        service: Some(runix_deploy::Service {
+            unit: format!("{template}@.service"),
+            user: true,
+        }),
+        check: None,
+        stop: None,
+        switch: None,
+        runner: "linux".into(),
+        approval: false,
+        locked: false,
+        published_only: false,
+        auto_rollback: true,
+        active: None,
+        slot: None,
+        preview: None,
+        plugin: None,
+        inputs: Default::default(),
+        secrets: Vec::new(),
+    };
+    let (code, body) = api.put(&protocol::environment("services"), &env);
+    assert_eq!(code, 201, "{body}");
+    let deployed = |version: &str| {
+        let (code, d) = api.deploy("services", version);
+        assert_eq!(code, 201);
+        api.finished(d.unwrap().deployment.id).deployment
+    };
+    let running = |version: &str| {
+        for i in 1..=2 {
+            assert_eq!(read(&dir, &format!("{i}.running")), version, "instance {i}");
+            assert_eq!(
+                systemctl(&["is-active", &format!("{template}@{i}.service")]),
+                "active"
+            );
+        }
+    };
+
+    let done = deployed("1.0.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    running("1.0.0");
+
+    // A version whose service does not stay up: its check fails, and the version
+    // before comes back by itself.
+    let done = deployed("2.0.0-bad");
+    assert_eq!(done.state, DeploymentState::Failed);
+    assert_eq!(
+        done.reason.as_deref(),
+        Some("instance-1 failed at step 3 (exit code 3)")
+    );
+    let started = Instant::now();
+    loop {
+        let view: EnvironmentView = api.get(&protocol::environment("services"));
+        if view.journal.len() == 3
+            && view
+                .journal
+                .iter()
+                .all(|d| !matches!(d.state, DeploymentState::Running))
+        {
+            assert_eq!(
+                (view.journal[0].kind, view.journal[0].state),
+                (Kind::Rollback, DeploymentState::Succeeded),
+                "{view:?}"
+            );
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{view:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    running("1.0.0");
+
+    // Recreate: every unit of the template stopped, then each started again.
+    env.strategy = Strategy::Recreate;
+    assert_eq!(api.put(&protocol::environment("services"), &env).0, 200);
+    let done = deployed("1.1.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    running("1.1.0");
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
