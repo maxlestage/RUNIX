@@ -851,6 +851,54 @@ pub(crate) async fn tests(
         }
         body.push_str("</ul></div>");
     }
+    if let Some(p) = &report.parallelism {
+        let secs = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());
+        let _ = write!(
+            body,
+            "<h2>Parallelism · <a href=\"/pipelines/{0}\">#{0}</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{1} tests, {2} in all</span>",
+            p.run,
+            p.tests,
+            secs(p.total)
+        );
+        if p.shards > 1 {
+            badge(
+                &mut body,
+                (
+                    "ok",
+                    &format!("{} shards: {} at most", p.shards, secs(p.split[0].duration)),
+                ),
+            );
+        } else {
+            badge(&mut body, ("off", "no split worth it"));
+        }
+        let options = p
+            .options
+            .iter()
+            .map(|(n, d)| format!("{n}: {}", secs(*d)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let _ = write!(
+            body,
+            "</div><p class=\"meta\">The longest shard, by number of shards: {} · the longest test takes {}.</p>",
+            esc(&options),
+            secs(p.longest)
+        );
+        if p.shards > 1 {
+            body.push_str("<ul class=\"files\">");
+            for (i, shard) in p.split.iter().enumerate() {
+                let _ = write!(
+                    body,
+                    "<li><span class=\"name\">Shard {} · {} · {}</span><p class=\"why\">{}</p></li>",
+                    i + 1,
+                    secs(shard.duration),
+                    shard.count(),
+                    esc(&shard.brief(5))
+                );
+            }
+            body.push_str("</ul>");
+        }
+        body.push_str("</div>");
+    }
     let _ = write!(body, "<h2>Flaky · last {} runs</h2>", report.runs);
     if report.flaky.is_empty() {
         body.push_str("<p class=\"empty\">No flaky test.</p>");
