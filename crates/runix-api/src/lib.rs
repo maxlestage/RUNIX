@@ -627,7 +627,10 @@ struct Inner {
     environments: Vec<runix_deploy::Environment>,
     /// The journal of the deployments, the oldest first.
     deployments: Vec<runix_deploy::Deployment>,
-    /// Environments or deployments changed since they were written to the database.
+    /// The incidents of the deployments, the oldest first.
+    incidents: Vec<runix_deploy::Incident>,
+    /// Environments, deployments or incidents changed since they were written to the
+    /// database.
     deploys_changed: bool,
     /// Previews deployed, destroyed or failed since their pull requests were told.
     preview_news: Vec<u64>,
@@ -908,6 +911,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         .collect();
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
+    inner.incidents = db.incidents().await?;
     let mut named = Vec::new();
     for (info, stored) in db.tokens().await? {
         if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
@@ -1180,6 +1184,11 @@ fn routes(server: Server) -> Router {
             post(deploys::action),
         )
         .route(protocol::PREVIEWS, get(deploys::previews_route))
+        .route(protocol::INCIDENTS, get(deploys::incidents))
+        .route(
+            "/api/v1/incidents/{id}/{action}",
+            post(deploys::incident_action),
+        )
         .route("/api/v1/deployments/{id}", get(deploys::deployment))
         .route(
             "/api/v1/deployments/{id}/{action}",
@@ -1706,6 +1715,12 @@ impl Server {
             }
             for d in &inner.deployments {
                 if let Err(e) = db.save_deployment(d).await {
+                    failed = Some(e);
+                    ok = false;
+                }
+            }
+            for i in &inner.incidents {
+                if let Err(e) = db.save_incident(i).await {
                     failed = Some(e);
                     ok = false;
                 }

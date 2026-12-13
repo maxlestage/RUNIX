@@ -1423,6 +1423,42 @@ pub(crate) enum EnvCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The incidents of the deployments: a deployment that failed, and what followed
+    /// (the rollback, how it ended, a deployment that brought the environment back).
+    /// Those not resolved, or all of them with --all.
+    Incidents {
+        /// The resolved ones too.
+        #[arg(long)]
+        all: bool,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Acknowledge an incident: someone is on it.
+    Acknowledge {
+        incident: u64,
+        /// What is being done.
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Resolve an incident, with a note on what happened.
+    Resolve {
+        incident: u64,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
