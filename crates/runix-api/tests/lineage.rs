@@ -236,6 +236,7 @@ fn a_release_is_traced_from_its_commit_to_where_it_runs() {
         deploy: "true".into(),
         verify: None,
         docker: None,
+        ssh: None,
         check: None,
         stop: None,
         switch: None,
