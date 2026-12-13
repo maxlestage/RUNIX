@@ -1317,6 +1317,14 @@ pub(crate) enum EnvCommand {
         /// growing up to 100 (`10,50,100`); 25, 50, then 100 by default.
         #[arg(long)]
         waves: Option<String>,
+        /// A version is deployed here only once it was deployed with success to this
+        /// environment (again for each): `--after staging`.
+        #[arg(long = "after", value_name = "ENV")]
+        after: Vec<String>,
+        /// A deployment starts only within these days and hours, in UTC:
+        /// `mon-fri 09:00-17:00`. A rollback is never held back.
+        #[arg(long)]
+        window: Option<String>,
         /// Where the deployment runs: linux, macos, windows.
         #[arg(long, default_value = "linux")]
         runner: String,

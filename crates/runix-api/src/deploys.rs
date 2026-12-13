@@ -1,5 +1,6 @@
 //! Deployments: a release deployed to an environment through a real pipeline cut by
-//! the strategy of the environment, run by the agents. Approvals, locks, a journal, a
+//! the strategy of the environment, run by the agents. Conditions (after which
+//! environments, within which hours), approvals, locks, a journal, a
 //! way back (by hand, or by itself when a deployment fails), and what changes from the
 //! version before.
 //!
@@ -591,6 +592,41 @@ pub(crate) async fn get(
     }
 }
 
+/// Whether a deployment of `version` to `env` may start now: it was deployed to each
+/// environment `after:` names, and that succeeded; and now is within `window:`.
+fn conditions(inner: &Inner, env: &Environment, version: &str) -> Result<(), Refusal> {
+    for before in &env.after {
+        let done = inner.deployments.iter().any(|d| {
+            d.environment == *before
+                && d.version == version
+                && d.kind == Kind::Deploy
+                && d.state == DeploymentState::Succeeded
+        });
+        if !done {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} takes a version only after {before}, and {version} was not deployed there with success",
+                    env.name
+                ),
+            ));
+        }
+    }
+    if let Some(text) = &env.window
+        && let Ok(window) = runix_deploy::Window::parse(text)
+        && !window.contains(now())
+    {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{} is deployed only within {text} (UTC), and it is not now",
+                env.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Asks for a deployment of `version` to `name`: refused, waiting for an approval, or
 /// started.
 pub(crate) fn deploy(inner: &mut Inner, name: &str, version: &str) -> Result<Deployment, Refusal> {
@@ -633,6 +669,7 @@ pub(crate) fn deploy(inner: &mut Inner, name: &str, version: &str) -> Result<Dep
             format!("a deployment to {name} is already running"),
         ));
     }
+    conditions(inner, &env, version)?;
     let index = record(inner, &env, version, Kind::Deploy, None);
     if !env.approval {
         start_or_fail(inner, index);
@@ -733,6 +770,12 @@ pub(crate) fn decide(inner: &mut Inner, id: u64, approve: bool) -> Result<Deploy
                 StatusCode::CONFLICT,
                 format!("{env} is locked: no deployment"),
             ));
+        }
+        let d = &inner.deployments[index];
+        if d.kind == Kind::Deploy
+            && let Some(environment) = inner.environments.iter().find(|e| e.name == env)
+        {
+            conditions(inner, environment, &d.version)?;
         }
         start_or_fail(inner, index);
     } else {
