@@ -419,6 +419,7 @@ async fn environments_and_the_journal_are_kept() {
         after: Vec::new(),
         window: None,
         deploy: "./deploy.sh".into(),
+        verify: None,
         check: Some("./check.sh".into()),
         stop: None,
         switch: None,
