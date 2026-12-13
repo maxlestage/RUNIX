@@ -986,6 +986,12 @@ pub struct Policies {
     /// Nor unless its pipeline covered this share of its lines, in percent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_coverage: Option<u8>,
+    /// A runner is given jobs only when it has these capabilities (`docker`, `git`…).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_capabilities: Vec<String>,
+    /// Nor unless its agent is at least this version (`0.2.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_agent_version: Option<String>,
 }
 
 /// A change of the security policies: only those it names change.
@@ -1016,6 +1022,12 @@ pub struct SetPolicies {
     /// The coverage a release needs, in percent; 0: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_coverage: Option<u8>,
+    /// The capabilities a runner needs to be given jobs; an empty list: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_capabilities: Option<Vec<String>>,
+    /// The oldest version of the agent given jobs, or `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_agent_version: Option<String>,
 }
 
 /// The quota of an organisation, set while the server runs (`PUT
@@ -1421,6 +1433,10 @@ pub struct AgentView {
     /// It takes no new job (`runix agent pause`); it finishes those it runs.
     #[serde(default)]
     pub paused: bool,
+    /// Why it is not compliant with the policies of the server, when it is not: it is
+    /// given no job until it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noncompliant: Option<String>,
     /// What its machine used at its last heartbeat; none before the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineLoad>,

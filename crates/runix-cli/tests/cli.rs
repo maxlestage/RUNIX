@@ -4874,6 +4874,30 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     assert!(set.contains("min-coverage              80%"), "{set}");
     let set = run(&["policy", "set", "--min-tests", "0"]);
     assert!(set.contains("min-tests                 off"), "{set}");
+    // What the runners need to be given jobs.
+    let set = run(&[
+        "policy",
+        "set",
+        "--runner-capabilities",
+        "docker,git",
+        "--min-agent-version",
+        "0.1.0",
+    ]);
+    assert!(
+        set.contains("runner-capabilities       docker, git"),
+        "{set}"
+    );
+    assert!(set.contains("min-agent-version         0.1.0"), "{set}");
+    let set = run(&[
+        "policy",
+        "set",
+        "--runner-capabilities",
+        "none",
+        "--min-agent-version",
+        "off",
+    ]);
+    assert!(set.contains("runner-capabilities       none"), "{set}");
+    assert!(set.contains("min-agent-version         off"), "{set}");
     assert!(set.contains("min-coverage              80%"), "{set}");
     assert!(
         set.contains("deny-licenses             GPL-3.0-only"),
@@ -4905,6 +4929,12 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
             "MIT,(Apache-2.0",
             "--min-coverage",
             "60",
+        ])
+        .args([
+            "--runner-capabilities",
+            "docker",
+            "--min-agent-version",
+            "0.1",
         ])
         .env("NO_COLOR", "1")
         .env("RUNIX_TOKEN", TOKEN)

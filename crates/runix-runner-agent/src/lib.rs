@@ -13,6 +13,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
+/// The capability of the agent itself, its version as detail.
+pub const AGENT: &str = "runix-agent";
+
 /// What the machine is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
@@ -115,7 +118,16 @@ pub fn detect(workdir: &Path) -> Profile {
         memory,
         disk_free,
     };
-    let (capabilities, simulators) = tools::detect(&platform);
+    let (mut capabilities, simulators) = tools::detect(&platform);
+    // The agent itself, and its version: what a server may require of its runners.
+    capabilities.insert(
+        0,
+        Capability {
+            name: AGENT.to_owned(),
+            available: true,
+            detail: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+    );
     let pools = pools(&platform, |name| {
         capabilities.iter().any(|c| c.name == name && c.available)
     });

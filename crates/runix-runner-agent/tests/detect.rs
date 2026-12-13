@@ -15,6 +15,12 @@ fn describes_this_machine() {
     assert!(!machine.os_version.is_empty());
     // Every capability says why it is there, or why it is not.
     assert!(profile.capabilities.iter().all(|c| !c.detail.is_empty()));
+    // The agent itself, at its version: what a server may require of its runners.
+    let agent = &profile.capabilities[0];
+    assert_eq!(
+        (agent.name.as_str(), agent.available, agent.detail.as_str()),
+        (runix_runner_agent::AGENT, true, env!("CARGO_PKG_VERSION"))
+    );
     // The agent never claims signing on its own.
     assert!(!profile.has("apple_signing"));
     if machine.platform == "linux" {

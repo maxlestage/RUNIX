@@ -7,6 +7,10 @@
 //! A machine paused takes no new job, and the jobs waiting say so; resumed, it takes them
 //! again. A machine revoked is refused (told so), and the job it ran goes back to the
 //! queue. Only a role with `runners` manages them.
+//!
+//! A machine that does not comply with the policies of the runners (a capability, the
+//! version of its agent) is given no job, and the jobs waiting say why; it is held to
+//! them again as soon as they change.
 
 use std::time::Duration;
 
@@ -427,4 +431,86 @@ fn the_periods_a_runner_was_online_are_kept_over_a_restart() {
     assert_eq!(back.presence.len(), 2, "{:?}", back.presence);
     assert_eq!(back.presence[0], (from, to));
     assert!(back.presence[1].0 > to);
+}
+
+#[test]
+fn a_runner_that_does_not_comply_is_given_no_job() {
+    let server = start();
+    let policies = |body: serde_json::Value| -> (u16, String) {
+        let mut r = http()
+            .put(format!("{server}{}", protocol::POLICIES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(body)
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    };
+    let agents = || -> Vec<AgentView> { get(&server, protocol::AGENTS) };
+    let noncompliant = |name: &str| {
+        agents()
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap()
+            .noncompliant
+    };
+    // The runners need Docker, and an agent of 0.2.0 at least.
+    let (code, body) = policies(
+        serde_json::json!({ "runner_capabilities": ["docker"], "min_agent_version": "0.2.0" }),
+    );
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = policies(serde_json::json!({ "min_agent_version": "newest" }));
+    assert_eq!(code, 400, "{body}");
+
+    // A machine without Docker, whose agent does not say its version: registered, but
+    // given no job, and the job says why.
+    let old = register(&server, "old-box", 1, &[]).unwrap();
+    let first = submit(&server, "https://github.com/acme/app.git");
+    assert!(old.next().unwrap().is_none());
+    let why = "no docker, its agent does not say its version, and 0.2.0 is required";
+    assert_eq!(noncompliant("old-box").as_deref(), Some(why));
+    assert_eq!(
+        waiting(&server, first),
+        Some(format!("old-box: not compliant ({why})"))
+    );
+
+    // A machine that complies takes it.
+    let mut compliant = registration("new-box", 1, &[]);
+    compliant.profile.capabilities = vec![
+        Capability {
+            name: runix_runner_agent::AGENT.into(),
+            available: true,
+            detail: "0.2.1".into(),
+        },
+        Capability {
+            name: "docker".into(),
+            available: true,
+            detail: "27.0".into(),
+        },
+    ];
+    let mut new = Client::new(&server);
+    new.register(&compliant).unwrap();
+    assert_eq!(noncompliant("new-box"), None);
+    assert_eq!(new.next().unwrap().expect("the job").task.pipeline, first);
+
+    // The version required raised while it runs: it is no longer given jobs either.
+    let (code, body) = policies(serde_json::json!({ "min_agent_version": "0.3" }));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        noncompliant("new-box").as_deref(),
+        Some("agent 0.2.1, older than 0.3")
+    );
+    let second = submit(&server, "https://github.com/acme/app.git");
+    assert!(old.next().unwrap().is_none());
+    let said = waiting(&server, second).unwrap();
+    assert!(
+        said.contains("new-box: not compliant (agent 0.2.1, older than 0.3)")
+            && said.contains("old-box: not compliant (no docker"),
+        "{said}"
+    );
+
+    // The policies lifted: the old machine takes it at once, as the new one is busy.
+    let (code, body) =
+        policies(serde_json::json!({ "runner_capabilities": [], "min_agent_version": "off" }));
+    assert_eq!(code, 200, "{body}");
+    assert!(agents().iter().all(|a| a.noncompliant.is_none()));
+    assert_eq!(old.next().unwrap().expect("the job").task.pipeline, second);
 }
