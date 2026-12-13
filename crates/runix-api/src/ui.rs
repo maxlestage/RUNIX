@@ -703,7 +703,11 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
                     esc(k.namespace.as_deref().unwrap_or("default"))
                 ),
                 (None, None) => String::new(),
-            },
+            } + &env
+                .service
+                .as_ref()
+                .map(|s| format!(" · the service {}", esc(&s.unit)))
+                .unwrap_or_default(),
             if env.verify.is_some() {
                 " · verified first"
             } else {

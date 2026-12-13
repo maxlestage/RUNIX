@@ -591,6 +591,7 @@ runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" -
 runix env set api --server http://127.0.0.1:7878 --docker ghcr.io/acme/api --publish 8080:80 --instances 2 --auto-rollback
 runix env set web --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --ssh deploy@web-1.example.org --ssh deploy@web-2.example.org:2222 --ssh-key DEPLOY_KEY --ssh-known-hosts KNOWN_HOSTS
 runix env set cluster --server http://127.0.0.1:7878 --kubernetes web --image ghcr.io/acme/web --namespace shop --container app --rollout-timeout 5m --kubeconfig KUBECONFIG_PROD --auto-rollback
+runix env set api --server http://127.0.0.1:7878 --deploy "./install.sh" --service api@.service --user-service --instances 2 --auto-rollback
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --after staging --window "mon-fri 09:00-17:00"
 runix env incidents --server http://127.0.0.1:7878
@@ -684,6 +685,16 @@ back the same way. Kubernetes rolls the pods itself: the strategy is `rolling`, 
 instance. `--kubeconfig SECRET` names the secret that holds the kubeconfig of the cluster
 (written for the time of the step only, readable by its owner alone; `--check` gets it
 too), else the one of the machine of the deployment is used.
+
+`--service UNIT` deploys a service of systemd: once `--deploy` put the version in place
+(it gets `RUNIX_WITH_VERSION`), the unit is reloaded and restarted (`systemctl
+daemon-reload`, `systemctl restart`), and only if that command succeeded; unless
+`--check` says otherwise, an instance is healthy when its unit is still active a second
+later. A template, `api@.service`, is one unit per instance (`api@1.service`,
+`api@2.service`…), which several instances on one machine need; `recreate` stops every
+unit of the service first. `--user-service` takes a unit of the user (`systemctl
+--user`) rather than one of the system, for which the user of the agent needs the right.
+With `--ssh`, all of it happens on the servers.
 
 Checks happen before and after: `--verify CMD` runs once at the commit of the release,
 as the job `verify`, before any instance (it gets `RUNIX_WITH_VERSION` and
