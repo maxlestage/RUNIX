@@ -584,6 +584,7 @@ runix release key --server http://127.0.0.1:7878
 runix release verify 1.2.0 --key runix-release.pub dist/app --server http://127.0.0.1:7878
 runix release lineage 1.2.0 --server http://127.0.0.1:7878
 runix release lineage --file ./app --server http://127.0.0.1:7878
+runix release compare 1.0.0 1.1.0 --server http://127.0.0.1:7878
 runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
@@ -633,6 +634,13 @@ changed on the disk of the server, a signature that no longer holds…), `·` it
 be checked (a draft is not signed yet, an artifact kept before signatures). Exit code
 1 when a link is broken. `--file` starts from a file, wherever it was found: the
 releases it is a file of, by its SHA-256, and their lineage.
+
+`runix release compare FROM TO` compares two releases, the first before the second:
+their commits, tests, SBOM packages and the environments each runs in now; the files
+added (`+`), removed (`-`) or changed (`~`, with their SHA-256 and size before and
+after; those the same are counted); the jobs whose result or tests differ; the tools
+whose version differs. Run in a clone that has both commits, it lists the commits
+between them too (50 at most). `--json` prints the answer of the server as it is.
 
 A deployment that fails opens an incident on its environment, or adds to the one open
 there: its timeline has the failure, the rollback that followed and how it ended, and a
