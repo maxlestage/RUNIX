@@ -587,6 +587,7 @@ runix release lineage --file ./app --server http://127.0.0.1:7878
 runix release compare 1.0.0 1.1.0 --server http://127.0.0.1:7878
 runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
+runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --verify "./migrations-dry-run.sh" --check "./check.sh"
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --after staging --window "mon-fri 09:00-17:00"
 runix env incidents --server http://127.0.0.1:7878
@@ -647,6 +648,13 @@ there: its timeline has the failure, the rollback that followed and how it ended
 deployment that brought the environment back. `runix env incidents` lists those not
 resolved (`--all` for every one); `runix env acknowledge ID` says someone is on it,
 `runix env resolve ID --note TEXT` resolves it. It is never closed by itself.
+
+Checks happen before and after: `--verify CMD` runs once at the commit of the release,
+as the job `verify`, before any instance (it gets `RUNIX_WITH_VERSION` and
+`RUNIX_WITH_ENVIRONMENT`); when it fails, the deployment fails with nothing deployed
+(`verify failed at step 2 (exit code 1): nothing was deployed`), and so it neither rolls
+back nor opens an incident. A rollback does not run it. `--check CMD` checks each
+instance once it is deployed: its health.
 
 A deployment can be conditional: with `--after staging` (again for each), a version
 goes to the environment only once it was deployed to staging with success; with

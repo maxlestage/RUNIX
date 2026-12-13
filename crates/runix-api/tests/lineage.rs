@@ -234,6 +234,7 @@ fn a_release_is_traced_from_its_commit_to_where_it_runs() {
         after: Vec::new(),
         window: None,
         deploy: "true".into(),
+        verify: None,
         check: None,
         stop: None,
         switch: None,

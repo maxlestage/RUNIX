@@ -110,6 +110,11 @@ pub struct Environment {
     /// when a plugin deploys.
     #[serde(default)]
     pub deploy: String,
+    /// Verifies, before anything is deployed, that a version may be (a command, run
+    /// once at the commit of the release, as the job `verify`, before every instance):
+    /// a failure fails the deployment with nothing deployed. Not for a rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
     /// Checks one instance after it is deployed: its health. A failure fails the
     /// deployment.
     #[serde(default)]
@@ -653,7 +658,18 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
         env.name
     );
     let mut out = format!("pipeline:\n  name: {}\n  jobs:\n", quote(&name));
+    // Verified first, when it says how: every job that would start first waits for it.
+    let verify = env
+        .verify
+        .as_deref()
+        .filter(|v| kind == Kind::Deploy && !v.trim().is_empty());
     let job = |out: &mut String, id: &str, needs: &[String], steps: &[String]| {
+        let gate = ["verify".to_owned()];
+        let needs = if needs.is_empty() && id != "verify" && verify.is_some() {
+            &gate[..]
+        } else {
+            needs
+        };
         out.push_str(&format!("    {id}:\n      runner: {}\n", env.runner));
         if !env.secrets.is_empty() {
             out.push_str(&format!("      secrets: [{}]\n", env.secrets.join(", ")));
@@ -677,6 +693,23 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
         }
         steps
     };
+    if let Some(command) = verify {
+        let values = values(version, &env.name, None, None);
+        let with: Vec<String> = values
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", quote(v)))
+            .collect();
+        job(
+            &mut out,
+            "verify",
+            &[],
+            &[format!(
+                "        - run: {}\n          with: {{ {} }}\n",
+                quote(command),
+                with.join(", ")
+            )],
+        );
+    }
     let n = env.instances.max(1);
     match env.strategy {
         Strategy::Rolling => {
@@ -814,6 +847,7 @@ mod tests {
             instances: 3,
             waves: Vec::new(),
             deploy: "./deploy.sh \"$RUNIX_WITH_INSTANCE\"".into(),
+            verify: None,
             check: Some("curl -f http://localhost/health".into()),
             stop: Some("./stop.sh".into()),
             switch: Some("./switch.sh $RUNIX_WITH_SLOT".into()),
@@ -878,6 +912,43 @@ mod tests {
             .iter()
             .map(|(id, job)| (id.clone(), job.depends_on.clone()))
             .collect()
+    }
+
+    #[test]
+    fn a_deployment_is_verified_before_anything_is_deployed() {
+        for strategy in [
+            Strategy::Rolling,
+            Strategy::Recreate,
+            Strategy::BlueGreen,
+            Strategy::Canary,
+            Strategy::Progressive,
+        ] {
+            let mut e = env(strategy);
+            e.verify = Some("./verify.sh".into());
+            let text = workflow(&e, "1.2.0", Kind::Deploy);
+            let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+            let before = jobs(strategy);
+            let gated: Vec<(&String, &Vec<String>)> =
+                wf.jobs.iter().map(|(id, j)| (id, &j.depends_on)).collect();
+            // First, needing nothing; every job that started first before waits for it.
+            assert_eq!(gated[0], (&"verify".to_string(), &Vec::new()), "{text}");
+            for (id, needs) in &gated[1..] {
+                let was = &before.iter().find(|(b, _)| b == *id).unwrap().1;
+                if was.is_empty() {
+                    assert_eq!(*needs, &["verify"], "{strategy:?} {id}");
+                } else {
+                    assert_eq!(*needs, was, "{strategy:?} {id}");
+                }
+            }
+            let plan = runix_workflow::plan(&wf, &Default::default());
+            let runix_workflow::Action::Run { command, .. } = &plan.jobs[0].actions[1] else {
+                panic!()
+            };
+            assert_eq!(command, "./verify.sh");
+            // A rollback is never held back by it.
+            let back = workflow(&e, "1.1.0", Kind::Rollback);
+            assert!(!back.contains("verify"), "{back}");
+        }
     }
 
     #[test]
