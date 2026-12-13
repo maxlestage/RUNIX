@@ -1485,8 +1485,10 @@ fn servers_are_deployed_through_ssh() {
     let (_, body) = api.post(
         protocol::PIPELINES,
         &Submit {
-            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: 'true'\n"
-                .into(),
+            workflow: format!(
+                "jobs:\n  build:\n    runner: {}\n    steps:\n      - run: 'true'\n",
+                std::env::consts::OS
+            ),
             source,
             branch: Some("main".into()),
             tag: None,
