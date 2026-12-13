@@ -679,7 +679,18 @@ none may be one of those. The release is not published, and each package refused
 named with its licence (`pkg:npm/gpl-thing@1.0.0 (GPL-3.0-only: not allowed)`). Either
 list needs an SBOM, as `--require-sbom` does. They take SPDX ids, never expressions.
 
-These policies (the licences too), `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
+```sh
+runix server --min-tests 25 --min-coverage 80
+```
+
+The thresholds of the tests: with `--min-tests N`, the jobs of its pipeline reported at
+least N passing tests (`tests:` steps; skipped and failed ones do not count); with
+`--min-coverage PERCENT`, they covered that share of their lines, all their reports
+together (`coverage:` steps), and a pipeline without a coverage report is refused. The
+refusal says how many tests passed, or how many lines were covered (`pipeline #12
+covered 70.0% of its lines (7 of 10), below the 80% required`).
+
+These policies (the licences and the thresholds too, `0` to turn one off), `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
 change while the server runs, at once:
 
 ```sh

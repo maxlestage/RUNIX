@@ -58,6 +58,9 @@ pub struct ServerOptions {
     /// `--allow-licenses`, `--deny-licenses`.
     pub allow_licenses: Vec<String>,
     pub deny_licenses: Vec<String>,
+    /// `--min-tests`, `--min-coverage`.
+    pub min_tests: Option<u64>,
+    pub min_coverage: Option<u8>,
     pub require_signed_artifacts: bool,
     pub isolate_forks: bool,
     /// `--fork-network`: `none` or `restricted`.
@@ -151,6 +154,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         block_leaks,
         allow_licenses,
         deny_licenses,
+        min_tests,
+        min_coverage,
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -252,6 +257,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         osv,
         block_leaks,
         licenses,
+        min_tests: min_tests.filter(|n| *n > 0),
+        min_coverage,
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -3737,6 +3744,15 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             }
         );
         println!("deny-licenses             {}", ids(&p.deny_licenses));
+        let or_off = |n: Option<String>| n.unwrap_or_else(|| "off".to_owned());
+        println!(
+            "min-tests                 {}",
+            or_off(p.min_tests.map(|n| n.to_string()))
+        );
+        println!(
+            "min-coverage              {}",
+            or_off(p.min_coverage.map(|n| format!("{n}%")))
+        );
     };
     let result = match command {
         C::List { json: true, .. } => api.get(protocol::POLICIES).and_then(print_json),
@@ -3753,6 +3769,8 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             public_badges,
             allow_licenses,
             deny_licenses,
+            min_tests,
+            min_coverage,
             ..
         } => {
             let list =
@@ -3785,6 +3803,8 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                 public_badges,
                 allow_licenses,
                 deny_licenses,
+                min_tests,
+                min_coverage,
             };
             if set == protocol::SetPolicies::default() {
                 eprintln!(

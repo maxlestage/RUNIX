@@ -4868,6 +4868,13 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     );
     let set = run(&["policy", "set", "--allow-licenses", "none"]);
     assert!(set.contains("allow-licenses            any"), "{set}");
+    // The thresholds of the tests a release needs.
+    let set = run(&["policy", "set", "--min-tests", "25", "--min-coverage", "80"]);
+    assert!(set.contains("min-tests                 25"), "{set}");
+    assert!(set.contains("min-coverage              80%"), "{set}");
+    let set = run(&["policy", "set", "--min-tests", "0"]);
+    assert!(set.contains("min-tests                 off"), "{set}");
+    assert!(set.contains("min-coverage              80%"), "{set}");
     assert!(
         set.contains("deny-licenses             GPL-3.0-only"),
         "{set}"
@@ -4893,7 +4900,12 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     let out = bin()
         .args(["server", "--listen", "127.0.0.1:0", "--data"])
         .arg(dir.join("refused-data"))
-        .args(["--allow-licenses", "MIT,(Apache-2.0"])
+        .args([
+            "--allow-licenses",
+            "MIT,(Apache-2.0",
+            "--min-coverage",
+            "60",
+        ])
         .env("NO_COLOR", "1")
         .env("RUNIX_TOKEN", TOKEN)
         .output()

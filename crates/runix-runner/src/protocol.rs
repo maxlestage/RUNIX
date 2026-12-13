@@ -980,6 +980,12 @@ pub struct Policies {
     /// Nor with a package under one of these licences.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_licenses: Vec<String>,
+    /// Nor unless its pipeline reported at least this many passing tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tests: Option<u64>,
+    /// Nor unless its pipeline covered this share of its lines, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_coverage: Option<u8>,
 }
 
 /// A change of the security policies: only those it names change.
@@ -1004,6 +1010,12 @@ pub struct SetPolicies {
     /// The licences refused; an empty list: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_licenses: Option<Vec<String>>,
+    /// The passing tests a release needs; 0: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tests: Option<u64>,
+    /// The coverage a release needs, in percent; 0: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_coverage: Option<u8>,
 }
 
 /// The quota of an organisation, set while the server runs (`PUT

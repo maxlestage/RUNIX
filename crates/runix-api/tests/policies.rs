@@ -257,7 +257,7 @@ fn a_policy_changed_is_kept_over_a_restart() {
     let (status, body) = set(
         &server,
         TOKEN,
-        &serde_json::json!({ "require_sbom": false, "isolate_forks": true, "deny_licenses": ["GPL-3.0-only", "AGPL-3.0-only"] }),
+        &serde_json::json!({ "require_sbom": false, "isolate_forks": true, "deny_licenses": ["GPL-3.0-only", "AGPL-3.0-only"], "min_coverage": 75 }),
     );
     assert_eq!(status, 200, "{body}");
     drop(first);
@@ -271,6 +271,7 @@ fn a_policy_changed_is_kept_over_a_restart() {
             require_sbom: false,
             isolate_forks: true,
             deny_licenses: vec!["GPL-3.0-only".into(), "AGPL-3.0-only".into()],
+            min_coverage: Some(75),
             ..Policies::default()
         }
     );

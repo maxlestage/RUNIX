@@ -143,6 +143,11 @@ pub struct Policy {
     /// Nor with a package of its SBOM whose licence this refuses (`allow`: only those;
     /// `deny`: none of those).
     pub licenses: runix_security::licenses::Policy,
+    /// Nor unless its pipeline reported at least this many passing tests (`tests:`).
+    pub min_tests: Option<u64>,
+    /// Nor unless the lines its pipeline covered (`coverage:`, all its jobs together)
+    /// reach this share, in percent.
+    pub min_coverage: Option<u8>,
     /// An artifact is served, and a release holding it published, only when the
     /// signature the server made of it when it received it still holds.
     pub require_signed_artifacts: bool,
@@ -266,6 +271,8 @@ impl Default for Policy {
             osv: "https://api.osv.dev".into(),
             block_leaks: false,
             licenses: runix_security::licenses::Policy::default(),
+            min_tests: None,
+            min_coverage: None,
             require_signed_artifacts: false,
             isolate_forks: false,
             fork_network: None,

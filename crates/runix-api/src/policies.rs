@@ -1,6 +1,7 @@
 //! The security policies, changed while the server runs: those a release needs to be
 //! published (an SBOM, no known vulnerability at or above a level, no leaked credential,
-//! signed artifacts, the licences of its packages allowed), the jobs of forks only in a container, the badges public. The
+//! signed artifacts, the licences of its packages allowed, enough tests passed and lines
+//! covered), the jobs of forks only in a container, the badges public. The
 //! server starts with those of its options; a policy changed is kept in PostgreSQL and
 //! wins over them at the next start. Every change goes into the audit trail, with what
 //! changed.
@@ -25,6 +26,8 @@ pub(crate) struct Rules {
     pub(crate) isolate_forks: bool,
     pub(crate) public_badges: bool,
     pub(crate) licenses: runix_security::licenses::Policy,
+    pub(crate) min_tests: Option<u64>,
+    pub(crate) min_coverage: Option<u8>,
 }
 
 impl Rules {
@@ -38,6 +41,8 @@ impl Rules {
             isolate_forks: policy.isolate_forks,
             public_badges: policy.public_badges,
             licenses: policy.licenses.clone(),
+            min_tests: policy.min_tests,
+            min_coverage: policy.min_coverage,
         }
     }
 
@@ -51,6 +56,8 @@ impl Rules {
             public_badges: self.public_badges,
             allow_licenses: self.licenses.allow.clone(),
             deny_licenses: self.licenses.deny.clone(),
+            min_tests: self.min_tests,
+            min_coverage: self.min_coverage,
         }
     }
 
@@ -85,6 +92,33 @@ impl Rules {
             }
             "allow_licenses" => self.licenses.allow = ids(name, value)?,
             "deny_licenses" => self.licenses.deny = ids(name, value)?,
+            // 0, or off: none.
+            "min_tests" => {
+                self.min_tests = match value {
+                    Value::Null => None,
+                    Value::String(off) if off == "off" => None,
+                    _ => Some(
+                        value
+                            .as_u64()
+                            .ok_or_else(|| format!("{name}: a number of tests, or off"))?,
+                    )
+                    .filter(|n| *n > 0),
+                }
+            }
+            "min_coverage" => {
+                self.min_coverage = match value {
+                    Value::Null => None,
+                    Value::String(off) if off == "off" => None,
+                    _ => Some(
+                        value
+                            .as_u64()
+                            .and_then(|p| u8::try_from(p).ok())
+                            .filter(|p| *p <= 100)
+                            .ok_or_else(|| format!("{name}: a percentage, 0 to 100, or off"))?,
+                    )
+                    .filter(|p| *p > 0),
+                }
+            }
             _ => return Err(format!("no policy named {name}")),
         }
         Ok(())
@@ -137,6 +171,8 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
         ("public_badges", set.public_badges.map(Value::from)),
         ("allow_licenses", set.allow_licenses.map(Value::from)),
         ("deny_licenses", set.deny_licenses.map(Value::from)),
+        ("min_tests", set.min_tests.map(Value::from)),
+        ("min_coverage", set.min_coverage.map(Value::from)),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -242,5 +278,16 @@ mod tests {
         assert!(rules.licenses.deny.is_empty());
         rules.apply("allow_licenses", &json!([])).unwrap();
         assert!(rules.licenses.is_empty());
+        // Thresholds: 0, or off, for none.
+        rules.apply("min_tests", &json!(25)).unwrap();
+        rules.apply("min_coverage", &json!(80)).unwrap();
+        assert_eq!((rules.min_tests, rules.min_coverage), (Some(25), Some(80)));
+        for wrong in [json!(101), json!(-1), json!(79.5), json!("eighty")] {
+            assert!(rules.apply("min_coverage", &wrong).is_err(), "{wrong}");
+        }
+        assert!(rules.apply("min_tests", &json!(-3)).is_err());
+        rules.apply("min_tests", &json!(0)).unwrap();
+        rules.apply("min_coverage", &json!("off")).unwrap();
+        assert_eq!((rules.min_tests, rules.min_coverage), (None, None));
     }
 }
