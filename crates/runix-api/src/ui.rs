@@ -884,6 +884,29 @@ pub(crate) async fn tests(
         }
         body.push_str("</ul>");
     }
+    if !report.unneeded.is_empty() {
+        body.push_str("<h2>Possibly useless</h2><p class=\"meta\">Tests that never run, or are reported twice: to look at, RUNIX removes nothing.</p><ul class=\"list\">");
+        for u in &report.unneeded {
+            let _ = write!(
+                body,
+                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+                esc(&u.test)
+            );
+            badge(
+                &mut body,
+                match u.why {
+                    runix_tests::Why::Skipped { .. } => ("off", "never runs"),
+                    runix_tests::Why::Duplicate { .. } => ("wait", "duplicate"),
+                },
+            );
+            let _ = write!(
+                body,
+                "</div><p class=\"meta\">{}</p></li>",
+                esc(&u.why.to_string())
+            );
+        }
+        body.push_str("</ul>");
+    }
     if let Some(e) = &report.estimate {
         let _ = write!(
             body,
