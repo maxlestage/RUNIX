@@ -10,7 +10,9 @@
 //! - **flaky** tests: with the same code (the same commit, nothing uncommitted), they
 //!   passed once and failed another time;
 //! - **slow** tests: the slowest of the last run;
-//! - **duration regressions**: a test much slower than it used to be.
+//! - **duration regressions**: a test much slower than it used to be;
+//! - **parallelism**: how many shards the tests of the last run would split into
+//!   with a real gain, how long each would take, and which tests go in which.
 
 pub mod coverage;
 
@@ -347,6 +349,121 @@ pub fn coverage_trend(runs: &[(u32, coverage::Coverage)]) -> Option<CoverageTren
     Some(trend)
 }
 
+/// The most shards a suggestion of parallelism looks at.
+pub const MAX_SHARDS: usize = 8;
+
+/// One more shard is worth it only when it cuts the time of the longest by this share.
+const WORTH_A_SHARD: f64 = 0.10;
+
+/// One shard of a split of the tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shard {
+    /// The sum of the durations of its tests.
+    pub duration: Duration,
+    /// Its tests (`suite::name`), the longest first.
+    pub tests: Vec<String>,
+}
+
+impl Shard {
+    /// How many tests it has: `1 test`, `3 tests`.
+    pub fn count(&self) -> String {
+        match self.tests.len() {
+            1 => "1 test".to_owned(),
+            n => format!("{n} tests"),
+        }
+    }
+
+    /// Its first `count` tests, and how many more there are.
+    pub fn brief(&self, count: usize) -> String {
+        let mut text = self
+            .tests
+            .iter()
+            .take(count)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.tests.len() > count {
+            text.push_str(&format!(" and {} more", self.tests.len() - count));
+        }
+        text
+    }
+}
+
+/// How the tests of a run would split into shards run side by side.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parallelism {
+    pub run: u32,
+    /// The tests that ran (not skipped), and their durations added up.
+    pub tests: usize,
+    pub total: Duration,
+    /// The longest test: no split goes below it.
+    pub longest: Duration,
+    /// For 1 to [`MAX_SHARDS`] shards (no more than there are tests), how long the
+    /// longest shard would take.
+    pub options: Vec<(usize, Duration)>,
+    /// The suggested number: the last one that cut that time by a tenth at least.
+    pub shards: usize,
+    /// The split it suggests, the longest shard first.
+    pub split: Vec<Shard>,
+}
+
+/// The tests split in `count` shards: each test, the longest first, goes to the
+/// shard that has the least to do so far (a split within 4/3 of the best one).
+fn split(cases: &[&TestCase], count: usize) -> Vec<Shard> {
+    let mut shards = vec![
+        Shard {
+            duration: Duration::ZERO,
+            tests: Vec::new(),
+        };
+        count
+    ];
+    for case in cases {
+        let Some(least) = shards.iter_mut().min_by_key(|s| s.duration) else {
+            break;
+        };
+        least.duration += case.duration;
+        least.tests.push(case.key());
+    }
+    shards.retain(|s| !s.tests.is_empty());
+    shards.sort_by_key(|s| std::cmp::Reverse(s.duration));
+    shards
+}
+
+/// The parallelism the tests of `run` suggest, or nothing when none of them took any
+/// time.
+pub fn parallelism(run: &Run) -> Option<Parallelism> {
+    let mut cases: Vec<&TestCase> = run
+        .cases
+        .iter()
+        .filter(|c| c.outcome != Outcome::Skipped)
+        .collect();
+    cases.sort_by(|a, b| b.duration.cmp(&a.duration).then(a.key().cmp(&b.key())));
+    let total: Duration = cases.iter().map(|c| c.duration).sum();
+    if total.is_zero() {
+        return None;
+    }
+    let options: Vec<(usize, Duration)> = (1..=MAX_SHARDS.min(cases.len()))
+        .map(|n| (n, split(&cases, n)[0].duration))
+        .collect();
+    let mut shards = 1;
+    for pair in options.windows(2) {
+        let ((_, was), (n, is)) = (pair[0], pair[1]);
+        if is.as_secs_f64() > was.as_secs_f64() * (1.0 - WORTH_A_SHARD) {
+            break;
+        }
+        shards = n;
+    }
+    Some(Parallelism {
+        run: run.run,
+        tests: cases.len(),
+        total,
+        longest: cases[0].duration,
+        options,
+        shards,
+        split: split(&cases, shards),
+    })
+}
+
 /// What the memory of the tests says, over some runs (the latest first).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -363,6 +480,9 @@ pub struct Report {
     /// The coverage of the latest run that had a report of it, and whether it dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<CoverageTrend>,
+    /// How the tests of the latest run would split into shards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelism: Option<Parallelism>,
 }
 
 /// The report of `runs`, the latest first.
@@ -383,6 +503,7 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
         slowest: slowest(&latest.cases, slow).into_iter().cloned().collect(),
         flaky: flaky(runs),
         coverage: None,
+        parallelism: parallelism(latest),
         regressions: regressions(runs),
     }
 }
@@ -453,6 +574,68 @@ more</error></testcase></testsuite></testsuites>"#;
             duration: Duration::from_millis(ms),
             message: None,
         }
+    }
+
+    #[test]
+    fn the_tests_split_in_the_shards_worth_having() {
+        let ms = Duration::from_millis;
+        let run = |cases: Vec<TestCase>| Run {
+            run: 7,
+            commit: None,
+            cases,
+        };
+        let p = parallelism(&run(vec![
+            case("e", Outcome::Passed, 1000),
+            case("a", Outcome::Passed, 4000),
+            case("c", Outcome::Failed, 2000),
+            case("skipped", Outcome::Skipped, 9000),
+            case("b", Outcome::Passed, 3000),
+            case("d", Outcome::Passed, 2000),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (p.run, p.tests, p.total, p.longest),
+            (7, 5, ms(12000), ms(4000))
+        );
+        assert_eq!(
+            p.options,
+            vec![
+                (1, ms(12000)),
+                (2, ms(6000)),
+                (3, ms(4000)),
+                (4, ms(4000)),
+                (5, ms(4000))
+            ]
+        );
+        assert_eq!(p.shards, 3);
+        let split: Vec<(Duration, Vec<&str>)> = p
+            .split
+            .iter()
+            .map(|s| (s.duration, s.tests.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            split,
+            vec![
+                (ms(4000), vec!["s::a"]),
+                (ms(4000), vec!["s::b", "s::e"]),
+                (ms(4000), vec!["s::c", "s::d"]),
+            ]
+        );
+        // One test takes nearly all the time: no split is worth it.
+        let p = parallelism(&run(vec![
+            case("long", Outcome::Passed, 10000),
+            case("short", Outcome::Passed, 100),
+        ]))
+        .unwrap();
+        assert_eq!(p.shards, 1);
+        assert_eq!(p.split.len(), 1);
+        assert_eq!(p.split[0].tests, vec!["s::long", "s::short"]);
+        assert_eq!(p.split[0].brief(1), "s::long and 1 more");
+        assert_eq!(p.split[0].brief(2), "s::long, s::short");
+        assert_eq!(p.split[0].count(), "2 tests");
+        // Nothing that took any time: nothing to say.
+        assert!(parallelism(&run(vec![case("x", Outcome::Skipped, 5)])).is_none());
+        assert!(analyze(&[], 3).parallelism.is_none());
     }
 
     #[test]

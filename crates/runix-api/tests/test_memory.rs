@@ -1,6 +1,7 @@
 //! The memory of the tests on a real server: reports from a real agent, flaky tests
 //! found across pipelines of the same commit, filtered by branch and runner; and the
-//! coverage of the last pipeline against the one before, its drop and where.
+//! coverage of the last pipeline against the one before, its drop and where, and
+//! the shards its tests would split into.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -185,6 +186,24 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     let dropped = coverage.dropped.expect("a drop");
     assert!((dropped - 4.0 / 15.0 * 100.0).abs() < 1e-9, "{dropped}");
     assert_eq!(coverage.files, [("src/app.rs".to_owned(), 80.0, 40.0)]);
+    // Two tests, one taking nearly all the time: no split worth it.
+    let parallelism = report.parallelism.clone().expect("the parallelism");
+    let ms = Duration::from_millis;
+    assert_eq!(
+        (
+            parallelism.run,
+            parallelism.tests,
+            parallelism.total,
+            parallelism.longest
+        ),
+        (3, 2, ms(310), ms(300))
+    );
+    assert_eq!(parallelism.options, [(1, ms(310)), (2, ms(300))]);
+    assert_eq!(parallelism.shards, 1);
+    assert_eq!(
+        parallelism.split[0].tests,
+        ["test › app::login", "test › app::health"]
+    );
 
     // Filters: another branch, another runner: nothing.
     let other: runix_tests::Report = get_json(&server, &format!("{}?branch=dev", protocol::TESTS));
@@ -235,6 +254,13 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
             && html.contains("down 26.7 points since #2")
             && html.contains("src/app.rs")
             && html.contains("80.0% → 40.0%"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Parallelism")
+            && html.contains("2 tests, 0.3s in all")
+            && html.contains("no split worth it")
+            && html.contains("1: 0.3s · 2: 0.3s"),
         "{html}"
     );
     let mut job = http()

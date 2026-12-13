@@ -5250,6 +5250,40 @@ pub(crate) fn print_tests(report: &runix_tests::Report, paint: &Paint) -> ExitCo
             println!("  {path} · {was:.1}% → {is:.1}%");
         }
     }
+    if let Some(p) = &report.parallelism {
+        let options = p
+            .options
+            .iter()
+            .map(|(n, d)| format!("{n}: {}", seconds(*d)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if p.shards > 1 {
+            println!(
+                "⇉ parallelism: {} tests, {} in all · {} shards would take {} at most · longest test {} ({options})",
+                p.tests,
+                seconds(p.total),
+                p.shards,
+                seconds(p.split[0].duration),
+                seconds(p.longest)
+            );
+            for (i, shard) in p.split.iter().enumerate() {
+                println!(
+                    "  shard {} · {} · {} · {}",
+                    i + 1,
+                    seconds(shard.duration),
+                    shard.count(),
+                    shard.brief(3)
+                );
+            }
+        } else {
+            println!(
+                "⇉ parallelism: {} tests, {} in all · no split worth it, the longest test takes {} ({options})",
+                p.tests,
+                seconds(p.total),
+                seconds(p.longest)
+            );
+        }
+    }
     if s.failed > 0 {
         ExitCode::FAILURE
     } else {
