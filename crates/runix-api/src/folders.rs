@@ -30,7 +30,7 @@ pub(crate) fn now() -> u64 {
     runix_runner::protocol::now_millis()
 }
 
-fn bytes(size: u64) -> String {
+pub(crate) fn bytes(size: u64) -> String {
     match size {
         0..1_000 => format!("{size} B"),
         1_000..1_000_000 => format!("{:.1} kB", size as f64 / 1e3),
