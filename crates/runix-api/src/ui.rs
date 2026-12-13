@@ -687,10 +687,15 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
         }
         let _ = write!(
             body,
-            "</div><p class=\"meta\">{} instance{} on {}{}{}</p><ul class=\"files\">",
+            "</div><p class=\"meta\">{} instance{} on {}{}{}{}</p><ul class=\"files\">",
             env.instances,
             if env.instances == 1 { "" } else { "s" },
             esc(&env.runner),
+            if env.verify.is_some() {
+                " · verified first"
+            } else {
+                ""
+            },
             if env.approval { " · approval" } else { "" },
             if env.auto_rollback {
                 " · rolls back by itself"
