@@ -61,6 +61,9 @@ pub struct ServerOptions {
     /// `--min-tests`, `--min-coverage`.
     pub min_tests: Option<u64>,
     pub min_coverage: Option<u8>,
+    /// `--runner-capabilities`, `--min-agent-version`.
+    pub runner_capabilities: Vec<String>,
+    pub min_agent_version: Option<String>,
     pub require_signed_artifacts: bool,
     pub isolate_forks: bool,
     /// `--fork-network`: `none` or `restricted`.
@@ -156,6 +159,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         deny_licenses,
         min_tests,
         min_coverage,
+        runner_capabilities,
+        min_agent_version,
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -251,6 +256,15 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(v) = &min_agent_version
+        && runix_api::parse_version(v).is_none()
+    {
+        eprintln!(
+            "{} --min-agent-version: `{v}` is not a version (0.2.0)",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
     let policy = runix_api::Policy {
         require_sbom,
         block_vulnerabilities: block,
@@ -259,6 +273,12 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         licenses,
         min_tests: min_tests.filter(|n| *n > 0),
         min_coverage,
+        runner_capabilities: runner_capabilities
+            .into_iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect(),
+        min_agent_version,
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -3753,6 +3773,11 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             "min-coverage              {}",
             or_off(p.min_coverage.map(|n| format!("{n}%")))
         );
+        println!("runner-capabilities       {}", ids(&p.runner_capabilities));
+        println!(
+            "min-agent-version         {}",
+            or_off(p.min_agent_version.clone())
+        );
     };
     let result = match command {
         C::List { json: true, .. } => api.get(protocol::POLICIES).and_then(print_json),
@@ -3771,6 +3796,8 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             deny_licenses,
             min_tests,
             min_coverage,
+            runner_capabilities,
+            min_agent_version,
             ..
         } => {
             let list =
@@ -3805,6 +3832,15 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                 deny_licenses,
                 min_tests,
                 min_coverage,
+                runner_capabilities: runner_capabilities.map(|list| match list.trim() {
+                    "none" => Vec::new(),
+                    list => list
+                        .split(',')
+                        .map(|c| c.trim().to_owned())
+                        .filter(|c| !c.is_empty())
+                        .collect(),
+                }),
+                min_agent_version,
             };
             if set == protocol::SetPolicies::default() {
                 eprintln!(
@@ -3903,6 +3939,9 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         let mut state = vec![if a.online { "online" } else { "offline" }.to_owned()];
         if a.paused {
             state.push("paused".into());
+        }
+        if let Some(why) = &a.noncompliant {
+            state.push(format!("not compliant: {why}"));
         }
         if !a.organisations.is_empty() {
             state.push(format!("reserved to {}", a.organisations.join(", ")));

@@ -47,6 +47,7 @@ mod folders;
 mod openapi;
 mod pages;
 mod policies;
+pub use policies::parse_version;
 mod projects;
 mod pypi;
 mod registry;
@@ -148,6 +149,10 @@ pub struct Policy {
     /// Nor unless the lines its pipeline covered (`coverage:`, all its jobs together)
     /// reach this share, in percent.
     pub min_coverage: Option<u8>,
+    /// A real runner is given jobs only when it has these capabilities.
+    pub runner_capabilities: Vec<String>,
+    /// Nor unless its agent is at least this version.
+    pub min_agent_version: Option<String>,
     /// An artifact is served, and a release holding it published, only when the
     /// signature the server made of it when it received it still holds.
     pub require_signed_artifacts: bool,
@@ -273,6 +278,8 @@ impl Default for Policy {
             licenses: runix_security::licenses::Policy::default(),
             min_tests: None,
             min_coverage: None,
+            runner_capabilities: Vec::new(),
+            min_agent_version: None,
             require_signed_artifacts: false,
             isolate_forks: false,
             fork_network: None,
@@ -305,6 +312,9 @@ struct Agent {
     seq: u64,
     /// It takes no new job; it finishes those it runs.
     paused: bool,
+    /// Why it does not comply with the policies of the server, if it does not: it takes
+    /// no new job. Worked out again from its profile whenever they change.
+    noncompliant: Option<String>,
     /// What its machine used at its last heartbeat.
     machine: Option<protocol::MachineLoad>,
     /// Its own log: what it said (sent with its heartbeats) and what the server noted
@@ -358,7 +368,9 @@ impl Agent {
     /// Why it may not take the jobs of `organisation`, if it may not: it is paused, or
     /// reserved to others.
     fn refusal(&self, organisation: &str) -> Option<String> {
-        if self.paused {
+        if let Some(why) = &self.noncompliant {
+            Some(format!("{}: not compliant ({why})", self.name))
+        } else if self.paused {
             Some(format!("{}: paused", self.name))
         } else if !self.organisations.is_empty()
             && !self.organisations.iter().any(|o| o == organisation)
@@ -380,7 +392,7 @@ impl Agent {
 
     /// Some jobs are not for it.
     fn restricted(&self) -> bool {
-        self.paused || !self.organisations.is_empty()
+        self.paused || self.noncompliant.is_some() || !self.organisations.is_empty()
     }
 
     fn row(&self) -> AgentRow {
@@ -816,6 +828,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             organisations: row.organisations,
             seq: row.seq,
             paused: row.paused,
+            noncompliant: None,
             machine: None,
             log: std::collections::VecDeque::new(),
             // Online from now, as it is taken to be.
@@ -1949,6 +1962,28 @@ fn with_reserved(mut reasons: Vec<String>, kept: &[Slot], others: Vec<String>) -
     reasons
 }
 
+impl Inner {
+    /// Whether each real agent complies with the policies `rules` of its runners, as
+    /// its profile says; what changed, noted in its log. A simulated machine runs no
+    /// real job: it is not held to them.
+    pub(crate) fn comply(&mut self, rules: &policies::Rules) {
+        for agent in &mut self.agents {
+            let now = if is_simulated(agent) {
+                None
+            } else {
+                policies::compliance(rules, &agent.profile)
+            };
+            if now != agent.noncompliant {
+                match &now {
+                    Some(why) => agent.note(format!("not compliant: {why}; it is given no job")),
+                    None => agent.note("compliant again: it is given jobs"),
+                }
+                agent.noncompliant = now;
+            }
+        }
+    }
+}
+
 /// An agent of a machine that is not there: it only plays simulated jobs.
 fn is_simulated(agent: &Agent) -> bool {
     agent.profile.machine.execution == "simulated"
@@ -2148,6 +2183,7 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         organisations,
         seq,
         paused: false,
+        noncompliant: None,
         machine: None,
         log: std::collections::VecDeque::new(),
         online_since: Some(epoch_millis(SystemTime::now())),
@@ -2161,6 +2197,7 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         );
         agent.note(note);
     }
+    inner.comply(&server.rules());
     server.persist(&mut inner).await;
     Json(Registered {
         agent: id,
@@ -2221,9 +2258,11 @@ async fn next(
         Ok(i) => i,
         Err(refusal) => return refusal.into_response(),
     };
+    inner.comply(&server.rules());
     if inner.agents[me].running.len() >= inner.agents[me].capacity
         || inner.sidelined(me)
         || inner.agents[me].paused
+        || inner.agents[me].noncompliant.is_some()
     {
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -4085,6 +4124,7 @@ fn agent_view(a: &Agent, now: Instant) -> AgentView {
         last_seen: now.duration_since(a.last_seen).as_secs(),
         organisations: a.organisations.clone(),
         paused: a.paused,
+        noncompliant: a.noncompliant.clone(),
         machine: a.machine.clone(),
         presence: a.online_periods(epoch_millis(SystemTime::now())),
     }

@@ -28,6 +28,8 @@ pub(crate) struct Rules {
     pub(crate) licenses: runix_security::licenses::Policy,
     pub(crate) min_tests: Option<u64>,
     pub(crate) min_coverage: Option<u8>,
+    pub(crate) runner_capabilities: Vec<String>,
+    pub(crate) min_agent_version: Option<String>,
 }
 
 impl Rules {
@@ -43,6 +45,8 @@ impl Rules {
             licenses: policy.licenses.clone(),
             min_tests: policy.min_tests,
             min_coverage: policy.min_coverage,
+            runner_capabilities: policy.runner_capabilities.clone(),
+            min_agent_version: policy.min_agent_version.clone(),
         }
     }
 
@@ -58,6 +62,8 @@ impl Rules {
             deny_licenses: self.licenses.deny.clone(),
             min_tests: self.min_tests,
             min_coverage: self.min_coverage,
+            runner_capabilities: self.runner_capabilities.clone(),
+            min_agent_version: self.min_agent_version.clone(),
         }
     }
 
@@ -105,6 +111,43 @@ impl Rules {
                     .filter(|n| *n > 0),
                 }
             }
+            "runner_capabilities" => {
+                let Value::Array(items) = value else {
+                    return Err(format!("{name}: a list of capabilities"));
+                };
+                let mut names: Vec<String> = Vec::new();
+                for item in items {
+                    let capability = item
+                        .as_str()
+                        .map(|c| c.trim().to_owned())
+                        .filter(|c| {
+                            !c.is_empty()
+                                && c.chars()
+                                    .all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch))
+                        })
+                        .ok_or_else(|| {
+                            format!("{name}: `{item}` is not the name of a capability (docker, git…)")
+                        })?;
+                    if !names.contains(&capability) {
+                        names.push(capability);
+                    }
+                }
+                self.runner_capabilities = names;
+            }
+            "min_agent_version" => {
+                self.min_agent_version = match value {
+                    Value::Null => None,
+                    Value::String(off) if off == "off" => None,
+                    Value::String(version) if parse_version(version).is_some() => {
+                        Some(version.trim().to_owned())
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{name}: a version (0.2.0), or off, not {value}"
+                        ));
+                    }
+                }
+            }
             "min_coverage" => {
                 self.min_coverage = match value {
                     Value::Null => None,
@@ -123,6 +166,46 @@ impl Rules {
         }
         Ok(())
     }
+}
+
+/// `1`, `1.2`, `1.2.3` (a pre-release or build after `-` or `+` is left out): the
+/// numbers, as many as three, the missing ones 0.
+pub fn parse_version(text: &str) -> Option<[u64; 3]> {
+    let core = text.trim().split(['-', '+']).next()?;
+    let mut numbers = [0u64; 3];
+    for (at, part) in core.split('.').enumerate() {
+        *numbers.get_mut(at)? = part.parse().ok()?;
+    }
+    Some(numbers)
+}
+
+/// Why a runner whose machine is `profile` does not comply with the policies of the
+/// runners, if it does not: the capabilities it lacks, its agent too old or of an
+/// unknown version.
+pub(crate) fn compliance(rules: &Rules, profile: &runix_runner_agent::Profile) -> Option<String> {
+    let mut why: Vec<String> = rules
+        .runner_capabilities
+        .iter()
+        .filter(|c| !profile.has(c))
+        .map(|c| format!("no {c}"))
+        .collect();
+    if let Some(least) = &rules.min_agent_version {
+        let version = profile
+            .capabilities
+            .iter()
+            .find(|c| c.name == runix_runner_agent::AGENT && c.available)
+            .map(|c| c.detail.as_str());
+        match version.and_then(|v| parse_version(v).map(|n| (v, n))) {
+            None => why.push(format!(
+                "its agent does not say its version, and {least} is required"
+            )),
+            Some((v, n)) if Some(n) < parse_version(least) => {
+                why.push(format!("agent {v}, older than {least}"))
+            }
+            Some(_) => {}
+        }
+    }
+    (!why.is_empty()).then(|| why.join(", "))
 }
 
 /// A list of SPDX licence ids (`MIT`, `Apache-2.0`, `LicenseRef-…`), each once.
@@ -173,6 +256,15 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
         ("deny_licenses", set.deny_licenses.map(Value::from)),
         ("min_tests", set.min_tests.map(Value::from)),
         ("min_coverage", set.min_coverage.map(Value::from)),
+        (
+            "runner_capabilities",
+            set.runner_capabilities.map(Value::from),
+        ),
+        (
+            "min_agent_version",
+            set.min_agent_version
+                .map(|v| Value::from(v.trim().to_owned())),
+        ),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -200,6 +292,11 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
     }
     if let Ok(mut now) = server.rules.write() {
         *now = rules.clone();
+    }
+    // The runners held to them at once.
+    {
+        let mut inner = server.inner.lock().await;
+        inner.comply(&rules);
     }
     let changed = named
         .iter()
@@ -289,5 +386,69 @@ mod tests {
         rules.apply("min_tests", &json!(0)).unwrap();
         rules.apply("min_coverage", &json!("off")).unwrap();
         assert_eq!((rules.min_tests, rules.min_coverage), (None, None));
+        // The runners: capabilities by name, a version.
+        rules
+            .apply("runner_capabilities", &json!(["docker", " git", "docker"]))
+            .unwrap();
+        assert_eq!(rules.runner_capabilities, ["docker", "git"]);
+        assert!(rules.apply("runner_capabilities", &json!(["a b"])).is_err());
+        assert!(
+            rules
+                .apply("runner_capabilities", &json!("docker"))
+                .is_err()
+        );
+        rules.apply("min_agent_version", &json!("0.2")).unwrap();
+        for wrong in [json!("two"), json!("1.2.3.4"), json!(2), json!("")] {
+            assert!(rules.apply("min_agent_version", &wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(rules.min_agent_version.as_deref(), Some("0.2"));
+    }
+
+    #[test]
+    fn a_runner_complies_with_the_capabilities_and_the_version_required() {
+        use runix_runner_agent::{AGENT, Capability, Machine, Profile};
+        let profile = |capabilities: &[(&str, bool, &str)]| Profile {
+            machine: Machine {
+                name: "box".into(),
+                platform: "linux".into(),
+                execution: "real".into(),
+                architecture: "x86_64".into(),
+                os_version: String::new(),
+                cpus: 1,
+                memory: 1,
+                disk_free: 1,
+            },
+            capabilities: capabilities
+                .iter()
+                .map(|(name, available, detail)| Capability {
+                    name: (*name).into(),
+                    available: *available,
+                    detail: (*detail).into(),
+                })
+                .collect(),
+            simulators: Vec::new(),
+            pools: Vec::new(),
+        };
+        let mut rules = Rules::of(&Policy::default());
+        let old = profile(&[(AGENT, true, "0.1.9"), ("docker", false, "not installed")]);
+        let new = profile(&[(AGENT, true, "0.10.0-rc.1"), ("docker", true, "27.0")]);
+        let unknown = profile(&[("docker", true, "27.0")]);
+        assert_eq!(compliance(&rules, &old), None);
+        rules
+            .apply("runner_capabilities", &json!(["docker"]))
+            .unwrap();
+        rules.apply("min_agent_version", &json!("0.2.0")).unwrap();
+        assert_eq!(
+            compliance(&rules, &old).as_deref(),
+            Some("no docker, agent 0.1.9, older than 0.2.0")
+        );
+        assert_eq!(compliance(&rules, &new), None);
+        assert_eq!(
+            compliance(&rules, &unknown).as_deref(),
+            Some("its agent does not say its version, and 0.2.0 is required")
+        );
+        assert_eq!(parse_version("1.2"), Some([1, 2, 0]));
+        assert_eq!(parse_version("1.2.3+build"), Some([1, 2, 3]));
+        assert_eq!(parse_version("1.x"), None);
     }
 }

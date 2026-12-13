@@ -274,6 +274,22 @@ and lets it finish those it runs, the jobs waiting saying so (`mac-mini: paused`
 is told `the agent … is revoked`, and stops, instead of registering again), and the jobs
 it ran go back to the queue, whatever their retry. Paused and revoked stay so over a
 restart of the server, and the audit trail keeps each of these actions.
+
+```sh
+runix server --runner-capabilities docker,git --min-agent-version 0.2.0
+```
+
+Runners that do not comply are blocked: with `--runner-capabilities`, a real machine is
+given jobs only when it has each of those capabilities, as its agent detects them
+(`runix agent status` names them); with `--min-agent-version`, only when its agent is at
+least that version (each agent says its own, `runix-agent` among its capabilities; one
+that does not say it does not comply). The others stay registered and finish what they
+run, but take no new job: `runix agent list` says why (`not compliant: no docker, agent
+0.1.9, older than 0.2.0`), the jobs waiting too (`old-box: not compliant (…)`), and the
+log of the agent notes when it stops or starts complying again. Both change while the
+server runs (`runix policy set --runner-capabilities none --min-agent-version off`), and
+the runners are held to them at once. A simulated machine of RUNIX LAB runs no real job:
+it is not held to them.
 `runix agent logs mac-mini` (or its page, from the agents of the home page) gives its
 own log, the last 500 lines while the server runs: what the agent said, sent with its
 heartbeats (registered, each job it took and how it ended, a server it could not reach,
@@ -690,7 +706,7 @@ together (`coverage:` steps), and a pipeline without a coverage report is refuse
 refusal says how many tests passed, or how many lines were covered (`pipeline #12
 covered 70.0% of its lines (7 of 10), below the 80% required`).
 
-These policies (the licences and the thresholds too, `0` to turn one off), `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
+These policies (the licences and the thresholds too, `0` to turn one off; those of the runners), `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
 change while the server runs, at once:
 
 ```sh

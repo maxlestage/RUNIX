@@ -737,6 +737,14 @@ enum Command {
         /// together (`coverage:` steps), in percent.
         #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
         min_coverage: Option<u8>,
+        /// Policy: a runner is given jobs only when its machine has these capabilities
+        /// (`docker,git`, as `runix agent status` names them); the others stay
+        /// registered, not compliant, and take no job.
+        #[arg(long, value_delimiter = ',', value_name = "CAPABILITIES")]
+        runner_capabilities: Vec<String>,
+        /// Policy: nor unless its agent is at least this version (`0.2.0`).
+        #[arg(long, value_name = "VERSION")]
+        min_agent_version: Option<String>,
         /// Policy: an artifact is served, and a release holding it published, only
         /// when the signature the server made of it when it received it still holds
         /// (an artifact kept before, or changed since, is refused).
@@ -1609,6 +1617,12 @@ pub(crate) enum PolicyCommand {
         /// Nor unless its pipeline covered this share of its lines; 0: none.
         #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
         min_coverage: Option<u8>,
+        /// The capabilities a runner needs to be given jobs; `none`: none.
+        #[arg(long, value_name = "CAPABILITIES|none")]
+        runner_capabilities: Option<String>,
+        /// The oldest version of the agent given jobs; `off`: any.
+        #[arg(long, value_name = "VERSION|off")]
+        min_agent_version: Option<String>,
         /// An artifact is served, and a release published, only signed by the server.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         require_signed_artifacts: Option<bool>,
@@ -4711,6 +4725,8 @@ fn main() -> ExitCode {
             deny_licenses,
             min_tests,
             min_coverage,
+            runner_capabilities,
+            min_agent_version,
             require_signed_artifacts,
             isolate_forks,
             fork_network,
@@ -4771,6 +4787,8 @@ fn main() -> ExitCode {
                 deny_licenses,
                 min_tests,
                 min_coverage,
+                runner_capabilities,
+                min_agent_version,
                 require_signed_artifacts,
                 isolate_forks,
                 fork_network,
