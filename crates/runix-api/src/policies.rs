@@ -1,6 +1,6 @@
 //! The security policies, changed while the server runs: those a release needs to be
 //! published (an SBOM, no known vulnerability at or above a level, no leaked credential,
-//! signed artifacts), the jobs of forks only in a container, the badges public. The
+//! signed artifacts, the licences of its packages allowed), the jobs of forks only in a container, the badges public. The
 //! server starts with those of its options; a policy changed is kept in PostgreSQL and
 //! wins over them at the next start. Every change goes into the audit trail, with what
 //! changed.
@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::{Policy, Shared, refuse};
 
 /// The policies that change while the server runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rules {
     pub(crate) require_sbom: bool,
     pub(crate) block_vulnerabilities: Option<Severity>,
@@ -24,6 +24,7 @@ pub(crate) struct Rules {
     pub(crate) require_signed_artifacts: bool,
     pub(crate) isolate_forks: bool,
     pub(crate) public_badges: bool,
+    pub(crate) licenses: runix_security::licenses::Policy,
 }
 
 impl Rules {
@@ -36,6 +37,7 @@ impl Rules {
             require_signed_artifacts: policy.require_signed_artifacts,
             isolate_forks: policy.isolate_forks,
             public_badges: policy.public_badges,
+            licenses: policy.licenses.clone(),
         }
     }
 
@@ -47,6 +49,8 @@ impl Rules {
             require_signed_artifacts: self.require_signed_artifacts,
             isolate_forks: self.isolate_forks,
             public_badges: self.public_badges,
+            allow_licenses: self.licenses.allow.clone(),
+            deny_licenses: self.licenses.deny.clone(),
         }
     }
 
@@ -79,10 +83,35 @@ impl Rules {
                     _ => return Err("block_vulnerabilities: a level, or off".into()),
                 }
             }
+            "allow_licenses" => self.licenses.allow = ids(name, value)?,
+            "deny_licenses" => self.licenses.deny = ids(name, value)?,
             _ => return Err(format!("no policy named {name}")),
         }
         Ok(())
     }
+}
+
+/// A list of SPDX licence ids (`MIT`, `Apache-2.0`, `LicenseRef-…`), each once.
+fn ids(name: &str, value: &Value) -> Result<Vec<String>, String> {
+    let Value::Array(items) = value else {
+        return Err(format!("{name}: a list of SPDX licence ids"));
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for item in items {
+        let id = item
+            .as_str()
+            .ok_or_else(|| format!("{name}: a list of SPDX licence ids"))?
+            .trim();
+        match runix_security::licenses::parse(id) {
+            Ok(runix_security::licenses::Expr::License(id)) => {
+                if !ids.iter().any(|i| i.eq_ignore_ascii_case(&id)) {
+                    ids.push(id);
+                }
+            }
+            _ => return Err(format!("{name}: `{id}` is not an SPDX licence id")),
+        }
+    }
+    Ok(ids)
 }
 
 /// `GET /api/v1/policies`: the security policies, as they are now.
@@ -106,6 +135,8 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
         ),
         ("isolate_forks", set.isolate_forks.map(Value::from)),
         ("public_badges", set.public_badges.map(Value::from)),
+        ("allow_licenses", set.allow_licenses.map(Value::from)),
+        ("deny_licenses", set.deny_licenses.map(Value::from)),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -132,12 +163,20 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
         }
     }
     if let Ok(mut now) = server.rules.write() {
-        *now = rules;
+        *now = rules.clone();
     }
     let changed = named
         .iter()
         .map(|(name, value)| match value {
             Value::String(s) => format!("{name}={s}"),
+            Value::Array(ids) if ids.is_empty() => format!("{name}=none"),
+            Value::Array(ids) => format!(
+                "{name}={}",
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
             other => format!("{name}={other}"),
         })
         .collect::<Vec<_>>()
@@ -186,5 +225,22 @@ mod tests {
         );
         assert!(rules.apply("open_bar", &json!(true)).is_err());
         assert!(rules.require_sbom);
+        // Licences: SPDX ids, each once; an empty list clears it.
+        rules
+            .apply("allow_licenses", &json!(["MIT", " Apache-2.0", "mit"]))
+            .unwrap();
+        assert_eq!(rules.licenses.allow, ["MIT", "Apache-2.0"]);
+        for wrong in [
+            json!("MIT"),
+            json!(["MIT OR Apache-2.0"]),
+            json!(["GPL-2.0-only WITH Classpath-exception-2.0"]),
+            json!([""]),
+            json!([1]),
+        ] {
+            assert!(rules.apply("deny_licenses", &wrong).is_err(), "{wrong}");
+        }
+        assert!(rules.licenses.deny.is_empty());
+        rules.apply("allow_licenses", &json!([])).unwrap();
+        assert!(rules.licenses.is_empty());
     }
 }

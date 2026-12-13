@@ -140,6 +140,9 @@ pub struct Policy {
     pub osv: String,
     /// Nor with a credential of a known service in its files.
     pub block_leaks: bool,
+    /// Nor with a package of its SBOM whose licence this refuses (`allow`: only those;
+    /// `deny`: none of those).
+    pub licenses: runix_security::licenses::Policy,
     /// An artifact is served, and a release holding it published, only when the
     /// signature the server made of it when it received it still holds.
     pub require_signed_artifacts: bool,
@@ -262,6 +265,7 @@ impl Default for Policy {
             block_vulnerabilities: None,
             osv: "https://api.osv.dev".into(),
             block_leaks: false,
+            licenses: runix_security::licenses::Policy::default(),
             require_signed_artifacts: false,
             isolate_forks: false,
             fork_network: None,
@@ -1599,7 +1603,7 @@ impl Server {
     fn rules(&self) -> policies::Rules {
         self.rules
             .read()
-            .map(|r| *r)
+            .map(|r| r.clone())
             .unwrap_or_else(|_| policies::Rules::of(&self.config.policy))
     }
 

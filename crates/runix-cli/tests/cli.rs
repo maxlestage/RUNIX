@@ -4840,6 +4840,70 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     assert_eq!(orgs[0]["name"], "acme", "{orgs}");
     assert_eq!(orgs[0]["projects"][0], "acme/app", "{orgs}");
     assert!(json(&["policy", "list", "--json"]).is_object());
+    // The licences a release may hold, changed while the server runs.
+    let set = run(&[
+        "policy",
+        "set",
+        "--allow-licenses",
+        "MIT,Apache-2.0",
+        "--deny-licenses",
+        "GPL-3.0-only",
+    ]);
+    assert!(
+        set.contains("allow-licenses            MIT, Apache-2.0"),
+        "{set}"
+    );
+    assert!(
+        set.contains("deny-licenses             GPL-3.0-only"),
+        "{set}"
+    );
+    let policies = json(&["policy", "list", "--json"]);
+    assert_eq!(
+        (&policies["allow_licenses"], &policies["deny_licenses"]),
+        (
+            &serde_json::json!(["MIT", "Apache-2.0"]),
+            &serde_json::json!(["GPL-3.0-only"])
+        ),
+        "{policies}"
+    );
+    let set = run(&["policy", "set", "--allow-licenses", "none"]);
+    assert!(set.contains("allow-licenses            any"), "{set}");
+    assert!(
+        set.contains("deny-licenses             GPL-3.0-only"),
+        "{set}"
+    );
+    // An expression where an id is wanted: refused before anything is sent.
+    let out = bin()
+        .args(["policy", "set", "--deny-licenses", "MIT OR GPL-3.0-only"])
+        .args(["--server", &address])
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .env("RUNIX_CONFIG", dir.join("no-profile.toml"))
+        .env_remove("RUNIX_PROFILE")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr)
+            .contains("--deny-licenses: `MIT OR GPL-3.0-only` is not an SPDX licence id"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Nor does a server start with one.
+    let out = bin()
+        .args(["server", "--listen", "127.0.0.1:0", "--data"])
+        .arg(dir.join("refused-data"))
+        .args(["--allow-licenses", "MIT,(Apache-2.0"])
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("--allow-licenses: `(Apache-2.0` is not an SPDX licence id"),
+        "{}",
+        text(&out.stderr)
+    );
     for empty in [
         &["agent", "list", "--json"][..],
         &["secret", "list", "--json"],

@@ -667,13 +667,26 @@ level stops it, named in the refusal; when OSV cannot be asked, nothing is publi
 (`--osv` sets the API). With `--block-leaks`, a release whose files hold a credential
 is not published.
 
-These policies, `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
+```sh
+runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only,AGPL-3.0-only
+```
+
+The licences of its packages are those its SBOM declares (`runix sbom --licenses` writes
+them: a CycloneDX `expression`, `id` or `name`, an SPDX `licenseDeclared`). With
+`--allow-licenses`, each package needs one of them (one side of an `OR` is enough, every
+side of an `AND`), and a package without a licence is refused; with `--deny-licenses`,
+none may be one of those. The release is not published, and each package refused is
+named with its licence (`pkg:npm/gpl-thing@1.0.0 (GPL-3.0-only: not allowed)`). Either
+list needs an SBOM, as `--require-sbom` does. They take SPDX ids, never expressions.
+
+These policies (the licences too), `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
 change while the server runs, at once:
 
 ```sh
 runix policy list --server http://127.0.0.1:7878
 runix policy set --require-sbom on --block-vulnerabilities high --server http://127.0.0.1:7878
 runix policy set --block-vulnerabilities off --public-badges on --server http://127.0.0.1:7878
+runix policy set --allow-licenses MIT,Apache-2.0 --deny-licenses none --server http://127.0.0.1:7878
 ```
 
 Any token reads them (`GET /api/v1/policies`); changing them (`PUT /api/v1/policies`)

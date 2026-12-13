@@ -185,6 +185,25 @@ fn a_policy_changed_holds_at_once_and_is_in_the_audit_trail() {
     assert_eq!(badge(&server), 401);
     assert_eq!(policies(&server, &viewer).block_vulnerabilities, None);
 
+    // The licences: SPDX ids only, then allowed and refused at once; cleared.
+    let (status, body) = set(
+        &server,
+        &security,
+        &serde_json::json!({ "allow_licenses": ["MIT", "Apache-2.0 AND MIT"] }),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("`Apache-2.0 AND MIT`"), "{body}");
+    let (status, body) = set(
+        &server,
+        &security,
+        &serde_json::json!({ "allow_licenses": ["MIT", "Apache-2.0"], "deny_licenses": [] }),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        policies(&server, &viewer).allow_licenses,
+        ["MIT", "Apache-2.0"]
+    );
+
     // Who changed what, in the audit trail; the refusals too.
     let trail: Vec<AuditEntry> = http()
         .get(format!("{server}{}?action=policy.set", protocol::AUDIT))
@@ -214,6 +233,14 @@ fn a_policy_changed_holds_at_once_and_is_in_the_audit_trail() {
         )),
         "{done:?}"
     );
+    assert!(
+        done.contains(&(
+            "token:sec",
+            200,
+            Some("policies allow_licenses=MIT,Apache-2.0, deny_licenses=none")
+        )),
+        "{done:?}"
+    );
     assert!(done.contains(&("token:lead", 403, None)), "{done:?}");
 }
 
@@ -230,7 +257,7 @@ fn a_policy_changed_is_kept_over_a_restart() {
     let (status, body) = set(
         &server,
         TOKEN,
-        &serde_json::json!({ "require_sbom": false, "isolate_forks": true }),
+        &serde_json::json!({ "require_sbom": false, "isolate_forks": true, "deny_licenses": ["GPL-3.0-only", "AGPL-3.0-only"] }),
     );
     assert_eq!(status, 200, "{body}");
     drop(first);
@@ -243,6 +270,7 @@ fn a_policy_changed_is_kept_over_a_restart() {
         Policies {
             require_sbom: false,
             isolate_forks: true,
+            deny_licenses: vec!["GPL-3.0-only".into(), "AGPL-3.0-only".into()],
             ..Policies::default()
         }
     );

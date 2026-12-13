@@ -1,6 +1,8 @@
 //! The policies of the releases, with a real agent and a stand-in for OSV: no SBOM, no
 //! publication; a critical vulnerability, no publication; OSV out of reach, no
-//! publication; a clean SBOM, published and signed with it.
+//! publication; a clean SBOM, published and signed with it. Then the licences allowed
+//! and refused, changed while it runs: a package under a refused licence, or with none,
+//! no publication; all of them allowed, published.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -107,6 +109,10 @@ fn call(method: &str, url: &str, body: Option<Value>) -> (u16, String) {
     let auth = format!("Bearer {TOKEN}");
     let mut r = match (method, body) {
         ("GET", _) => http().get(url).header("Authorization", &auth).call(),
+        ("PUT", Some(body)) => http()
+            .put(url)
+            .header("Authorization", &auth)
+            .send_json(body),
         (_, Some(body)) => http()
             .post(url)
             .header("Authorization", &auth)
@@ -182,6 +188,32 @@ fn a_release_is_published_only_as_the_policies_say() {
                 "referenceLocator": "pkg:npm/left-pad@1.3.0" }] }]
         })
         .to_string(),
+    )
+    .unwrap();
+    // With their licences, as `runix sbom --licenses` writes them.
+    let licensed = |components: Value| {
+        json!({ "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components })
+            .to_string()
+    };
+    std::fs::write(
+        repo.join("refused.cdx.json"),
+        licensed(json!([
+            { "type": "library", "name": "left-pad", "version": "1.3.0", "purl": "pkg:npm/left-pad@1.3.0",
+              "licenses": [{ "expression": "MIT" }] },
+            { "type": "library", "name": "gpl-thing", "version": "1.0.0", "purl": "pkg:npm/gpl-thing@1.0.0",
+              "licenses": [{ "license": { "id": "GPL-3.0-only" } }] },
+            { "type": "library", "name": "bare", "version": "1.0.0", "purl": "pkg:npm/bare@1.0.0" }
+        ])),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("allowed.cdx.json"),
+        licensed(json!([
+            { "type": "library", "name": "left-pad", "version": "1.3.0", "purl": "pkg:npm/left-pad@1.3.0",
+              "licenses": [{ "expression": "MIT" }] },
+            { "type": "library", "name": "dual", "version": "2.0.0", "purl": "pkg:npm/dual@2.0.0",
+              "licenses": [{ "expression": "GPL-3.0-only OR Apache-2.0" }] }
+        ])),
     )
     .unwrap();
     git(&["init", "--quiet"]);
@@ -329,6 +361,59 @@ fn a_release_is_published_only_as_the_policies_say() {
         )
         .is_err()
     );
+
+    // The licences, changed while the server runs: an id it does not know as one is
+    // refused, and nothing changes.
+    let policies = format!("{server}{}", protocol::POLICIES);
+    let (code, body) = call(
+        "PUT",
+        &policies,
+        Some(json!({ "allow_licenses": ["MIT"], "deny_licenses": ["MIT OR GPL-3.0-only"] })),
+    );
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("not an SPDX licence id"), "{body}");
+    let (code, body) = call(
+        "PUT",
+        &policies,
+        Some(json!({ "allow_licenses": ["MIT", "Apache-2.0"], "deny_licenses": ["GPL-3.0-only"] })),
+    );
+    assert_eq!(code, 200, "{body}");
+    let now: protocol::Policies = serde_json::from_str(&call("GET", &policies, None).1).unwrap();
+    assert_eq!(
+        (now.allow_licenses, now.deny_licenses),
+        (
+            vec!["MIT".to_owned(), "Apache-2.0".to_owned()],
+            vec!["GPL-3.0-only".to_owned()]
+        )
+    );
+
+    // A package under a refused licence, another without one: not published, both said.
+    release("1.4.0", run(Some("refused.cdx.json")));
+    let (code, body) = publish("1.4.0");
+    assert_eq!(code, 409, "{body}");
+    for said in [
+        "release 1.4.0 has 2 packages whose licence is not allowed",
+        "pkg:npm/gpl-thing@1.0.0 (GPL-3.0-only: not allowed)",
+        "pkg:npm/bare@1.0.0 (no SPDX licence (not in the SBOM))",
+    ] {
+        assert!(body.contains(said), "{said}: {body}");
+    }
+    assert!(!body.contains("left-pad"), "{body}");
+
+    // All allowed (one side of an OR is enough): published.
+    release("1.5.0", run(Some("allowed.cdx.json")));
+    let (code, body) = publish("1.5.0");
+    assert_eq!(code, 200, "{body}");
+
+    // The licences no longer checked: the refused one is published.
+    let (code, body) = call(
+        "PUT",
+        &policies,
+        Some(json!({ "allow_licenses": [], "deny_licenses": [] })),
+    );
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = publish("1.4.0");
+    assert_eq!(code, 200, "{body}");
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

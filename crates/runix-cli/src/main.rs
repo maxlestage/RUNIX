@@ -721,6 +721,14 @@ enum Command {
         /// found in its files.
         #[arg(long)]
         block_leaks: bool,
+        /// Policy: a release is published only when each package of its SBOM has one of
+        /// these licences (SPDX ids: `MIT,Apache-2.0`; an `OR` needs one of its sides),
+        /// as `runix sbom --licenses` writes them.
+        #[arg(long, value_delimiter = ',', value_name = "IDS")]
+        allow_licenses: Vec<String>,
+        /// Policy: nor with a package under one of these licences (`GPL-3.0-only`).
+        #[arg(long, value_delimiter = ',', value_name = "IDS")]
+        deny_licenses: Vec<String>,
         /// Policy: an artifact is served, and a release holding it published, only
         /// when the signature the server made of it when it received it still holds
         /// (an artifact kept before, or changed since, is refused).
@@ -1580,6 +1588,13 @@ pub(crate) enum PolicyCommand {
         /// Nor with a credential of a known service in its files.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         block_leaks: Option<bool>,
+        /// Only when each package of its SBOM has one of these licences (SPDX ids:
+        /// `MIT,Apache-2.0`); `none`: any licence.
+        #[arg(long, value_name = "IDS|none")]
+        allow_licenses: Option<String>,
+        /// Nor with a package under one of these licences; `none`: none refused.
+        #[arg(long, value_name = "IDS|none")]
+        deny_licenses: Option<String>,
         /// An artifact is served, and a release published, only signed by the server.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         require_signed_artifacts: Option<bool>,
@@ -4678,6 +4693,8 @@ fn main() -> ExitCode {
             block_vulnerabilities,
             osv,
             block_leaks,
+            allow_licenses,
+            deny_licenses,
             require_signed_artifacts,
             isolate_forks,
             fork_network,
@@ -4734,6 +4751,8 @@ fn main() -> ExitCode {
                 block_vulnerabilities,
                 osv,
                 block_leaks,
+                allow_licenses,
+                deny_licenses,
                 require_signed_artifacts,
                 isolate_forks,
                 fork_network,

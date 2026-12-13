@@ -237,6 +237,7 @@ runix server --artifact-retention 7d --artifact-quota 50GB
 runix server --cache-retention 14d --cache-quota 5GB
 runix server --audit-retention 365d --audit-addresses masked
 runix server --require-sbom --block-vulnerabilities critical --block-leaks
+runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only
 runix server --require-signed-artifacts
 runix server --artifact-hashes sha512,blake3
 runix server --isolate-forks
@@ -246,6 +247,7 @@ runix org list --server http://127.0.0.1:7878
 runix org members acme --server http://127.0.0.1:7878
 runix policy list --server http://127.0.0.1:7878
 runix policy set --require-sbom on --block-vulnerabilities high --server http://127.0.0.1:7878
+runix policy set --allow-licenses MIT,Apache-2.0 --deny-licenses none --server http://127.0.0.1:7878
 runix org quota acme 6 --server http://127.0.0.1:7878
 runix org quota acme --none --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org
