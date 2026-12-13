@@ -86,6 +86,16 @@ pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
             if has("ios_simulator") {
                 pools.push("mac-ios".to_owned());
             }
+            // The other platforms of Apple, each with its simulators.
+            for (capability, pool) in [
+                ("tvos_simulator", "mac-tvos"),
+                ("watchos_simulator", "mac-watchos"),
+                ("visionos_simulator", "mac-visionos"),
+            ] {
+                if has(capability) {
+                    pools.push(pool.to_owned());
+                }
+            }
             // Releases need signing, which a project configures explicitly.
             if has("apple_signing") && has("archive") {
                 pools.push("mac-release".to_owned());
@@ -158,6 +168,17 @@ mod tests {
         assert_eq!(
             pools("macos", signing),
             ["mac-native", "mac-ios", "mac-release"]
+        );
+        let every = |name: &str| mac(name) || name.ends_with("_simulator");
+        assert_eq!(
+            pools("macos", every),
+            [
+                "mac-native",
+                "mac-ios",
+                "mac-tvos",
+                "mac-watchos",
+                "mac-visionos"
+            ]
         );
         assert!(pools("windows", |_| true).is_empty());
         assert_eq!(architecture("aarch64"), "arm64");

@@ -90,16 +90,24 @@ pub fn sdks(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The available iOS simulators listed by `xcrun simctl list devices available --json`.
+/// The available iOS simulators listed by `xcrun simctl list devices available --json`
+/// (iPhones and iPads).
 pub fn ios_simulators(json: &str) -> Vec<String> {
+    simulators_of(json, "iOS")
+}
+
+/// The available simulators of a platform of Apple (`iOS`, `tvOS`, `watchOS`,
+/// `xrOS` for visionOS) listed by `xcrun simctl list devices available --json`.
+pub fn simulators_of(json: &str, platform: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
     };
+    let runtime = format!(".{platform}-");
     let mut names: Vec<String> = value["devices"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(runtime, _)| runtime.contains(".iOS-"))
+        .filter(|(id, _)| id.contains(&runtime))
         .flat_map(|(_, devices)| devices.as_array().cloned().unwrap_or_default())
         .filter(|d| d["isAvailable"].as_bool().unwrap_or(true))
         .filter_map(|d| d["name"].as_str().map(str::to_owned))
@@ -108,6 +116,14 @@ pub fn ios_simulators(json: &str) -> Vec<String> {
     names.dedup();
     names
 }
+
+/// The platforms of Apple whose simulators an agent looks for: their capability, the
+/// name of their runtimes in simctl, and how people call them.
+pub const SIMULATED: [(&str, &str, &str); 3] = [
+    ("tvos_simulator", "tvOS", "tvOS"),
+    ("watchos_simulator", "watchOS", "watchOS"),
+    ("visionos_simulator", "xrOS", "visionOS"),
+];
 
 /// Every capability of the machine, and its iOS simulators.
 pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
@@ -167,14 +183,16 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
         } else {
             Vec::new()
         };
-        if has_xcode {
-            simulators = output(
+        let devices = if has_xcode {
+            output(
                 "xcrun",
                 &["simctl", "list", "devices", "available", "--json"],
             )
-            .map(|json| ios_simulators(&json))
-            .unwrap_or_default();
-        }
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        simulators = ios_simulators(&devices);
         let with_xcode = |what: &str| {
             has_xcode.then(|| format!("{what} with {}", xcode.clone().unwrap_or_default()))
         };
@@ -190,6 +208,14 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
                 "ios_simulator",
                 (!simulators.is_empty()).then(|| format!("{} available", simulators.len())),
                 "no iOS simulator available",
+            ),
+            capability(
+                "ipados_simulator",
+                {
+                    let ipads = simulators.iter().filter(|n| n.starts_with("iPad")).count();
+                    (ipads > 0).then(|| format!("{ipads} available"))
+                },
+                "no iPad simulator available",
             ),
             capability("xctest", with_xcode("XCTest"), "XCTest comes with Xcode"),
             capability(
@@ -220,6 +246,15 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
                 "notarytool is not available",
             ),
         ]);
+        for (name, runtime, called) in SIMULATED {
+            let found_here = simulators_of(&devices, runtime);
+            found.push(capability(
+                name,
+                (!found_here.is_empty())
+                    .then(|| format!("{} available: {}", found_here.len(), found_here.join(", "))),
+                &format!("no {called} simulator available"),
+            ));
+        }
     }
     (found, simulators)
 }
@@ -247,6 +282,8 @@ mod tests {
             "com.apple.CoreSimulator.SimRuntime.watchOS-11-2":[
                 {"name":"Apple Watch Series 10","isAvailable":true}]}}"#;
         assert_eq!(ios_simulators(json), ["iPad Air 11-inch (M2)", "iPhone 16"]);
+        assert_eq!(simulators_of(json, "watchOS"), ["Apple Watch Series 10"]);
+        assert!(simulators_of(json, "tvOS").is_empty());
         assert!(ios_simulators("not json").is_empty());
     }
 
