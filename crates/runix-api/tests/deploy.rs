@@ -1,7 +1,8 @@
 //! Deployments through a real server and a real agent, with a real deployment script
 //! that writes where the instances "run": approvals, locks, rolling, a failed health
 //! check rolled back by itself, a rollback by hand, blue/green, progressive waves,
-//! conditions (after another environment, within a window).
+//! conditions (after another environment, within a window), and the incidents of the
+//! deployments that failed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use runix_deploy::{
-    DeployRequest, DeploymentState, DeploymentView, Environment, EnvironmentView, Kind, Strategy,
+    DeployRequest, DeploymentState, DeploymentView, Environment, EnvironmentView, Incident,
+    IncidentNote, IncidentState, Kind, Strategy,
 };
 use runix_executor::Status;
 use runix_runner::protocol::{
@@ -391,6 +393,81 @@ esac
         ]
     );
 
+    // The failure opened an incident on production: the rollback that followed and the
+    // rollback by hand are in its timeline. Someone acknowledges it, then resolves it.
+    let incidents: Vec<Incident> = api.get(protocol::INCIDENTS);
+    assert_eq!(incidents.len(), 1, "{incidents:?}");
+    let incident = &incidents[0];
+    assert_eq!(
+        (
+            incident.environment.as_str(),
+            incident.deployment,
+            incident.version.as_str(),
+            incident.from.as_deref(),
+            incident.state
+        ),
+        (
+            "production",
+            bad.deployment.id,
+            "2.0.0-bad",
+            Some("1.1.0"),
+            IncidentState::Open
+        )
+    );
+    let timeline: Vec<&str> = incident.timeline.iter().map(|e| e.what.as_str()).collect();
+    let (rolled, by_hand) = (rollback.id, back.deployment.id);
+    assert_eq!(
+        timeline,
+        [
+            format!(
+                "deployment #{} of 2.0.0-bad failed: {reason}",
+                bad.deployment.id
+            ),
+            format!("rollback #{rolled} to 1.1.0 started by itself"),
+            format!("rollback #{rolled} to 1.1.0 succeeded: production runs 1.1.0"),
+            format!("rollback #{by_hand} to 1.0.0 asked by hand"),
+            format!("rollback #{by_hand} to 1.0.0 succeeded: production runs 1.0.0"),
+        ]
+    );
+    let settle = |action: &str, note: &str| {
+        api.post(
+            &format!("{}/{action}", protocol::incident(incident.id)),
+            &IncidentNote {
+                note: Some(note.into()),
+            },
+        )
+    };
+    let (code, body) = settle("acknowledge", "looking at the health check");
+    assert_eq!(code, 200, "{body}");
+    let acked: Incident = serde_json::from_str(&body).unwrap();
+    assert_eq!(acked.state, IncidentState::Acknowledged);
+    let last = acked.timeline.last().unwrap();
+    assert_eq!(
+        (last.what.as_str(), last.by.as_deref()),
+        ("acknowledged: looking at the health check", Some("server"))
+    );
+    assert_eq!(settle("acknowledge", "again").0, 409);
+    let (code, body) = settle("resolve", "2.0.0 had a bad configuration");
+    assert_eq!(code, 200, "{body}");
+    let resolved: Incident = serde_json::from_str(&body).unwrap();
+    assert_eq!(resolved.state, IncidentState::Resolved);
+    assert!(resolved.resolved_at.is_some());
+    assert_eq!(
+        resolved.timeline.last().unwrap().what,
+        "resolved: 2.0.0 had a bad configuration"
+    );
+    assert_eq!(settle("resolve", "again").0, 409);
+    assert_eq!(
+        api.post(&format!("{}/close", protocol::incident(incident.id)), &())
+            .0,
+        404
+    );
+    assert_eq!(
+        api.post(&format!("{}/resolve", protocol::incident(999)), &())
+            .0,
+        404
+    );
+
     // Blue/green: the idle colour, then the switch; the next deployment goes to the
     // other colour.
     let preview = Environment {
@@ -483,6 +560,21 @@ esac
     }
     let order = read(&servers, "fleet-order");
     assert_eq!(order.lines().count(), 5, "{order}");
+    // A new incident, on fleet this time; the one of production stays resolved.
+    let incidents: Vec<Incident> = api.get(protocol::INCIDENTS);
+    assert_eq!(incidents.len(), 2);
+    assert_eq!(
+        (incidents[0].environment.as_str(), incidents[0].state),
+        ("fleet", IncidentState::Open)
+    );
+    assert_eq!(incidents[1].state, IncidentState::Resolved);
+    assert_eq!(
+        incidents[0].timeline[0].what,
+        format!(
+            "deployment #{} of 2.0.0-bad failed: {reason}",
+            failed.deployment.id
+        )
+    );
 
     // Conditional: a version goes to `regulated` only once it succeeded on `fleet`,
     // and only within its window (a day far from today, then every day).

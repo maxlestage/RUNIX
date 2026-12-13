@@ -4361,13 +4361,17 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
         | C::Unlock { server, token, .. }
         | C::Rollback { server, token, .. }
         | C::Approve { server, token, .. }
-        | C::Cancel { server, token, .. } => (server.clone(), token.clone()),
+        | C::Cancel { server, token, .. }
+        | C::Incidents { server, token, .. }
+        | C::Acknowledge { server, token, .. }
+        | C::Resolve { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
     };
     let locking = matches!(command, C::Lock { .. });
     let approving = matches!(command, C::Approve { .. });
+    let resolving = matches!(command, C::Resolve { .. });
     let result = match command {
         C::Set {
             name,
@@ -4572,6 +4576,29 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             .post(&format!("{}/rollback", protocol::environment(&name)), &())
             .and_then(parse::<runix_deploy::DeploymentView>)
             .map(|v| println!("{}", deployment_line(&v.deployment, paint))),
+        C::Incidents { json: true, .. } => api.get(protocol::INCIDENTS).and_then(print_json),
+        C::Incidents { all, .. } => api
+            .get(protocol::INCIDENTS)
+            .and_then(parse::<Vec<runix_deploy::Incident>>)
+            .map(|list| {
+                let shown: Vec<&runix_deploy::Incident> =
+                    list.iter().filter(|i| all || i.is_open()).collect();
+                if shown.is_empty() {
+                    println!("{} no incident open", paint.ok("✓"));
+                }
+                for i in shown {
+                    print_incident(i, paint);
+                }
+            }),
+        C::Acknowledge { incident, note, .. } | C::Resolve { incident, note, .. } => {
+            let action = if resolving { "resolve" } else { "acknowledge" };
+            api.post(
+                &format!("{}/{action}", protocol::incident(incident)),
+                &runix_deploy::IncidentNote { note },
+            )
+            .and_then(parse::<runix_deploy::Incident>)
+            .map(|i| print_incident(&i, paint))
+        }
         C::Approve { deployment, .. } | C::Cancel { deployment, .. } => {
             let action = if approving { "approve" } else { "cancel" };
             api.post(
@@ -4583,6 +4610,36 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
         }
     };
     done(result, paint)
+}
+
+/// An incident and its timeline.
+fn print_incident(i: &runix_deploy::Incident, paint: &Paint) {
+    let state = match i.state {
+        runix_deploy::IncidentState::Open => paint.err("open"),
+        runix_deploy::IncidentState::Acknowledged => paint.wrap("33", "acknowledged"),
+        runix_deploy::IncidentState::Resolved => paint.ok("resolved"),
+    };
+    println!(
+        "incident #{} · {} · {} · {}{}",
+        i.id,
+        i.environment,
+        i.version,
+        state,
+        i.from
+            .as_deref()
+            .map(|f| format!(" · it ran {f} before"))
+            .unwrap_or_default()
+    );
+    for e in &i.timeline {
+        println!(
+            "  {} {}{}",
+            paint.dim(&utc(e.at)),
+            e.what,
+            e.by.as_deref()
+                .map(|b| format!(" · by {b}"))
+                .unwrap_or_default()
+        );
+    }
 }
 
 /// `runix deploy VERSION --to ENV`.

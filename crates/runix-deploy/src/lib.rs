@@ -32,6 +32,11 @@
 //! approved. A rollback is never held back by them: it goes back to a version that ran
 //! here.
 //!
+//! A deployment that fails opens an **incident** on its environment (or adds to the
+//! one open there): its timeline says what failed, the rollback that followed and how
+//! it ended, a deployment that brought the environment back; someone acknowledges it
+//! (they are on it), then resolves it, with a note. It is never closed by itself.
+//!
 //! Every deployment stays in the journal of its environment: the version before and
 //! after, its pipeline, its result, and the rollbacks.
 //!
@@ -446,6 +451,68 @@ pub enum Kind {
     Preview,
     /// The preview environment of a pull request, destroyed.
     Teardown,
+}
+
+/// Where an incident is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IncidentState {
+    Open,
+    Acknowledged,
+    Resolved,
+}
+
+impl IncidentState {
+    pub fn name(self) -> &'static str {
+        match self {
+            IncidentState::Open => "open",
+            IncidentState::Acknowledged => "acknowledged",
+            IncidentState::Resolved => "resolved",
+        }
+    }
+}
+
+/// A moment of an incident.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentEvent {
+    /// Seconds since the epoch.
+    pub at: u64,
+    pub what: String,
+    /// The token that did it, when someone did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// A deployment that failed, and what followed, until someone resolves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Incident {
+    pub id: u64,
+    pub environment: String,
+    /// The deployment that opened it, its version, and the version that ran before.
+    pub deployment: u64,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub state: IncidentState,
+    pub opened_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<u64>,
+    /// The oldest first.
+    pub timeline: Vec<IncidentEvent>,
+}
+
+impl Incident {
+    /// Not resolved yet.
+    pub fn is_open(&self) -> bool {
+        self.state != IncidentState::Resolved
+    }
+}
+
+/// What resolves an incident: a note on what happened, or none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentNote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A deployment, as the journal keeps it.

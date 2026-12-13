@@ -4,6 +4,10 @@
 //! way back (by hand, or by itself when a deployment fails), and what changes from the
 //! version before.
 //!
+//! Incidents: a deployment that fails opens one on its environment (or adds to the one
+//! open there); the rollback that follows, and a deployment that succeeds after it,
+//! are added to its timeline; someone acknowledges it, then resolves it.
+//!
 //! Previews: an environment with `preview:` gives every pull request whose pipeline
 //! passes its own environment, deployed at its head commit; the pull request is told
 //! its address, and the preview is destroyed when it is closed or when it expires. A
@@ -16,8 +20,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_deploy::{
-    DeployRequest, Deployment, DeploymentState, DeploymentView, Environment, EnvironmentView, Kind,
-    PreviewView,
+    DeployRequest, Deployment, DeploymentState, DeploymentView, Environment, EnvironmentView,
+    Incident, IncidentEvent, IncidentNote, IncidentState, Kind, PreviewView,
 };
 use runix_executor::{Outcome, Status};
 use runix_runner::protocol::{JobState, Release, ReleaseState, Source};
@@ -152,10 +156,59 @@ fn start_or_fail(inner: &mut Inner, index: usize) {
     }
 }
 
+/// Adds to the timeline of the incident open on `env`; when there is none and
+/// `opens` gives the deployment that failed (its id, version and the version before),
+/// opens one. Whether there is one now.
+fn incident(
+    inner: &mut Inner,
+    env: &str,
+    what: String,
+    opens: Option<(u64, &str, Option<String>)>,
+) -> bool {
+    let event = IncidentEvent {
+        at: now(),
+        what,
+        by: None,
+    };
+    if let Some(open) = inner
+        .incidents
+        .iter_mut()
+        .rev()
+        .find(|i| i.environment == env && i.is_open())
+    {
+        open.timeline.push(event);
+        inner.deploys_changed = true;
+        return true;
+    }
+    let Some((deployment, version, from)) = opens else {
+        return false;
+    };
+    inner.deploys_changed = true;
+    let id = inner.incidents.last().map_or(1, |i| i.id + 1);
+    inner.incidents.push(Incident {
+        id,
+        environment: env.to_owned(),
+        deployment,
+        version: version.to_owned(),
+        from,
+        state: IncidentState::Open,
+        opened_at: event.at,
+        resolved_at: None,
+        timeline: vec![event],
+    });
+    true
+}
+
+/// A deployment that failed: its id, its version and the version before it.
+type Failed = (u64, String, Option<String>);
+
 /// The deployments whose pipeline ended: the environment moves to the new version,
 /// or the deployment fails, and rolls back by itself when the environment says so.
 pub(crate) fn progress(inner: &mut Inner) {
     let mut rollbacks = Vec::new();
+    // What the incidents of the environments are told: the environment, what
+    // happened, and the deployment that failed when it opens one.
+    let mut incidents: Vec<(String, String, Option<Failed>)> = Vec::new();
     for index in 0..inner.deployments.len() {
         let d = &inner.deployments[index];
         if d.state != DeploymentState::Running {
@@ -205,6 +258,18 @@ pub(crate) fn progress(inner: &mut Inner) {
             .iter()
             .position(|e| e.name == env_name)
             .filter(|_| !preview);
+        let what = match kind {
+            Kind::Rollback => "rollback",
+            _ => "deployment",
+        };
+        let of = if kind == Kind::Rollback { "to" } else { "of" };
+        if !preview && outcome == Outcome::Passed {
+            incidents.push((
+                env_name.clone(),
+                format!("{what} #{id} {of} {version} succeeded: {env_name} runs {version}"),
+                None,
+            ));
+        }
         if outcome == Outcome::Passed {
             d.state = DeploymentState::Succeeded;
             if let Some(e) = env_index {
@@ -216,7 +281,15 @@ pub(crate) fn progress(inner: &mut Inner) {
             }
         } else {
             d.state = DeploymentState::Failed;
-            d.reason = Some(failure.unwrap_or_else(|| format!("its pipeline ended {outcome:?}")));
+            let reason = failure.unwrap_or_else(|| format!("its pipeline ended {outcome:?}"));
+            d.reason = Some(reason.clone());
+            if !preview {
+                incidents.push((
+                    env_name.clone(),
+                    format!("{what} #{id} {of} {version} failed: {reason}"),
+                    (kind == Kind::Deploy).then(|| (id, version.clone(), d.from.clone())),
+                ));
+            }
             if let Some(e) = env_index
                 && kind == Kind::Deploy
                 && inner.environments[e].auto_rollback
@@ -226,10 +299,23 @@ pub(crate) fn progress(inner: &mut Inner) {
             }
         }
     }
+    for (env, what, opens) in incidents {
+        let opens = opens
+            .as_ref()
+            .map(|(id, version, from)| (*id, version.as_str(), from.clone()));
+        incident(inner, &env, what, opens);
+    }
     for (e, previous, id) in rollbacks {
         let env = inner.environments[e].clone();
         let index = record(inner, &env, &previous, Kind::Rollback, Some(id));
         start_or_fail(inner, index);
+        let rollback = inner.deployments[index].id;
+        incident(
+            inner,
+            &env.name,
+            format!("rollback #{rollback} to {previous} started by itself"),
+            None,
+        );
     }
     expire(inner);
 }
@@ -718,6 +804,13 @@ pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refu
         .ok_or_else(|| refuse(StatusCode::CONFLICT, format!("no version before on {name}")))?;
     let index = record(inner, &env, &previous, Kind::Rollback, None);
     start_or_fail(inner, index);
+    let rollback = inner.deployments[index].id;
+    incident(
+        inner,
+        name,
+        format!("rollback #{rollback} to {previous} asked by hand"),
+        None,
+    );
     Ok(inner.deployments[index].clone())
 }
 
@@ -823,6 +916,99 @@ pub(crate) async fn deployment_action(
     server.persist(&mut inner).await;
     match result {
         Ok(d) => Json(deployment_view(&inner, &d)).into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// `GET /api/v1/incidents`: the latest first.
+pub(crate) async fn incidents(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = server.user(&headers) {
+        return r.into_response();
+    }
+    let inner = server.inner.lock().await;
+    let list: Vec<&Incident> = inner.incidents.iter().rev().collect();
+    Json(list).into_response()
+}
+
+/// Acknowledges (someone is on it) or resolves an incident, by `by`.
+pub(crate) fn settle(
+    inner: &mut Inner,
+    id: u64,
+    resolve: bool,
+    note: Option<String>,
+    by: &str,
+) -> Result<Incident, Refusal> {
+    let incident = inner
+        .incidents
+        .iter_mut()
+        .find(|i| i.id == id)
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such incident"))?;
+    let at = now();
+    let what = match (resolve, incident.state) {
+        (_, IncidentState::Resolved) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("incident #{id} is resolved already"),
+            ));
+        }
+        (false, IncidentState::Acknowledged) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("incident #{id} is acknowledged already"),
+            ));
+        }
+        (false, IncidentState::Open) => {
+            incident.state = IncidentState::Acknowledged;
+            "acknowledged".to_owned()
+        }
+        (true, _) => {
+            incident.state = IncidentState::Resolved;
+            incident.resolved_at = Some(at);
+            "resolved".to_owned()
+        }
+    };
+    let what = match note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(note) => format!("{what}: {note}"),
+        None => what,
+    };
+    incident.timeline.push(IncidentEvent {
+        at,
+        what,
+        by: Some(by.to_owned()),
+    });
+    let settled = incident.clone();
+    inner.deploys_changed = true;
+    Ok(settled)
+}
+
+/// `POST /api/v1/incidents/{id}/{acknowledge|resolve}`, with an `IncidentNote` or nothing.
+pub(crate) async fn incident_action(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(u64, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(identity) = crate::bearer(&headers).and_then(|t| server.identity(&t)) else {
+        return refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed").into_response();
+    };
+    let resolve = match action.as_str() {
+        "acknowledge" => false,
+        "resolve" => true,
+        _ => return refuse(StatusCode::NOT_FOUND, "no such action").into_response(),
+    };
+    let note = if body.is_empty() {
+        IncidentNote::default()
+    } else {
+        match serde_json::from_slice::<Option<IncidentNote>>(&body) {
+            Ok(n) => n.unwrap_or_default(),
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
+    };
+    let mut inner = server.inner.lock().await;
+    let result = settle(&mut inner, id, resolve, note.note, &identity.name);
+    server.persist(&mut inner).await;
+    match result {
+        Ok(i) => Json(i).into_response(),
         Err(r) => r.into_response(),
     }
 }

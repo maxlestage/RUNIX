@@ -849,6 +849,14 @@ pub fn environment(name: &str) -> String {
     format!("{ENVIRONMENTS}/{}", encode(name))
 }
 
+/// `GET`: the incidents of the deployments (`runix_deploy::Incident`), the latest first.
+pub const INCIDENTS: &str = "/api/v1/incidents";
+
+/// An incident; with `/acknowledge` or `/resolve` (`POST`, a `runix_deploy::IncidentNote`).
+pub fn incident(id: u64) -> String {
+    format!("{INCIDENTS}/{id}")
+}
+
 /// `GET`: a deployment and what it changes. With `/approve` or `/cancel` (`POST`).
 pub fn deployment(id: u64) -> String {
     format!("/api/v1/deployments/{id}")
