@@ -231,6 +231,8 @@ fn a_release_is_traced_from_its_commit_to_where_it_runs() {
         strategy: Strategy::Rolling,
         instances: 1,
         waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
         deploy: "true".into(),
         check: None,
         stop: None,

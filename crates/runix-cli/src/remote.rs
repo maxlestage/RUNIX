@@ -4379,6 +4379,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             strategy,
             instances,
             waves,
+            after,
+            window,
             runner,
             stop,
             switch,
@@ -4450,6 +4452,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 preview,
                 plugin,
                 inputs: given,
+                after,
+                window,
                 secrets,
             };
             let waves = if strategy == runix_deploy::Strategy::Progressive {
@@ -4544,6 +4548,17 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                         ""
                     }
                 );
+                let e = &v.environment;
+                if !e.after.is_empty() || e.window.is_some() {
+                    let mut conditions = Vec::new();
+                    if !e.after.is_empty() {
+                        conditions.push(format!("after {}", e.after.join(", ")));
+                    }
+                    if let Some(w) = &e.window {
+                        conditions.push(format!("within {w} (UTC)"));
+                    }
+                    println!("  deploys {}", conditions.join(" · "));
+                }
                 for d in &v.journal {
                     println!("  {}", deployment_line(d, paint));
                 }

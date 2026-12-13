@@ -1,6 +1,7 @@
 //! Deployments through a real server and a real agent, with a real deployment script
 //! that writes where the instances "run": approvals, locks, rolling, a failed health
-//! check rolled back by itself, a rollback by hand, blue/green, progressive waves.
+//! check rolled back by itself, a rollback by hand, blue/green, progressive waves,
+//! conditions (after another environment, within a window).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -126,6 +127,16 @@ impl Api {
         );
         (code, serde_json::from_str(&body).ok())
     }
+
+    /// The same, with the answer as it is.
+    fn deploy_raw(&self, env: &str, version: &str) -> (u16, String) {
+        self.post(
+            &format!("{}/deploy", protocol::environment(env)),
+            &DeployRequest {
+                version: version.into(),
+            },
+        )
+    }
 }
 
 fn read(dir: &Path, file: &str) -> String {
@@ -245,6 +256,8 @@ esac
         strategy: Strategy::Rolling,
         instances: 2,
         waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/instance-$RUNIX_WITH_INSTANCE"),
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
@@ -385,6 +398,8 @@ esac
         strategy: Strategy::BlueGreen,
         instances: 1,
         waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/$RUNIX_WITH_SLOT"),
         check: None,
         switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
@@ -468,6 +483,90 @@ esac
     }
     let order = read(&servers, "fleet-order");
     assert_eq!(order.lines().count(), 5, "{order}");
+
+    // Conditional: a version goes to `regulated` only once it succeeded on `fleet`,
+    // and only within its window (a day far from today, then every day).
+    let weekday = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 86_400
+        + 3)
+        % 7;
+    let far = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][(weekday as usize + 3) % 7];
+    let mut regulated = Environment {
+        name: "regulated".into(),
+        strategy: Strategy::Rolling,
+        instances: 1,
+        deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/regulated"),
+        check: None,
+        approval: false,
+        auto_rollback: false,
+        after: vec!["fleet".into()],
+        window: Some(format!("{far} 00:00-24:00")),
+        ..production.clone()
+    };
+    let (code, body) = api.put(&protocol::environment("regulated"), &regulated);
+    assert_eq!(code, 201, "{body}");
+    let mut itself = regulated.clone();
+    itself.after = vec!["regulated".into()];
+    assert_eq!(api.put(&protocol::environment("regulated"), &itself).0, 400);
+    let mut no_window = regulated.clone();
+    no_window.window = Some("weekdays 9-5".into());
+    assert_eq!(
+        api.put(&protocol::environment("regulated"), &no_window).0,
+        400
+    );
+    let refused = |version: &str, why: &str| {
+        let (code, body) = api.deploy_raw("regulated", version);
+        assert_eq!(code, 409, "{version}: {body}");
+        assert!(body.contains(why), "{version}: {body}");
+    };
+    // Never on fleet, failed on fleet, then out of its window.
+    refused(
+        "1.0.0",
+        "regulated takes a version only after fleet, and 1.0.0 was not",
+    );
+    refused(
+        "2.0.0-bad",
+        "and 2.0.0-bad was not deployed there with success",
+    );
+    refused("1.1.0", &format!("only within {far} 00:00-24:00 (UTC)"));
+    regulated.window = Some("daily 00:00-24:00".into());
+    assert_eq!(
+        api.put(&protocol::environment("regulated"), &regulated).0,
+        200
+    );
+    let (code, d) = api.deploy("regulated", "1.1.0");
+    assert_eq!(code, 201);
+    let done = api.finished(d.unwrap().deployment.id);
+    assert_eq!(
+        done.deployment.state,
+        DeploymentState::Succeeded,
+        "{done:?}"
+    );
+    assert_eq!(read(&servers, "regulated"), "1.1.0");
+    // Checked again when it is approved: asked within its window, approved outside.
+    regulated.approval = true;
+    assert_eq!(
+        api.put(&protocol::environment("regulated"), &regulated).0,
+        200
+    );
+    let (code, d) = api.deploy("regulated", "1.1.0");
+    assert_eq!(code, 201);
+    let waiting = d.unwrap().deployment;
+    assert_eq!(waiting.state, DeploymentState::WaitingApproval);
+    regulated.window = Some(format!("{far} 00:00-24:00"));
+    assert_eq!(
+        api.put(&protocol::environment("regulated"), &regulated).0,
+        200
+    );
+    let (code, body) = api.post(
+        &format!("{}/approve", protocol::deployment(waiting.id)),
+        &(),
+    );
+    assert_eq!(code, 409, "{body}");
+    assert!(body.contains("only within"), "{body}");
 
     // Blue/green by a plugin of the project: it deploys, checks and switches.
     let edge = Environment {
@@ -659,6 +758,8 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         strategy: Strategy::Rolling,
         instances: 1,
         waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
         deploy: format!(
             "printf '%s|%s' \"$DEPLOY_TOKEN\" \"$DB_PASSWORD\" > {s}/{name}; echo \"given $DEPLOY_TOKEN\""
         ),

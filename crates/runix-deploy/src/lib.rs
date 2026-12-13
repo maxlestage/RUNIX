@@ -25,6 +25,13 @@
 //! commands get as inputs (`version`, `environment`, `instance`, `slot`,
 //! `pull_request`, `url`). It declares those it is sent.
 //!
+//! A deployment can be **conditional**: `after: [staging]`, a version goes there only
+//! once it was deployed to each of those environments and that succeeded (the way to
+//! production goes through staging); `window: "mon-fri 09:00-17:00"`, it starts only
+//! within those hours (UTC), checked when it is asked for and again when it is
+//! approved. A rollback is never held back by them: it goes back to a version that ran
+//! here.
+//!
 //! Every deployment stays in the journal of its environment: the version before and
 //! after, its pipeline, its result, and the rollbacks.
 //!
@@ -138,6 +145,13 @@ pub struct Environment {
     /// The inputs of its own given to the plugin.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    /// A version is deployed here only once it was deployed to each of these
+    /// environments, and that succeeded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    /// When a deployment may start, in UTC: `mon-fri 09:00-17:00`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
     /// The secrets its deployments are given, by name, as environment variables (the
     /// secret of this environment, or else the one of the repository); never to a
     /// preview.
@@ -163,6 +177,72 @@ impl Preview {
     /// The address of the preview of a pull request.
     pub fn url_for(&self, number: u64) -> String {
         self.url.replace("{number}", &number.to_string())
+    }
+}
+
+/// When deployments may start: days of the week and hours, in UTC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// Monday first.
+    pub days: [bool; 7],
+    /// Minutes since midnight: from, included, to, excluded (`24:00` is the end of the
+    /// day).
+    pub from: u32,
+    pub to: u32,
+}
+
+const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+impl Window {
+    /// Reads `mon-fri 09:00-17:00`, `sat,sun 10:00-12:00`, `daily 08:00-20:00`.
+    pub fn parse(text: &str) -> Result<Window, String> {
+        let usage = || format!("{text:?}: days and hours, as `mon-fri 09:00-17:00` (UTC)");
+        let (days_text, hours) = text.trim().split_once(' ').ok_or_else(usage)?;
+        let day = |d: &str| DAYS.iter().position(|x| *x == d.trim().to_lowercase());
+        let mut days = [false; 7];
+        if days_text == "daily" || days_text == "*" {
+            days = [true; 7];
+        } else {
+            for part in days_text.split(',') {
+                match part.split_once('-') {
+                    Some((a, b)) => {
+                        let (a, b) = (day(a).ok_or_else(usage)?, day(b).ok_or_else(usage)?);
+                        let mut d = a;
+                        loop {
+                            days[d] = true;
+                            if d == b {
+                                break;
+                            }
+                            d = (d + 1) % 7;
+                        }
+                    }
+                    None => days[day(part).ok_or_else(usage)?] = true,
+                }
+            }
+        }
+        let minutes = |t: &str| -> Option<u32> {
+            let (h, m) = t.trim().split_once(':')?;
+            let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+            (m < 60 && (h < 24 || (h == 24 && m == 0))).then_some(h * 60 + m)
+        };
+        let (from, to) = hours.trim().split_once('-').ok_or_else(usage)?;
+        let (from, to) = (
+            minutes(from).ok_or_else(usage)?,
+            minutes(to).ok_or_else(usage)?,
+        );
+        if from >= to {
+            return Err(format!("{text:?}: the hours end after they start"));
+        }
+        Ok(Window { days, from, to })
+    }
+
+    /// Whether `at` (seconds since the epoch, UTC) falls in it.
+    pub fn contains(&self, at: u64) -> bool {
+        let days = at / 86_400;
+        // 1970-01-01 was a Thursday.
+        let weekday = ((days + 3) % 7) as usize;
+        let minute = ((at % 86_400) / 60) as u32;
+        self.days[weekday] && (self.from..self.to).contains(&minute)
     }
 }
 
@@ -229,6 +309,16 @@ impl Environment {
     /// What is wrong in it, if anything.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
+        for other in &self.after {
+            if !valid_name(other) || *other == self.name {
+                out.push(format!("after: {other} is not another environment"));
+            }
+        }
+        if let Some(window) = &self.window
+            && let Err(e) = Window::parse(window)
+        {
+            out.push(format!("window: {e}"));
+        }
         if !self.waves.is_empty() {
             if self.strategy != Strategy::Progressive {
                 out.push("waves: only a progressive deployment has waves".into());
@@ -670,6 +760,8 @@ mod tests {
             preview: None,
             plugin: None,
             inputs: BTreeMap::new(),
+            after: Vec::new(),
+            window: None,
             secrets: Vec::new(),
         }
     }
@@ -822,6 +914,42 @@ mod tests {
         );
         assert_eq!(Strategy::parse("progressive"), Some(Strategy::Progressive));
         assert_eq!(Strategy::Progressive.name(), "progressive");
+    }
+
+    #[test]
+    fn a_window_is_days_and_hours_in_utc() {
+        let w = Window::parse("mon-fri 09:00-17:30").unwrap();
+        assert_eq!(w.days, [true, true, true, true, true, false, false]);
+        assert_eq!((w.from, w.to), (540, 1050));
+        // Monday 2026-12-07, 00:00 UTC.
+        let monday = 1_796_601_600;
+        assert!(!w.contains(monday + 8 * 3600 + 59 * 60));
+        assert!(w.contains(monday + 9 * 3600));
+        assert!(w.contains(monday + 17 * 3600 + 29 * 60));
+        assert!(!w.contains(monday + 17 * 3600 + 30 * 60));
+        assert!(!w.contains(monday - 12 * 3600));
+        assert!(w.contains(monday + 4 * 86_400 + 10 * 3600));
+        assert!(!w.contains(monday + 5 * 86_400 + 10 * 3600));
+        // Days around the end of the week, lists, and the whole day.
+        let w = Window::parse("fri-mon 00:00-24:00").unwrap();
+        assert_eq!(w.days, [true, false, false, false, true, true, true]);
+        assert!(w.contains(monday - 1));
+        let w = Window::parse("sat,SUN 10:00-12:00").unwrap();
+        assert_eq!(w.days, [false, false, false, false, false, true, true]);
+        assert_eq!(Window::parse("daily 08:00-20:00").unwrap().days, [true; 7]);
+        for bad in [
+            "mon-fri",
+            "someday 09:00-17:00",
+            "mon 17:00-09:00",
+            "mon 09:00-25:00",
+            "mon 9h-17h",
+        ] {
+            assert!(Window::parse(bad).is_err(), "{bad}");
+        }
+        let mut e = env(Strategy::Rolling);
+        e.after = vec!["staging".into(), "production".into()];
+        e.window = Some("mon 9-17".into());
+        assert_eq!(e.problems().len(), 2, "{:?}", e.problems());
     }
 
     #[test]
