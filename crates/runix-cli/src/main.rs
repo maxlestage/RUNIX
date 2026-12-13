@@ -1312,7 +1312,11 @@ pub(crate) enum EnvCommand {
         server: String,
         /// The command that deploys one instance (it gets RUNIX_WITH_VERSION,
         /// RUNIX_WITH_INSTANCE, RUNIX_WITH_ENVIRONMENT, RUNIX_WITH_SLOT).
-        #[arg(long, required_unless_present = "plugin", conflicts_with = "plugin")]
+        #[arg(
+            long,
+            required_unless_present_any = ["plugin", "docker"],
+            conflicts_with_all = ["plugin", "docker"]
+        )]
         deploy: Option<String>,
         /// A plugin deploys, checks, stops, switches and destroys instead of commands
         /// (`deployer`, `deployer@1`): it gets the input `action` and the values the
@@ -1322,6 +1326,14 @@ pub(crate) enum EnvCommand {
         /// An input of its own for the plugin, KEY=VALUE (again for each).
         #[arg(long = "input", value_name = "KEY=VALUE", requires = "plugin")]
         inputs: Vec<String>,
+        /// Deploy as Docker containers of this image (without a tag: the version of
+        /// the release is its tag), one per instance, instead of a deploy command.
+        #[arg(long, value_name = "IMAGE", conflicts_with = "plugin")]
+        docker: Option<String>,
+        /// With --docker: a port, HOST:CONTAINER, the first instance on HOST, the next
+        /// on HOST + 1… (again for each).
+        #[arg(long = "publish", value_name = "HOST:CONTAINER", requires = "docker")]
+        publish: Vec<String>,
         /// A check before anything is deployed (once, as the job `verify`, before every
         /// instance): if it fails, nothing is deployed. A rollback does not run it.
         #[arg(long)]
