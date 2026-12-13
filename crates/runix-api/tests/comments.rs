@@ -1,5 +1,6 @@
 //! The comment of a pull request's pipeline: written when it ends, replaced when the
-//! pull request is updated, with the jobs, the failed tests and the scans.
+//! pull request is updated, with the jobs, their durations, the failed tests, the
+//! artifacts, the comparison with the branch it targets and the scans.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,11 +45,15 @@ fn serve(app: axum::Router) -> String {
     address
 }
 
-/// The forge: the comments of pull request 1, and statuses ignored.
+/// The forge: the comments of pull request 1, and statuses accepted.
 fn forge() -> (String, Comments) {
     let comments: Comments = Arc::default();
     let app =
         axum::Router::new()
+            .route(
+                "/repos/acme/app/statuses/{sha}",
+                axum::routing::post(|| async { axum::http::StatusCode::CREATED }),
+            )
             .route(
                 "/repos/acme/app/issues/1/comments",
                 get(|State(c): State<Comments>| async move {
@@ -109,11 +114,30 @@ fn pull_request(server: &str, forge: &str, repo: &Path, action: &str, sha: &str)
             "base": { "ref": "main", "sha": "0", "repo": {
                 "clone_url": repo.display().to_string(), "full_name": "acme/app" } },
         },
-        "repository": { "clone_url": repo.display().to_string(), "full_name": "acme/app" },
+        "repository": { "clone_url": repo.display().to_string(), "full_name": "acme/app",
+            "statuses_url": format!("{forge}/repos/acme/app/statuses/{{sha}}") },
     }))
     .unwrap();
+    hook(server, "pull_request", &body)
+}
+
+/// A push to `main`, as GitHub sends it.
+fn push(server: &str, forge: &str, repo: &Path, sha: &str) -> u64 {
+    let body = serde_json::to_vec(&json!({
+        "ref": "refs/heads/main",
+        "before": "0000000000000000000000000000000000000000",
+        "after": sha,
+        "created": true,
+        "repository": { "clone_url": repo.display().to_string(), "full_name": "acme/app",
+            "statuses_url": format!("{forge}/repos/acme/app/statuses/{{sha}}") },
+    }))
+    .unwrap();
+    hook(server, "push", &body)
+}
+
+fn hook(server: &str, event: &str, body: &[u8]) -> u64 {
     let mut mac = Hmac::<Sha256>::new_from_slice(HOOK.as_bytes()).unwrap();
-    mac.update(&body);
+    mac.update(body);
     let signature: String = mac
         .finalize()
         .into_bytes()
@@ -121,10 +145,10 @@ fn pull_request(server: &str, forge: &str, repo: &Path, action: &str, sha: &str)
         .map(|b| format!("{b:02x}"))
         .collect();
     let mut r = ureq::post(format!("{server}/api/v1/hooks/git"))
-        .header("X-GitHub-Event", "pull_request")
+        .header("X-GitHub-Event", event)
         .header("X-Hub-Signature-256", format!("sha256={signature}"))
         .header("Content-Type", "application/json")
-        .send(&body[..])
+        .send(body)
         .unwrap();
     r.body_mut().read_json::<Value>().unwrap()["pipeline"]
         .as_u64()
@@ -163,19 +187,27 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     std::fs::write(
         repo.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - run: test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n"
+            "pipeline:\n  name: app\n  trigger:\n    push:\n      branches: [main]\n    pull_request: true\n  jobs:\n    test:\n      runner: {os}\n      steps:\n        - checkout\n        - artifact:\n            upload: report.xml\n            name: report\n            when: always\n        - run: test -f ok\n        - tests: report.xml\n        - coverage: lcov.info\n"
         ),
     )
     .unwrap();
-    std::fs::write(repo.join("report.xml"), REPORT).unwrap();
+    std::fs::write(repo.join("report.xml"), GREEN).unwrap();
+    std::fs::write(repo.join("ok"), "").unwrap();
     // As cargo-llvm-cov writes it.
     std::fs::write(
         repo.join("lcov.info"),
         "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,0\nLF:3\nLH:2\nend_of_record\nSF:src/main.rs\nDA:1,3\nDA:2,1\nend_of_record\n",
     )
     .unwrap();
-    git(&repo, &["init", "--quiet", "--initial-branch=feature"]);
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
     git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "green"]);
+    let main = git(&repo, &["rev-parse", "HEAD"]);
+    // The pull request breaks a test.
+    git(&repo, &["checkout", "--quiet", "-b", "feature"]);
+    std::fs::write(repo.join("report.xml"), REPORT).unwrap();
+    std::fs::remove_file(repo.join("ok")).unwrap();
+    git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "--quiet", "-m", "red"]);
     let red = git(&repo, &["rev-parse", "HEAD"]);
 
@@ -214,6 +246,17 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         }
     };
 
+    let view = |id: u64| -> PipelineView {
+        ureq::get(format!("{server}{}", protocol::pipeline(id)))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+
+    // Opened before `main` has a pipeline: nothing to compare with.
     let first = pull_request(&server, &forge, &repo, "opened", &red);
     let body = wait_for("failed");
     assert!(body.starts_with("<!-- runix:app -->"), "{body}");
@@ -223,40 +266,97 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         )),
         "{body}"
     );
+    let row = body
+        .lines()
+        .find(|l| l.starts_with("| test |"))
+        .unwrap_or_else(|| panic!("{body}"));
     assert!(
-        body.contains(
-            "| test | failed at step 2 (exit code 1) | 1 passed, 1 failed | 80.0 % (4/5 lines) |"
-        ),
+        row.starts_with("| test | failed at step 3 (exit code 1) | ")
+            && row.ends_with(" | 1 passed, 1 failed | 80.0 % (4/5 lines) |")
+            && !row.contains("| – |"),
+        "{row}"
+    );
+    assert!(
+        body.contains("| Job | Result | Duration | Tests | Coverage |"),
         "{body}"
     );
     assert!(
         body.contains("- `app::logout` (test) — expected 200, got 500"),
         "{body}"
     );
+    assert!(
+        body.contains(&format!(
+            "**Artifacts**: `report` (test, 1 file, {} B).",
+            REPORT.len()
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("**Compared with `main`**: no pipeline of it ended yet."),
+        "{body}"
+    );
     assert!(body.contains("**Scans**: no credential found"), "{body}");
 
-    // Updated: the same comment, replaced.
+    // `main` passes.
+    let base = push(&server, &forge, &repo, &main);
+    let started = Instant::now();
+    while view(base).outcome.is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            view(base).outcome
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(view(base).branch.as_deref(), Some("main"));
+
+    // Updated, still red: compared with `main`.
+    std::fs::write(repo.join("notes"), "still red").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "notes"]);
+    let still = git(&repo, &["rev-parse", "HEAD"]);
+    let second = pull_request(&server, &forge, &repo, "synchronize", &still);
+    let body = wait_for(&format!("pipeline #{second}"));
+    assert!(
+        body.contains(&format!(
+            "**Compared with `main`** ([pipeline #{base}](https://ci.example.org/pipelines/{base})):"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("- failing here, passed there: test"),
+        "{body}"
+    );
+    assert!(
+        body.contains("- tests failing here only: `app::logout`"),
+        "{body}"
+    );
+    assert!(body.contains("- duration: "), "{body}");
+    assert!(
+        body.contains("- coverage of test: 80.0 % against 80.0 %"),
+        "{body}"
+    );
+
+    // Updated, green: the same results as `main`, the same comment replaced.
     std::fs::write(repo.join("report.xml"), GREEN).unwrap();
     std::fs::write(repo.join("ok"), "").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "--quiet", "-m", "green"]);
     let green = git(&repo, &["rev-parse", "HEAD"]);
-    let second = pull_request(&server, &forge, &repo, "synchronize", &green);
-    let body = wait_for(&format!("pipeline #{second}"));
+    let third = pull_request(&server, &forge, &repo, "synchronize", &green);
+    let body = wait_for(&format!("pipeline #{third}"));
     assert!(body.contains("· passed"), "{body}");
+    let row = body.lines().find(|l| l.starts_with("| test |")).unwrap();
     assert!(
-        body.contains("| test | passed | 2 passed | 80.0 % (4/5 lines) |"),
-        "{body}"
+        row.starts_with("| test | passed | ")
+            && row.ends_with(" | 2 passed | 80.0 % (4/5 lines) |"),
+        "{row}"
     );
     assert!(!body.contains("Failed tests"), "{body}");
+    assert!(body.contains("- jobs: the same results"), "{body}");
+    assert!(!body.contains("tests failing here only"), "{body}");
     assert_eq!(comments.lock().unwrap().len(), 1);
-    let v: PipelineView = ureq::get(format!("{server}{}", protocol::pipeline(second)))
-        .header("Authorization", format!("Bearer {TOKEN}"))
-        .call()
-        .unwrap()
-        .body_mut()
-        .read_json()
-        .unwrap();
+    let v = view(third);
     assert_eq!(v.pull_request, Some(1));
     let coverage = v.jobs[0].coverage.as_ref().expect("its coverage");
     assert_eq!(
