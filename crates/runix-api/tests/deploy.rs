@@ -261,6 +261,7 @@ esac
         after: Vec::new(),
         window: None,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/instance-$RUNIX_WITH_INSTANCE"),
+        verify: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -510,6 +511,7 @@ esac
         after: Vec::new(),
         window: None,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/$RUNIX_WITH_SLOT"),
+        verify: None,
         check: None,
         switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
         stop: None,
@@ -549,6 +551,7 @@ esac
         deploy: format!(
             "echo \"$RUNIX_WITH_VERSION\" > {s}/fleet-$RUNIX_WITH_INSTANCE; echo \"$RUNIX_WITH_VERSION $RUNIX_WITH_INSTANCE\" >> {s}/fleet-order"
         ),
+        verify: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) exit 1;; esac; test \"$(cat {s}/fleet-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -623,6 +626,7 @@ esac
         strategy: Strategy::Rolling,
         instances: 1,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/regulated"),
+        verify: None,
         check: None,
         approval: false,
         auto_rollback: false,
@@ -691,6 +695,46 @@ esac
     );
     assert_eq!(code, 409, "{body}");
     assert!(body.contains("only within"), "{body}");
+
+    // Verified before anything is deployed: a version its verification refuses fails
+    // with nothing deployed, and neither rolls back nor opens an incident.
+    let gated = Environment {
+        name: "gated".into(),
+        deploy: format!("echo \"$RUNIX_WITH_VERSION\" >> {s}/gated"),
+        verify: Some("case \"$RUNIX_WITH_VERSION\" in *bad*) echo refused; exit 1;; esac".into()),
+        check: None,
+        approval: false,
+        auto_rollback: true,
+        after: Vec::new(),
+        window: None,
+        ..production.clone()
+    };
+    assert_eq!(api.put(&protocol::environment("gated"), &gated).0, 201);
+    let (code, d) = api.deploy("gated", "1.1.0");
+    assert_eq!(code, 201);
+    let done = api.finished(d.unwrap().deployment.id);
+    assert_eq!(
+        done.deployment.state,
+        DeploymentState::Succeeded,
+        "{done:?}"
+    );
+    // Both instances, once verified.
+    assert_eq!(read(&servers, "gated"), "1.1.0\n1.1.0");
+    let (code, d) = api.deploy("gated", "2.0.0-bad");
+    assert_eq!(code, 201);
+    let done = api.finished(d.unwrap().deployment.id);
+    assert_eq!(done.deployment.state, DeploymentState::Failed);
+    assert_eq!(
+        done.deployment.reason.as_deref(),
+        Some("verify failed at step 2 (exit code 1): nothing was deployed")
+    );
+    assert_eq!(read(&servers, "gated"), "1.1.0\n1.1.0");
+    let view: EnvironmentView = api.get(&protocol::environment("gated"));
+    assert_eq!(view.environment.active.as_deref(), Some("1.1.0"));
+    assert_eq!(view.environment.verify, gated.verify);
+    assert_eq!(view.journal.len(), 2, "no rollback: {:?}", view.journal);
+    let incidents: Vec<Incident> = api.get(protocol::INCIDENTS);
+    assert!(incidents.iter().all(|i| i.environment != "gated"));
 
     // Blue/green by a plugin of the project: it deploys, checks and switches.
     let edge = Environment {
@@ -887,6 +931,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         deploy: format!(
             "printf '%s|%s' \"$DEPLOY_TOKEN\" \"$DB_PASSWORD\" > {s}/{name}; echo \"given $DEPLOY_TOKEN\""
         ),
+        verify: None,
         check: None,
         stop: None,
         switch: None,

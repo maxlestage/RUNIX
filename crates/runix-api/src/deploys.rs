@@ -239,6 +239,17 @@ pub(crate) fn progress(inner: &mut Inner) {
                 JobState::Done(Status::Unavailable(why)) => Some(format!("{}: {why}", planned.id)),
                 _ => None,
             });
+        // Refused by its verification: nothing was deployed, nothing to come back from.
+        let refused = failure
+            .as_deref()
+            .is_some_and(|f| f.starts_with("verify ") || f.starts_with("verify:"));
+        let failure = failure.map(|f| {
+            if refused {
+                format!("{f}: nothing was deployed")
+            } else {
+                f
+            }
+        });
         let (version, env_name, kind, id, slot) = (
             d.version.clone(),
             d.environment.clone(),
@@ -283,7 +294,7 @@ pub(crate) fn progress(inner: &mut Inner) {
             d.state = DeploymentState::Failed;
             let reason = failure.unwrap_or_else(|| format!("its pipeline ended {outcome:?}"));
             d.reason = Some(reason.clone());
-            if !preview {
+            if !preview && !refused {
                 incidents.push((
                     env_name.clone(),
                     format!("{what} #{id} {of} {version} failed: {reason}"),
@@ -292,6 +303,7 @@ pub(crate) fn progress(inner: &mut Inner) {
             }
             if let Some(e) = env_index
                 && kind == Kind::Deploy
+                && !refused
                 && inner.environments[e].auto_rollback
                 && let Some(previous) = inner.deployments[index].from.clone()
             {

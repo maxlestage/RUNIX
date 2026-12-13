@@ -4537,6 +4537,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             plugin,
             inputs,
             secrets,
+            verify,
             check,
             strategy,
             instances,
@@ -4601,6 +4602,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 instances,
                 waves,
                 deploy: deploy.unwrap_or_default(),
+                verify,
                 check,
                 stop,
                 switch,
@@ -4720,6 +4722,9 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                         conditions.push(format!("within {w} (UTC)"));
                     }
                     println!("  deploys {}", conditions.join(" · "));
+                }
+                if let Some(verify) = &e.verify {
+                    println!("  verified first by `{verify}`");
                 }
                 for d in &v.journal {
                     println!("  {}", deployment_line(d, paint));

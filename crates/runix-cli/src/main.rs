@@ -1322,6 +1322,10 @@ pub(crate) enum EnvCommand {
         /// An input of its own for the plugin, KEY=VALUE (again for each).
         #[arg(long = "input", value_name = "KEY=VALUE", requires = "plugin")]
         inputs: Vec<String>,
+        /// A check before anything is deployed (once, as the job `verify`, before every
+        /// instance): if it fails, nothing is deployed. A rollback does not run it.
+        #[arg(long)]
+        verify: Option<String>,
         /// The health check of an instance, after it is deployed.
         #[arg(long)]
         check: Option<String>,
