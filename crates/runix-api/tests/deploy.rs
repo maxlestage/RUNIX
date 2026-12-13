@@ -457,6 +457,38 @@ esac
         "resolved: 2.0.0 had a bad configuration"
     );
     assert_eq!(settle("resolve", "again").0, 409);
+    // Each step was noticed once, as an `incident` event, the newest first.
+    let told: Vec<protocol::NoticeView> =
+        api.get(&format!("{}?event=incident", protocol::NOTIFICATIONS));
+    let told: Vec<(&str, &str, Option<&str>)> = told
+        .iter()
+        .map(|n| (n.title.as_str(), n.text.as_str(), n.environment.as_deref()))
+        .collect();
+    let opened = format!(
+        "deployment #{} of 2.0.0-bad failed: {reason}",
+        bad.deployment.id
+    );
+    let id = incident.id;
+    assert_eq!(
+        told,
+        [
+            (
+                format!("incident #{id} on production resolved by server").as_str(),
+                "2.0.0 had a bad configuration",
+                Some("production")
+            ),
+            (
+                format!("incident #{id} on production acknowledged by server").as_str(),
+                "looking at the health check",
+                Some("production")
+            ),
+            (
+                format!("incident #{id} opened on production").as_str(),
+                opened.as_str(),
+                Some("production")
+            ),
+        ]
+    );
     assert_eq!(
         api.post(&format!("{}/close", protocol::incident(incident.id)), &())
             .0,
