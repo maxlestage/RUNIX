@@ -588,6 +588,9 @@ runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --after staging --window "mon-fri 09:00-17:00"
+runix env incidents --server http://127.0.0.1:7878
+runix env acknowledge 3 --note "looking at the health check" --server http://127.0.0.1:7878
+runix env resolve 3 --note "a bad configuration in 2.0.0, fixed in 2.0.1" --server http://127.0.0.1:7878
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --strategy blue-green --switch "./switch.sh" --approval --published-only --auto-rollback
 runix env set edge --server http://127.0.0.1:7878 --plugin deployer@1 --input region=eu-west --strategy blue-green --instances 2
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --secret DEPLOY_TOKEN --secret DB_PASSWORD
@@ -630,6 +633,12 @@ changed on the disk of the server, a signature that no longer holds…), `·` it
 be checked (a draft is not signed yet, an artifact kept before signatures). Exit code
 1 when a link is broken. `--file` starts from a file, wherever it was found: the
 releases it is a file of, by its SHA-256, and their lineage.
+
+A deployment that fails opens an incident on its environment, or adds to the one open
+there: its timeline has the failure, the rollback that followed and how it ended, and a
+deployment that brought the environment back. `runix env incidents` lists those not
+resolved (`--all` for every one); `runix env acknowledge ID` says someone is on it,
+`runix env resolve ID --note TEXT` resolves it. It is never closed by itself.
 
 A deployment can be conditional: with `--after staging` (again for each), a version
 goes to the environment only once it was deployed to staging with success; with

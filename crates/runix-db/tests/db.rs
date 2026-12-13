@@ -457,6 +457,32 @@ async fn environments_and_the_journal_are_kept() {
     db.save_deployment(&d).await.unwrap();
     assert_eq!(db.environments().await.unwrap(), vec![env]);
     assert_eq!(db.deployments().await.unwrap(), vec![d]);
+    // An incident, kept then changed.
+    let mut incident = runix_deploy::Incident {
+        id: 1,
+        environment: "production".into(),
+        deployment: 9,
+        version: "1.1.0".into(),
+        from: Some("1.0.0".into()),
+        state: runix_deploy::IncidentState::Open,
+        opened_at: 10,
+        resolved_at: None,
+        timeline: vec![runix_deploy::IncidentEvent {
+            at: 10,
+            what: "deployment #9 of 1.1.0 failed".into(),
+            by: None,
+        }],
+    };
+    db.save_incident(&incident).await.unwrap();
+    incident.state = runix_deploy::IncidentState::Resolved;
+    incident.resolved_at = Some(20);
+    incident.timeline.push(runix_deploy::IncidentEvent {
+        at: 20,
+        what: "resolved".into(),
+        by: Some("alice".into()),
+    });
+    db.save_incident(&incident).await.unwrap();
+    assert_eq!(db.incidents().await.unwrap(), vec![incident]);
 }
 
 #[tokio::test]

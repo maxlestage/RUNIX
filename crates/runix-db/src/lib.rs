@@ -1121,6 +1121,29 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates an incident of the deployments.
+    pub async fn save_incident(&self, i: &runix_deploy::Incident) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO incidents (id, body) VALUES ($1, $2)
+             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(int(i.id))
+        .bind(Json(i))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The incidents, the oldest first.
+    pub async fn incidents(&self) -> Result<Vec<runix_deploy::Incident>, Error> {
+        let rows = sqlx::query("SELECT body FROM incidents ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("incident", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates a named token, by the SHA-256 of its value.
     pub async fn save_token(&self, info: &runix_auth::TokenInfo, hash: &[u8]) -> Result<(), Error> {
         sqlx::query(
