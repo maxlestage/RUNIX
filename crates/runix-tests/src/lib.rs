@@ -13,6 +13,9 @@
 //! - **duration regressions**: a test much slower than it used to be;
 //! - **duration estimated**: what the tests of the last run would take on the next,
 //!   each at its usual duration (its median over the runs it ran in), and the range;
+//! - **tests to run first**: those most likely to reveal a regression, the ones that
+//!   failed lately (the most recent weighing most) and the new ones, the fastest first
+//!   between equals;
 //! - **parallelism**: how many shards those tests would split into with a real gain,
 //!   at their usual durations, how long each would take, and which tests go in which.
 
@@ -429,6 +432,72 @@ pub fn estimate(runs: &[Run]) -> Option<Estimate> {
     })
 }
 
+/// The most tests [`first`] gives.
+pub const MAX_FIRST: usize = 20;
+
+/// A test to run before the others: the most likely to reveal a regression.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct First {
+    /// `suite::name`, and the name alone, as a test runner takes it to run that test.
+    pub test: String,
+    pub name: String,
+    /// The runs it failed in, the latest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<u32>,
+    /// It ran in the latest run only (of several).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new: bool,
+    /// Its usual duration.
+    pub duration: Duration,
+    /// Why it comes first: a failure weighs 1 in the latest run, 1/2 in the one
+    /// before, 1/3 in the one before that…; a new test weighs 1/2.
+    pub score: f64,
+}
+
+/// The tests of the latest of `runs` (the latest first) to run before the others, at
+/// most [`MAX_FIRST`]: those that failed lately and the new ones, the most likely to
+/// fail first, then the fastest. A test that always passed is not among them.
+pub fn first(runs: &[Run]) -> Vec<First> {
+    let mut out: Vec<First> = usual(runs)
+        .into_iter()
+        .filter_map(|(case, _, _, count)| {
+            let key = case.key();
+            let failed: Vec<(usize, u32)> = runs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.cases
+                        .iter()
+                        .any(|c| c.outcome == Outcome::Failed && c.key() == key)
+                })
+                .map(|(i, r)| (i, r.run))
+                .collect();
+            let new = count == 1 && runs.len() > 1 && failed.is_empty();
+            let score = failed
+                .iter()
+                .map(|(i, _)| 1.0 / (*i as f64 + 1.0))
+                .sum::<f64>()
+                + if new { 0.5 } else { 0.0 };
+            (score > 0.0).then(|| First {
+                test: key,
+                name: case.name.clone(),
+                failed: failed.into_iter().map(|(_, run)| run).collect(),
+                new,
+                duration: case.duration,
+                score,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(a.duration.cmp(&b.duration))
+            .then(a.test.cmp(&b.test))
+    });
+    out.truncate(MAX_FIRST);
+    out
+}
+
 /// The most shards a suggestion of parallelism looks at.
 pub const MAX_SHARDS: usize = 8;
 
@@ -560,6 +629,9 @@ pub struct Report {
     /// What the tests of the latest run would take on the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<Estimate>,
+    /// The tests to run first, the most likely to reveal a regression.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first: Vec<First>,
     /// How the tests of the latest run would split into shards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallelism: Option<Parallelism>,
@@ -584,6 +656,7 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
         flaky: flaky(runs),
         coverage: None,
         estimate: estimate(runs),
+        first: first(runs),
         parallelism: parallelism(runs),
         regressions: regressions(runs),
     }
@@ -717,6 +790,85 @@ more</error></testcase></testsuite></testsuites>"#;
         // Nothing that took any time: nothing to say.
         assert!(parallelism(&[run(vec![case("x", Outcome::Skipped, 5)])]).is_none());
         assert!(analyze(&[], 3).parallelism.is_none());
+    }
+
+    #[test]
+    fn the_tests_likely_to_reveal_a_regression_come_first() {
+        let ms = Duration::from_millis;
+        let run = |run, cases| Run {
+            run,
+            commit: None,
+            cases,
+        };
+        // The latest first.
+        let runs = [
+            run(
+                4,
+                vec![
+                    case("steady", Outcome::Passed, 10),
+                    case("broke_now", Outcome::Failed, 900),
+                    case("broke_before", Outcome::Passed, 50),
+                    case("broke_long_ago", Outcome::Passed, 20),
+                    case("brand_new", Outcome::Passed, 300),
+                    case("off", Outcome::Skipped, 0),
+                    case("often", Outcome::Passed, 40),
+                ],
+            ),
+            run(
+                3,
+                vec![
+                    case("steady", Outcome::Passed, 10),
+                    case("broke_now", Outcome::Passed, 800),
+                    case("broke_before", Outcome::Failed, 60),
+                    case("broke_long_ago", Outcome::Passed, 20),
+                    case("off", Outcome::Failed, 5),
+                    case("often", Outcome::Failed, 40),
+                ],
+            ),
+            run(
+                2,
+                vec![
+                    case("steady", Outcome::Passed, 10),
+                    case("broke_long_ago", Outcome::Passed, 20),
+                    case("often", Outcome::Failed, 40),
+                ],
+            ),
+            run(
+                1,
+                vec![
+                    case("broke_long_ago", Outcome::Failed, 20),
+                    case("often", Outcome::Passed, 40),
+                ],
+            ),
+        ];
+        let first = first(&runs);
+        let order: Vec<(&str, &[u32], bool)> = first
+            .iter()
+            .map(|f| (f.name.as_str(), f.failed.as_slice(), f.new))
+            .collect();
+        // `broke_now` (1) and `often` (1/2 + 1/3) before `broke_before` and `brand_new`
+        // (1/2 each, the fastest first), then `broke_long_ago` (1/4); `steady` always
+        // passed, `off` was skipped in the latest run.
+        assert_eq!(
+            order,
+            vec![
+                ("broke_now", &[4][..], false),
+                ("often", &[3, 2][..], false),
+                ("broke_before", &[3][..], false),
+                ("brand_new", &[][..], true),
+                ("broke_long_ago", &[1][..], false),
+            ]
+        );
+        assert_eq!(first[0].test, "s::broke_now");
+        assert_eq!(first[0].duration, ms(900));
+        assert_eq!(first[2].duration, ms(60));
+        assert!((first[1].score - (0.5 + 1.0 / 3.0)).abs() < 1e-9);
+        assert_eq!(analyze(&runs, 3).first, first);
+        // One run: no test is new, only those that failed in it come first.
+        let alone = super::first(&runs[..1]);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].name, "broke_now");
+        assert!(super::first(&[]).is_empty());
     }
 
     #[test]

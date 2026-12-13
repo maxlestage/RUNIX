@@ -852,6 +852,38 @@ pub(crate) async fn tests(
         body.push_str("</ul></div>");
     }
     let tenths = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());
+    if !report.first.is_empty() {
+        body.push_str("<h2>Run first</h2><p class=\"meta\">The tests most likely to reveal a regression: those that failed lately, the latest weighing most, and the new ones; <code>runix tests --first</code> gives their names to a test runner.</p><ul class=\"list\">");
+        for f in &report.first {
+            let _ = write!(
+                body,
+                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+                esc(&f.test)
+            );
+            if f.new {
+                badge(&mut body, ("wait", "new"));
+            } else {
+                badge(&mut body, ("bad", &format!("failed {}×", f.failed.len())));
+            }
+            let runs = f
+                .failed
+                .iter()
+                .map(|r| format!("<a href=\"/pipelines/{r}\">#{r}</a>"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(
+                body,
+                "</div><p class=\"meta\">{}{}</p></li>",
+                tenths(f.duration),
+                if runs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · failed in {runs}")
+                }
+            );
+        }
+        body.push_str("</ul>");
+    }
     if let Some(e) = &report.estimate {
         let _ = write!(
             body,

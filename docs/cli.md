@@ -83,6 +83,7 @@ runix pipeline logs 12 --server https://ci.example.org --level warning
 runix job diagnose 12 test --server https://ci.example.org
 runix tests
 runix tests --runs 50
+runix tests --first
 runix affected --since main
 runix affected --graph --json
 runix agent status
@@ -432,6 +433,7 @@ runix pipeline resume 12 --server http://127.0.0.1:7878
 runix pipeline cancel 12 --server http://127.0.0.1:7878
 runix pipeline cancel 12 --job test --server http://127.0.0.1:7878
 runix tests --server http://127.0.0.1:7878 --branch main --platform macos
+runix tests --server http://127.0.0.1:7878 --branch main --first
 runix pipeline list --server http://127.0.0.1:7878 --project acme/app --branch main --state failed
 runix pipeline list --server http://127.0.0.1:7878 --per-page 20 --page 2 --json
 ```
