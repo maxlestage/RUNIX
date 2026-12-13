@@ -230,6 +230,7 @@ fn a_release_is_traced_from_its_commit_to_where_it_runs() {
         name: "staging".into(),
         strategy: Strategy::Rolling,
         instances: 1,
+        waves: Vec::new(),
         deploy: "true".into(),
         check: None,
         stop: None,

@@ -415,6 +415,7 @@ async fn environments_and_the_journal_are_kept() {
         name: "production".into(),
         strategy: runix_deploy::Strategy::Canary,
         instances: 3,
+        waves: Vec::new(),
         deploy: "./deploy.sh".into(),
         check: Some("./check.sh".into()),
         stop: None,

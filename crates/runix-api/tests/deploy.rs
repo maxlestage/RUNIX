@@ -1,6 +1,6 @@
 //! Deployments through a real server and a real agent, with a real deployment script
 //! that writes where the instances "run": approvals, locks, rolling, a failed health
-//! check rolled back by itself, a rollback by hand, blue/green.
+//! check rolled back by itself, a rollback by hand, blue/green, progressive waves.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -244,6 +244,7 @@ esac
         name: "production".into(),
         strategy: Strategy::Rolling,
         instances: 2,
+        waves: Vec::new(),
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/instance-$RUNIX_WITH_INSTANCE"),
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
@@ -383,6 +384,7 @@ esac
         name: "preview".into(),
         strategy: Strategy::BlueGreen,
         instances: 1,
+        waves: Vec::new(),
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/$RUNIX_WITH_SLOT"),
         check: None,
         switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
@@ -411,6 +413,61 @@ esac
         (read(&servers, "live"), read(&servers, "blue")),
         ("blue".into(), "1.1.0".into())
     );
+
+    // Progressive: one instance of four, then the three others side by side, once the
+    // first is deployed and checked. A version whose health check fails stops at the
+    // first wave: the others keep the version they run.
+    let fleet = Environment {
+        name: "fleet".into(),
+        strategy: Strategy::Progressive,
+        instances: 4,
+        waves: vec![25, 100],
+        deploy: format!(
+            "echo \"$RUNIX_WITH_VERSION\" > {s}/fleet-$RUNIX_WITH_INSTANCE; echo \"$RUNIX_WITH_VERSION $RUNIX_WITH_INSTANCE\" >> {s}/fleet-order"
+        ),
+        check: Some(format!(
+            "case \"$RUNIX_WITH_VERSION\" in *bad*) exit 1;; esac; test \"$(cat {s}/fleet-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
+        )),
+        approval: false,
+        auto_rollback: false,
+        ..production.clone()
+    };
+    let (code, body) = api.put(&protocol::environment("fleet"), &fleet);
+    assert_eq!(code, 201, "{body}");
+    let mut uneven = fleet.clone();
+    uneven.waves = vec![50, 25, 100];
+    assert_eq!(api.put(&protocol::environment("uneven"), &uneven).0, 400);
+    let (code, d) = api.deploy("fleet", "1.1.0");
+    assert_eq!(code, 201);
+    let done = api.finished(d.unwrap().deployment.id);
+    assert_eq!(
+        done.deployment.state,
+        DeploymentState::Succeeded,
+        "{done:?}"
+    );
+    let order = read(&servers, "fleet-order");
+    let order: Vec<&str> = order.lines().collect();
+    assert_eq!(order.len(), 4, "{order:?}");
+    assert_eq!(order[0], "1.1.0 1", "the first wave goes first: {order:?}");
+    for i in 1..=4 {
+        assert_eq!(read(&servers, &format!("fleet-{i}")), "1.1.0");
+    }
+    let (code, d) = api.deploy("fleet", "2.0.0-bad");
+    assert_eq!(code, 201);
+    let failed = api.finished(d.unwrap().deployment.id);
+    assert_eq!(failed.deployment.state, DeploymentState::Failed);
+    let reason = failed.deployment.reason.clone().unwrap();
+    assert!(reason.contains("wave-1-instance-1 failed"), "{reason}");
+    assert_eq!(read(&servers, "fleet-1"), "2.0.0-bad");
+    for i in 2..=4 {
+        assert_eq!(
+            read(&servers, &format!("fleet-{i}")),
+            "1.1.0",
+            "instance {i}"
+        );
+    }
+    let order = read(&servers, "fleet-order");
+    assert_eq!(order.lines().count(), 5, "{order}");
 
     // Blue/green by a plugin of the project: it deploys, checks and switches.
     let edge = Environment {
@@ -601,6 +658,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         name: name.into(),
         strategy: Strategy::Rolling,
         instances: 1,
+        waves: Vec::new(),
         deploy: format!(
             "printf '%s|%s' \"$DEPLOY_TOKEN\" \"$DB_PASSWORD\" > {s}/{name}; echo \"given $DEPLOY_TOKEN\""
         ),

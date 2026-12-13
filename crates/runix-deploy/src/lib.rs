@@ -10,7 +10,11 @@
 //! - `rolling`: the instances one after the other, each deployed then checked;
 //! - `recreate`: everything stopped, then every instance deployed and checked;
 //! - `blue-green`: the idle colour deployed and checked, then the traffic switched;
-//! - `canary`: one instance first, deployed and checked, then all the others.
+//! - `canary`: one instance first, deployed and checked, then all the others;
+//! - `progressive`: waves that grow (`waves: [10, 50, 100]`, the share of the instances
+//!   deployed once each wave is done, 25 %, 50 % then 100 % by default), the instances
+//!   of a wave side by side, each wave only once every instance of the one before is
+//!   deployed and checked.
 //!
 //! The commands get `RUNIX_WITH_VERSION`, `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_INSTANCE`
 //! and, in blue/green, `RUNIX_WITH_SLOT` (`blue` or `green`).
@@ -53,6 +57,7 @@ pub enum Strategy {
     BlueGreen,
     Canary,
     Recreate,
+    Progressive,
 }
 
 impl Strategy {
@@ -62,6 +67,7 @@ impl Strategy {
             "blue-green" | "blue/green" | "bluegreen" => Strategy::BlueGreen,
             "canary" => Strategy::Canary,
             "recreate" => Strategy::Recreate,
+            "progressive" => Strategy::Progressive,
             _ => return None,
         })
     }
@@ -72,6 +78,7 @@ impl Strategy {
             Strategy::BlueGreen => "blue-green",
             Strategy::Canary => "canary",
             Strategy::Recreate => "recreate",
+            Strategy::Progressive => "progressive",
         }
     }
 }
@@ -83,6 +90,10 @@ pub struct Environment {
     pub strategy: Strategy,
     /// At least one.
     pub instances: u32,
+    /// `progressive`: the share of the instances (in percent) deployed once each wave
+    /// is done, growing up to 100; [`DEFAULT_WAVES`] when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waves: Vec<u8>,
     /// Deploys one instance (a shell command, run at the commit of the release); empty
     /// when a plugin deploys.
     #[serde(default)]
@@ -173,10 +184,63 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// The waves of a progressive deployment that gives none: a quarter, half, then all.
+pub const DEFAULT_WAVES: [u8; 3] = [25, 50, 100];
+
+/// Reads waves written `10,50,100` or `10%, 50%, 100%`.
+pub fn parse_waves(text: &str) -> Result<Vec<u8>, String> {
+    text.split(',')
+        .map(|w| {
+            let w = w.trim().trim_end_matches('%').trim();
+            w.parse::<u8>()
+                .ok()
+                .filter(|w| (1..=100).contains(w))
+                .ok_or_else(|| format!("{w:?} is not a share from 1 to 100"))
+        })
+        .collect()
+}
+
 impl Environment {
+    /// The instances (numbered from 1) of each wave of a progressive deployment, in
+    /// order: up to the share of the instances each wave says (rounded up); a wave
+    /// that would add none is left out.
+    pub fn waves(&self) -> Vec<Vec<u32>> {
+        let n = self.instances.max(1);
+        let shares: &[u8] = if self.waves.is_empty() {
+            &DEFAULT_WAVES
+        } else {
+            &self.waves
+        };
+        let mut out: Vec<Vec<u32>> = Vec::new();
+        let mut done = 0;
+        for share in shares {
+            let upto = (n * u32::from(*share)).div_ceil(100).min(n);
+            if upto > done {
+                out.push((done + 1..=upto).collect());
+                done = upto;
+            }
+        }
+        if done < n {
+            out.push((done + 1..=n).collect());
+        }
+        out
+    }
+
     /// What is wrong in it, if anything.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if !self.waves.is_empty() {
+            if self.strategy != Strategy::Progressive {
+                out.push("waves: only a progressive deployment has waves".into());
+            } else if self.waves.iter().any(|w| *w == 0 || *w > 100)
+                || self.waves.windows(2).any(|p| p[0] >= p[1])
+                || self.waves.last() != Some(&100)
+            {
+                out.push(
+                    "waves: shares from 1 to 100 that grow, the last 100 (`10,50,100`)".into(),
+                );
+            }
+        }
         if !valid_name(&self.name) {
             out.push("the name is in lowercase letters, digits and `-`".into());
         }
@@ -516,6 +580,18 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
                 )],
             );
         }
+        Strategy::Progressive => {
+            let mut before: Vec<String> = Vec::new();
+            for (w, wave) in env.waves().iter().enumerate() {
+                let mut ids = Vec::new();
+                for i in wave {
+                    let id = format!("wave-{}-instance-{i}", w + 1);
+                    job(&mut out, &id, &before, &deploy_and_check(*i, None));
+                    ids.push(id);
+                }
+                before = ids;
+            }
+        }
         Strategy::Canary => {
             job(&mut out, "canary", &[], &deploy_and_check(1, None));
             for i in 2..=n {
@@ -579,6 +655,7 @@ mod tests {
             name: "production".into(),
             strategy,
             instances: 3,
+            waves: Vec::new(),
             deploy: "./deploy.sh \"$RUNIX_WITH_INSTANCE\"".into(),
             check: Some("curl -f http://localhost/health".into()),
             stop: Some("./stop.sh".into()),
@@ -673,6 +750,78 @@ mod tests {
         let canary = jobs(Strategy::Canary);
         assert_eq!(canary[0], ("canary".into(), vec![]));
         assert!(canary[1..].iter().all(|(_, needs)| needs == &["canary"]));
+    }
+
+    #[test]
+    fn a_progressive_deployment_goes_by_waves() {
+        let mut e = env(Strategy::Progressive);
+        e.instances = 10;
+        e.waves = parse_waves("10%, 50%,100").unwrap();
+        assert_eq!(e.waves, [10, 50, 100]);
+        assert!(e.problems().is_empty(), "{:?}", e.problems());
+        assert_eq!(e.waves(), [vec![1], vec![2, 3, 4, 5], vec![6, 7, 8, 9, 10]]);
+        let text = workflow(&e, "2.0.0", Kind::Deploy);
+        let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+        let needs: BTreeMap<&str, &[String]> = wf
+            .jobs
+            .iter()
+            .map(|(id, job)| (id.as_str(), job.depends_on.as_slice()))
+            .collect();
+        assert_eq!(needs.len(), 10);
+        assert!(needs["wave-1-instance-1"].is_empty());
+        assert_eq!(needs["wave-2-instance-4"], ["wave-1-instance-1"]);
+        assert_eq!(
+            needs["wave-3-instance-10"],
+            [
+                "wave-2-instance-2",
+                "wave-2-instance-3",
+                "wave-2-instance-4",
+                "wave-2-instance-5"
+            ]
+        );
+        // Each instance is deployed then checked.
+        let plan = runix_workflow::plan(&wf, &Default::default());
+        let job = plan
+            .jobs
+            .iter()
+            .find(|j| j.id == "wave-3-instance-10")
+            .unwrap();
+        let runix_workflow::Action::Run { with, .. } = &job.actions[1] else {
+            panic!()
+        };
+        assert_eq!(with["instance"], "10");
+        assert_eq!(job.actions.len(), 3);
+        // By default: a quarter, half, then all; with 3 instances, 1, 2, then 3.
+        e.waves.clear();
+        e.instances = 3;
+        assert_eq!(e.waves(), [vec![1], vec![2], vec![3]]);
+        // A wave that adds nobody is left out.
+        e.instances = 2;
+        assert_eq!(e.waves(), [vec![1], vec![2]]);
+        e.instances = 1;
+        assert_eq!(e.waves(), [vec![1]]);
+        // Waves that do not grow, do not end at 100, or are not progressive.
+        e.instances = 4;
+        for bad in [
+            vec![50, 10, 100],
+            vec![10, 50],
+            vec![0, 100],
+            vec![10, 10, 100],
+        ] {
+            e.waves = bad.clone();
+            assert_eq!(e.problems().len(), 1, "{bad:?}");
+        }
+        assert!(parse_waves("10,101").is_err());
+        assert!(parse_waves("0,100").is_err());
+        assert!(parse_waves("half").is_err());
+        let mut rolling = env(Strategy::Rolling);
+        rolling.waves = vec![50, 100];
+        assert_eq!(
+            rolling.problems(),
+            ["waves: only a progressive deployment has waves"]
+        );
+        assert_eq!(Strategy::parse("progressive"), Some(Strategy::Progressive));
+        assert_eq!(Strategy::Progressive.name(), "progressive");
     }
 
     #[test]
