@@ -8,7 +8,7 @@
 
 **English** · [Français](README.fr.md) · [Español](README.es.md)
 
-[Website on Heroku](https://runix-06dd8c1944df.herokuapp.com/) · [Website on GitHub Pages](https://maxlestage.github.io/RUNIX/)
+[Website on Heroku](https://runix-kf8s.onrender.com/) · [Website on GitHub Pages](https://maxlestage.github.io/RUNIX/)
 
 </div>
 
