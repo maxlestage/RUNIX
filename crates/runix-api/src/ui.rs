@@ -851,21 +851,47 @@ pub(crate) async fn tests(
         }
         body.push_str("</ul></div>");
     }
+    let tenths = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());
+    if let Some(e) = &report.estimate {
+        let _ = write!(
+            body,
+            "<h2>Duration · next run</h2><div class=\"card\"><div class=\"row\"><span class=\"name\">About {} for {} tests</span>",
+            tenths(e.total),
+            e.tests
+        );
+        badge(
+            &mut body,
+            ("off", &format!("{} to {}", tenths(e.low), tenths(e.high))),
+        );
+        let _ = write!(
+            body,
+            "</div><p class=\"meta\">The tests of <a href=\"/pipelines/{0}\">#{0}</a>, each at its usual duration over the last {1} runs (from its fastest to its slowest){2}.</p></div>",
+            e.run,
+            e.runs,
+            match e.new {
+                0 => String::new(),
+                n => format!(" · {n} new, timed once"),
+            }
+        );
+    }
     if let Some(p) = &report.parallelism {
-        let secs = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());
         let _ = write!(
             body,
             "<h2>Parallelism · <a href=\"/pipelines/{0}\">#{0}</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{1} tests, {2} in all</span>",
             p.run,
             p.tests,
-            secs(p.total)
+            tenths(p.total)
         );
         if p.shards > 1 {
             badge(
                 &mut body,
                 (
                     "ok",
-                    &format!("{} shards: {} at most", p.shards, secs(p.split[0].duration)),
+                    &format!(
+                        "{} shards: {} at most",
+                        p.shards,
+                        tenths(p.split[0].duration)
+                    ),
                 ),
             );
         } else {
@@ -874,14 +900,14 @@ pub(crate) async fn tests(
         let options = p
             .options
             .iter()
-            .map(|(n, d)| format!("{n}: {}", secs(*d)))
+            .map(|(n, d)| format!("{n}: {}", tenths(*d)))
             .collect::<Vec<_>>()
             .join(" · ");
         let _ = write!(
             body,
-            "</div><p class=\"meta\">The longest shard, by number of shards: {} · the longest test takes {}.</p>",
+            "</div><p class=\"meta\">At their usual durations, the longest shard by number of shards: {} · the longest test takes {}.</p>",
             esc(&options),
-            secs(p.longest)
+            tenths(p.longest)
         );
         if p.shards > 1 {
             body.push_str("<ul class=\"files\">");
@@ -890,7 +916,7 @@ pub(crate) async fn tests(
                     body,
                     "<li><span class=\"name\">Shard {} · {} · {}</span><p class=\"why\">{}</p></li>",
                     i + 1,
-                    secs(shard.duration),
+                    tenths(shard.duration),
                     shard.count(),
                     esc(&shard.brief(5))
                 );
