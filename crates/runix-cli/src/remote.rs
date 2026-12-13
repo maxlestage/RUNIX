@@ -4543,6 +4543,12 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             ssh,
             ssh_key,
             ssh_known_hosts,
+            kubernetes,
+            image,
+            namespace,
+            container,
+            rollout_timeout,
+            kubeconfig,
             check,
             strategy,
             instances,
@@ -4607,6 +4613,25 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             } else {
                 u32::try_from(ssh.len()).unwrap_or(u32::MAX)
             });
+            let timeout = match rollout_timeout
+                .as_deref()
+                .map(runix_workflow::units::parse_duration)
+                .transpose()
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{} --rollout-timeout: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let kubernetes = kubernetes.map(|deployment| runix_deploy::Kubernetes {
+                deployment,
+                namespace,
+                container,
+                image: image.unwrap_or_default(),
+                timeout,
+                kubeconfig,
+            });
             let ssh = (!ssh.is_empty()).then_some(runix_deploy::Ssh {
                 hosts: ssh,
                 key: ssh_key,
@@ -4621,6 +4646,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 verify,
                 docker,
                 ssh,
+                kubernetes,
                 check,
                 stop,
                 switch,
@@ -4750,6 +4776,23 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     println!(
                         "  Docker containers of {}:VERSION, runix-{}-N{ports}",
                         docker.image, e.name
+                    );
+                }
+                if let Some(k) = &e.kubernetes {
+                    println!(
+                        "  Kubernetes: deployment/{} in {} takes {}:VERSION ({}) · rollout within {} s{}",
+                        k.deployment,
+                        k.namespace.as_deref().unwrap_or("default"),
+                        k.image,
+                        k.container
+                            .as_deref()
+                            .map(|c| format!("container {c}"))
+                            .unwrap_or_else(|| "every container".to_owned()),
+                        k.timeout.unwrap_or(runix_deploy::Kubernetes::TIMEOUT),
+                        k.kubeconfig
+                            .as_deref()
+                            .map(|c| format!(" · kubeconfig {c}"))
+                            .unwrap_or_default()
                     );
                 }
                 if let Some(ssh) = &e.ssh {

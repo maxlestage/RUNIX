@@ -695,10 +695,15 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
                 .as_ref()
                 .map(|d| format!(" · Docker containers of {}", esc(&d.image)))
                 .unwrap_or_default(),
-            env.ssh
-                .as_ref()
-                .map(|s| format!(" · through ssh on {}", esc(&s.hosts.join(", "))))
-                .unwrap_or_default(),
+            match (&env.ssh, &env.kubernetes) {
+                (Some(s), _) => format!(" · through ssh on {}", esc(&s.hosts.join(", "))),
+                (None, Some(k)) => format!(
+                    " · Kubernetes, deployment/{} in {}",
+                    esc(&k.deployment),
+                    esc(k.namespace.as_deref().unwrap_or("default"))
+                ),
+                (None, None) => String::new(),
+            },
             if env.verify.is_some() {
                 " · verified first"
             } else {

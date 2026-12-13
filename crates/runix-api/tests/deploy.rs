@@ -2,7 +2,8 @@
 //! that writes where the instances "run": approvals, locks, rolling, a failed health
 //! check rolled back by itself, a rollback by hand, blue/green, progressive waves,
 //! conditions (after another environment, within a window), the incidents of the
-//! deployments that failed, containers of Docker, and servers reached through ssh.
+//! deployments that failed, containers of Docker, servers reached through ssh, and a
+//! Deployment of Kubernetes (in the CI, on a cluster of kind).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -264,6 +265,7 @@ esac
         verify: None,
         docker: None,
         ssh: None,
+        kubernetes: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -516,6 +518,7 @@ esac
         verify: None,
         docker: None,
         ssh: None,
+        kubernetes: None,
         check: None,
         switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
         stop: None,
@@ -558,6 +561,7 @@ esac
         verify: None,
         docker: None,
         ssh: None,
+        kubernetes: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) exit 1;; esac; test \"$(cat {s}/fleet-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -635,6 +639,7 @@ esac
         verify: None,
         docker: None,
         ssh: None,
+        kubernetes: None,
         check: None,
         approval: false,
         auto_rollback: false,
@@ -942,6 +947,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         verify: None,
         docker: None,
         ssh: None,
+        kubernetes: None,
         check: None,
         stop: None,
         switch: None,
@@ -1219,6 +1225,7 @@ fn a_docker_environment_runs_one_container_per_instance() {
             publish: vec![format!("{port}:8080")],
         }),
         ssh: None,
+        kubernetes: None,
         check: None,
         stop: None,
         switch: None,
@@ -1540,6 +1547,7 @@ fn servers_are_deployed_through_ssh() {
             key: Some("DEPLOY_KEY".into()),
             known_hosts: Some("KNOWN_HOSTS".into()),
         }),
+        kubernetes: None,
         check: Some(format!(
             "test -n \"$SSH_CONNECTION\" && grep -q \"^$RUNIX_WITH_VERSION \" {}/$RUNIX_WITH_INSTANCE",
             served.display()
@@ -1632,4 +1640,245 @@ fn servers_are_deployed_through_ssh() {
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
     drop(servers);
+}
+
+/// A Deployment of the cluster of a test, deleted when dropped.
+struct KubeDeployment(String);
+
+impl Drop for KubeDeployment {
+    fn drop(&mut self) {
+        let _ = Command::new("kubectl")
+            .args([
+                "delete",
+                "deployment",
+                &self.0,
+                "--ignore-not-found",
+                "--wait=false",
+            ])
+            .output();
+    }
+}
+
+#[test]
+fn a_kubernetes_deployment_is_rolled_out_and_back() {
+    // A cluster, and an image of it at 1.0.0 and 1.1.0 (the CI loads them into kind).
+    let Ok(image) = std::env::var("RUNIX_KUBERNETES_IMAGE") else {
+        eprintln!("skipped: no cluster given (RUNIX_KUBERNETES_IMAGE)");
+        return;
+    };
+    let kubectl = |args: &[&str]| {
+        let out = Command::new("kubectl").args(args).output().unwrap();
+        assert!(out.status.success(), "kubectl {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let name = format!("runix-test-{}", std::process::id());
+    let _cleanup = KubeDeployment(name.clone());
+    kubectl(&[
+        "create",
+        "deployment",
+        &name,
+        "--image",
+        &format!("{image}:1.0.0"),
+        "--replicas",
+        "2",
+    ]);
+    kubectl(&[
+        "rollout",
+        "status",
+        &format!("deployment/{name}"),
+        "--timeout=180s",
+    ]);
+    // Its image now, and the version RUNIX noted on it.
+    let image_now = || {
+        let d: serde_json::Value = serde_json::from_str(&kubectl(&[
+            "get",
+            &format!("deployment/{name}"),
+            "-o",
+            "json",
+        ]))
+        .unwrap();
+        format!(
+            "{} {}",
+            d["spec"]["template"]["spec"]["containers"][0]["image"]
+                .as_str()
+                .unwrap_or_default(),
+            d["metadata"]["annotations"]["runix/version"]
+                .as_str()
+                .unwrap_or_default()
+        )
+    };
+
+    let server = start_in("kube-data");
+    let api = Api(server.clone());
+    let repo = temp("kube-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let repository = repo.display().to_string();
+    // The kubeconfig of the cluster, as a secret: the jobs need nothing of the machine.
+    let (code, body) = api.put(
+        &protocol::secret("KUBECONFIG_CI"),
+        &SetSecret {
+            repository: repository.clone(),
+            organisation: None,
+            branches: Vec::new(),
+            jobs: Vec::new(),
+            environment: None,
+            expires_in: None,
+            approval: false,
+            pipelines: Vec::new(),
+            from: None,
+            value: runix_secrets::Value(kubectl(&["config", "view", "--raw", "--minify"])),
+        },
+    );
+    assert!(code == 200 || code == 201, "{code} {body}");
+
+    let work = temp("kube-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let (_, body) = api.post(
+        protocol::PIPELINES,
+        &Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: 'true'\n"
+                .into(),
+            source: Source {
+                repository,
+                revision: git(&["rev-parse", "HEAD"]),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        },
+    );
+    let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+    let started = Instant::now();
+    while api
+        .get::<PipelineView>(&protocol::pipeline(pipeline))
+        .outcome
+        .is_none()
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // 9.9.9: an image that does not exist, whose pods never come up.
+    for version in ["1.0.0", "1.1.0", "9.9.9"] {
+        let release = NewRelease {
+            version: version.into(),
+            pipeline,
+            notes: None,
+            simulated: false,
+        };
+        assert_eq!(api.post(protocol::RELEASES, &release).0, 201);
+    }
+    let env = Environment {
+        name: "cluster".into(),
+        strategy: Strategy::Rolling,
+        instances: 1,
+        waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
+        deploy: String::new(),
+        verify: None,
+        docker: None,
+        ssh: None,
+        kubernetes: Some(runix_deploy::Kubernetes {
+            deployment: name.clone(),
+            namespace: None,
+            container: None,
+            image: image.clone(),
+            timeout: Some(45),
+            kubeconfig: Some("KUBECONFIG_CI".into()),
+        }),
+        // Its own check, with the kubeconfig too: both pods ready.
+        check: Some(format!(
+            "test \"$(kubectl get deployment/{name} -o jsonpath='{{.status.readyReplicas}}')\" = 2"
+        )),
+        stop: None,
+        switch: None,
+        runner: "linux".into(),
+        approval: false,
+        locked: false,
+        published_only: false,
+        auto_rollback: true,
+        active: None,
+        slot: None,
+        preview: None,
+        plugin: None,
+        inputs: Default::default(),
+        secrets: Vec::new(),
+    };
+    let (code, body) = api.put(&protocol::environment("cluster"), &env);
+    assert_eq!(code, 201, "{body}");
+    let deployed = |version: &str| {
+        let (code, d) = api.deploy("cluster", version);
+        assert_eq!(code, 201);
+        api.finished(d.unwrap().deployment.id).deployment
+    };
+
+    for version in ["1.0.0", "1.1.0"] {
+        let done = deployed(version);
+        assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+        assert_eq!(image_now(), format!("{image}:{version} {version}"));
+    }
+
+    // A version whose pods never come up: its rollout runs out of time, and RUNIX puts
+    // the version before back by itself.
+    let done = deployed("9.9.9");
+    assert_eq!(done.state, DeploymentState::Failed, "{done:?}");
+    let started = Instant::now();
+    loop {
+        let view: EnvironmentView = api.get(&protocol::environment("cluster"));
+        if view.journal.len() == 4
+            && view
+                .journal
+                .iter()
+                .all(|d| !matches!(d.state, DeploymentState::Running))
+        {
+            assert_eq!(
+                (view.journal[0].kind, view.journal[0].state),
+                (Kind::Rollback, DeploymentState::Succeeded),
+                "{view:?}"
+            );
+            assert_eq!(view.environment.active.as_deref(), Some("1.1.0"));
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(180), "{view:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(image_now(), format!("{image}:1.1.0 1.1.0"));
+    kubectl(&[
+        "rollout",
+        "status",
+        &format!("deployment/{name}"),
+        "--timeout=60s",
+    ]);
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
 }

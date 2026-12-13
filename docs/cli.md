@@ -590,6 +590,7 @@ runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --ch
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --verify "./migrations-dry-run.sh" --check "./check.sh"
 runix env set api --server http://127.0.0.1:7878 --docker ghcr.io/acme/api --publish 8080:80 --instances 2 --auto-rollback
 runix env set web --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --ssh deploy@web-1.example.org --ssh deploy@web-2.example.org:2222 --ssh-key DEPLOY_KEY --ssh-known-hosts KNOWN_HOSTS
+runix env set cluster --server http://127.0.0.1:7878 --kubernetes web --image ghcr.io/acme/web --namespace shop --container app --rollout-timeout 5m --kubeconfig KUBECONFIG_PROD --auto-rollback
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --after staging --window "mon-fri 09:00-17:00"
 runix env incidents --server http://127.0.0.1:7878
@@ -672,6 +673,17 @@ the machine); `--ssh-known-hosts SECRET` the one that holds the `known_hosts` li
 the servers, the only keys trusted (`StrictHostKeyChecking=yes`). Without it, a server is
 trusted the first time it is met, then held to its key (`accept-new`). The number of
 instances is that of the servers unless `--instances` says it.
+
+`--kubernetes DEPLOYMENT --image IMAGE` deploys to Kubernetes: the Deployment (in
+`--namespace`, `default` otherwise) takes the image at the version of the release, its
+tag (`kubectl set image`, for `--container` or else every container), is annotated
+`runix/version` and `kubernetes.io/change-cause`, then RUNIX waits for its rollout
+(`kubectl rollout status`, `--rollout-timeout`, 5 minutes by default): a version whose
+pods do not come up in time fails, and with `--auto-rollback` the version before is put
+back the same way. Kubernetes rolls the pods itself: the strategy is `rolling`, with one
+instance. `--kubeconfig SECRET` names the secret that holds the kubeconfig of the cluster
+(written for the time of the step only, readable by its owner alone; `--check` gets it
+too), else the one of the machine of the deployment is used.
 
 Checks happen before and after: `--verify CMD` runs once at the commit of the release,
 as the job `verify`, before any instance (it gets `RUNIX_WITH_VERSION` and
