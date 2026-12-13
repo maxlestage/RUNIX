@@ -381,7 +381,7 @@ fn release_badge(release: &runix_runner::protocol::Release) -> (&'static str, &'
 /// The colour of an event.
 fn event_badge(event: &str) -> &'static str {
     match event {
-        "failed" | "security" | "stuck" => "bad",
+        "failed" | "security" | "stuck" | "incident" => "bad",
         "passed" | "deployment" => "ok",
         "cancelled" => "off",
         _ => "wait",
