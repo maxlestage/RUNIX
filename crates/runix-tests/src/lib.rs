@@ -11,8 +11,10 @@
 //!   passed once and failed another time;
 //! - **slow** tests: the slowest of the last run;
 //! - **duration regressions**: a test much slower than it used to be;
-//! - **parallelism**: how many shards the tests of the last run would split into
-//!   with a real gain, how long each would take, and which tests go in which.
+//! - **duration estimated**: what the tests of the last run would take on the next,
+//!   each at its usual duration (its median over the runs it ran in), and the range;
+//! - **parallelism**: how many shards those tests would split into with a real gain,
+//!   at their usual durations, how long each would take, and which tests go in which.
 
 pub mod coverage;
 
@@ -349,6 +351,84 @@ pub fn coverage_trend(runs: &[(u32, coverage::Coverage)]) -> Option<CoverageTren
     Some(trend)
 }
 
+/// How long each test of the latest run (the first of `runs`) usually takes: its
+/// median, its fastest and slowest, over the runs it ran in (not skipped), and in how
+/// many runs; the slowest first.
+fn usual(runs: &[Run]) -> Vec<(TestCase, Duration, Duration, usize)> {
+    let Some(latest) = runs.first() else {
+        return Vec::new();
+    };
+    let mut seen: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+    for case in runs
+        .iter()
+        .flat_map(|r| &r.cases)
+        .filter(|c| c.outcome != Outcome::Skipped)
+    {
+        seen.entry(case.key()).or_default().push(case.duration);
+    }
+    let mut out = Vec::new();
+    for case in latest
+        .cases
+        .iter()
+        .filter(|c| c.outcome != Outcome::Skipped)
+    {
+        let key = case.key();
+        let Some(durations) = seen.remove(&key) else {
+            continue;
+        };
+        let (fastest, slowest) = (
+            durations.iter().copied().min().unwrap_or_default(),
+            durations.iter().copied().max().unwrap_or_default(),
+        );
+        let count = durations.len();
+        let mut usual = case.clone();
+        usual.duration = median(durations).unwrap_or_default();
+        out.push((usual, fastest, slowest, count));
+    }
+    out.sort_by(|a, b| {
+        b.0.duration
+            .cmp(&a.0.duration)
+            .then(a.0.key().cmp(&b.0.key()))
+    });
+    out
+}
+
+/// What the tests of the latest run would take on the next one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Estimate {
+    pub run: u32,
+    /// How many runs it learned from, and the tests it estimates (not skipped).
+    pub runs: usize,
+    pub tests: usize,
+    /// Each test at its usual duration (its median over the runs it ran in), added up.
+    pub total: Duration,
+    /// Each test at its fastest, and at its slowest.
+    pub low: Duration,
+    pub high: Duration,
+    /// The tests seen in one run only, whose duration is that of their only run.
+    pub new: usize,
+}
+
+/// The estimate of the duration of the tests of the latest of `runs` (the latest
+/// first), or nothing when none of them took any time.
+pub fn estimate(runs: &[Run]) -> Option<Estimate> {
+    let latest = runs.first()?;
+    let usual = usual(runs);
+    let total: Duration = usual.iter().map(|u| u.0.duration).sum();
+    if total.is_zero() {
+        return None;
+    }
+    Some(Estimate {
+        run: latest.run,
+        runs: runs.len(),
+        tests: usual.len(),
+        total,
+        low: usual.iter().map(|u| u.1).sum(),
+        high: usual.iter().map(|u| u.2).sum(),
+        new: usual.iter().filter(|u| u.3 == 1).count(),
+    })
+}
+
 /// The most shards a suggestion of parallelism looks at.
 pub const MAX_SHARDS: usize = 8;
 
@@ -393,7 +473,7 @@ impl Shard {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parallelism {
     pub run: u32,
-    /// The tests that ran (not skipped), and their durations added up.
+    /// The tests that ran (not skipped), and their usual durations added up.
     pub tests: usize,
     pub total: Duration,
     /// The longest test: no split goes below it.
@@ -429,15 +509,12 @@ fn split(cases: &[&TestCase], count: usize) -> Vec<Shard> {
     shards
 }
 
-/// The parallelism the tests of `run` suggest, or nothing when none of them took any
-/// time.
-pub fn parallelism(run: &Run) -> Option<Parallelism> {
-    let mut cases: Vec<&TestCase> = run
-        .cases
-        .iter()
-        .filter(|c| c.outcome != Outcome::Skipped)
-        .collect();
-    cases.sort_by(|a, b| b.duration.cmp(&a.duration).then(a.key().cmp(&b.key())));
+/// The parallelism the tests of the latest of `runs` (the latest first) suggest, each
+/// at its usual duration, or nothing when none of them took any time.
+pub fn parallelism(runs: &[Run]) -> Option<Parallelism> {
+    let latest = runs.first()?;
+    let usual: Vec<TestCase> = usual(runs).into_iter().map(|u| u.0).collect();
+    let cases: Vec<&TestCase> = usual.iter().collect();
     let total: Duration = cases.iter().map(|c| c.duration).sum();
     if total.is_zero() {
         return None;
@@ -454,7 +531,7 @@ pub fn parallelism(run: &Run) -> Option<Parallelism> {
         shards = n;
     }
     Some(Parallelism {
-        run: run.run,
+        run: latest.run,
         tests: cases.len(),
         total,
         longest: cases[0].duration,
@@ -480,6 +557,9 @@ pub struct Report {
     /// The coverage of the latest run that had a report of it, and whether it dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<CoverageTrend>,
+    /// What the tests of the latest run would take on the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<Estimate>,
     /// How the tests of the latest run would split into shards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallelism: Option<Parallelism>,
@@ -503,7 +583,8 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
         slowest: slowest(&latest.cases, slow).into_iter().cloned().collect(),
         flaky: flaky(runs),
         coverage: None,
-        parallelism: parallelism(latest),
+        estimate: estimate(runs),
+        parallelism: parallelism(runs),
         regressions: regressions(runs),
     }
 }
@@ -584,14 +665,14 @@ more</error></testcase></testsuite></testsuites>"#;
             commit: None,
             cases,
         };
-        let p = parallelism(&run(vec![
+        let p = parallelism(&[run(vec![
             case("e", Outcome::Passed, 1000),
             case("a", Outcome::Passed, 4000),
             case("c", Outcome::Failed, 2000),
             case("skipped", Outcome::Skipped, 9000),
             case("b", Outcome::Passed, 3000),
             case("d", Outcome::Passed, 2000),
-        ]))
+        ])])
         .unwrap();
         assert_eq!(
             (p.run, p.tests, p.total, p.longest),
@@ -622,10 +703,10 @@ more</error></testcase></testsuite></testsuites>"#;
             ]
         );
         // One test takes nearly all the time: no split is worth it.
-        let p = parallelism(&run(vec![
+        let p = parallelism(&[run(vec![
             case("long", Outcome::Passed, 10000),
             case("short", Outcome::Passed, 100),
-        ]))
+        ])])
         .unwrap();
         assert_eq!(p.shards, 1);
         assert_eq!(p.split.len(), 1);
@@ -634,8 +715,69 @@ more</error></testcase></testsuite></testsuites>"#;
         assert_eq!(p.split[0].brief(2), "s::long, s::short");
         assert_eq!(p.split[0].count(), "2 tests");
         // Nothing that took any time: nothing to say.
-        assert!(parallelism(&run(vec![case("x", Outcome::Skipped, 5)])).is_none());
+        assert!(parallelism(&[run(vec![case("x", Outcome::Skipped, 5)])]).is_none());
         assert!(analyze(&[], 3).parallelism.is_none());
+    }
+
+    #[test]
+    fn the_duration_of_the_tests_is_estimated_from_their_usual_one() {
+        let ms = Duration::from_millis;
+        let run = |run, cases| Run {
+            run,
+            commit: None,
+            cases,
+        };
+        // The latest first: `a` was once much slower, `c` is new, `d` was skipped.
+        let runs = [
+            run(
+                3,
+                vec![
+                    case("a", Outcome::Passed, 1000),
+                    case("b", Outcome::Failed, 500),
+                    case("c", Outcome::Passed, 200),
+                    case("d", Outcome::Skipped, 0),
+                ],
+            ),
+            run(
+                2,
+                vec![
+                    case("a", Outcome::Passed, 3000),
+                    case("b", Outcome::Passed, 400),
+                    case("d", Outcome::Passed, 100),
+                ],
+            ),
+            run(
+                1,
+                vec![
+                    case("a", Outcome::Passed, 1100),
+                    case("b", Outcome::Passed, 600),
+                ],
+            ),
+        ];
+        let e = estimate(&runs).unwrap();
+        assert_eq!(
+            e,
+            Estimate {
+                run: 3,
+                runs: 3,
+                tests: 3,
+                // a at 1.1 s (its median), b at 0.5 s, c at 0.2 s.
+                total: ms(1800),
+                low: ms(1600),
+                high: ms(3800),
+                new: 1,
+            }
+        );
+        // The shards are made of the usual durations, not those of the last run.
+        let p = parallelism(&runs).unwrap();
+        assert_eq!((p.total, p.longest, p.shards), (ms(1800), ms(1100), 2));
+        assert_eq!(p.split[0].tests, ["s::a"]);
+        assert_eq!(p.split[1].tests, ["s::b", "s::c"]);
+        assert_eq!(p.split[1].duration, ms(700));
+        let report = analyze(&runs, 3);
+        assert_eq!(report.estimate, Some(e));
+        assert!(estimate(&[]).is_none());
+        assert!(estimate(&[run(4, vec![case("x", Outcome::Skipped, 9)])]).is_none());
     }
 
     #[test]

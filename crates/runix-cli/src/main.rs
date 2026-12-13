@@ -5250,6 +5250,21 @@ pub(crate) fn print_tests(report: &runix_tests::Report, paint: &Paint) -> ExitCo
             println!("  {path} · {was:.1}% → {is:.1}%");
         }
     }
+    if let Some(e) = &report.estimate {
+        let new = match e.new {
+            0 => String::new(),
+            1 => ", 1 new, timed once".to_owned(),
+            n => format!(", {n} new, timed once"),
+        };
+        println!(
+            "⏱ estimated {} for the {} tests of the next run (from {} to {}) · each at its usual duration over {} runs{new}",
+            seconds(e.total),
+            e.tests,
+            seconds(e.low),
+            seconds(e.high),
+            e.runs
+        );
+    }
     if let Some(p) = &report.parallelism {
         let options = p
             .options
