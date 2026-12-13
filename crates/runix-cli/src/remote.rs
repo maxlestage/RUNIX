@@ -4538,6 +4538,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             inputs,
             secrets,
             verify,
+            docker,
+            publish,
             check,
             strategy,
             instances,
@@ -4596,6 +4598,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let docker = docker.map(|image| runix_deploy::Docker { image, publish });
             let env = runix_deploy::Environment {
                 name: name.clone(),
                 strategy,
@@ -4603,6 +4606,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 waves,
                 deploy: deploy.unwrap_or_default(),
                 verify,
+                docker,
                 check,
                 stop,
                 switch,
@@ -4722,6 +4726,17 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                         conditions.push(format!("within {w} (UTC)"));
                     }
                     println!("  deploys {}", conditions.join(" · "));
+                }
+                if let Some(docker) = &e.docker {
+                    let ports = if docker.publish.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · ports {}", docker.publish.join(", "))
+                    };
+                    println!(
+                        "  Docker containers of {}:VERSION, runix-{}-N{ports}",
+                        docker.image, e.name
+                    );
                 }
                 if let Some(verify) = &e.verify {
                     println!("  verified first by `{verify}`");

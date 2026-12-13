@@ -162,11 +162,103 @@ pub struct Environment {
     /// When a deployment may start, in UTC: `mon-fri 09:00-17:00`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
+    /// Deployed as Docker containers, by RUNIX itself, instead of a deploy command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<Docker>,
     /// The secrets its deployments are given, by name, as environment variables (the
     /// secret of this environment, or else the one of the repository); never to a
     /// preview.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+}
+
+/// The Docker method: each instance is a container of the image at the version of the
+/// release (its tag), `runix-ENV-INSTANCE` (`runix-ENV-SLOT-INSTANCE` in blue/green),
+/// labelled with its environment and version, run on the machine of the deployment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Docker {
+    /// The image, without its tag: `ghcr.io/acme/app`.
+    pub image: String,
+    /// Its ports, `HOST:CONTAINER`: the first instance on HOST, the next on HOST + 1…
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish: Vec<String>,
+}
+
+impl Docker {
+    /// The name of a container, in the shell, from the values of its step.
+    const NAME: &'static str =
+        "runix-$RUNIX_WITH_ENVIRONMENT${RUNIX_WITH_SLOT:+-$RUNIX_WITH_SLOT}-$RUNIX_WITH_INSTANCE";
+
+    /// What is wrong in it, if anything.
+    fn problems(&self, instances: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        let image = &self.image;
+        if image.is_empty()
+            || !image
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "./-_:".contains(c))
+            || image.starts_with(['-', '.', '/'])
+        {
+            out.push(format!("docker: `{image}` is not an image"));
+        } else if image
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.contains(':'))
+        {
+            out.push(format!(
+                "docker: `{image}` has a tag, and the version of the release is its tag"
+            ));
+        }
+        for p in &self.publish {
+            let ports = p
+                .split_once(':')
+                .and_then(|(h, c)| Some((h.parse::<u32>().ok()?, c.parse::<u32>().ok()?)));
+            match ports {
+                Some((host, container))
+                    if host >= 1
+                        && (1..=65_535).contains(&container)
+                        && host + instances.max(1) - 1 <= 65_535 => {}
+                _ => out.push(format!(
+                    "docker: publish `{p}` is HOST:CONTAINER, ports from 1 to 65535 (one host port each instance from HOST)"
+                )),
+            }
+        }
+        out
+    }
+
+    /// The command that deploys an instance: its container, replaced.
+    pub fn deploy(&self, environment: &str) -> String {
+        let name = Self::NAME;
+        let mut run = format!(
+            "docker rm -f \"{name}\" >/dev/null 2>&1 || true; docker run -d --name \"{name}\" --label runix.environment={environment} --label \"runix.version=$RUNIX_WITH_VERSION\" --restart unless-stopped"
+        );
+        for p in &self.publish {
+            if let Some((host, container)) = p.split_once(':') {
+                run.push_str(&format!(
+                    " -p \"$(({host} + RUNIX_WITH_INSTANCE - 1)):{container}\""
+                ));
+            }
+        }
+        run.push_str(&format!(" \"{}:$RUNIX_WITH_VERSION\"", self.image));
+        run
+    }
+
+    /// The health check of an instance when none is given: its container still runs a
+    /// second after it started.
+    pub fn check(&self) -> String {
+        format!(
+            "sleep 1; docker ps -q --filter \"name=^/{}$\" --filter status=running | grep -q .",
+            Self::NAME
+        )
+    }
+
+    /// The command that stops everything (`recreate`): every container of the
+    /// environment.
+    pub fn stop(&self, environment: &str) -> String {
+        format!(
+            "docker ps -aq --filter label=runix.environment={environment} | xargs -r docker rm -f"
+        )
+    }
 }
 
 /// How the preview environment of a pull request is made and destroyed.
@@ -356,13 +448,28 @@ impl Environment {
         }
         match &self.plugin {
             None => {
-                if self.deploy.trim().is_empty() {
-                    out.push("deploy: the command that deploys an instance is needed".into());
+                match &self.docker {
+                    Some(docker) => {
+                        out.extend(docker.problems(self.instances));
+                        if !self.deploy.trim().is_empty() {
+                            out.push(
+                                "docker: RUNIX deploys the containers: no deploy command beside it"
+                                    .into(),
+                            );
+                        }
+                    }
+                    None if self.deploy.trim().is_empty() => {
+                        out.push("deploy: the command that deploys an instance is needed".into());
+                    }
+                    None => {}
                 }
                 if self.strategy == Strategy::BlueGreen && self.switch.is_none() {
                     out.push("blue-green: the command that switches the traffic is needed".into());
                 }
-                if self.strategy == Strategy::Recreate && self.stop.is_none() {
+                if self.strategy == Strategy::Recreate
+                    && self.stop.is_none()
+                    && self.docker.is_none()
+                {
                     out.push("recreate: the command that stops everything is needed".into());
                 }
                 if !self.inputs.is_empty() {
@@ -372,6 +479,9 @@ impl Environment {
             Some(plugin) => {
                 if let Err(e) = runix_plugin::Reference::parse(plugin) {
                     out.push(format!("plugin: {e}"));
+                }
+                if self.docker.is_some() {
+                    out.push("plugin: it deploys: not with docker beside it".into());
                 }
                 let destroy = self
                     .preview
@@ -684,12 +794,19 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
     };
     let deploy_and_check = |i: u32, slot: Option<&str>| {
         let values = values(version, &env.name, Some(i), slot);
-        let mut steps = vec![step(env, "deploy", &env.deploy, &values)];
-        // A plugin is always asked to check what it deployed.
+        let deploy = match &env.docker {
+            Some(docker) => docker.deploy(&env.name),
+            None => env.deploy.clone(),
+        };
+        let mut steps = vec![step(env, "deploy", &deploy, &values)];
+        // A plugin is always asked to check what it deployed; a container, unless told
+        // how, that it still runs.
         if env.plugin.is_some() {
             steps.push(step(env, "check", "", &values));
         } else if let Some(check) = &env.check {
             steps.push(step(env, "check", check, &values));
+        } else if let Some(docker) = &env.docker {
+            steps.push(step(env, "check", &docker.check(), &values));
         }
         steps
     };
@@ -728,7 +845,12 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             }
         }
         Strategy::Recreate => {
-            let stop = env.stop.as_deref().unwrap_or("true");
+            let stop = match (&env.stop, &env.docker) {
+                (Some(stop), _) => stop.clone(),
+                (None, Some(docker)) => docker.stop(&env.name),
+                (None, None) => "true".to_owned(),
+            };
+            let stop = stop.as_str();
             job(
                 &mut out,
                 "stop",
@@ -848,6 +970,7 @@ mod tests {
             waves: Vec::new(),
             deploy: "./deploy.sh \"$RUNIX_WITH_INSTANCE\"".into(),
             verify: None,
+            docker: None,
             check: Some("curl -f http://localhost/health".into()),
             stop: Some("./stop.sh".into()),
             switch: Some("./switch.sh $RUNIX_WITH_SLOT".into()),
@@ -912,6 +1035,88 @@ mod tests {
             .iter()
             .map(|(id, job)| (id.clone(), job.depends_on.clone()))
             .collect()
+    }
+
+    #[test]
+    fn docker_deploys_one_container_per_instance() {
+        let mut e = env(Strategy::Recreate);
+        e.deploy = String::new();
+        e.stop = None;
+        e.check = None;
+        e.docker = Some(Docker {
+            image: "registry.local:5000/acme/app".into(),
+            publish: vec!["8080:80".into()],
+        });
+        assert_eq!(e.problems(), Vec::<String>::new());
+        let text = workflow(&e, "1.2.0", Kind::Deploy);
+        let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+        let plan = runix_workflow::plan(&wf, &Default::default());
+        let commands = |job: usize| -> Vec<String> {
+            plan.jobs[job]
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    runix_workflow::Action::Run { command, .. } => Some(command.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Stopped: every container of the environment.
+        assert_eq!(
+            commands(0),
+            ["docker ps -aq --filter label=runix.environment=production | xargs -r docker rm -f"]
+        );
+        let instance = commands(1);
+        assert!(
+            instance[0].contains("docker run -d --name \"runix-$RUNIX_WITH_ENVIRONMENT${RUNIX_WITH_SLOT:+-$RUNIX_WITH_SLOT}-$RUNIX_WITH_INSTANCE\"")
+                && instance[0].contains("-p \"$((8080 + RUNIX_WITH_INSTANCE - 1)):80\"")
+                && instance[0].ends_with(" \"registry.local:5000/acme/app:$RUNIX_WITH_VERSION\""),
+            "{}",
+            instance[0]
+        );
+        // Checked, unless told how: it still runs.
+        assert!(
+            instance[1].contains("--filter status=running"),
+            "{}",
+            instance[1]
+        );
+        e.check = Some("curl -fs localhost:8080".into());
+        let text = workflow(&e, "1.2.0", Kind::Deploy);
+        assert!(text.contains("curl -fs localhost:8080") && !text.contains("status=running"));
+
+        let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
+            let mut w = e.clone();
+            change(&mut w);
+            let problems = w.problems();
+            assert!(
+                problems.iter().any(|p| p.contains(why)),
+                "{why}: {problems:?}"
+            );
+        };
+        wrong(
+            &|w| w.docker.as_mut().unwrap().image = "acme/app:1.0".into(),
+            "the version of the release is its tag",
+        );
+        wrong(
+            &|w| w.docker.as_mut().unwrap().image = "acme/app; rm -rf /".into(),
+            "is not an image",
+        );
+        wrong(
+            &|w| w.docker.as_mut().unwrap().publish = vec!["80".into()],
+            "HOST:CONTAINER",
+        );
+        wrong(
+            &|w| w.docker.as_mut().unwrap().publish = vec!["65535:80".into()],
+            "HOST:CONTAINER",
+        );
+        wrong(
+            &|w| w.deploy = "./deploy.sh".into(),
+            "no deploy command beside it",
+        );
+        wrong(
+            &|w| w.plugin = Some("deployer".into()),
+            "not with docker beside it",
+        );
     }
 
     #[test]
