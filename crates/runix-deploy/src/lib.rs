@@ -168,11 +168,37 @@ pub struct Environment {
     /// The commands that deploy, check and stop run on servers, through ssh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<Ssh>,
+    /// A Deployment of Kubernetes takes the image at the version, instead of a deploy
+    /// command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<Kubernetes>,
     /// The secrets its deployments are given, by name, as environment variables (the
     /// secret of this environment, or else the one of the repository); never to a
     /// preview.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+}
+
+/// What is wrong in an image named without its tag, if anything.
+fn image_problems(image: &str) -> Vec<String> {
+    if image.is_empty()
+        || !image
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "./-_:".contains(c))
+        || image.starts_with(['-', '.', '/'])
+    {
+        vec![format!("`{image}` is not an image")]
+    } else if image
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.contains(':'))
+    {
+        vec![format!(
+            "`{image}` has a tag, and the version of the release is its tag"
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 /// The Docker method: each instance is a container of the image at the version of the
@@ -194,24 +220,10 @@ impl Docker {
 
     /// What is wrong in it, if anything.
     fn problems(&self, instances: u32) -> Vec<String> {
-        let mut out = Vec::new();
-        let image = &self.image;
-        if image.is_empty()
-            || !image
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "./-_:".contains(c))
-            || image.starts_with(['-', '.', '/'])
-        {
-            out.push(format!("docker: `{image}` is not an image"));
-        } else if image
-            .rsplit('/')
-            .next()
-            .is_some_and(|last| last.contains(':'))
-        {
-            out.push(format!(
-                "docker: `{image}` has a tag, and the version of the release is its tag"
-            ));
-        }
+        let mut out: Vec<String> = image_problems(&self.image)
+            .into_iter()
+            .map(|p| format!("docker: {p}"))
+            .collect();
         for p in &self.publish {
             let ports = p
                 .split_once(':')
@@ -261,6 +273,109 @@ impl Docker {
         format!(
             "docker ps -aq --filter label=runix.environment={environment} | xargs -r docker rm -f"
         )
+    }
+}
+
+/// The Kubernetes method: a Deployment of a cluster takes the image at the version of the
+/// release (its tag), and RUNIX waits for its rollout; Kubernetes replaces the pods,
+/// rolling. Through `kubectl`, on the machine of the deployment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kubernetes {
+    /// The name of the Deployment.
+    pub deployment: String,
+    /// Its namespace; `default` when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// The container whose image changes; every container when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// The image, without its tag: `ghcr.io/acme/web`.
+    pub image: String,
+    /// How long the rollout may take, in seconds; [`Kubernetes::TIMEOUT`] when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// The secret that holds the kubeconfig; else the one of the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubeconfig: Option<String>,
+}
+
+impl Kubernetes {
+    /// How long a rollout may take when nothing says it: five minutes.
+    pub const TIMEOUT: u64 = 300;
+
+    fn namespace(&self) -> &str {
+        self.namespace.as_deref().unwrap_or("default")
+    }
+
+    /// What is wrong in it, if anything.
+    fn problems(&self) -> Vec<String> {
+        // A name of Kubernetes (RFC 1123): lowercase letters, digits and `-`.
+        let name = |text: &str, most: usize| {
+            !text.is_empty()
+                && text.len() <= most
+                && !text.starts_with('-')
+                && !text.ends_with('-')
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        let mut out = Vec::new();
+        if !name(&self.deployment, 253) {
+            out.push(format!(
+                "kubernetes: `{}` is not the name of a Deployment (lowercase letters, digits and `-`)",
+                self.deployment
+            ));
+        }
+        if let Some(ns) = &self.namespace
+            && !name(ns, 63)
+        {
+            out.push(format!("kubernetes: `{ns}` is not the name of a namespace"));
+        }
+        if let Some(c) = &self.container
+            && !name(c, 63)
+        {
+            out.push(format!("kubernetes: `{c}` is not the name of a container"));
+        }
+        out.extend(
+            image_problems(&self.image)
+                .into_iter()
+                .map(|p| format!("kubernetes: {p}")),
+        );
+        if self.timeout == Some(0) {
+            out.push("kubernetes: a rollout takes at least a second".into());
+        }
+        if let Some(k) = &self.kubeconfig
+            && !secret_name(k)
+        {
+            out.push(format!(
+                "kubernetes: kubeconfig: {k} is not a secret name (capitals, digits and `_`)"
+            ));
+        }
+        out
+    }
+
+    /// `command`, with the kubeconfig of the secret when one is named: written for the
+    /// time of the command only, readable by its owner alone. One line: a step is.
+    pub fn with_config(&self, command: &str) -> String {
+        match &self.kubeconfig {
+            Some(secret) => format!(
+                "set -e; runix_dir=$(mktemp -d); trap 'rm -rf \"$runix_dir\"' EXIT; printf '%s\\n' \"${secret}\" > \"$runix_dir/kubeconfig\"; chmod 600 \"$runix_dir/kubeconfig\"; export KUBECONFIG=\"$runix_dir/kubeconfig\"; {command}"
+            ),
+            None => command.to_owned(),
+        }
+    }
+
+    /// The command that deploys: the image at the version, noted on the Deployment,
+    /// then its rollout waited for.
+    pub fn deploy(&self) -> String {
+        let ns = self.namespace();
+        let d = &self.deployment;
+        let container = self.container.as_deref().unwrap_or("*");
+        let timeout = self.timeout.unwrap_or(Self::TIMEOUT);
+        self.with_config(&format!(
+            "set -e; kubectl --namespace {ns} set image deployment/{d} \"{container}={}:$RUNIX_WITH_VERSION\"; kubectl --namespace {ns} annotate deployment/{d} --overwrite \"runix/version=$RUNIX_WITH_VERSION\" \"kubernetes.io/change-cause=runix: $RUNIX_WITH_VERSION to $RUNIX_WITH_ENVIRONMENT\"; kubectl --namespace {ns} rollout status deployment/{d} --timeout={timeout}s",
+            self.image
+        ))
     }
 }
 
@@ -590,6 +705,40 @@ impl Environment {
                 out.push("ssh: from a linux or macos runner".into());
             }
         }
+        if let Some(k) = &self.kubernetes {
+            out.extend(k.problems());
+            let mut beside = Vec::new();
+            if !self.deploy.trim().is_empty() {
+                beside.push("a deploy command");
+            }
+            if self.docker.is_some() {
+                beside.push("docker");
+            }
+            if self.ssh.is_some() {
+                beside.push("ssh");
+            }
+            if self.plugin.is_some() {
+                beside.push("a plugin");
+            }
+            if !beside.is_empty() {
+                out.push(format!(
+                    "kubernetes: it deploys: not with {} beside it",
+                    beside.join(", ")
+                ));
+            }
+            if self.strategy != Strategy::Rolling || self.instances != 1 {
+                out.push(
+                    "kubernetes: rolling, one instance: Kubernetes rolls the pods of the Deployment itself"
+                        .into(),
+                );
+            }
+            if self.preview.is_some() {
+                out.push("kubernetes: not for previews".into());
+            }
+            if self.runner == "windows" {
+                out.push("kubernetes: from a linux or macos runner".into());
+            }
+        }
         match &self.plugin {
             None => {
                 match &self.docker {
@@ -602,7 +751,7 @@ impl Environment {
                             );
                         }
                     }
-                    None if self.deploy.trim().is_empty() => {
+                    None if self.deploy.trim().is_empty() && self.kubernetes.is_none() => {
                         out.push("deploy: the command that deploys an instance is needed".into());
                     }
                     None => {}
@@ -926,7 +1075,12 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
         };
         out.push_str(&format!("    {id}:\n      runner: {}\n", env.runner));
         let mut secrets: Vec<&String> = env.secrets.iter().collect();
-        for name in env.ssh.iter().flat_map(Ssh::secrets) {
+        for name in env
+            .ssh
+            .iter()
+            .flat_map(Ssh::secrets)
+            .chain(env.kubernetes.iter().flat_map(|k| &k.kubeconfig))
+        {
             if !secrets.contains(&name) {
                 secrets.push(name);
             }
@@ -945,16 +1099,23 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
     };
     let deploy_and_check = |i: u32, slot: Option<&str>| {
         let values = values(version, &env.name, Some(i), slot);
-        let deploy = match &env.docker {
-            Some(docker) => docker.deploy(&env.name),
-            None => env.deploy.clone(),
+        let deploy = match (&env.docker, &env.kubernetes) {
+            (Some(docker), _) => docker.deploy(&env.name),
+            (None, Some(k)) => k.deploy(),
+            (None, None) => env.deploy.clone(),
         };
-        // On the server of the instance, with ssh.
-        let there = |command: &str| match &env.ssh {
-            Some(ssh) => ssh.remote(i, command),
-            None => command.to_owned(),
+        // On the server of the instance, with ssh; with the kubeconfig of the cluster.
+        let there = |command: &str| match (&env.ssh, &env.kubernetes) {
+            (Some(ssh), _) => ssh.remote(i, command),
+            (None, Some(k)) => k.with_config(command),
+            (None, None) => command.to_owned(),
         };
-        let mut steps = vec![step(env, "deploy", &there(&deploy), &values)];
+        // The command of Kubernetes has its kubeconfig already.
+        let deploy = match (&env.ssh, &env.kubernetes) {
+            (None, Some(_)) => deploy,
+            _ => there(&deploy),
+        };
+        let mut steps = vec![step(env, "deploy", &deploy, &values)];
         // A plugin is always asked to check what it deployed; a container, unless told
         // how, that it still runs.
         if env.plugin.is_some() {
@@ -1125,6 +1286,7 @@ mod tests {
             verify: None,
             docker: None,
             ssh: None,
+            kubernetes: None,
             check: Some("curl -f http://localhost/health".into()),
             stop: Some("./stop.sh".into()),
             switch: Some("./switch.sh $RUNIX_WITH_SLOT".into()),
@@ -1270,6 +1432,146 @@ mod tests {
         wrong(
             &|w| w.plugin = Some("deployer".into()),
             "not with docker beside it",
+        );
+    }
+
+    #[test]
+    fn kubernetes_sets_the_image_of_a_deployment_and_waits_for_its_rollout() {
+        let mut e = env(Strategy::Rolling);
+        e.instances = 1;
+        e.deploy = String::new();
+        e.check = Some("kubectl --namespace shop get deployment/web".into());
+        e.kubernetes = Some(Kubernetes {
+            deployment: "web".into(),
+            namespace: Some("shop".into()),
+            container: Some("app".into()),
+            image: "ghcr.io/acme/web".into(),
+            timeout: Some(90),
+            kubeconfig: Some("KUBECONFIG_PROD".into()),
+        });
+        assert_eq!(e.problems(), Vec::<String>::new());
+        let text = workflow(&e, "1.4.0", Kind::Deploy);
+        let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+        let plan = runix_workflow::plan(&wf, &Default::default());
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].secrets, ["KUBECONFIG_PROD"]);
+        let commands: Vec<String> = plan.jobs[0]
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                runix_workflow::Action::Run { command, .. } => Some(command.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands.len(), 2);
+
+        // Run as a job runs them, with a kubectl that says what it was asked and with
+        // which kubeconfig.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("runix-kube-{}", std::process::id()));
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let fake = bin.join("kubectl");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\nprintf '%s|' \"$@\" >> \"$OUT/calls\"\necho >> \"$OUT/calls\"\ncat \"$KUBECONFIG\" > \"$OUT/config\"\nls -l \"$KUBECONFIG\" | cut -c1-10 > \"$OUT/mode\"\necho \"$KUBECONFIG\" > \"$OUT/path\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            for command in &commands {
+                let output = std::process::Command::new("sh")
+                    .args(["-c", command])
+                    .env("PATH", &path)
+                    .env("OUT", &dir)
+                    .env("RUNIX_WITH_VERSION", "1.4.0")
+                    .env("RUNIX_WITH_ENVIRONMENT", "production")
+                    .env("RUNIX_WITH_INSTANCE", "1")
+                    .env("KUBECONFIG_PROD", "apiVersion: v1\nkind: Config")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("calls")).unwrap(),
+                "--namespace|shop|set|image|deployment/web|app=ghcr.io/acme/web:1.4.0|\n\
+                 --namespace|shop|annotate|deployment/web|--overwrite|runix/version=1.4.0|kubernetes.io/change-cause=runix: 1.4.0 to production|\n\
+                 --namespace|shop|rollout|status|deployment/web|--timeout=90s|\n\
+                 --namespace|shop|get|deployment/web|\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("config")).unwrap(),
+                "apiVersion: v1\nkind: Config\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("mode")).unwrap(),
+                "-rw-------\n"
+            );
+            let config = std::fs::read_to_string(dir.join("path")).unwrap();
+            assert!(!std::path::Path::new(config.trim()).exists(), "{config}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Without a kubeconfig, that of the machine; every container, five minutes.
+        let k = Kubernetes {
+            deployment: "web".into(),
+            namespace: None,
+            container: None,
+            image: "acme/web".into(),
+            timeout: None,
+            kubeconfig: None,
+        };
+        assert_eq!(
+            k.deploy(),
+            "set -e; kubectl --namespace default set image deployment/web \"*=acme/web:$RUNIX_WITH_VERSION\"; kubectl --namespace default annotate deployment/web --overwrite \"runix/version=$RUNIX_WITH_VERSION\" \"kubernetes.io/change-cause=runix: $RUNIX_WITH_VERSION to $RUNIX_WITH_ENVIRONMENT\"; kubectl --namespace default rollout status deployment/web --timeout=300s"
+        );
+
+        let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
+            let mut w = e.clone();
+            change(&mut w);
+            let problems = w.problems();
+            assert!(
+                problems.iter().any(|p| p.contains(why)),
+                "{why}: {problems:?}"
+            );
+        };
+        wrong(
+            &|w| w.kubernetes.as_mut().unwrap().deployment = "Web".into(),
+            "is not the name of a Deployment",
+        );
+        wrong(
+            &|w| w.kubernetes.as_mut().unwrap().namespace = Some("a;b".into()),
+            "is not the name of a namespace",
+        );
+        wrong(
+            &|w| w.kubernetes.as_mut().unwrap().image = "acme/web:1".into(),
+            "kubernetes: `acme/web:1` has a tag",
+        );
+        wrong(&|w| w.instances = 3, "rolling, one instance");
+        wrong(&|w| w.strategy = Strategy::Canary, "rolling, one instance");
+        wrong(
+            &|w| w.deploy = "./deploy.sh".into(),
+            "not with a deploy command beside it",
+        );
+        wrong(
+            &|w| {
+                w.ssh = Some(Ssh {
+                    hosts: vec!["a@b".into()],
+                    key: None,
+                    known_hosts: None,
+                })
+            },
+            "not with ssh beside it",
+        );
+        wrong(
+            &|w| w.kubernetes.as_mut().unwrap().kubeconfig = Some("conf".into()),
+            "kubeconfig: conf is not a secret name",
         );
     }
 
