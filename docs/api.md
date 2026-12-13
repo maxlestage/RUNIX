@@ -95,6 +95,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/releases/{version}` | token | A release: notes, files, checksums, provenance |
 | `GET` | `/api/v1/releases/{version}/SHA256SUMS` | token | Its checksums, as `sha256sum` writes them |
 | `GET` | `/api/v1/releases/{version}/lineage` | token | Its lineage: commit, pipeline, jobs and tests, artifacts and their signatures, SBOM, its signature, deployments, each link checked now (`holds`) |
+| `GET` | `/api/v1/releases/{version}/compare/{other}` | token | The two releases compared, `{version}` before `{other}`: each side (commit, branch, pipeline, outcome, tests, SBOM packages, the environments it runs in now), the files added, removed or changed (SHA-256 and size before and after; the others counted), the jobs whose result or tests differ, the tools whose version differs; 404 if either is not there |
 | `GET` | `/api/v1/signing-key` | token | The public key the releases are signed with (Ed25519, in hexadecimal) |
 | `POST` | `/api/v1/releases/{version}/publish` | token | Publish it |
 | `POST` | `/api/v1/releases/{version}/unpublish` | token | Unpublish it |

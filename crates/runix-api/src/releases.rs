@@ -1008,6 +1008,38 @@ pub(crate) async fn lineage(
     }
 }
 
+/// `GET /api/v1/releases/{from}/compare/{to}`: what differs from one release to the
+/// other.
+pub(crate) async fn compare(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path((from, to)): Path<(String, String)>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let inner = server.inner.lock().await;
+    let find = |version: &str| inner.releases.iter().find(|r| r.version == version);
+    let active = |version: &str| -> Vec<String> {
+        inner
+            .environments
+            .iter()
+            .filter(|e| e.active.as_deref() == Some(version))
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    match (find(&from), find(&to)) {
+        (Some(a), Some(b)) => Json(runix_runner::protocol::ReleaseComparison::of(
+            a,
+            b,
+            (active(&from), active(&to)),
+        ))
+        .into_response(),
+        (None, _) => refuse(StatusCode::NOT_FOUND, format!("no release {from}")).into_response(),
+        (_, None) => refuse(StatusCode::NOT_FOUND, format!("no release {to}")).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

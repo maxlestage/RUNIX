@@ -1236,6 +1236,23 @@ pub(crate) enum ReleaseCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Two releases compared, the first before the second: their commits, tests, SBOM
+    /// and environments, the files added, removed or changed (by SHA-256), the jobs
+    /// whose result or tests differ, the tools whose version differs. In a clone that
+    /// has both commits, the commits between them too.
+    Compare {
+        /// The release before.
+        from: String,
+        /// The release after.
+        to: String,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Release lineage: where a release comes from, link by link (its commit, its
     /// pipeline, each job with its machine, tools and tests, each artifact and the
     /// signature of the server over it, its SBOM, its own signature) and where it went
