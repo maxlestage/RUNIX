@@ -567,7 +567,7 @@ channels:
     digest: weekly
   - kind: webhook
     url: https://example.org/runix-events
-    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow, runner, quota]
+    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow, runner, quota, incident]
   - kind: plugin
     plugin: pager@1
     events: [failed, stuck]
@@ -588,7 +588,9 @@ machine can run, for `stuck_after`, 10 minutes by default), `slow` (a job that r
 last heard from and how long it had been online; or came back, with how long it was
 away; a link to its page), `quota` (a pipeline whose jobs wait for the quota of its
 organisation, told once for the pipeline with the jobs held; such a job is not
-`stuck`); all but `passed`, `cancelled` and `quota` when a channel does not say. A channel with `digest: daily` (or
+`stuck`), `incident` (an incident of an environment: opened by a failed deployment,
+with its reason; acknowledged, then resolved, each with who and the note given); all
+but `passed`, `cancelled` and `quota` when a channel does not say. A channel with `digest: daily` (or
 `weekly`) gets instead, once a day or a week, a summary of the period: the pipelines
 that ended (passed, failed, cancelled, and which failed), the deployments, the jobs
 that wait for an approval. Each kind

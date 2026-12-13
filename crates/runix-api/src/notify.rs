@@ -1,6 +1,6 @@
 //! What the server tells the channels of `--notify`: a pipeline that ended, a job that
 //! waits for an approval, a deployment that succeeded or failed, a credential found, an
-//! agent that went offline or came back.
+//! agent that went offline or came back, an incident opened, acknowledged or resolved.
 //! Each event once; what was already there when the server started is not told again.
 
 use std::collections::HashSet;
@@ -220,6 +220,54 @@ fn events(
             },
         ));
     }
+    // The incidents: opened, then acknowledged and resolved, each told once.
+    for i in &inner.incidents {
+        let base = |step: &str, title: String, text: String| {
+            (
+                format!("incident:{}:{step}", i.id),
+                Notification {
+                    event: "incident",
+                    title,
+                    text,
+                    link: link("/environments".into()),
+                    pipeline: None,
+                    branch: None,
+                    environment: Some(i.environment.clone()),
+                },
+            )
+        };
+        let opened = i
+            .timeline
+            .first()
+            .map(|e| e.what.clone())
+            .unwrap_or_default();
+        out.push(base(
+            "opened",
+            format!("incident #{} opened on {}", i.id, i.environment),
+            opened,
+        ));
+        for step in ["acknowledged", "resolved"] {
+            let Some(e) = i.timeline.iter().find(|e| {
+                e.what == step
+                    || e.what
+                        .strip_prefix(step)
+                        .is_some_and(|r| r.starts_with(':'))
+            }) else {
+                continue;
+            };
+            let by = e.by.as_deref().unwrap_or("someone");
+            let note = e.what[step.len()..].trim_start_matches(':').trim();
+            out.push(base(
+                step,
+                format!("incident #{} on {} {step} by {by}", i.id, i.environment),
+                if note.is_empty() {
+                    "without a note".to_owned()
+                } else {
+                    note.to_owned()
+                },
+            ));
+        }
+    }
     // The agents: each time one went offline (a period it was online ended), and each
     // time it came back (a period after the first began).
     let now_ms = crate::epoch_millis(now);
@@ -416,7 +464,9 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
                 pipeline_of(&key).and_then(|id| inner.pipelines.iter().find(|p| p.id == id));
             let path = match pipeline {
                 Some(p) => Some(format!("/pipelines/{}", p.id)),
-                None if key.starts_with("deployment:") => Some("/environments".to_owned()),
+                None if key.starts_with("deployment:") || key.starts_with("incident:") => {
+                    Some("/environments".to_owned())
+                }
                 None => key
                     .strip_prefix("runner-offline:")
                     .or_else(|| key.strip_prefix("runner-online:"))
