@@ -1314,8 +1314,8 @@ pub(crate) enum EnvCommand {
         /// RUNIX_WITH_INSTANCE, RUNIX_WITH_ENVIRONMENT, RUNIX_WITH_SLOT).
         #[arg(
             long,
-            required_unless_present_any = ["plugin", "docker"],
-            conflicts_with_all = ["plugin", "docker"]
+            required_unless_present_any = ["plugin", "docker", "kubernetes"],
+            conflicts_with_all = ["plugin", "docker", "kubernetes"]
         )]
         deploy: Option<String>,
         /// A plugin deploys, checks, stops, switches and destroys instead of commands
@@ -1353,6 +1353,33 @@ pub(crate) enum EnvCommand {
         /// key).
         #[arg(long, value_name = "SECRET", requires = "ssh")]
         ssh_known_hosts: Option<String>,
+        /// Deploy to Kubernetes: this Deployment takes the image of --image at the
+        /// version of the release (its tag), then RUNIX waits for its rollout;
+        /// Kubernetes rolls the pods itself. Through kubectl, on the machine of the
+        /// deployment.
+        #[arg(
+            long,
+            value_name = "DEPLOYMENT",
+            requires = "image",
+            conflicts_with_all = ["plugin", "docker", "ssh"]
+        )]
+        kubernetes: Option<String>,
+        /// With --kubernetes: the image, without its tag.
+        #[arg(long, value_name = "IMAGE", requires = "kubernetes")]
+        image: Option<String>,
+        /// With --kubernetes: its namespace (default).
+        #[arg(long, requires = "kubernetes")]
+        namespace: Option<String>,
+        /// With --kubernetes: the container whose image changes (every one by default).
+        #[arg(long, requires = "kubernetes")]
+        container: Option<String>,
+        /// With --kubernetes: how long the rollout may take (5m by default).
+        #[arg(long, value_name = "DURATION", requires = "kubernetes")]
+        rollout_timeout: Option<String>,
+        /// With --kubernetes: the secret that holds the kubeconfig (else the one of the
+        /// machine of the deployment).
+        #[arg(long, value_name = "SECRET", requires = "kubernetes")]
+        kubeconfig: Option<String>,
         /// A check before anything is deployed (once, as the job `verify`, before every
         /// instance): if it fails, nothing is deployed. A rollback does not run it.
         #[arg(long)]

@@ -185,6 +185,15 @@ jobs:
             --repository "https://github.com/${{ github.repository }}" --revision "${{ github.sha }}" \
             tests/kubernetes/pipeline.yml
           target/debug/runix status --server http://127.0.0.1:7878
+      - name: "Deployments to Kubernetes: a Deployment rolled to a version, one that never comes up rolled back"
+        env:
+          RUNIX_KUBERNETES_IMAGE: runix-demo
+        run: |
+          for v in 1.0.0 1.1.0; do
+            printf 'FROM busybox:1.37\nCMD ["sleep", "3600"]\n' | docker build -q -t "runix-demo:$v" -
+          done
+          kind load docker-image runix-demo:1.0.0 runix-demo:1.1.0
+          cargo test -p runix-api --test deploy a_kubernetes_deployment_is_rolled_out_and_back -- --nocapture
       - name: What the pods said
         if: failure()
         run: kubectl get all --namespace runix && kubectl logs --namespace runix --all-containers --prefix --selector app.kubernetes.io/name=runix --tail=100
