@@ -588,6 +588,7 @@ runix release compare 1.0.0 1.1.0 --server http://127.0.0.1:7878
 runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --verify "./migrations-dry-run.sh" --check "./check.sh"
+runix env set api --server http://127.0.0.1:7878 --docker ghcr.io/acme/api --publish 8080:80 --instances 2 --auto-rollback
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --after staging --window "mon-fri 09:00-17:00"
 runix env incidents --server http://127.0.0.1:7878
@@ -648,6 +649,15 @@ there: its timeline has the failure, the rollback that followed and how it ended
 deployment that brought the environment back. `runix env incidents` lists those not
 resolved (`--all` for every one); `runix env acknowledge ID` says someone is on it,
 `runix env resolve ID --note TEXT` resolves it. It is never closed by itself.
+
+`--docker IMAGE` deploys with Docker instead of a command: each instance is a container
+of the image at the version of the release, its tag (`ghcr.io/acme/api:1.2.0`), named
+`runix-ENV-N` (`runix-ENV-SLOT-N` in blue/green), labelled `runix.environment` and
+`runix.version`, run with `--restart unless-stopped` on the machine of the deployment,
+the one before of the same name replaced. `--publish HOST:CONTAINER` (again for each)
+gives the first instance HOST, the next HOST + 1… Unless `--check` says how, an instance
+is healthy when its container still runs a second after it started; `recreate` removes
+every container of the environment first. The image has no tag of its own.
 
 Checks happen before and after: `--verify CMD` runs once at the commit of the release,
 as the job `verify`, before any instance (it gets `RUNIX_WITH_VERSION` and
