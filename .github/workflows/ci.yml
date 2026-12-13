@@ -31,7 +31,11 @@ jobs:
         run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
       - name: twine, for the tests of the Python package index
         run: pipx install twine
+      - name: sshd, for the deployments to servers through ssh
+        run: sudo apt-get install -y -q openssh-server
       - name: Tests (website and platform)
+        env:
+          RUNIX_REQUIRE_SSH: "1"
         run: cargo test --workspace
       # The runner is not root: there, the network of a job cannot be cut by a namespace
       # of its own, and these tests say so and stop. Run again as root, they must run.

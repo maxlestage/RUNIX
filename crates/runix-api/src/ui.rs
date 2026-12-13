@@ -687,13 +687,17 @@ pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMa
         }
         let _ = write!(
             body,
-            "</div><p class=\"meta\">{} instance{} on {}{}{}{}{}</p><ul class=\"files\">",
+            "</div><p class=\"meta\">{} instance{} on {}{}{}{}{}{}</p><ul class=\"files\">",
             env.instances,
             if env.instances == 1 { "" } else { "s" },
             esc(&env.runner),
             env.docker
                 .as_ref()
                 .map(|d| format!(" · Docker containers of {}", esc(&d.image)))
+                .unwrap_or_default(),
+            env.ssh
+                .as_ref()
+                .map(|s| format!(" · through ssh on {}", esc(&s.hosts.join(", "))))
                 .unwrap_or_default(),
             if env.verify.is_some() {
                 " · verified first"

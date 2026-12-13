@@ -589,6 +589,7 @@ runix release simulate --version 1.3.0 dist
 runix env set staging --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy rolling --instances 3
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --verify "./migrations-dry-run.sh" --check "./check.sh"
 runix env set api --server http://127.0.0.1:7878 --docker ghcr.io/acme/api --publish 8080:80 --instances 2 --auto-rollback
+runix env set web --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --ssh deploy@web-1.example.org --ssh deploy@web-2.example.org:2222 --ssh-key DEPLOY_KEY --ssh-known-hosts KNOWN_HOSTS
 runix env set fleet --server http://127.0.0.1:7878 --deploy "./deploy.sh" --check "./check.sh" --strategy progressive --instances 10 --waves 10,50,100
 runix env set production --server http://127.0.0.1:7878 --deploy "./deploy.sh" --after staging --window "mon-fri 09:00-17:00"
 runix env incidents --server http://127.0.0.1:7878
@@ -658,6 +659,19 @@ the one before of the same name replaced. `--publish HOST:CONTAINER` (again for 
 gives the first instance HOST, the next HOST + 1… Unless `--check` says how, an instance
 is healthy when its container still runs a second after it started; `recreate` removes
 every container of the environment first. The image has no tag of its own.
+
+`--ssh USER@HOST[:PORT]` (again for each, one server per instance, in order) deploys on
+servers: the commands that deploy, check and stop (`--deploy`, `--check`, `--stop`, or
+those of `--docker`) run there, through `ssh` from the machine of the deployment, with
+`RUNIX_WITH_VERSION`, `RUNIX_WITH_ENVIRONMENT`, `RUNIX_WITH_INSTANCE` and
+`RUNIX_WITH_SLOT` set there; `recreate` stops on every server, and `--verify` and
+`--switch` stay on the machine of the deployment. The secrets stay there too: only those
+values reach a server. `--ssh-key SECRET` names the secret that holds the private key
+(written for the time of the command only, readable by its owner alone; else the keys of
+the machine); `--ssh-known-hosts SECRET` the one that holds the `known_hosts` lines of
+the servers, the only keys trusted (`StrictHostKeyChecking=yes`). Without it, a server is
+trusted the first time it is met, then held to its key (`accept-new`). The number of
+instances is that of the servers unless `--instances` says it.
 
 Checks happen before and after: `--verify CMD` runs once at the commit of the release,
 as the job `verify`, before any instance (it gets `RUNIX_WITH_VERSION` and
