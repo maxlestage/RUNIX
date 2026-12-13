@@ -1308,11 +1308,15 @@ pub(crate) enum EnvCommand {
         /// The health check of an instance, after it is deployed.
         #[arg(long)]
         check: Option<String>,
-        /// rolling, blue-green, canary or recreate.
+        /// rolling, blue-green, canary, recreate or progressive.
         #[arg(long, default_value = "rolling")]
         strategy: String,
         #[arg(long, default_value_t = 1)]
         instances: u32,
+        /// progressive: the share of the instances deployed once each wave is done,
+        /// growing up to 100 (`10,50,100`); 25, 50, then 100 by default.
+        #[arg(long)]
+        waves: Option<String>,
         /// Where the deployment runs: linux, macos, windows.
         #[arg(long, default_value = "linux")]
         runner: String,

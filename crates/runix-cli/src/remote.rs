@@ -4378,6 +4378,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             check,
             strategy,
             instances,
+            waves,
             runner,
             stop,
             switch,
@@ -4418,15 +4419,23 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             }
             let Some(strategy) = runix_deploy::Strategy::parse(&strategy) else {
                 eprintln!(
-                    "{} strategy: rolling, blue-green, canary or recreate",
+                    "{} strategy: rolling, blue-green, canary, recreate or progressive",
                     paint.err("✗")
                 );
                 return ExitCode::FAILURE;
+            };
+            let waves = match waves.as_deref().map(runix_deploy::parse_waves).transpose() {
+                Ok(w) => w.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("{} --waves: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
             };
             let env = runix_deploy::Environment {
                 name: name.clone(),
                 strategy,
                 instances,
+                waves,
                 deploy: deploy.unwrap_or_default(),
                 check,
                 stop,
@@ -4443,9 +4452,21 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 inputs: given,
                 secrets,
             };
+            let waves = if strategy == runix_deploy::Strategy::Progressive {
+                format!(
+                    " · waves {}",
+                    env.waves()
+                        .iter()
+                        .map(|w| w.len().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                )
+            } else {
+                String::new()
+            };
             api.put(&protocol::environment(&name), &env).map(|_| {
                 println!(
-                    "{} environment {name} · {} · {instances} instances",
+                    "{} environment {name} · {} · {instances} instances{waves}",
                     paint.ok("✓"),
                     strategy.name()
                 );
