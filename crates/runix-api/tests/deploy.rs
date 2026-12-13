@@ -1,8 +1,8 @@
 //! Deployments through a real server and a real agent, with a real deployment script
 //! that writes where the instances "run": approvals, locks, rolling, a failed health
 //! check rolled back by itself, a rollback by hand, blue/green, progressive waves,
-//! conditions (after another environment, within a window), and the incidents of the
-//! deployments that failed.
+//! conditions (after another environment, within a window), the incidents of the
+//! deployments that failed, containers of Docker, and servers reached through ssh.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -263,6 +263,7 @@ esac
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/instance-$RUNIX_WITH_INSTANCE"),
         verify: None,
         docker: None,
+        ssh: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -514,6 +515,7 @@ esac
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/$RUNIX_WITH_SLOT"),
         verify: None,
         docker: None,
+        ssh: None,
         check: None,
         switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
         stop: None,
@@ -555,6 +557,7 @@ esac
         ),
         verify: None,
         docker: None,
+        ssh: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) exit 1;; esac; test \"$(cat {s}/fleet-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -631,6 +634,7 @@ esac
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/regulated"),
         verify: None,
         docker: None,
+        ssh: None,
         check: None,
         approval: false,
         auto_rollback: false,
@@ -937,6 +941,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         ),
         verify: None,
         docker: None,
+        ssh: None,
         check: None,
         stop: None,
         switch: None,
@@ -1213,6 +1218,7 @@ fn a_docker_environment_runs_one_container_per_instance() {
             image: image.clone(),
             publish: vec![format!("{port}:8080")],
         }),
+        ssh: None,
         check: None,
         stop: None,
         switch: None,
@@ -1307,4 +1313,323 @@ fn a_docker_environment_runs_one_container_per_instance() {
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
+}
+
+/// The path of a program, when it is installed (sshd is often outside the PATH).
+fn program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/usr/sbin".into(), "/usr/local/sbin".into()])
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Servers of sshd, stopped when dropped.
+struct Sshd(Vec<std::process::Child>);
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn servers_are_deployed_through_ssh() {
+    let required = std::env::var_os("RUNIX_REQUIRE_SSH").is_some();
+    let (Some(sshd), Some(_), Some(keygen)) =
+        (program("sshd"), program("ssh"), program("ssh-keygen"))
+    else {
+        assert!(!required, "ssh, sshd and ssh-keygen are needed");
+        eprintln!("skipped: no ssh, sshd or ssh-keygen here");
+        return;
+    };
+    if cfg!(windows) {
+        return;
+    }
+    let dir = temp("ssh");
+    let keygen = |file: &str| {
+        let out = Command::new(&keygen)
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "runix", "-f"])
+            .arg(dir.join(file))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    keygen("host_key");
+    keygen("other_host_key");
+    keygen("client_key");
+    std::fs::copy(dir.join("client_key.pub"), dir.join("authorized_keys")).unwrap();
+    let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let root = user == "root";
+    if root {
+        // Where sshd separates its privileges, when it runs as root.
+        let _ = std::fs::create_dir_all("/run/sshd");
+    }
+    // Two servers, each its own sshd on its own port, the same host key.
+    let mut ports = Vec::new();
+    let mut servers = Sshd(Vec::new());
+    for _ in 0..2 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = dir.join(format!("sshd-{port}.conf"));
+        std::fs::write(
+            &config,
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\nPidFile {d}/sshd-{port}.pid\nAuthorizedKeysFile {d}/authorized_keys\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        servers.0.push(
+            Command::new(&sshd)
+                .arg("-D")
+                .arg("-e")
+                .arg("-f")
+                .arg(&config)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(dir.join(format!("sshd-{port}.log"))).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        ports.push(port);
+    }
+    let started = Instant::now();
+    for port in &ports {
+        while std::net::TcpStream::connect(("127.0.0.1", *port)).is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "sshd: {}",
+                read(&dir, &format!("sshd-{port}.log"))
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let known = |key: &str| {
+        let public = read(&dir, &format!("{key}.pub"));
+        ports
+            .iter()
+            .map(|p| format!("[127.0.0.1]:{p} {public}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let server = start_in("ssh-data");
+    let api = Api(server.clone());
+    let repo = temp("ssh-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let repository = repo.display().to_string();
+    let source = Source {
+        repository: repository.clone(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let set = |name: &str, value: &str| {
+        let (code, body) = api.put(
+            &protocol::secret(name),
+            &SetSecret {
+                repository: repository.clone(),
+                organisation: None,
+                branches: Vec::new(),
+                jobs: Vec::new(),
+                environment: None,
+                expires_in: None,
+                approval: false,
+                pipelines: Vec::new(),
+                from: None,
+                value: runix_secrets::Value(value.into()),
+            },
+        );
+        assert!(code == 200 || code == 201, "{code} {body}");
+    };
+    set("DEPLOY_KEY", &read(&dir, "client_key"));
+    set("KNOWN_HOSTS", &known("host_key"));
+
+    let work = temp("ssh-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let (_, body) = api.post(
+        protocol::PIPELINES,
+        &Submit {
+            workflow: format!(
+                "jobs:\n  build:\n    runner: {}\n    steps:\n      - run: 'true'\n",
+                std::env::consts::OS
+            ),
+            source,
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        },
+    );
+    let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+    let started = Instant::now();
+    while api
+        .get::<PipelineView>(&protocol::pipeline(pipeline))
+        .outcome
+        .is_none()
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for version in ["1.0.0", "1.1.0", "1.2.0"] {
+        let release = NewRelease {
+            version: version.into(),
+            pipeline,
+            notes: None,
+            simulated: false,
+        };
+        assert_eq!(api.post(protocol::RELEASES, &release).0, 201);
+    }
+
+    // What runs on a server says which one it is: the port sshd took it on.
+    let served = dir.join("served");
+    let os = std::env::consts::OS;
+    let mut env = Environment {
+        name: "servers".into(),
+        strategy: Strategy::Rolling,
+        instances: 2,
+        waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
+        deploy: format!(
+            "mkdir -p {s} && echo \"$RUNIX_WITH_VERSION $RUNIX_WITH_ENVIRONMENT ${{SSH_CONNECTION##* }}\" > {s}/$RUNIX_WITH_INSTANCE",
+            s = served.display()
+        ),
+        verify: None,
+        docker: None,
+        ssh: Some(runix_deploy::Ssh {
+            hosts: ports
+                .iter()
+                .map(|p| format!("{user}@127.0.0.1:{p}"))
+                .collect(),
+            key: Some("DEPLOY_KEY".into()),
+            known_hosts: Some("KNOWN_HOSTS".into()),
+        }),
+        check: Some(format!(
+            "test -n \"$SSH_CONNECTION\" && grep -q \"^$RUNIX_WITH_VERSION \" {}/$RUNIX_WITH_INSTANCE",
+            served.display()
+        )),
+        stop: Some(format!(
+            "echo \"${{SSH_CONNECTION##* }}\" >> {}/stops",
+            dir.display()
+        )),
+        switch: None,
+        runner: os.into(),
+        approval: false,
+        locked: false,
+        published_only: false,
+        auto_rollback: false,
+        active: None,
+        slot: None,
+        preview: None,
+        plugin: None,
+        inputs: Default::default(),
+        secrets: Vec::new(),
+    };
+    let (code, body) = api.put(&protocol::environment("servers"), &env);
+    assert_eq!(code, 201, "{body}");
+    let deployed = |version: &str| {
+        let (code, d) = api.deploy("servers", version);
+        assert_eq!(code, 201);
+        api.finished(d.unwrap().deployment.id).deployment
+    };
+    let logs = |pipeline: u64| {
+        let view: PipelineView = api.get(&protocol::pipeline(pipeline));
+        (0..view.jobs.len())
+            .map(|job| {
+                let r = Api::http()
+                    .get(format!(
+                        "{server}{}",
+                        protocol::log(protocol::Task { pipeline, job })
+                    ))
+                    .header("Authorization", format!("Bearer {TOKEN}"))
+                    .call();
+                r.map(|mut r| r.body_mut().read_to_string().unwrap_or_default())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let on_servers = |version: &str| {
+        for (i, port) in ports.iter().enumerate() {
+            assert_eq!(
+                read(&served, &(i + 1).to_string()),
+                format!("{version} servers {port}"),
+                "instance {}",
+                i + 1
+            );
+        }
+    };
+
+    // Each instance on its server, given the values of its step there.
+    let done = deployed("1.0.0");
+    let log = logs(done.pipeline.unwrap());
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}\n{log}");
+    on_servers("1.0.0");
+    assert!(log.contains(&format!("on {user}@127.0.0.1")), "{log}");
+    // The private key is a secret: never in the log.
+    let key = read(&dir, "client_key");
+    let secret_line = key.lines().nth(1).unwrap();
+    assert!(!log.contains(secret_line), "{log}");
+
+    // Recreate: stopped on every server, then each deployed again.
+    env.strategy = Strategy::Recreate;
+    assert_eq!(api.put(&protocol::environment("servers"), &env).0, 200);
+    let done = deployed("1.1.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    on_servers("1.1.0");
+    let stops: Vec<u16> = read(&dir, "stops")
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert_eq!(stops, ports);
+
+    // A server whose key is not the one known: nothing goes there.
+    set("KNOWN_HOSTS", &known("other_host_key"));
+    env.strategy = Strategy::Rolling;
+    assert_eq!(api.put(&protocol::environment("servers"), &env).0, 200);
+    let done = deployed("1.2.0");
+    assert_eq!(done.state, DeploymentState::Failed, "{done:?}");
+    let log = logs(done.pipeline.unwrap());
+    assert!(log.contains("Host key verification failed"), "{log}");
+    on_servers("1.1.0");
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+    drop(servers);
 }

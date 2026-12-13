@@ -1334,6 +1334,25 @@ pub(crate) enum EnvCommand {
         /// on HOST + 1… (again for each).
         #[arg(long = "publish", value_name = "HOST:CONTAINER", requires = "docker")]
         publish: Vec<String>,
+        /// Deploy, check and stop on servers, through ssh: one server per instance,
+        /// `user@host` or `user@host:port` (again for each). The commands get the
+        /// values RUNIX_WITH_* there; the secrets stay on the machine of the
+        /// deployment.
+        #[arg(
+            long = "ssh",
+            value_name = "USER@HOST[:PORT]",
+            conflicts_with = "plugin"
+        )]
+        ssh: Vec<String>,
+        /// With --ssh: the secret that holds the private key (else the keys of the
+        /// machine of the deployment).
+        #[arg(long, value_name = "SECRET", requires = "ssh")]
+        ssh_key: Option<String>,
+        /// With --ssh: the secret that holds the known_hosts lines of the servers, the
+        /// only keys trusted (else a server is trusted the first time, then held to its
+        /// key).
+        #[arg(long, value_name = "SECRET", requires = "ssh")]
+        ssh_known_hosts: Option<String>,
         /// A check before anything is deployed (once, as the job `verify`, before every
         /// instance): if it fails, nothing is deployed. A rollback does not run it.
         #[arg(long)]
@@ -1344,8 +1363,9 @@ pub(crate) enum EnvCommand {
         /// rolling, blue-green, canary, recreate or progressive.
         #[arg(long, default_value = "rolling")]
         strategy: String,
-        #[arg(long, default_value_t = 1)]
-        instances: u32,
+        /// 1 by default; with --ssh, one per server.
+        #[arg(long)]
+        instances: Option<u32>,
         /// progressive: the share of the instances deployed once each wave is done,
         /// growing up to 100 (`10,50,100`); 25, 50, then 100 by default.
         #[arg(long)]
