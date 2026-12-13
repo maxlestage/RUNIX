@@ -153,6 +153,9 @@ pub struct Policy {
     pub runner_capabilities: Vec<String>,
     /// Nor unless its agent is at least this version.
     pub min_agent_version: Option<String>,
+    /// The jobs whose ids match one of these patterns (`*` for any characters) get no
+    /// network, whatever their workflow says.
+    pub offline_jobs: Vec<String>,
     /// An artifact is served, and a release holding it published, only when the
     /// signature the server made of it when it received it still holds.
     pub require_signed_artifacts: bool,
@@ -280,6 +283,7 @@ impl Default for Policy {
             min_coverage: None,
             runner_capabilities: Vec::new(),
             min_agent_version: None,
+            offline_jobs: Vec::new(),
             require_signed_artifacts: false,
             isolate_forks: false,
             fork_network: None,
@@ -650,6 +654,9 @@ struct Inner {
     shared: std::collections::HashMap<SharedKey, runix_cache::Entry>,
     /// The quotas of the organisations (those of the policy of the server).
     quotas: Vec<Quota>,
+    /// The jobs that get no network, whatever their workflow says: patterns of their ids
+    /// (`test*`), as the policies of the server are now.
+    offline_jobs: Vec<String>,
 }
 
 /// An entry of the shared cache: repository, job, system (`linux`), architecture.
@@ -764,6 +771,7 @@ fn store(config: &Config) -> runix_artifacts::Store {
 pub fn router(config: Config) -> Router {
     let inner = Inner {
         quotas: config.policy.quotas.clone(),
+        offline_jobs: config.policy.offline_jobs.clone(),
         ..Inner::default()
     };
     routes(Server {
@@ -912,6 +920,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
+    inner.offline_jobs = rules.offline_jobs.clone();
     // The quotas changed while it ran win over those it starts with.
     for (organisation, jobs) in db.quotas().await? {
         with_quota(
@@ -3217,7 +3226,18 @@ impl Inner {
         // A fork's network is that of the policy, whatever its workflow says.
         if let Some((network, hosts)) = &origin.network {
             for planned in &mut pipeline.plan.jobs {
-                cap_network(planned, *network, hosts);
+                cap_network(planned, *network, hosts, "for a pull request from a fork");
+            }
+        }
+        // As are those of the jobs the policy keeps off the network.
+        for planned in &mut pipeline.plan.jobs {
+            if let Some(pattern) = self
+                .offline_jobs
+                .iter()
+                .find(|p| policies::wildcard(p, &planned.id))
+            {
+                let why = format!("for the jobs `{pattern}`");
+                cap_network(planned, runix_workflow::model::Network::None, &[], &why);
             }
         }
         // A fork's code runs only where it is isolated: in a container.
@@ -3245,6 +3265,7 @@ fn cap_network(
     job: &mut runix_workflow::PlannedJob,
     network: runix_workflow::model::Network,
     hosts: &[String],
+    why: &str,
 ) {
     use runix_workflow::model::{Hosts, Network};
     let resources = job.resources.get_or_insert_with(Default::default);
@@ -3258,7 +3279,7 @@ fn cap_network(
                 deny,
             });
             job.policy.push(format!(
-                "network: restricted to {}, for a pull request from a fork (the policy of this server)",
+                "network: restricted to {}, {why} (the policy of this server)",
                 if hosts.is_empty() {
                     "no host".to_owned()
                 } else {
@@ -3270,9 +3291,8 @@ fn cap_network(
         _ => {
             resources.network = Some(Network::None);
             resources.hosts = None;
-            job.policy.push(
-                "network: none, for a pull request from a fork (the policy of this server)".into(),
-            );
+            job.policy
+                .push(format!("network: none, {why} (the policy of this server)"));
         }
     }
 }

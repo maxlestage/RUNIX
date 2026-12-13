@@ -1,7 +1,7 @@
 //! The security policies, changed while the server runs: those a release needs to be
 //! published (an SBOM, no known vulnerability at or above a level, no leaked credential,
 //! signed artifacts, the licences of its packages allowed, enough tests passed and lines
-//! covered), the jobs of forks only in a container, the badges public. The
+//! covered), the runners that comply, the jobs kept off the network, the jobs of forks only in a container, the badges public. The
 //! server starts with those of its options; a policy changed is kept in PostgreSQL and
 //! wins over them at the next start. Every change goes into the audit trail, with what
 //! changed.
@@ -30,6 +30,7 @@ pub(crate) struct Rules {
     pub(crate) min_coverage: Option<u8>,
     pub(crate) runner_capabilities: Vec<String>,
     pub(crate) min_agent_version: Option<String>,
+    pub(crate) offline_jobs: Vec<String>,
 }
 
 impl Rules {
@@ -47,6 +48,7 @@ impl Rules {
             min_coverage: policy.min_coverage,
             runner_capabilities: policy.runner_capabilities.clone(),
             min_agent_version: policy.min_agent_version.clone(),
+            offline_jobs: policy.offline_jobs.clone(),
         }
     }
 
@@ -64,6 +66,7 @@ impl Rules {
             min_coverage: self.min_coverage,
             runner_capabilities: self.runner_capabilities.clone(),
             min_agent_version: self.min_agent_version.clone(),
+            offline_jobs: self.offline_jobs.clone(),
         }
     }
 
@@ -134,6 +137,23 @@ impl Rules {
                 }
                 self.runner_capabilities = names;
             }
+            "offline_jobs" => {
+                let Value::Array(items) = value else {
+                    return Err(format!("{name}: a list of patterns of job ids (test*)"));
+                };
+                let mut patterns: Vec<String> = Vec::new();
+                for item in items {
+                    let pattern = item
+                        .as_str()
+                        .map(|p| p.trim().to_owned())
+                        .filter(|p| !p.is_empty())
+                        .ok_or_else(|| format!("{name}: `{item}` is not a pattern of job ids"))?;
+                    if !patterns.contains(&pattern) {
+                        patterns.push(pattern);
+                    }
+                }
+                self.offline_jobs = patterns;
+            }
             "min_agent_version" => {
                 self.min_agent_version = match value {
                     Value::Null => None,
@@ -166,6 +186,27 @@ impl Rules {
         }
         Ok(())
     }
+}
+
+/// Whether `text` matches `pattern`, where `*` stands for any characters (none too).
+pub(crate) fn wildcard(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        // No `*`: all of it.
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
 }
 
 /// `1`, `1.2`, `1.2.3` (a pre-release or build after `-` or `+` is left out): the
@@ -265,6 +306,7 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
             set.min_agent_version
                 .map(|v| Value::from(v.trim().to_owned())),
         ),
+        ("offline_jobs", set.offline_jobs.map(Value::from)),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -297,6 +339,7 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
     {
         let mut inner = server.inner.lock().await;
         inner.comply(&rules);
+        inner.offline_jobs = rules.offline_jobs.clone();
     }
     let changed = named
         .iter()
@@ -450,5 +493,37 @@ mod tests {
         assert_eq!(parse_version("1.2"), Some([1, 2, 0]));
         assert_eq!(parse_version("1.2.3+build"), Some([1, 2, 3]));
         assert_eq!(parse_version("1.x"), None);
+    }
+
+    #[test]
+    fn a_pattern_of_job_ids() {
+        for (pattern, id) in [
+            ("test", "test"),
+            ("test*", "test"),
+            ("test*", "test-unit"),
+            ("*-unit", "test-unit"),
+            ("*", "lint"),
+            ("t*s*t", "tests-it"),
+            ("t*s*t", "tst"),
+            ("build (*)", "build (linux, 1.80)"),
+        ] {
+            assert!(wildcard(pattern, id), "{pattern} {id}");
+        }
+        for (pattern, id) in [
+            ("test", "tests"),
+            ("test*", "unit-test"),
+            ("*-unit", "unit-tests"),
+            ("a*a", "a"),
+            ("t*s*t", "ts"),
+        ] {
+            assert!(!wildcard(pattern, id), "{pattern} {id}");
+        }
+        let mut rules = Rules::of(&Policy::default());
+        rules
+            .apply("offline_jobs", &json!(["test*", " lint ", "test*"]))
+            .unwrap();
+        assert_eq!(rules.offline_jobs, ["test*", "lint"]);
+        assert!(rules.apply("offline_jobs", &json!([""])).is_err());
+        assert!(rules.apply("offline_jobs", &json!("test*")).is_err());
     }
 }

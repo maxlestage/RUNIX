@@ -290,6 +290,19 @@ log of the agent notes when it stops or starts complying again. Both change whil
 server runs (`runix policy set --runner-capabilities none --min-agent-version off`), and
 the runners are held to them at once. A simulated machine of RUNIX LAB runs no real job:
 it is not held to them.
+
+```sh
+runix server --offline-jobs 'test*,lint'
+```
+
+Jobs kept off the network: the jobs whose ids match one of these patterns (`*` for any
+characters, `build (*)` for every job of a matrix) get no network at all, from any
+pipeline, whatever their workflow asks (`resources.network: full` included), held to it
+by the sandbox of the job as `network: none` is (see [workflows](workflow.md#network)).
+Their log says so (``policy: network: none, for the jobs `test*` (the policy of this
+server)``). Changed while the server runs (`runix policy set --offline-jobs none`), it
+holds for the pipelines created after.
+
 `runix agent logs mac-mini` (or its page, from the agents of the home page) gives its
 own log, the last 500 lines while the server runs: what the agent said, sent with its
 heartbeats (registered, each job it took and how it ended, a server it could not reach,

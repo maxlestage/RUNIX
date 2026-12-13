@@ -745,6 +745,10 @@ enum Command {
         /// Policy: nor unless its agent is at least this version (`0.2.0`).
         #[arg(long, value_name = "VERSION")]
         min_agent_version: Option<String>,
+        /// Policy: the jobs whose ids match one of these patterns (`test*,lint`; `*` for
+        /// any characters) get no network, whatever their workflow says.
+        #[arg(long, value_delimiter = ',', value_name = "PATTERNS")]
+        offline_jobs: Vec<String>,
         /// Policy: an artifact is served, and a release holding it published, only
         /// when the signature the server made of it when it received it still holds
         /// (an artifact kept before, or changed since, is refused).
@@ -1623,6 +1627,9 @@ pub(crate) enum PolicyCommand {
         /// The oldest version of the agent given jobs; `off`: any.
         #[arg(long, value_name = "VERSION|off")]
         min_agent_version: Option<String>,
+        /// The jobs that get no network (patterns of their ids, `test*`); `none`: none.
+        #[arg(long, value_name = "PATTERNS|none")]
+        offline_jobs: Option<String>,
         /// An artifact is served, and a release published, only signed by the server.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         require_signed_artifacts: Option<bool>,
@@ -4727,6 +4734,7 @@ fn main() -> ExitCode {
             min_coverage,
             runner_capabilities,
             min_agent_version,
+            offline_jobs,
             require_signed_artifacts,
             isolate_forks,
             fork_network,
@@ -4789,6 +4797,7 @@ fn main() -> ExitCode {
                 min_coverage,
                 runner_capabilities,
                 min_agent_version,
+                offline_jobs,
                 require_signed_artifacts,
                 isolate_forks,
                 fork_network,

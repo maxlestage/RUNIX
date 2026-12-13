@@ -4898,6 +4898,14 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     ]);
     assert!(set.contains("runner-capabilities       none"), "{set}");
     assert!(set.contains("min-agent-version         off"), "{set}");
+    // The jobs kept off the network.
+    let set = run(&["policy", "set", "--offline-jobs", "test*,lint"]);
+    assert!(
+        set.contains("offline-jobs              test*, lint"),
+        "{set}"
+    );
+    let set = run(&["policy", "set", "--offline-jobs", "none"]);
+    assert!(set.contains("offline-jobs              none"), "{set}");
     assert!(set.contains("min-coverage              80%"), "{set}");
     assert!(
         set.contains("deny-licenses             GPL-3.0-only"),
@@ -4935,6 +4943,8 @@ fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
             "docker",
             "--min-agent-version",
             "0.1",
+            "--offline-jobs",
+            "test*",
         ])
         .env("NO_COLOR", "1")
         .env("RUNIX_TOKEN", TOKEN)
