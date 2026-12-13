@@ -729,6 +729,14 @@ enum Command {
         /// Policy: nor with a package under one of these licences (`GPL-3.0-only`).
         #[arg(long, value_delimiter = ',', value_name = "IDS")]
         deny_licenses: Vec<String>,
+        /// Policy: nor unless its pipeline reported at least this many passing tests
+        /// (`tests:` steps).
+        #[arg(long, value_name = "N")]
+        min_tests: Option<u64>,
+        /// Policy: nor unless its pipeline covered this share of its lines, all its jobs
+        /// together (`coverage:` steps), in percent.
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
+        min_coverage: Option<u8>,
         /// Policy: an artifact is served, and a release holding it published, only
         /// when the signature the server made of it when it received it still holds
         /// (an artifact kept before, or changed since, is refused).
@@ -1595,6 +1603,12 @@ pub(crate) enum PolicyCommand {
         /// Nor with a package under one of these licences; `none`: none refused.
         #[arg(long, value_name = "IDS|none")]
         deny_licenses: Option<String>,
+        /// Nor unless its pipeline passed this many tests; 0: none.
+        #[arg(long, value_name = "N")]
+        min_tests: Option<u64>,
+        /// Nor unless its pipeline covered this share of its lines; 0: none.
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+        min_coverage: Option<u8>,
         /// An artifact is served, and a release published, only signed by the server.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         require_signed_artifacts: Option<bool>,
@@ -4695,6 +4709,8 @@ fn main() -> ExitCode {
             block_leaks,
             allow_licenses,
             deny_licenses,
+            min_tests,
+            min_coverage,
             require_signed_artifacts,
             isolate_forks,
             fork_network,
@@ -4753,6 +4769,8 @@ fn main() -> ExitCode {
                 block_leaks,
                 allow_licenses,
                 deny_licenses,
+                min_tests,
+                min_coverage,
                 require_signed_artifacts,
                 isolate_forks,
                 fork_network,

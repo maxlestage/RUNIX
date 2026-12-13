@@ -304,10 +304,12 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
         && !policy.block_leaks
         && !policy.require_signed_artifacts
         && policy.licenses.is_empty()
+        && policy.min_tests.is_none()
+        && policy.min_coverage.is_none()
     {
         return Ok(());
     }
-    let (sbom, simulated, pipeline, leaked, unsigned) = {
+    let (sbom, simulated, pipeline, leaked, unsigned, passed, coverage) = {
         let inner = server.inner.lock().await;
         let Some(r) = inner.releases.iter().find(|r| r.version == version) else {
             // Refused afterwards, for what it is.
@@ -317,11 +319,25 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
         let mut leaked: Vec<String> = Vec::new();
         // And those whose signature does not hold.
         let mut unsigned: Vec<String> = Vec::new();
+        // The tests its pipeline passed, and the lines it covered, all its jobs together.
+        let mut passed: u64 = 0;
+        let mut coverage: Option<(u64, u64)> = None;
         if let Some(p) = inner
             .pipelines
             .iter()
             .find(|p| p.id == r.provenance.pipeline)
         {
+            for job in &p.jobs {
+                passed += job
+                    .tests
+                    .iter()
+                    .filter(|t| t.outcome == runix_tests::Outcome::Passed)
+                    .count() as u64;
+                if let Some(c) = &job.coverage {
+                    let (covered, lines) = coverage.unwrap_or((0, 0));
+                    coverage = Some((covered + c.covered, lines + c.lines));
+                }
+            }
             let mut seen = std::collections::BTreeSet::new();
             for asset in &r.assets {
                 if !seen.insert((asset.job, asset.artifact.clone())) {
@@ -349,6 +365,8 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
             r.provenance.pipeline,
             leaked,
             unsigned,
+            passed,
+            coverage,
         )
     };
     if simulated {
@@ -368,6 +386,41 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
                 leaked.join(", ")
             ),
         ));
+    }
+    if let Some(least) = policy.min_tests
+        && passed < least
+    {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "policy: release {version}: pipeline #{pipeline} passed {passed} test{}, and {least} are required (`tests:` steps)",
+                if passed == 1 { "" } else { "s" }
+            ),
+        ));
+    }
+    if let Some(least) = policy.min_coverage {
+        let Some((covered, lines)) = coverage else {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "policy: release {version}: pipeline #{pipeline} has no coverage report (a `coverage:` step), and {least}% of the lines must be covered"
+                ),
+            ));
+        };
+        let percent = runix_tests::coverage::Coverage {
+            covered,
+            lines,
+            files: Vec::new(),
+        }
+        .percent();
+        if percent < f64::from(least) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "policy: release {version}: pipeline #{pipeline} covered {percent:.1}% of its lines ({covered} of {lines}), below the {least}% required"
+                ),
+            ));
+        }
     }
     if !policy.require_sbom && policy.block_vulnerabilities.is_none() && policy.licenses.is_empty()
     {

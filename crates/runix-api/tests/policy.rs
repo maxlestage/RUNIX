@@ -2,7 +2,8 @@
 //! publication; a critical vulnerability, no publication; OSV out of reach, no
 //! publication; a clean SBOM, published and signed with it. Then the licences allowed
 //! and refused, changed while it runs: a package under a refused licence, or with none,
-//! no publication; all of them allowed, published.
+//! no publication; all of them allowed, published. And the thresholds of the tests:
+//! too few passing tests, too few lines covered or no coverage report, no publication.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -216,6 +217,26 @@ fn a_release_is_published_only_as_the_policies_say() {
         ])),
     )
     .unwrap();
+    // Three passing tests (a skipped one is not counted), 7 lines of 10 covered.
+    std::fs::write(
+        repo.join("junit.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="app" tests="4" failures="0" skipped="1">
+    <testcase classname="app" name="adds" time="0.01"/>
+    <testcase classname="app" name="subtracts" time="0.01"/>
+    <testcase classname="app" name="divides" time="0.02"/>
+    <testcase classname="app" name="later" time="0"><skipped/></testcase>
+  </testsuite>
+</testsuites>
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("lcov.info"),
+        "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,1\nDA:4,1\nDA:5,1\nDA:6,1\nDA:7,1\nDA:8,0\nDA:9,0\nDA:10,0\nLF:10\nLH:7\nend_of_record\n",
+    )
+    .unwrap();
     git(&["init", "--quiet"]);
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "app"]);
@@ -243,13 +264,7 @@ fn a_release_is_published_only_as_the_policies_say() {
     };
     let os = std::env::consts::OS;
     // A pipeline that keeps `file` (or nothing) as its artifacts, done.
-    let run = |file: Option<&str>| -> u64 {
-        let steps = match file {
-            Some(f) => format!(
-                "      - checkout\n      - run: mkdir -p dist sbom && echo app > dist/app && cp {f} sbom/\n      - artifact: {{ upload: dist, name: dist }}\n      - artifact: {{ upload: sbom, name: sbom }}\n"
-            ),
-            None => "      - run: mkdir -p dist && echo app > dist/app\n      - artifact: { upload: dist, name: dist }\n".to_owned(),
-        };
+    let run_steps = |steps: String| -> u64 {
         let (code, body) = call(
             "POST",
             &format!("{server}{}", protocol::PIPELINES),
@@ -279,6 +294,14 @@ fn a_release_is_published_only_as_the_policies_say() {
             assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
             std::thread::sleep(Duration::from_millis(100));
         }
+    };
+    let run = |file: Option<&str>| -> u64 {
+        run_steps(match file {
+            Some(f) => format!(
+                "      - checkout\n      - run: mkdir -p dist sbom && echo app > dist/app && cp {f} sbom/\n      - artifact: {{ upload: dist, name: dist }}\n      - artifact: {{ upload: sbom, name: sbom }}\n"
+            ),
+            None => "      - run: mkdir -p dist && echo app > dist/app\n      - artifact: { upload: dist, name: dist }\n".to_owned(),
+        })
     };
     let release = |version: &str, pipeline: u64| -> Release {
         let (code, body) = call(
@@ -413,6 +436,58 @@ fn a_release_is_published_only_as_the_policies_say() {
     );
     assert_eq!(code, 200, "{body}");
     let (code, body) = publish("1.4.0");
+    assert_eq!(code, 200, "{body}");
+
+    // The thresholds of the tests, changed while the server runs.
+    let (code, body) = call("PUT", &policies, Some(json!({ "min_coverage": 101 })));
+    assert_eq!(code, 400, "{body}");
+    let (code, body) = call("PUT", &policies, Some(json!({ "min_tests": 4 })));
+    assert_eq!(code, 200, "{body}");
+    let tested = run_steps(
+        "      - checkout\n      - run: mkdir -p dist sbom && echo app > dist/app && cp clean.spdx.json sbom/\n      - artifact: { upload: dist, name: dist }\n      - artifact: { upload: sbom, name: sbom }\n      - tests: junit.xml\n      - coverage: lcov.info\n".to_owned(),
+    );
+    release("2.0.0", tested);
+    // Three passing tests, four required.
+    let (code, body) = publish("2.0.0");
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains(&format!(
+            "release 2.0.0: pipeline #{tested} passed 3 tests, and 4 are required"
+        )),
+        "{body}"
+    );
+    // Enough tests, but 70% of the lines covered, 80% required.
+    let (code, body) = call(
+        "PUT",
+        &policies,
+        Some(json!({ "min_tests": 3, "min_coverage": 80 })),
+    );
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = publish("2.0.0");
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains("covered 70.0% of its lines (7 of 10), below the 80% required"),
+        "{body}"
+    );
+    // A pipeline without a coverage report, nor tests.
+    release("2.1.0", run(Some("clean.spdx.json")));
+    let (code, body) = publish("2.1.0");
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains("passed 0 tests, and 3 are required"),
+        "{body}"
+    );
+    let (code, body) = call("PUT", &policies, Some(json!({ "min_tests": 0 })));
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = publish("2.1.0");
+    assert_eq!(code, 409, "{body}");
+    assert!(body.contains("has no coverage report"), "{body}");
+    // 70% required: published.
+    let (code, body) = call("PUT", &policies, Some(json!({ "min_coverage": 70 })));
+    assert_eq!(code, 200, "{body}");
+    let now: protocol::Policies = serde_json::from_str(&body).unwrap();
+    assert_eq!((now.min_tests, now.min_coverage), (None, Some(70)));
+    let (code, body) = publish("2.0.0");
     assert_eq!(code, 200, "{body}");
 
     stop.store(true, Ordering::Relaxed);
