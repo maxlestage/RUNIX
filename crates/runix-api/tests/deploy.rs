@@ -262,6 +262,7 @@ esac
         window: None,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/instance-$RUNIX_WITH_INSTANCE"),
         verify: None,
+        docker: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) echo unhealthy; exit 1;; esac; test \"$(cat {s}/instance-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -512,6 +513,7 @@ esac
         window: None,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/$RUNIX_WITH_SLOT"),
         verify: None,
+        docker: None,
         check: None,
         switch: Some(format!("echo \"$RUNIX_WITH_SLOT\" > {s}/live")),
         stop: None,
@@ -552,6 +554,7 @@ esac
             "echo \"$RUNIX_WITH_VERSION\" > {s}/fleet-$RUNIX_WITH_INSTANCE; echo \"$RUNIX_WITH_VERSION $RUNIX_WITH_INSTANCE\" >> {s}/fleet-order"
         ),
         verify: None,
+        docker: None,
         check: Some(format!(
             "case \"$RUNIX_WITH_VERSION\" in *bad*) exit 1;; esac; test \"$(cat {s}/fleet-$RUNIX_WITH_INSTANCE)\" = \"$RUNIX_WITH_VERSION\""
         )),
@@ -627,6 +630,7 @@ esac
         instances: 1,
         deploy: format!("echo \"$RUNIX_WITH_VERSION\" > {s}/regulated"),
         verify: None,
+        docker: None,
         check: None,
         approval: false,
         auto_rollback: false,
@@ -932,6 +936,7 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
             "printf '%s|%s' \"$DEPLOY_TOKEN\" \"$DB_PASSWORD\" > {s}/{name}; echo \"given $DEPLOY_TOKEN\""
         ),
         verify: None,
+        docker: None,
         check: None,
         stop: None,
         switch: None,
@@ -1047,6 +1052,258 @@ fn an_environment_gives_its_secrets_to_its_deployments_only() {
         read(&servers, "production"),
         "repo-wide-token|prod-db-pass-2"
     );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}
+
+/// What Docker says, or nothing when it fails.
+fn docker(args: &[&str]) -> Option<String> {
+    let out = Command::new("docker").args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The containers of an environment and the images of a test, removed when dropped.
+struct Cleanup {
+    environment: String,
+    image: String,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let label = format!("label=runix.environment={}", self.environment);
+        if let Some(ids) = docker(&["ps", "-aq", "--filter", &label]) {
+            for id in ids.lines() {
+                docker(&["rm", "-f", id]);
+            }
+        }
+        for tag in ["1.0.0", "1.1.0", "2.0.0-bad"] {
+            docker(&["rmi", "-f", &format!("{}:{tag}", self.image)]);
+        }
+    }
+}
+
+#[test]
+fn a_docker_environment_runs_one_container_per_instance() {
+    if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() || !cfg!(target_os = "linux") {
+        eprintln!("skipped: no Docker here");
+        return;
+    }
+    let image = format!("runix-deploy-test-{}", std::process::id());
+    let name = format!("docker-{}", std::process::id());
+    // What it made in Docker is removed in the end, even when it fails.
+    let _cleanup = Cleanup {
+        environment: name.clone(),
+        image: image.clone(),
+    };
+    // Its versions are images: two that keep running, one that stops at once.
+    for (tag, command) in [
+        ("1.0.0", "[\"sleep\", \"600\"]"),
+        ("1.1.0", "[\"sleep\", \"600\"]"),
+        ("2.0.0-bad", "[\"sh\", \"-c\", \"exit 3\"]"),
+    ] {
+        let mut build = Command::new("docker")
+            .args(["build", "-q", "-t", &format!("{image}:{tag}"), "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(
+            build.stdin.as_mut().unwrap(),
+            format!("FROM alpine:3\nCMD {command}\n").as_bytes(),
+        )
+        .unwrap();
+        drop(build.stdin.take());
+        if !build.wait().unwrap().success() {
+            eprintln!("skipped: no image can be built here (alpine:3)");
+            return;
+        }
+    }
+    // Two host ports free one after the other, for its two instances.
+    let port = (20_000..60_000)
+        .step_by(7)
+        .find(|p| {
+            std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok()
+                && std::net::TcpListener::bind(("0.0.0.0", p + 1)).is_ok()
+        })
+        .unwrap();
+
+    let server = start_in("docker-data");
+    let api = Api(server.clone());
+    let repo = temp("docker-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let work = temp("docker-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "deployer".into(),
+            capacity: 2,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let (_, body) = api.post(
+        protocol::PIPELINES,
+        &Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: 'true'\n"
+                .into(),
+            source,
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        },
+    );
+    let pipeline = serde_json::from_str::<Submitted>(&body).unwrap().pipeline;
+    let started = Instant::now();
+    while api
+        .get::<PipelineView>(&protocol::pipeline(pipeline))
+        .outcome
+        .is_none()
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for version in ["1.0.0", "1.1.0", "2.0.0-bad"] {
+        let release = NewRelease {
+            version: version.into(),
+            pipeline,
+            notes: None,
+            simulated: false,
+        };
+        assert_eq!(api.post(protocol::RELEASES, &release).0, 201);
+    }
+
+    let mut env = Environment {
+        name: name.clone(),
+        strategy: Strategy::Rolling,
+        instances: 2,
+        waves: Vec::new(),
+        after: Vec::new(),
+        window: None,
+        deploy: String::new(),
+        verify: None,
+        docker: Some(runix_deploy::Docker {
+            image: image.clone(),
+            publish: vec![format!("{port}:8080")],
+        }),
+        check: None,
+        stop: None,
+        switch: None,
+        runner: "linux".into(),
+        approval: false,
+        locked: false,
+        published_only: false,
+        auto_rollback: true,
+        active: None,
+        slot: None,
+        preview: None,
+        plugin: None,
+        inputs: Default::default(),
+        secrets: Vec::new(),
+    };
+    let (code, body) = api.put(&protocol::environment(&name), &env);
+    assert_eq!(code, 201, "{body}");
+    // Each instance: a container of the version, labelled, on its own host port.
+    let running = |version: &str| {
+        for i in 1..=2 {
+            let container = format!("runix-{name}-{i}");
+            assert_eq!(
+                docker(&[
+                    "inspect",
+                    "-f",
+                    "{{.State.Running}} {{.Config.Image}} {{index .Config.Labels \"runix.version\"}}",
+                    &container,
+                ])
+                .as_deref(),
+                Some(format!("true {image}:{version} {version}").as_str()),
+                "{container}"
+            );
+            let published = docker(&["port", &container, "8080"]).unwrap_or_default();
+            assert!(
+                published.contains(&format!(":{}", port + i - 1)),
+                "{container}: {published}"
+            );
+        }
+    };
+    let deployed = |version: &str| {
+        let (code, d) = api.deploy(&name, version);
+        assert_eq!(code, 201);
+        api.finished(d.unwrap().deployment.id).deployment
+    };
+    let done = deployed("1.0.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    running("1.0.0");
+
+    // A version whose container stops: its check fails, and RUNIX puts the version
+    // before back by itself.
+    let done = deployed("2.0.0-bad");
+    assert_eq!(done.state, DeploymentState::Failed);
+    assert_eq!(
+        done.reason.as_deref(),
+        Some("instance-1 failed at step 3 (exit code 1)")
+    );
+    let started = Instant::now();
+    loop {
+        let view: EnvironmentView = api.get(&protocol::environment(&name));
+        if view.journal.len() == 3
+            && view
+                .journal
+                .iter()
+                .all(|d| !matches!(d.state, DeploymentState::Running))
+        {
+            // The newest first.
+            assert_eq!(
+                (view.journal[0].kind, view.journal[0].state),
+                (Kind::Rollback, DeploymentState::Succeeded)
+            );
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{view:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    running("1.0.0");
+
+    // Recreate: every container of the environment removed, then each made again.
+    env.strategy = Strategy::Recreate;
+    assert_eq!(api.put(&protocol::environment(&name), &env).0, 200);
+    let done = deployed("1.1.0");
+    assert_eq!(done.state, DeploymentState::Succeeded, "{done:?}");
+    running("1.1.0");
+    let all = docker(&[
+        "ps",
+        "-aq",
+        "--filter",
+        &format!("label=runix.environment={name}"),
+    ])
+    .unwrap();
+    assert_eq!(all.lines().count(), 2, "{all}");
 
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();

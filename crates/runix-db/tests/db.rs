@@ -420,6 +420,7 @@ async fn environments_and_the_journal_are_kept() {
         window: None,
         deploy: "./deploy.sh".into(),
         verify: None,
+        docker: None,
         check: Some("./check.sh".into()),
         stop: None,
         switch: None,
