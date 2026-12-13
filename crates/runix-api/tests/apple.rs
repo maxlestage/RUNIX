@@ -343,21 +343,26 @@ fn platform_job(id: &str, pool: &str, section: &str, device: &str, expected: &st
         r#"  {id}:
     machine: {{ os: macos, pool: {pool} }}
     timeout: 45m
+    retry: {{ max: 1, on: [runner_lost] }}
     steps:
       - checkout
       - run: |
           set -eo pipefail
+          boot() {{ xcrun simctl boot "$1" 2>/dev/null || true; perl -e 'alarm shift; exec @ARGV' 900 xcrun simctl bootstatus "$1" -b; }}
+          xcrun simctl shutdown all || true
           DEVICE=$({pick})
           test -n "$DEVICE"
           echo "simulator: $(xcrun simctl list devices available | grep "$DEVICE")"
+          boot "$DEVICE"
           cd Platforms
           TEST_RUNNER_EXPECTED_PLATFORM={expected} xcodebuild test -scheme Platforms -destination "platform={section} Simulator,id=$DEVICE" 2>&1 \
             | tee ../xcodebuild.log \
             | xcbeautify --report junit --report-path ../reports --junit-report-filename junit.xml
           cd ..
           mkdir -p screenshots
-          xcrun simctl bootstatus "$DEVICE" -b
+          boot "$DEVICE"
           xcrun simctl io "$DEVICE" screenshot screenshots/{id}.png
+          xcrun simctl shutdown "$DEVICE"
       - tests: reports/junit.xml
       - artifact: {{ upload: screenshots, name: screenshots-{id} }}
 "#
@@ -402,39 +407,44 @@ fn workflow(has: &dyn Fn(&str) -> bool) -> (String, Vec<&'static str>) {
         r#"  ios-app:
     machine: {{ os: macos, pool: mac-ios }}
     timeout: 45m
+    retry: {{ max: 1, on: [runner_lost] }}
     steps:
       - checkout
       - run: |
           set -eo pipefail
+          boot() {{ xcrun simctl boot "$1" 2>/dev/null || true; perl -e 'alarm shift; exec @ARGV' 900 xcrun simctl bootstatus "$1" -b; }}
+          xcrun simctl shutdown all || true
           cd Demo
           xcodegen generate
           DEVICE=$({iphone})
           test -n "$DEVICE"
           echo "simulator: $(xcrun simctl list devices available | grep "$DEVICE")"
+          boot "$DEVICE"
           xcodebuild test -project RunixDemo.xcodeproj -scheme RunixDemo -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath ../dd 2>&1 \
             | tee ../xcodebuild.log \
             | xcbeautify --report junit --report-path ../reports --junit-report-filename junit.xml
           cd ..
           mkdir -p screenshots
-          xcrun simctl bootstatus "$DEVICE" -b
+          boot "$DEVICE"
           xcrun simctl launch "$DEVICE" dev.runix.demo
           sleep 5
           xcrun simctl io "$DEVICE" screenshot screenshots/iphone-app.png
+          xcrun simctl shutdown "$DEVICE"
           IPAD=$({ipad})
           test -n "$IPAD"
           echo "simulator: $(xcrun simctl list devices available | grep "$IPAD")"
-          xcrun simctl boot "$IPAD" || true
-          xcrun simctl bootstatus "$IPAD" -b
+          boot "$IPAD"
           xcrun simctl install "$IPAD" dd/Build/Products/Debug-iphonesimulator/RunixDemo.app
           xcrun simctl launch "$IPAD" dev.runix.demo
           sleep 5
           xcrun simctl io "$IPAD" screenshot screenshots/ipad-app.png
-          xcrun simctl shutdown "$IPAD" || true
+          xcrun simctl shutdown "$IPAD"
       - tests: reports/junit.xml
       - artifact: {{ upload: screenshots, name: screenshots-ios-app }}
   macos-app:
     machine: {{ os: macos, pool: mac-native }}
     timeout: 30m
+    retry: {{ max: 1, on: [runner_lost] }}
     steps:
       - checkout
       - run: |
@@ -523,7 +533,7 @@ fn a_mac_agent_tests_every_platform_of_apple() {
     let server = format!("http://{}", listener.local_addr().unwrap());
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
-        offline_after: Duration::from_secs(120),
+        offline_after: Duration::from_secs(600),
         webhook_secret: None,
         data: temp("data"),
         lab: false,
@@ -565,12 +575,13 @@ fn a_mac_agent_tests_every_platform_of_apple() {
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "apple"]);
 
-    // The agent of this Mac: two jobs at once (two simulators).
+    // The agent of this Mac: one job at a time. Two simulators booting at once are
+    // more than a Mac of GitHub holds: it stalls, and its agent stops answering.
     let agent_config = runix_runner::Config {
         server: server.clone(),
         token: TOKEN.into(),
         name: "mac".into(),
-        capacity: 2,
+        capacity: 1,
         work,
         poll: Duration::from_millis(200),
         keep: false,
@@ -615,7 +626,7 @@ fn a_mac_agent_tests_every_platform_of_apple() {
             break view;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(5400),
+            started.elapsed() < Duration::from_secs(7800),
             "never ended: {view:?}"
         );
         std::thread::sleep(Duration::from_secs(2));
