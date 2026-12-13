@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The deployment engine of RUNIX: environments, strategies (rolling, blue/green, canary, recreate, progressive), health checks, approvals, locks, a journal and a way back."
+description = "The deployment engine of RUNIX: environments, strategies (rolling, blue/green, canary, recreate, progressive), health checks, conditions, approvals, locks, a journal, incidents and a way back."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
