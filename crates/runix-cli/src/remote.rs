@@ -2908,6 +2908,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         | C::Show { server, token, .. }
         | C::Key { server, token }
         | C::Lineage { server, token, .. }
+        | C::Compare { server, token, .. }
         | C::Verify { server, token, .. } => {
             (server.trim_end_matches('/').to_owned(), token.clone())
         }
@@ -3167,6 +3168,23 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 ))
             }
         })(),
+        C::Compare { from, to, json, .. } => answer(
+            http()
+                .get(format!(
+                    "{server}{}",
+                    protocol::release_comparison(&from, &to)
+                ))
+                .header("Authorization", &auth)
+                .call(),
+        )
+        .and_then(|text| {
+            if json {
+                return print_json(text);
+            }
+            let c: protocol::ReleaseComparison = parse(text)?;
+            print_comparison(&c, paint);
+            Ok(())
+        }),
         C::Show {
             version,
             json: true,
@@ -4341,6 +4359,146 @@ fn done(result: Result<(), String>, paint: &Paint) -> ExitCode {
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Tests as people read them: `3 passed, 1 failed`.
+fn tests_text(t: &runix_tests::Summary) -> String {
+    let mut parts = vec![format!("{} passed", t.passed)];
+    if t.failed > 0 {
+        parts.push(format!("{} failed", t.failed));
+    }
+    if t.skipped > 0 {
+        parts.push(format!("{} skipped", t.skipped));
+    }
+    parts.join(", ")
+}
+
+fn print_comparison(c: &protocol::ReleaseComparison, paint: &Paint) {
+    let (a, b) = (&c.from, &c.to);
+    println!(
+        "{} → {}",
+        paint.wrap("1", &a.version),
+        paint.wrap("1", &b.version)
+    );
+    let commit = |s: &protocol::Side| {
+        format!(
+            "{} ({}pipeline #{})",
+            &s.commit[..s.commit.len().min(12)],
+            s.branch
+                .as_deref()
+                .map(|b| format!("{b}, "))
+                .unwrap_or_default(),
+            s.pipeline
+        )
+    };
+    println!("  commit     {} → {}", commit(a), commit(b));
+    if a.repository != b.repository {
+        println!("  repository {} → {}", a.repository, b.repository);
+    }
+    println!(
+        "  tests      {} → {}",
+        tests_text(&a.tests),
+        tests_text(&b.tests)
+    );
+    let packages = |s: &protocol::Side| {
+        s.packages
+            .map_or("no SBOM".to_owned(), |n| format!("{n} packages"))
+    };
+    println!("  SBOM       {} → {}", packages(a), packages(b));
+    let runs = |s: &protocol::Side| {
+        if s.environments.is_empty() {
+            "nowhere".to_owned()
+        } else {
+            s.environments.join(", ")
+        }
+    };
+    println!("  runs in    {} → {}", runs(a), runs(b));
+    let mark = |change: protocol::Change| match change {
+        protocol::Change::Added => paint.ok("+"),
+        protocol::Change::Removed => paint.err("-"),
+        protocol::Change::Changed => paint.wrap("33", "~"),
+    };
+    let count = |change| c.files.iter().filter(|f| f.change == change).count();
+    println!(
+        "files: {} changed, {} added, {} removed, {} the same",
+        count(protocol::Change::Changed),
+        count(protocol::Change::Added),
+        count(protocol::Change::Removed),
+        c.same_files
+    );
+    let file = |side: &Option<(String, u64)>| {
+        side.as_ref()
+            .map(|(sha, size)| format!("{} {size} B", &sha[..sha.len().min(12)]))
+            .unwrap_or_default()
+    };
+    for f in &c.files {
+        match f.change {
+            protocol::Change::Changed => println!(
+                "  {} {}  {} → {}",
+                mark(f.change),
+                f.name,
+                file(&f.before),
+                file(&f.after)
+            ),
+            protocol::Change::Added => {
+                println!("  {} {}  {}", mark(f.change), f.name, file(&f.after))
+            }
+            protocol::Change::Removed => {
+                println!("  {} {}  {}", mark(f.change), f.name, file(&f.before))
+            }
+        }
+    }
+    if !c.jobs.is_empty() {
+        println!("jobs:");
+        let job = |side: &Option<(String, runix_tests::Summary)>| {
+            side.as_ref()
+                .map(|(result, tests)| format!("{result} ({})", tests_text(tests)))
+                .unwrap_or_else(|| "absent".to_owned())
+        };
+        for j in &c.jobs {
+            println!(
+                "  {} {}  {} → {}",
+                mark(j.change),
+                j.id,
+                job(&j.before),
+                job(&j.after)
+            );
+        }
+    }
+    if !c.tools.is_empty() {
+        println!("tools:");
+        for t in &c.tools {
+            println!(
+                "  {} {}  {} → {}",
+                mark(t.change),
+                t.name,
+                t.before.as_deref().unwrap_or("absent"),
+                t.after.as_deref().unwrap_or("absent")
+            );
+        }
+    }
+    // The commits between, when this clone has both.
+    if a.commit != b.commit {
+        let log = std::process::Command::new("git")
+            .args([
+                "log",
+                "--max-count=50",
+                "--format=%h %s",
+                &format!("{}..{}", a.commit, b.commit),
+            ])
+            .stderr(std::process::Stdio::null())
+            .output();
+        if let Some(out) = log.ok().filter(|o| o.status.success()) {
+            let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
+                .unwrap_or_default()
+                .lines()
+                .collect();
+            println!("commits: {} (from this clone)", lines.len());
+            for line in lines {
+                println!("  {line}");
+            }
         }
     }
 }

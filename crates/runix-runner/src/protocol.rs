@@ -827,6 +827,192 @@ impl Release {
     }
 }
 
+/// `GET`: two releases compared, the first one before the second ([`ReleaseComparison`]).
+pub fn release_comparison(from: &str, to: &str) -> String {
+    format!("{}/compare/{}", release(from), encode(to))
+}
+
+/// What differs between two lists keyed by name: the name, how, before, after.
+type Differences<T> = Vec<(String, Change, Option<T>, Option<T>)>;
+
+/// One side of a [`ReleaseComparison`]: a release and where it comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Side {
+    pub version: String,
+    pub state: ReleaseState,
+    pub repository: String,
+    pub commit: String,
+    pub branch: Option<String>,
+    pub pipeline: u64,
+    pub outcome: Outcome,
+    /// Its tests, every job together.
+    pub tests: runix_tests::Summary,
+    /// The packages of its SBOM, if it has one.
+    pub packages: Option<usize>,
+    /// The environments where it runs now.
+    pub environments: Vec<String>,
+}
+
+/// How a file, a job or a tool differs from one release to the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Change {
+    Added,
+    Removed,
+    Changed,
+}
+
+/// A file of the releases that is not the same in both (`ARTIFACT/PATH`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub name: String,
+    pub change: Change,
+    /// Its SHA-256 and size before, and after.
+    pub before: Option<(String, u64)>,
+    pub after: Option<(String, u64)>,
+}
+
+/// A job of the pipelines that is not the same in both: its result or its tests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobChange {
+    pub id: String,
+    pub change: Change,
+    pub before: Option<(String, runix_tests::Summary)>,
+    pub after: Option<(String, runix_tests::Summary)>,
+}
+
+/// A tool that built them (a compiler, an SDK…) whose version is not the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolChange {
+    pub name: String,
+    pub change: Change,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// Two releases compared: what differs from the first to the second, by name (what
+/// is the same is only counted).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseComparison {
+    pub from: Side,
+    pub to: Side,
+    pub files: Vec<FileChange>,
+    /// The files the same in both, by SHA-256.
+    pub same_files: usize,
+    pub jobs: Vec<JobChange>,
+    pub tools: Vec<ToolChange>,
+}
+
+impl ReleaseComparison {
+    /// The two compared. `active` are the environments each runs in now.
+    pub fn of(from: &Release, to: &Release, active: (Vec<String>, Vec<String>)) -> Self {
+        fn side(r: &Release, environments: Vec<String>) -> Side {
+            let mut tests = runix_tests::Summary::default();
+            for j in &r.provenance.jobs {
+                tests.passed += j.tests.passed;
+                tests.failed += j.tests.failed;
+                tests.skipped += j.tests.skipped;
+            }
+            Side {
+                version: r.version.clone(),
+                state: r.state,
+                repository: r.provenance.repository.clone(),
+                commit: r.provenance.commit.clone(),
+                branch: r.provenance.branch.clone(),
+                pipeline: r.provenance.pipeline,
+                outcome: r.provenance.outcome,
+                tests,
+                packages: r.sbom.as_ref().map(|s| s.packages),
+                environments,
+            }
+        }
+        /// What differs between two lists keyed by name, in the order of the second,
+        /// then those only in the first.
+        fn differ<T: PartialEq + Clone>(
+            before: &[(String, T)],
+            after: &[(String, T)],
+        ) -> (Differences<T>, usize) {
+            let mut out = Vec::new();
+            let mut same = 0;
+            for (name, now) in after {
+                match before.iter().find(|(n, _)| n == name) {
+                    Some((_, then)) if then == now => same += 1,
+                    Some((_, then)) => out.push((
+                        name.clone(),
+                        Change::Changed,
+                        Some(then.clone()),
+                        Some(now.clone()),
+                    )),
+                    None => out.push((name.clone(), Change::Added, None, Some(now.clone()))),
+                }
+            }
+            for (name, then) in before {
+                if !after.iter().any(|(n, _)| n == name) {
+                    out.push((name.clone(), Change::Removed, Some(then.clone()), None));
+                }
+            }
+            (out, same)
+        }
+        let files = |r: &Release| -> Vec<(String, (String, u64))> {
+            r.assets
+                .iter()
+                .map(|a| (a.name(), (a.sha256.clone(), a.size)))
+                .collect()
+        };
+        let jobs = |r: &Release| -> Vec<(String, (String, runix_tests::Summary))> {
+            r.provenance
+                .jobs
+                .iter()
+                .map(|j| (j.id.clone(), (j.result.clone(), j.tests)))
+                .collect()
+        };
+        let tools = |r: &Release| -> Vec<(String, String)> {
+            let mut seen: Vec<(String, String)> = Vec::new();
+            for t in r.provenance.jobs.iter().flat_map(|j| &j.tools) {
+                if !seen.iter().any(|(n, _)| *n == t.name) {
+                    seen.push((t.name.clone(), t.version.clone()));
+                }
+            }
+            seen
+        };
+        let (changed_files, same_files) = differ(&files(from), &files(to));
+        let (changed_jobs, _) = differ(&jobs(from), &jobs(to));
+        let (changed_tools, _) = differ(&tools(from), &tools(to));
+        ReleaseComparison {
+            from: side(from, active.0),
+            to: side(to, active.1),
+            files: changed_files
+                .into_iter()
+                .map(|(name, change, before, after)| FileChange {
+                    name,
+                    change,
+                    before,
+                    after,
+                })
+                .collect(),
+            same_files,
+            jobs: changed_jobs
+                .into_iter()
+                .map(|(id, change, before, after)| JobChange {
+                    id,
+                    change,
+                    before,
+                    after,
+                })
+                .collect(),
+            tools: changed_tools
+                .into_iter()
+                .map(|(name, change, before, after)| ToolChange {
+                    name,
+                    change,
+                    before,
+                    after,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// `GET`: the public key the server signs its releases with ([`SigningKeyView`]).
 pub const SIGNING_KEY: &str = "/api/v1/signing-key";
 

@@ -144,6 +144,9 @@ fn a_release_carries_its_checksums_and_provenance_and_is_published_with_care() {
     let good = format!(
         "pipeline:\n  name: app\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - run: mkdir -p out && printf 'binary 1.0\\n' > out/app\n        - artifact: {{ upload: out, name: dist }}\n"
     );
+    let next = format!(
+        "pipeline:\n  name: app\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - run: mkdir -p out && printf 'binary 1.1\\n' > out/app && printf 'read me\\n' > out/README\n        - artifact: {{ upload: out, name: dist }}\n"
+    );
     let bad = format!("jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: exit 1\n");
     let hybrid = format!(
         "jobs:\n  linux:\n    runner: {os}\n    steps:\n      - run: 'true'\n  ios:\n    machine: {{ os: macos, execution: simulated }}\n    steps:\n      - run: xcodebuild archive -scheme App\n"
@@ -172,6 +175,8 @@ fn a_release_carries_its_checksums_and_provenance_and_is_published_with_care() {
     done(&server, failed);
     let mixed = submit(&server, &hybrid, &source);
     done(&server, mixed);
+    let later = submit(&server, &next, &source);
+    let rebuilt = done(&server, later);
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 
@@ -327,4 +332,91 @@ fn a_release_carries_its_checksums_and_provenance_and_is_published_with_care() {
     assert_eq!(changed.status(), 303);
     assert!(page("/releases/1.0.0").contains("badge warn\">unpublished"));
     assert!(!page("/releases/1.1.0-sim").contains("<button>Publish"));
+
+    // Two releases compared: the file that changed, the one added; the same commit.
+    let (code, body) = release(&server, new("1.1.0", later, false));
+    assert_eq!(code, 201, "{body}");
+    let compare = |from: &str, to: &str| {
+        let mut r = http()
+            .get(format!(
+                "{server}{}",
+                protocol::release_comparison(from, to)
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+    };
+    let (code, body) = compare("1.0.0", "1.1.0");
+    assert_eq!(code, 200, "{body}");
+    let c: protocol::ReleaseComparison = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (c.from.version.as_str(), c.to.version.as_str()),
+        ("1.0.0", "1.1.0")
+    );
+    assert_eq!((c.from.pipeline, c.to.pipeline), (passed, later));
+    assert_eq!(c.from.commit, c.to.commit);
+    let sha = |name: &str| {
+        rebuilt.jobs[0].artifacts[0]
+            .files
+            .iter()
+            .find(|f| f.path == name)
+            .unwrap()
+            .sha256
+            .clone()
+    };
+    let files: Vec<(&str, protocol::Change, Option<&str>, Option<&str>)> = c
+        .files
+        .iter()
+        .map(|f| {
+            (
+                f.name.as_str(),
+                f.change,
+                f.before.as_ref().map(|b| b.0.as_str()),
+                f.after.as_ref().map(|a| a.0.as_str()),
+            )
+        })
+        .collect();
+    let (app, readme) = (sha("app"), sha("README"));
+    assert_eq!(
+        files,
+        [
+            (
+                "dist/README",
+                protocol::Change::Added,
+                None,
+                Some(readme.as_str())
+            ),
+            (
+                "dist/app",
+                protocol::Change::Changed,
+                Some(file.sha256.as_str()),
+                Some(app.as_str())
+            ),
+        ]
+    );
+    assert_eq!(c.same_files, 0);
+    // The same build job, on the same machine: nothing else differs.
+    assert!(c.jobs.is_empty() && c.tools.is_empty(), "{c:?}");
+    // A release with itself: all the same.
+    let (_, body) = compare("1.1.0", "1.1.0");
+    let c: protocol::ReleaseComparison = serde_json::from_str(&body).unwrap();
+    assert_eq!((c.files.len(), c.same_files), (0, 2));
+    // The simulated one: other jobs, no file.
+    let (_, body) = compare("1.0.0", "1.1.0-sim");
+    let c: protocol::ReleaseComparison = serde_json::from_str(&body).unwrap();
+    let jobs: Vec<(&str, protocol::Change)> =
+        c.jobs.iter().map(|j| (j.id.as_str(), j.change)).collect();
+    assert_eq!(
+        jobs,
+        [
+            ("linux", protocol::Change::Added),
+            ("ios", protocol::Change::Added),
+            ("build", protocol::Change::Removed),
+        ]
+    );
+    assert_eq!(c.files[0].change, protocol::Change::Removed);
+    let (code, body) = compare("1.0.0", "9.9.9");
+    assert_eq!(code, 404);
+    assert!(body.contains("no release 9.9.9"), "{body}");
 }
