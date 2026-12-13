@@ -659,8 +659,8 @@ of the image at the version of the release, its tag (`ghcr.io/acme/api:1.2.0`), 
 `runix.version`, run with `--restart unless-stopped` on the machine of the deployment,
 the one before of the same name replaced. `--publish HOST:CONTAINER` (again for each)
 gives the first instance HOST, the next HOST + 1… Unless `--check` says how, an instance
-is healthy when its container still runs a second after it started; `recreate` removes
-every container of the environment first. The image has no tag of its own.
+is healthy when its container still runs a second after it started and never restarted;
+`recreate` removes every container of the environment first. The image has no tag of its own.
 
 `--ssh USER@HOST[:PORT]` (again for each, one server per instance, in order) deploys on
 servers: the commands that deploy, check and stop (`--deploy`, `--check`, `--stop`, or
