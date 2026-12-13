@@ -1,5 +1,6 @@
 //! The memory of the tests on a real server: reports from a real agent, flaky tests
-//! found across pipelines of the same commit, filtered by branch and runner.
+//! found across pipelines of the same commit, filtered by branch and runner; and the
+//! coverage of the last pipeline against the one before, its drop and where.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -85,8 +86,12 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
       - run: |
           if [ $((RUNIX_RUN % 2)) -eq 0 ]; then login='<testcase classname="app" name="login" time="0.4"><failure message="timeout"/></testcase>'; code=1; else login='<testcase classname="app" name="login" time="0.3"/>'; code=0; fi
           printf '<testsuites><testsuite name="app"><testcase classname="app" name="health" time="0.01"/>%s</testsuite></testsuites>' "$login" > junit.xml
+          if [ "$RUNIX_RUN" -ge 3 ]; then hit=4; else hit=8; fi
+          {{ echo SF:src/app.rs; i=1; while [ $i -le 10 ]; do if [ $i -le $hit ]; then echo "DA:$i,1"; else echo "DA:$i,0"; fi; i=$((i+1)); done; echo end_of_record
+            echo SF:src/util.rs; for i in 1 2 3 4 5; do echo "DA:$i,1"; done; echo end_of_record; }} > lcov.info
           exit $code
       - tests: junit.xml
+      - coverage: lcov.info
 "#
     );
     std::fs::write(repo.join(".runix/pipeline.yml"), &workflow).unwrap();
@@ -171,9 +176,20 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     );
     assert_eq!(flaky.commit, commit);
 
+    // The coverage of the last pipeline (9 lines of 15), against the one before (13).
+    let coverage = report.coverage.clone().expect("the coverage");
+    assert_eq!((coverage.run, coverage.covered, coverage.lines), (3, 9, 15));
+    let (before, was) = coverage.before.unwrap();
+    assert_eq!(before, 2);
+    assert!((was - 13.0 / 15.0 * 100.0).abs() < 1e-9, "{was}");
+    let dropped = coverage.dropped.expect("a drop");
+    assert!((dropped - 4.0 / 15.0 * 100.0).abs() < 1e-9, "{dropped}");
+    assert_eq!(coverage.files, [("src/app.rs".to_owned(), 80.0, 40.0)]);
+
     // Filters: another branch, another runner: nothing.
     let other: runix_tests::Report = get_json(&server, &format!("{}?branch=dev", protocol::TESTS));
     assert_eq!(other.runs, 0);
+    assert_eq!(other.coverage, None);
     let other: runix_tests::Report =
         get_json(&server, &format!("{}?runner=someone", protocol::TESTS));
     assert_eq!(other.runs, 0);
@@ -212,6 +228,13 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     let html = page.body_mut().read_to_string().unwrap();
     assert!(
         html.contains("test › app::login") && html.contains("flaky"),
+        "{html}"
+    );
+    assert!(
+        html.contains("60.0% of the lines (9 of 15)")
+            && html.contains("down 26.7 points since #2")
+            && html.contains("src/app.rs")
+            && html.contains("80.0% → 40.0%"),
         "{html}"
     );
     let mut job = http()

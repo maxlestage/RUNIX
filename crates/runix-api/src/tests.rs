@@ -1,7 +1,8 @@
 //! The memory of the tests on the server: every pipeline is a run of its commit, every
 //! job brings the tests of its reports. Looked at by branch, by runner (the agent that
 //! ran the job) and by platform, it tells the failed, slow and flaky tests (passed and
-//! failed on the same commit) and the duration regressions.
+//! failed on the same commit), the duration regressions, and whether the coverage
+//! dropped since the pipeline before.
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -81,6 +82,60 @@ pub(crate) fn memory(inner: &Inner, filter: &Filter) -> Vec<runix_tests::Run> {
     runs
 }
 
+/// The coverage of the last two pipelines the filter keeps that had a coverage report
+/// (the latest first): their jobs' reports added up.
+pub(crate) fn coverages(
+    inner: &Inner,
+    filter: &Filter,
+) -> Vec<(u32, runix_tests::coverage::Coverage)> {
+    let mut found = Vec::new();
+    for pipeline in inner.pipelines.iter().rev() {
+        if let Some(branch) = Filter::set(&filter.branch)
+            && pipeline.branch.as_deref() != Some(branch)
+        {
+            continue;
+        }
+        let mut total: Option<runix_tests::coverage::Coverage> = None;
+        for job in &pipeline.jobs {
+            let Some(coverage) = &job.coverage else {
+                continue;
+            };
+            if let Some(runner) = Filter::set(&filter.runner)
+                && job.agent.as_deref() != Some(runner)
+            {
+                continue;
+            }
+            if let Some(platform) = Filter::set(&filter.platform) {
+                let on = job
+                    .agent_id
+                    .as_ref()
+                    .and_then(|id| inner.agents.iter().find(|a| &a.id == id))
+                    .map(|a| a.profile.machine.platform.as_str());
+                if on != Some(platform) {
+                    continue;
+                }
+            }
+            total
+                .get_or_insert_with(Default::default)
+                .merge(coverage.clone());
+        }
+        if let Some(total) = total {
+            found.push((u32::try_from(pipeline.id).unwrap_or(u32::MAX), total));
+            if found.len() == 2 {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// What the memory says for `filter`: the tests, and the coverage.
+pub(crate) fn report(inner: &Inner, filter: &Filter, slow: usize) -> runix_tests::Report {
+    let mut report = runix_tests::analyze(&memory(inner, filter), slow);
+    report.coverage = runix_tests::coverage_trend(&coverages(inner, filter));
+    report
+}
+
 /// `GET /api/v1/tests?branch=&runner=&platform=&runs=`.
 pub(crate) async fn api(
     State(server): State<Shared>,
@@ -91,5 +146,5 @@ pub(crate) async fn api(
         return refusal.into_response();
     }
     let inner = server.inner.lock().await;
-    Json(runix_tests::analyze(&memory(&inner, &filter), 5)).into_response()
+    Json(report(&inner, &filter, 5)).into_response()
 }

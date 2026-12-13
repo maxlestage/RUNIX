@@ -5147,7 +5147,21 @@ fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
             .collect(),
     };
     let memory: Vec<runix_tests::Run> = with_tests.iter().map(|r| as_run(r)).collect();
-    print_tests(&runix_tests::analyze(&memory, 5), paint)
+    let mut report = runix_tests::analyze(&memory, 5);
+    // The coverage of the last two runs that had a coverage report.
+    let coverages: Vec<(u32, runix_tests::coverage::Coverage)> = history
+        .iter()
+        .filter_map(|r| {
+            let mut total: Option<runix_tests::coverage::Coverage> = None;
+            for c in r.jobs.iter().filter_map(|j| j.coverage.clone()) {
+                total.get_or_insert_with(Default::default).merge(c);
+            }
+            total.map(|t| (r.run, t))
+        })
+        .take(2)
+        .collect();
+    report.coverage = runix_tests::coverage_trend(&coverages);
+    print_tests(&report, paint)
 }
 
 /// Prints a test report; fails when the latest run has failed tests.
@@ -5214,6 +5228,27 @@ pub(crate) fn print_tests(report: &runix_tests::Report, paint: &Paint) -> ExitCo
             seconds(r.before),
             seconds(r.now)
         );
+    }
+    if let Some(c) = &report.coverage {
+        let since = match (c.before, c.dropped) {
+            (Some((before, _)), Some(points)) => {
+                format!(" · down {points:.1} points since #{before}")
+            }
+            (Some((before, was)), None) => format!(" · {was:.1}% in #{before}, no drop"),
+            (None, _) => String::new(),
+        };
+        let mark = if c.dropped.is_some() {
+            paint.wrap("33", "!")
+        } else {
+            paint.ok("✓")
+        };
+        println!(
+            "{mark} coverage {:.1}% ({} of {} lines) in run #{}{since}",
+            c.percent, c.covered, c.lines, c.run
+        );
+        for (path, was, is) in &c.files {
+            println!("  {path} · {was:.1}% → {is:.1}%");
+        }
     }
     if s.failed > 0 {
         ExitCode::FAILURE
