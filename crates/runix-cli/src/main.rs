@@ -1380,6 +1380,20 @@ pub(crate) enum EnvCommand {
         /// machine of the deployment).
         #[arg(long, value_name = "SECRET", requires = "kubernetes")]
         kubeconfig: Option<String>,
+        /// A service of systemd: once --deploy put the version in place, its unit is
+        /// reloaded and restarted, and it is healthy while active (unless --check says
+        /// otherwise). A template, `web@.service`, is one unit per instance. With --ssh,
+        /// on the servers.
+        #[arg(
+            long,
+            value_name = "UNIT",
+            requires = "deploy",
+            conflicts_with_all = ["docker", "kubernetes", "plugin"]
+        )]
+        service: Option<String>,
+        /// With --service: a unit of the user (`systemctl --user`), not of the system.
+        #[arg(long, requires = "service")]
+        user_service: bool,
         /// A check before anything is deployed (once, as the job `verify`, before every
         /// instance): if it fails, nothing is deployed. A rollback does not run it.
         #[arg(long)]

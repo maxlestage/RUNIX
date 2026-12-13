@@ -4549,6 +4549,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             container,
             rollout_timeout,
             kubeconfig,
+            service,
+            user_service,
             check,
             strategy,
             instances,
@@ -4624,6 +4626,10 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let service = service.map(|unit| runix_deploy::Service {
+                unit,
+                user: user_service,
+            });
             let kubernetes = kubernetes.map(|deployment| runix_deploy::Kubernetes {
                 deployment,
                 namespace,
@@ -4647,6 +4653,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 docker,
                 ssh,
                 kubernetes,
+                service,
                 check,
                 stop,
                 switch,
@@ -4776,6 +4783,13 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     println!(
                         "  Docker containers of {}:VERSION, runix-{}-N{ports}",
                         docker.image, e.name
+                    );
+                }
+                if let Some(service) = &e.service {
+                    println!(
+                        "  a service of systemd{}: {}, restarted once the version is in place",
+                        if service.user { " (of the user)" } else { "" },
+                        service.unit
                     );
                 }
                 if let Some(k) = &e.kubernetes {
