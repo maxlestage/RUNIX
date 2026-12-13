@@ -1203,6 +1203,10 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/releases/{version}/SHA256SUMS", get(releases::sums))
         .route("/api/v1/releases/{version}/lineage", get(releases::lineage))
         .route(
+            "/api/v1/releases/{version}/compare/{other}",
+            get(releases::compare),
+        )
+        .route(
             "/api/v1/releases/{version}/publish",
             post(releases::publish),
         )
