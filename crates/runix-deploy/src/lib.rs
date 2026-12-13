@@ -172,6 +172,10 @@ pub struct Environment {
     /// command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<Kubernetes>,
+    /// A service of systemd, restarted once the deploy command put the version in
+    /// place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<Service>,
     /// The secrets its deployments are given, by name, as environment variables (the
     /// secret of this environment, or else the one of the repository); never to a
     /// preview.
@@ -376,6 +380,94 @@ impl Kubernetes {
             "set -e; kubectl --namespace {ns} set image deployment/{d} \"{container}={}:$RUNIX_WITH_VERSION\"; kubectl --namespace {ns} annotate deployment/{d} --overwrite \"runix/version=$RUNIX_WITH_VERSION\" \"kubernetes.io/change-cause=runix: $RUNIX_WITH_VERSION to $RUNIX_WITH_ENVIRONMENT\"; kubectl --namespace {ns} rollout status deployment/{d} --timeout={timeout}s",
             self.image
         ))
+    }
+}
+
+/// The Linux service method: the deploy command puts the version in place, then RUNIX
+/// restarts its unit of systemd; it is healthy while the unit is active. A template
+/// (`web@.service`) is one unit per instance (`web@1.service`, `web@2.service`…).
+/// With ssh, on the servers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Service {
+    /// The unit: `web.service`, or a template `web@.service`.
+    pub unit: String,
+    /// A unit of the user (`systemctl --user`) instead of one of the system.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user: bool,
+}
+
+impl Service {
+    fn systemctl(&self) -> &'static str {
+        if self.user {
+            "systemctl --user"
+        } else {
+            "systemctl"
+        }
+    }
+
+    fn template(&self) -> Option<&str> {
+        self.unit.strip_suffix("@.service")
+    }
+
+    /// The unit of an instance, in the shell.
+    fn instance(&self) -> String {
+        match self.template() {
+            Some(name) => format!("{name}@$RUNIX_WITH_INSTANCE.service"),
+            None => self.unit.clone(),
+        }
+    }
+
+    /// What is wrong in it, if anything.
+    fn problems(&self, instances: u32, servers: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let name = self.unit.strip_suffix(".service").unwrap_or_default();
+        if name.is_empty()
+            || name.starts_with(['-', '.', '@'])
+            || name.matches('@').count() > 1
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ":_.@-".contains(c))
+            || (name.contains('@') && !name.ends_with('@'))
+        {
+            out.push(format!(
+                "service: `{}` is not a unit of a service (`web.service`, or a template `web@.service`)",
+                self.unit
+            ));
+        } else if instances > 1 && !servers && self.template().is_none() {
+            out.push(
+                "service: several instances on one machine take a template, `web@.service`".into(),
+            );
+        }
+        out
+    }
+
+    /// The command that deploys: `deploy`, then the unit reloaded and restarted.
+    pub fn deploy(&self, deploy: &str) -> String {
+        let systemctl = self.systemctl();
+        // Restarted only when the deploy command succeeded.
+        format!(
+            "{{ {}; }} && {systemctl} daemon-reload && {systemctl} restart \"{}\"",
+            deploy.trim().trim_end_matches(';'),
+            self.instance()
+        )
+    }
+
+    /// The health check when none is given: the unit still active a second after.
+    pub fn check(&self) -> String {
+        format!(
+            "sleep 1; {} is-active --quiet \"{}\"",
+            self.systemctl(),
+            self.instance()
+        )
+    }
+
+    /// The command that stops everything (`recreate`): every unit of the service.
+    pub fn stop(&self) -> String {
+        let units = match self.template() {
+            Some(name) => format!("{name}@*.service"),
+            None => self.unit.clone(),
+        };
+        format!("{} stop '{units}'", self.systemctl())
     }
 }
 
@@ -705,6 +797,21 @@ impl Environment {
                 out.push("ssh: from a linux or macos runner".into());
             }
         }
+        if let Some(service) = &self.service {
+            out.extend(service.problems(self.instances, self.ssh.is_some()));
+            if self.docker.is_some() || self.kubernetes.is_some() || self.plugin.is_some() {
+                out.push(
+                    "service: docker, kubernetes and plugins deploy by themselves: not with a service beside them"
+                        .into(),
+                );
+            }
+            if self.preview.is_some() {
+                out.push("service: not for previews".into());
+            }
+            if self.runner == "windows" {
+                out.push("service: systemd, from a linux runner or through ssh".into());
+            }
+        }
         if let Some(k) = &self.kubernetes {
             out.extend(k.problems());
             let mut beside = Vec::new();
@@ -762,6 +869,7 @@ impl Environment {
                 if self.strategy == Strategy::Recreate
                     && self.stop.is_none()
                     && self.docker.is_none()
+                    && self.service.is_none()
                 {
                     out.push("recreate: the command that stops everything is needed".into());
                 }
@@ -1099,10 +1207,11 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
     };
     let deploy_and_check = |i: u32, slot: Option<&str>| {
         let values = values(version, &env.name, Some(i), slot);
-        let deploy = match (&env.docker, &env.kubernetes) {
-            (Some(docker), _) => docker.deploy(&env.name),
-            (None, Some(k)) => k.deploy(),
-            (None, None) => env.deploy.clone(),
+        let deploy = match (&env.docker, &env.kubernetes, &env.service) {
+            (Some(docker), _, _) => docker.deploy(&env.name),
+            (None, Some(k), _) => k.deploy(),
+            (None, None, Some(service)) => service.deploy(&env.deploy),
+            (None, None, None) => env.deploy.clone(),
         };
         // On the server of the instance, with ssh; with the kubeconfig of the cluster.
         let there = |command: &str| match (&env.ssh, &env.kubernetes) {
@@ -1124,6 +1233,8 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             steps.push(step(env, "check", &there(check), &values));
         } else if let Some(docker) = &env.docker {
             steps.push(step(env, "check", &there(&docker.check()), &values));
+        } else if let Some(service) = &env.service {
+            steps.push(step(env, "check", &there(&service.check()), &values));
         }
         steps
     };
@@ -1162,10 +1273,11 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             }
         }
         Strategy::Recreate => {
-            let stop = match (&env.stop, &env.docker) {
-                (Some(stop), _) => stop.clone(),
-                (None, Some(docker)) => docker.stop(&env.name),
-                (None, None) => "true".to_owned(),
+            let stop = match (&env.stop, &env.docker, &env.service) {
+                (Some(stop), _, _) => stop.clone(),
+                (None, Some(docker), _) => docker.stop(&env.name),
+                (None, None, Some(service)) => service.stop(),
+                (None, None, None) => "true".to_owned(),
             };
             let values = values(version, &env.name, None, None);
             // With ssh, on every server.
@@ -1287,6 +1399,7 @@ mod tests {
             docker: None,
             ssh: None,
             kubernetes: None,
+            service: None,
             check: Some("curl -f http://localhost/health".into()),
             stop: Some("./stop.sh".into()),
             switch: Some("./switch.sh $RUNIX_WITH_SLOT".into()),
@@ -1432,6 +1545,160 @@ mod tests {
         wrong(
             &|w| w.plugin = Some("deployer".into()),
             "not with docker beside it",
+        );
+    }
+
+    #[test]
+    fn a_service_of_systemd_is_restarted_once_the_version_is_in_place() {
+        let mut e = env(Strategy::Recreate);
+        e.instances = 2;
+        e.deploy = "./install.sh \"$RUNIX_WITH_VERSION\"".into();
+        e.check = None;
+        e.stop = None;
+        e.service = Some(Service {
+            unit: "web@.service".into(),
+            user: true,
+        });
+        assert_eq!(e.problems(), Vec::<String>::new());
+        let text = workflow(&e, "1.4.0", Kind::Deploy);
+        let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+        let plan = runix_workflow::plan(&wf, &Default::default());
+        let commands = |job: usize| -> Vec<String> {
+            plan.jobs[job]
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    runix_workflow::Action::Run { command, .. } => Some(command.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Stopped: every unit of the template.
+        assert_eq!(commands(0), ["systemctl --user stop 'web@*.service'"]);
+        let second = commands(2);
+        assert_eq!(
+            second,
+            [
+                "{ ./install.sh \"$RUNIX_WITH_VERSION\"; } && systemctl --user daemon-reload && systemctl --user restart \"web@$RUNIX_WITH_INSTANCE.service\"",
+                "sleep 1; systemctl --user is-active --quiet \"web@$RUNIX_WITH_INSTANCE.service\"",
+            ]
+        );
+
+        // Run as a job runs it: restarted only when the version is in place.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("runix-unit-{}", std::process::id()));
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for (name, body) in [
+                ("systemctl", "#!/bin/sh\necho \"$*\" >> \"$OUT/calls\"\n"),
+                (
+                    "install.sh",
+                    "#!/bin/sh\necho \"$1\" > \"$OUT/installed\"\ncase $1 in *bad*) exit 1;; esac\n",
+                ),
+            ] {
+                let path = bin.join(name);
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let run = |version: &str| {
+                std::process::Command::new("sh")
+                    .args(["-c", &second[0].replace("./install.sh", "install.sh")])
+                    .env(
+                        "PATH",
+                        format!(
+                            "{}:{}",
+                            bin.display(),
+                            std::env::var("PATH").unwrap_or_default()
+                        ),
+                    )
+                    .env("OUT", &dir)
+                    .env("RUNIX_WITH_VERSION", version)
+                    .env("RUNIX_WITH_INSTANCE", "2")
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            assert!(run("1.4.0"));
+            assert_eq!(
+                std::fs::read_to_string(dir.join("calls")).unwrap(),
+                "--user daemon-reload\n--user restart web@2.service\n"
+            );
+            assert!(!run("1.5.0-bad"));
+            assert_eq!(
+                std::fs::read_to_string(dir.join("installed")).unwrap(),
+                "1.5.0-bad\n"
+            );
+            // Nothing restarted.
+            assert_eq!(
+                std::fs::read_to_string(dir.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                2
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // A unit of the system, one instance.
+        let one = Service {
+            unit: "api.service".into(),
+            user: false,
+        };
+        assert_eq!(one.stop(), "systemctl stop 'api.service'");
+        assert_eq!(
+            one.check(),
+            "sleep 1; systemctl is-active --quiet \"api.service\""
+        );
+
+        let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
+            let mut w = e.clone();
+            change(&mut w);
+            let problems = w.problems();
+            assert!(
+                problems.iter().any(|p| p.contains(why)),
+                "{why}: {problems:?}"
+            );
+        };
+        wrong(
+            &|w| w.service.as_mut().unwrap().unit = "web".into(),
+            "is not a unit of a service",
+        );
+        wrong(
+            &|w| w.service.as_mut().unwrap().unit = "web@1.service".into(),
+            "is not a unit of a service",
+        );
+        wrong(
+            &|w| w.service.as_mut().unwrap().unit = "web;reboot.service".into(),
+            "is not a unit of a service",
+        );
+        wrong(
+            &|w| w.service.as_mut().unwrap().unit = "web.service".into(),
+            "several instances on one machine take a template",
+        );
+        wrong(
+            &|w| w.deploy = String::new(),
+            "the command that deploys an instance is needed",
+        );
+        wrong(
+            &|w| w.runner = "windows".into(),
+            "systemd, from a linux runner",
+        );
+        // On servers, one unit each: no template needed.
+        let mut servers = e.clone();
+        servers.service.as_mut().unwrap().unit = "web.service".into();
+        servers.ssh = Some(Ssh {
+            hosts: vec!["a@one".into(), "a@two".into()],
+            key: None,
+            known_hosts: None,
+        });
+        assert_eq!(servers.problems(), Vec::<String>::new());
+        let text = workflow(&servers, "1.4.0", Kind::Deploy);
+        assert!(
+            text.contains("restart \\\"web.service\\\"")
+                || text.contains("restart \"web.service\""),
+            "{text}"
         );
     }
 
