@@ -4540,6 +4540,9 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
             verify,
             docker,
             publish,
+            ssh,
+            ssh_key,
+            ssh_known_hosts,
             check,
             strategy,
             instances,
@@ -4599,6 +4602,16 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 }
             };
             let docker = docker.map(|image| runix_deploy::Docker { image, publish });
+            let instances = instances.unwrap_or(if ssh.is_empty() {
+                1
+            } else {
+                u32::try_from(ssh.len()).unwrap_or(u32::MAX)
+            });
+            let ssh = (!ssh.is_empty()).then_some(runix_deploy::Ssh {
+                hosts: ssh,
+                key: ssh_key,
+                known_hosts: ssh_known_hosts,
+            });
             let env = runix_deploy::Environment {
                 name: name.clone(),
                 strategy,
@@ -4607,6 +4620,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 deploy: deploy.unwrap_or_default(),
                 verify,
                 docker,
+                ssh,
                 check,
                 stop,
                 switch,
@@ -4736,6 +4750,21 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                     println!(
                         "  Docker containers of {}:VERSION, runix-{}-N{ports}",
                         docker.image, e.name
+                    );
+                }
+                if let Some(ssh) = &e.ssh {
+                    let mut trust = Vec::new();
+                    if let Some(key) = &ssh.key {
+                        trust.push(format!("key {key}"));
+                    }
+                    trust.push(match &ssh.known_hosts {
+                        Some(known) => format!("known hosts {known}"),
+                        None => "servers trusted the first time".to_owned(),
+                    });
+                    println!(
+                        "  on servers through ssh: {} · {}",
+                        ssh.hosts.join(", "),
+                        trust.join(" · ")
                     );
                 }
                 if let Some(verify) = &e.verify {

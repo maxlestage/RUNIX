@@ -165,6 +165,9 @@ pub struct Environment {
     /// Deployed as Docker containers, by RUNIX itself, instead of a deploy command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker: Option<Docker>,
+    /// The commands that deploy, check and stop run on servers, through ssh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<Ssh>,
     /// The secrets its deployments are given, by name, as environment variables (the
     /// secret of this environment, or else the one of the repository); never to a
     /// preview.
@@ -258,6 +261,135 @@ impl Docker {
         format!(
             "docker ps -aq --filter label=runix.environment={environment} | xargs -r docker rm -f"
         )
+    }
+}
+
+/// The SSH method: the commands that deploy, check and stop run on servers, through
+/// `ssh` from the machine of the deployment; instance N on the Nth server. They are
+/// given the values `RUNIX_WITH_*` there; the secrets stay on the machine of the
+/// deployment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ssh {
+    /// The servers, `user@host` or `user@host:port`: one per instance.
+    pub hosts: Vec<String>,
+    /// The secret that holds the private key; else the keys of the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The secret that holds the `known_hosts` lines of the servers: only those keys
+    /// are trusted. Else a server is trusted the first time it is met, then held to
+    /// its key (`StrictHostKeyChecking=accept-new`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_hosts: Option<String>,
+}
+
+impl Ssh {
+    /// A server: where ssh goes, and its port when one is given.
+    fn split(host: &str) -> Option<(&str, Option<u16>)> {
+        let (dest, port) = match host.rsplit_once(':') {
+            Some((dest, port)) => (dest, Some(port.parse::<u16>().ok().filter(|p| *p > 0)?)),
+            None => (host, None),
+        };
+        let (user, name) = match dest.split_once('@') {
+            Some((user, name)) => (Some(user), name),
+            None => (None, dest),
+        };
+        let fine = |part: &str, extra: &str| {
+            !part.is_empty()
+                && !part.starts_with(['-', '.'])
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+        };
+        (user.is_none_or(|u| fine(u, "._-")) && fine(name, ".-")).then_some((dest, port))
+    }
+
+    /// What is wrong in it, if anything.
+    fn problems(&self, instances: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.hosts.is_empty() {
+            out.push("ssh: the servers are needed, `user@host` or `user@host:port`".into());
+        }
+        for host in &self.hosts {
+            if Self::split(host).is_none() {
+                out.push(format!(
+                    "ssh: `{host}` is not a server, `user@host` or `user@host:port`"
+                ));
+            }
+        }
+        if !self.hosts.is_empty() && self.hosts.len() != instances as usize {
+            out.push(format!(
+                "ssh: one server per instance: {instances} instance{}, {} server{}",
+                if instances == 1 { "" } else { "s" },
+                self.hosts.len(),
+                if self.hosts.len() == 1 { "" } else { "s" }
+            ));
+        }
+        for (what, name) in [("key", &self.key), ("known-hosts", &self.known_hosts)] {
+            if let Some(name) = name
+                && !secret_name(name)
+            {
+                out.push(format!(
+                    "ssh: {what}: {name} is not a secret name (capitals, digits and `_`)"
+                ));
+            }
+        }
+        out
+    }
+
+    /// Its secrets, given to the jobs.
+    fn secrets(&self) -> impl Iterator<Item = &String> {
+        self.key.iter().chain(&self.known_hosts)
+    }
+
+    /// The command that runs `command` on the server of instance `instance` (from 1):
+    /// it gets the values `RUNIX_WITH_*` of its step there. One line: a step is.
+    pub fn remote(&self, instance: u32, command: &str) -> String {
+        let host = self
+            .hosts
+            .get(instance.saturating_sub(1) as usize)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let (dest, port) = Self::split(host).unwrap_or((host, None));
+        let shell = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        let mut lines = vec![
+            "set -e".to_owned(),
+            r#"runix_q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }"#
+                .to_owned(),
+            "runix_dir=$(mktemp -d)".to_owned(),
+            r#"trap 'rm -rf "$runix_dir"' EXIT"#.to_owned(),
+            "set -- -o BatchMode=yes -o ConnectTimeout=30".to_owned(),
+        ];
+        if let Some(port) = port {
+            lines.push(format!("set -- \"$@\" -p {port}"));
+        }
+        if let Some(key) = &self.key {
+            lines.push(format!("printf '%s\\n' \"${key}\" > \"$runix_dir/key\""));
+            lines.push("chmod 600 \"$runix_dir/key\"".to_owned());
+            lines.push("set -- \"$@\" -i \"$runix_dir/key\" -o IdentitiesOnly=yes".to_owned());
+        }
+        match &self.known_hosts {
+            Some(known) => {
+                lines.push(format!(
+                    "printf '%s\\n' \"${known}\" > \"$runix_dir/known_hosts\""
+                ));
+                lines.push(
+                    "set -- \"$@\" -o UserKnownHostsFile=\"$runix_dir/known_hosts\" -o StrictHostKeyChecking=yes"
+                        .to_owned(),
+                );
+            }
+            None => lines.push("set -- \"$@\" -o StrictHostKeyChecking=accept-new".to_owned()),
+        }
+        lines.push("runix_env=".to_owned());
+        lines.push(
+            r#"for runix_v in VERSION ENVIRONMENT INSTANCE SLOT; do eval "runix_x=\${RUNIX_WITH_$runix_v-}"; [ -z "$runix_x" ] || runix_env="$runix_env RUNIX_WITH_$runix_v=$(runix_q "$runix_x")"; done"#
+                .to_owned(),
+        );
+        lines.push(format!("runix_script={}", shell(command)));
+        lines.push(format!("echo \"on {dest}\""));
+        lines.push(format!(
+            r#"ssh "$@" {dest} "${{runix_env:+env$runix_env }}sh -c $(runix_q "$runix_script")""#
+        ));
+        lines.join("; ")
     }
 }
 
@@ -444,6 +576,18 @@ impl Environment {
                 out.push(format!(
                     "secrets: {name} is not a secret name (capitals, digits and `_`)"
                 ));
+            }
+        }
+        if let Some(ssh) = &self.ssh {
+            out.extend(ssh.problems(self.instances));
+            if self.plugin.is_some() {
+                out.push("ssh: a plugin deploys by itself: not with ssh beside it".into());
+            }
+            if self.preview.is_some() {
+                out.push("ssh: not for previews".into());
+            }
+            if self.runner == "windows" {
+                out.push("ssh: from a linux or macos runner".into());
             }
         }
         match &self.plugin {
@@ -781,8 +925,15 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             needs
         };
         out.push_str(&format!("    {id}:\n      runner: {}\n", env.runner));
-        if !env.secrets.is_empty() {
-            out.push_str(&format!("      secrets: [{}]\n", env.secrets.join(", ")));
+        let mut secrets: Vec<&String> = env.secrets.iter().collect();
+        for name in env.ssh.iter().flat_map(Ssh::secrets) {
+            if !secrets.contains(&name) {
+                secrets.push(name);
+            }
+        }
+        if !secrets.is_empty() {
+            let names: Vec<&str> = secrets.iter().map(|s| s.as_str()).collect();
+            out.push_str(&format!("      secrets: [{}]\n", names.join(", ")));
         }
         if !needs.is_empty() {
             out.push_str(&format!("      needs: [{}]\n", needs.join(", ")));
@@ -798,15 +949,20 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
             Some(docker) => docker.deploy(&env.name),
             None => env.deploy.clone(),
         };
-        let mut steps = vec![step(env, "deploy", &deploy, &values)];
+        // On the server of the instance, with ssh.
+        let there = |command: &str| match &env.ssh {
+            Some(ssh) => ssh.remote(i, command),
+            None => command.to_owned(),
+        };
+        let mut steps = vec![step(env, "deploy", &there(&deploy), &values)];
         // A plugin is always asked to check what it deployed; a container, unless told
         // how, that it still runs.
         if env.plugin.is_some() {
             steps.push(step(env, "check", "", &values));
         } else if let Some(check) = &env.check {
-            steps.push(step(env, "check", check, &values));
+            steps.push(step(env, "check", &there(check), &values));
         } else if let Some(docker) = &env.docker {
-            steps.push(step(env, "check", &docker.check(), &values));
+            steps.push(step(env, "check", &there(&docker.check()), &values));
         }
         steps
     };
@@ -850,18 +1006,15 @@ pub fn workflow(env: &Environment, version: &str, kind: Kind) -> String {
                 (None, Some(docker)) => docker.stop(&env.name),
                 (None, None) => "true".to_owned(),
             };
-            let stop = stop.as_str();
-            job(
-                &mut out,
-                "stop",
-                &[],
-                &[step(
-                    env,
-                    "stop",
-                    stop,
-                    &values(version, &env.name, None, None),
-                )],
-            );
+            let values = values(version, &env.name, None, None);
+            // With ssh, on every server.
+            let stops: Vec<String> = match &env.ssh {
+                Some(ssh) => (1..=ssh.hosts.len() as u32)
+                    .map(|i| step(env, "stop", &ssh.remote(i, &stop), &values))
+                    .collect(),
+                None => vec![step(env, "stop", &stop, &values)],
+            };
+            job(&mut out, "stop", &[], &stops);
             for i in 1..=n {
                 job(
                     &mut out,
@@ -971,6 +1124,7 @@ mod tests {
             deploy: "./deploy.sh \"$RUNIX_WITH_INSTANCE\"".into(),
             verify: None,
             docker: None,
+            ssh: None,
             check: Some("curl -f http://localhost/health".into()),
             stop: Some("./stop.sh".into()),
             switch: Some("./switch.sh $RUNIX_WITH_SLOT".into()),
@@ -1117,6 +1271,168 @@ mod tests {
             &|w| w.plugin = Some("deployer".into()),
             "not with docker beside it",
         );
+    }
+
+    #[test]
+    fn ssh_runs_the_commands_on_the_server_of_each_instance() {
+        let mut e = env(Strategy::Recreate);
+        e.instances = 2;
+        e.deploy = "echo \"deployed $RUNIX_WITH_VERSION on $RUNIX_WITH_INSTANCE, it's $(hostname -s >/dev/null && echo here)\"".into();
+        e.ssh = Some(Ssh {
+            hosts: vec![
+                "deploy@web-1.internal".into(),
+                "deploy@10.0.0.2:2222".into(),
+            ],
+            key: Some("DEPLOY_KEY".into()),
+            known_hosts: None,
+        });
+        e.secrets = vec!["TOKEN".into()];
+        assert_eq!(e.problems(), Vec::<String>::new());
+        let text = workflow(&e, "1.2.0", Kind::Deploy);
+        let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+        let plan = runix_workflow::plan(&wf, &Default::default());
+        let commands = |job: usize| -> Vec<String> {
+            plan.jobs[job]
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    runix_workflow::Action::Run { command, .. } => Some(command.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        // The key goes to every job, beside the secrets of the environment.
+        assert_eq!(plan.jobs[2].secrets, ["TOKEN", "DEPLOY_KEY"]);
+        // Stopped on every server, then each instance on its own.
+        let stop = commands(0);
+        assert_eq!(stop.len(), 2);
+        assert!(stop[0].contains(" deploy@web-1.internal ") && stop[0].contains("./stop.sh"));
+        assert!(stop[1].contains(" deploy@10.0.0.2 ") && stop[1].contains("-p 2222"));
+        let second = commands(2);
+        assert!(second[0].contains(" deploy@10.0.0.2 ") && second[1].contains("curl -f"));
+        assert!(second[0].contains("StrictHostKeyChecking=accept-new"));
+
+        // Run as a job runs it, with an ssh that runs the command here: what reaches
+        // the server, and the key, kept for the time of the command only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("runix-ssh-{}", std::process::id()));
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let fake = bin.join("ssh");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\nfor a; do last=$a; done\nprintf '%s\\n' \"$@\" > \"$OUT/args\"\nprev=\nfor a; do if [ \"$prev\" = -i ]; then cp \"$a\" \"$OUT/key\"; ls -l \"$a\" | cut -c1-10 > \"$OUT/mode\"; echo \"$a\" > \"$OUT/path\"; fi; prev=$a; done\nsh -c \"$last\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &second[0]])
+                .env("PATH", path)
+                .env("OUT", &dir)
+                .env("RUNIX_WITH_VERSION", "1.2.0")
+                .env("RUNIX_WITH_ENVIRONMENT", "production")
+                .env("RUNIX_WITH_INSTANCE", "2")
+                .env_remove("RUNIX_WITH_SLOT")
+                .env(
+                    "DEPLOY_KEY",
+                    "-----BEGIN KEY-----\nsecret\n-----END KEY-----",
+                )
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{said}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(said, "on deploy@10.0.0.2\ndeployed 1.2.0 on 2, it's here\n");
+            let args = std::fs::read_to_string(dir.join("args")).unwrap();
+            let args: Vec<&str> = args.lines().collect();
+            assert!(args.windows(2).any(|w| w == ["-p", "2222"]), "{args:?}");
+            assert!(args.contains(&"deploy@10.0.0.2"), "{args:?}");
+            assert!(
+                args.iter().any(|a| a.starts_with("env RUNIX_WITH_VERSION='1.2.0' RUNIX_WITH_ENVIRONMENT='production' RUNIX_WITH_INSTANCE='2' sh -c ")),
+                "{args:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("key")).unwrap(),
+                "-----BEGIN KEY-----\nsecret\n-----END KEY-----\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("mode")).unwrap(),
+                "-rw-------\n"
+            );
+            let key = std::fs::read_to_string(dir.join("path")).unwrap();
+            assert!(!std::path::Path::new(key.trim()).exists(), "{key}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Known hosts given: only those are trusted.
+        e.ssh.as_mut().unwrap().known_hosts = Some("KNOWN_HOSTS".into());
+        let text = workflow(&e, "1.2.0", Kind::Deploy);
+        assert!(text.contains("StrictHostKeyChecking=yes") && !text.contains("accept-new"));
+
+        let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
+            let mut w = e.clone();
+            change(&mut w);
+            let problems = w.problems();
+            assert!(
+                problems.iter().any(|p| p.contains(why)),
+                "{why}: {problems:?}"
+            );
+        };
+        wrong(
+            &|w| w.instances = 3,
+            "one server per instance: 3 instances, 2 servers",
+        );
+        wrong(
+            &|w| w.ssh.as_mut().unwrap().hosts[0] = "-oProxyCommand=x".into(),
+            "is not a server",
+        );
+        wrong(
+            &|w| w.ssh.as_mut().unwrap().hosts[0] = "deploy@web:0".into(),
+            "is not a server",
+        );
+        wrong(
+            &|w| w.ssh.as_mut().unwrap().hosts[0] = "a b@web".into(),
+            "is not a server",
+        );
+        wrong(
+            &|w| w.ssh.as_mut().unwrap().key = Some("key".into()),
+            "ssh: key: key is not a secret name",
+        );
+        wrong(
+            &|w| w.runner = "windows".into(),
+            "from a linux or macos runner",
+        );
+        wrong(
+            &|w| {
+                w.deploy = String::new();
+                w.plugin = Some("deployer".into());
+                w.check = None;
+                w.stop = None;
+                w.switch = None;
+            },
+            "not with ssh beside it",
+        );
+        // Docker on the servers: the containers are run there.
+        let mut d = e.clone();
+        d.deploy = String::new();
+        d.check = None;
+        d.docker = Some(Docker {
+            image: "acme/app".into(),
+            publish: Vec::new(),
+        });
+        assert_eq!(d.problems(), Vec::<String>::new());
+        let text = workflow(&d, "1.2.0", Kind::Deploy);
+        assert!(text.contains("docker run -d") && text.contains("deploy@web-1.internal"));
     }
 
     #[test]
