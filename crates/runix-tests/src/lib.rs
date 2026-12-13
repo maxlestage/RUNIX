@@ -281,8 +281,74 @@ pub fn regressions(runs: &[Run]) -> Vec<Regression> {
     out
 }
 
+/// The coverage of the latest run that had a coverage report, against the run with one
+/// before it: whether it dropped, and in which files.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoverageTrend {
+    pub run: u32,
+    /// Its share of lines covered, in percent.
+    pub percent: f64,
+    pub covered: u64,
+    pub lines: u64,
+    /// The run before it with a coverage report, and its share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<(u32, f64)>,
+    /// The points it lost since that run, when it lost some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<f64>,
+    /// The files whose share fell: path, before, now (in percent), the largest fall
+    /// first, ten at most.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<(String, f64, f64)>,
+}
+
+/// Less than this is no change: the rounding of a percentage.
+const NO_CHANGE: f64 = 0.005;
+
+/// The trend of the coverage over `runs` (the latest first): the first of them, against
+/// the second. None without a run that had a coverage report.
+pub fn coverage_trend(runs: &[(u32, coverage::Coverage)]) -> Option<CoverageTrend> {
+    let (run, now) = runs.first()?;
+    let mut trend = CoverageTrend {
+        run: *run,
+        percent: now.percent(),
+        covered: now.covered,
+        lines: now.lines,
+        ..CoverageTrend::default()
+    };
+    let Some((earlier, before)) = runs.get(1) else {
+        return Some(trend);
+    };
+    trend.before = Some((*earlier, before.percent()));
+    let fell = before.percent() - now.percent();
+    if fell > NO_CHANGE {
+        trend.dropped = Some(fell);
+    }
+    let share = |covered: u64, lines: u64| {
+        coverage::Coverage {
+            covered,
+            lines,
+            files: Vec::new(),
+        }
+        .percent()
+    };
+    let mut files: Vec<(String, f64, f64)> = now
+        .files
+        .iter()
+        .filter_map(|(path, covered, lines)| {
+            let (_, was_covered, was_lines) = before.files.iter().find(|f| &f.0 == path)?;
+            let (was, is) = (share(*was_covered, *was_lines), share(*covered, *lines));
+            (was - is > NO_CHANGE).then(|| (path.clone(), was, is))
+        })
+        .collect();
+    files.sort_by(|a, b| (b.1 - b.2).total_cmp(&(a.1 - a.2)).then(a.0.cmp(&b.0)));
+    files.truncate(10);
+    trend.files = files;
+    Some(trend)
+}
+
 /// What the memory of the tests says, over some runs (the latest first).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     /// How many runs with tests were looked at.
     pub runs: usize,
@@ -294,6 +360,9 @@ pub struct Report {
     pub slowest: Vec<TestCase>,
     pub flaky: Vec<Flaky>,
     pub regressions: Vec<Regression>,
+    /// The coverage of the latest run that had a report of it, and whether it dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageTrend>,
 }
 
 /// The report of `runs`, the latest first.
@@ -313,6 +382,7 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
             .collect(),
         slowest: slowest(&latest.cases, slow).into_iter().cloned().collect(),
         flaky: flaky(runs),
+        coverage: None,
         regressions: regressions(runs),
     }
 }
@@ -383,6 +453,43 @@ more</error></testcase></testsuite></testsuites>"#;
             duration: Duration::from_millis(ms),
             message: None,
         }
+    }
+
+    #[test]
+    fn a_drop_of_the_coverage_and_the_files_it_fell_in() {
+        let report = |files: &[(&str, u64, u64)]| {
+            let mut c = coverage::Coverage::default();
+            c.merge(coverage::Coverage {
+                covered: 0,
+                lines: 0,
+                files: files
+                    .iter()
+                    .map(|(p, covered, lines)| ((*p).to_owned(), *covered, *lines))
+                    .collect(),
+            });
+            c
+        };
+        assert_eq!(coverage_trend(&[]), None);
+        let now = report(&[("src/a.rs", 5, 10), ("src/b.rs", 9, 10), ("src/c.rs", 1, 4)]);
+        let before = report(&[("src/a.rs", 9, 10), ("src/b.rs", 9, 10), ("src/c.rs", 2, 4)]);
+        let only = coverage_trend(&[(7, now.clone())]).unwrap();
+        assert_eq!((only.run, only.covered, only.lines), (7, 15, 24));
+        assert_eq!((only.before, only.dropped), (None, None));
+
+        let trend = coverage_trend(&[(7, now.clone()), (5, before.clone())]).unwrap();
+        assert_eq!(trend.before.map(|b| b.0), Some(5));
+        let dropped = trend.dropped.unwrap();
+        assert!((dropped - (20.0 / 24.0 * 100.0 - 15.0 / 24.0 * 100.0)).abs() < 1e-9);
+        // The largest fall first; b.rs did not fall.
+        let files: Vec<&str> = trend.files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(files, ["src/a.rs", "src/c.rs"]);
+        assert_eq!((trend.files[0].1, trend.files[0].2), (90.0, 50.0));
+
+        // Risen, or the same: no drop.
+        let up = coverage_trend(&[(8, before.clone()), (7, now)]).unwrap();
+        assert_eq!((up.dropped, up.files.len()), (None, 0));
+        let same = coverage_trend(&[(9, before.clone()), (8, before)]).unwrap();
+        assert_eq!(same.dropped, None);
     }
 
     #[test]

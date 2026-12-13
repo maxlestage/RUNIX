@@ -789,7 +789,7 @@ pub(crate) async fn tests(
     if !signed_in(&mut inner, &headers) {
         return to_login();
     }
-    let report = runix_tests::analyze(&crate::tests::memory(&inner, &filter), 8);
+    let report = crate::tests::report(&inner, &filter, 8);
     let value = |v: &Option<String>| esc(v.as_deref().unwrap_or(""));
     let mut body = format!(
         "<h1>Tests</h1><p class=\"sub\">The memory of the tests of the pipelines: flaky tests passed and failed on the same commit.</p><form class=\"filters\" method=\"get\" action=\"/tests\"><label>Branch<input name=\"branch\" value=\"{}\"></label><label>Runner<input name=\"runner\" value=\"{}\"></label><label>Platform<input name=\"platform\" value=\"{}\"></label><button>Filter</button></form>",
@@ -825,6 +825,32 @@ pub(crate) async fn tests(
         body.push_str("</li>");
     }
     body.push_str("</ul></div>");
+    if let Some(c) = &report.coverage {
+        let _ = write!(
+            body,
+            "<h2>Coverage · <a href=\"/pipelines/{0}\">#{0}</a></h2><div class=\"card\"><div class=\"row\"><span class=\"name\">{1:.1}% of the lines ({2} of {3})</span>",
+            c.run, c.percent, c.covered, c.lines
+        );
+        match (c.before, c.dropped) {
+            (Some((before, _)), Some(points)) => badge(
+                &mut body,
+                ("bad", &format!("down {points:.1} points since #{before}")),
+            ),
+            (Some((before, _)), None) => {
+                badge(&mut body, ("ok", &format!("no drop since #{before}")))
+            }
+            (None, _) => {}
+        }
+        body.push_str("</div><ul class=\"files\">");
+        for (path, was, is) in &c.files {
+            let _ = write!(
+                body,
+                "<li><span class=\"name\">{}</span><p class=\"why\">{was:.1}% → {is:.1}%</p></li>",
+                esc(path)
+            );
+        }
+        body.push_str("</ul></div>");
+    }
     let _ = write!(body, "<h2>Flaky · last {} runs</h2>", report.runs);
     if report.flaky.is_empty() {
         body.push_str("<p class=\"empty\">No flaky test.</p>");
