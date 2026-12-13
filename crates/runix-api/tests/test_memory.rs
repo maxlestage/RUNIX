@@ -1,7 +1,8 @@
 //! The memory of the tests on a real server: reports from a real agent, flaky tests
 //! found across pipelines of the same commit, filtered by branch and runner; and the
 //! coverage of the last pipeline against the one before, its drop and where, and
-//! the duration of its tests estimated, and the shards they would split into.
+//! the tests to run first, the duration of its tests estimated, and the shards they
+//! would split into.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -187,6 +188,19 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     assert!((dropped - 4.0 / 15.0 * 100.0).abs() < 1e-9, "{dropped}");
     assert_eq!(coverage.files, [("src/app.rs".to_owned(), 80.0, 40.0)]);
     // Two tests, one taking nearly all the time: no split worth it.
+    // `login` failed in #2: it comes first; `health` always passed.
+    assert_eq!(report.first.len(), 1, "{:?}", report.first);
+    let first = &report.first[0];
+    assert_eq!(
+        (
+            first.test.as_str(),
+            first.name.as_str(),
+            first.failed.as_slice(),
+            first.new
+        ),
+        ("test › app::login", "login", &[2][..], false)
+    );
+    assert_eq!(first.duration, Duration::from_millis(300));
     // `login` took 0.3 s, 0.4 s, then 0.3 s: its usual duration is 0.3 s.
     let estimate = report.estimate.clone().expect("the estimate");
     assert_eq!(
@@ -268,6 +282,10 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
             && html.contains("down 26.7 points since #2")
             && html.contains("src/app.rs")
             && html.contains("80.0% → 40.0%"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Run first") && html.contains("failed 1×"),
         "{html}"
     );
     assert!(

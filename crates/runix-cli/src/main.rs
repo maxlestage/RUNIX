@@ -526,6 +526,10 @@ enum Command {
         /// With --server: the token (better: RUNIX_TOKEN).
         #[arg(long)]
         token: Option<String>,
+        /// Only the names of the tests to run first, one per line (for a test runner):
+        /// those that failed lately and the new ones, the most likely to fail first.
+        #[arg(long)]
+        first: bool,
     },
     /// Releases: a version made from a pipeline that is done, with its notes, the
     /// checksums of its files and its provenance; draft, published, unpublished.
@@ -4591,8 +4595,12 @@ fn main() -> ExitCode {
             runner,
             platform,
             token,
-        } => remote::tests(&server, token, runs, branch, runner, platform, &paint),
-        Command::Tests { runs, .. } => tests_report(runs, &paint),
+            first,
+        } => match remote::tests(&server, token, runs, branch, runner, platform, &paint) {
+            Ok(report) => print_tests(&report, first, &paint),
+            Err(code) => code,
+        },
+        Command::Tests { runs, first, .. } => tests_report(runs, first, &paint),
         Command::Simulator { command } => remote::simulator(command, &paint),
         Command::Pipeline {
             command:
@@ -5117,7 +5125,7 @@ fn clean_commit() -> Option<String> {
 }
 
 /// `runix tests`: the tests of the last run, and what their memory says.
-fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
+fn tests_report(runs: usize, first: bool, paint: &Paint) -> ExitCode {
     let history = runix_executor::history(&project());
     let with_tests: Vec<&runix_executor::Report> = history
         .iter()
@@ -5161,11 +5169,21 @@ fn tests_report(runs: usize, paint: &Paint) -> ExitCode {
         .take(2)
         .collect();
     report.coverage = runix_tests::coverage_trend(&coverages);
-    print_tests(&report, paint)
+    print_tests(&report, first, paint)
 }
 
-/// Prints a test report; fails when the latest run has failed tests.
-pub(crate) fn print_tests(report: &runix_tests::Report, paint: &Paint) -> ExitCode {
+/// Prints a test report; fails when the latest run has failed tests. With `first`,
+/// only the names of the tests to run first, one per line.
+pub(crate) fn print_tests(report: &runix_tests::Report, first: bool, paint: &Paint) -> ExitCode {
+    if first {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &report.first {
+            if seen.insert(&f.name) {
+                println!("{}", f.name);
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     let Some(run) = report.run else {
         println!("no test report yet");
         return ExitCode::SUCCESS;
@@ -5248,6 +5266,27 @@ pub(crate) fn print_tests(report: &runix_tests::Report, paint: &Paint) -> ExitCo
         );
         for (path, was, is) in &c.files {
             println!("  {path} · {was:.1}% → {is:.1}%");
+        }
+    }
+    if !report.first.is_empty() {
+        println!(
+            "{} first: the tests most likely to reveal a regression (`runix tests --first`)",
+            paint.wrap("33", "↑")
+        );
+        for f in &report.first {
+            let why = if f.new {
+                "new".to_owned()
+            } else {
+                format!(
+                    "failed in {}",
+                    f.failed
+                        .iter()
+                        .map(|r| format!("#{r}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            println!("  {:>8} {} · {why}", seconds(f.duration), f.test);
         }
     }
     if let Some(e) = &report.estimate {

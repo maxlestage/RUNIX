@@ -1276,7 +1276,8 @@ pub fn simulator(command: crate::SimulatorCommand, paint: &Paint) -> ExitCode {
     }
 }
 
-/// `runix tests --server`: what the server remembers of the tests.
+/// `runix tests --server`: what the server remembers of the tests; on an error, it
+/// is said, and the exit code is returned.
 pub fn tests(
     server: &str,
     token: Option<String>,
@@ -1285,9 +1286,9 @@ pub fn tests(
     runner: Option<String>,
     platform: Option<String>,
     paint: &Paint,
-) -> ExitCode {
+) -> Result<runix_tests::Report, ExitCode> {
     let Some(token) = self::token(token, Some(server), paint) else {
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     };
     let mut query = vec![format!("runs={runs}")];
     for (key, value) in [
@@ -1323,13 +1324,10 @@ pub fn tests(
                 ))
             }
         });
-    match report {
-        Ok(report) => crate::print_tests(&report, paint),
-        Err(e) => {
-            eprintln!("{} {e}", paint.err("✗"));
-            ExitCode::FAILURE
-        }
-    }
+    report.map_err(|e| {
+        eprintln!("{} {e}", paint.err("✗"));
+        ExitCode::FAILURE
+    })
 }
 
 /// `runix pipeline cancel|pause|resume ID --server …`.
