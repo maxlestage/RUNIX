@@ -240,6 +240,7 @@ runix server --require-sbom --block-vulnerabilities critical --block-leaks
 runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only
 runix server --min-tests 25 --min-coverage 80
 runix server --runner-capabilities docker,git --min-agent-version 0.2.0
+runix server --offline-jobs 'test*,lint'
 runix server --require-signed-artifacts
 runix server --artifact-hashes sha512,blake3
 runix server --isolate-forks
@@ -252,6 +253,7 @@ runix policy set --require-sbom on --block-vulnerabilities high --server http://
 runix policy set --allow-licenses MIT,Apache-2.0 --deny-licenses none --server http://127.0.0.1:7878
 runix policy set --min-tests 0 --min-coverage 70 --server http://127.0.0.1:7878
 runix policy set --runner-capabilities docker --min-agent-version off --server http://127.0.0.1:7878
+runix policy set --offline-jobs none --server http://127.0.0.1:7878
 runix org quota acme 6 --server http://127.0.0.1:7878
 runix org quota acme --none --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org

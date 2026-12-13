@@ -1,6 +1,7 @@
 //! Pull requests: from the repository itself, its jobs get their secrets; from a fork,
 //! never; under `--isolate-forks`, a fork's jobs run only in a container; and under
-//! `--fork-network`, a fork's jobs get the network of the server, whatever they ask.
+//! `--fork-network`, a fork's jobs get the network of the server, whatever they ask; and
+//! under `--offline-jobs`, the jobs it names get no network at all, from any pipeline.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -500,4 +501,131 @@ fn a_fork_gets_the_network_of_the_policy_whatever_it_asks() {
             "{log}"
         );
     }
+}
+
+/// Under `--offline-jobs`: the jobs whose ids match get no network, whatever their
+/// workflow asks, from any pipeline; changed while the server runs, for the pipelines
+/// that come after; the others keep theirs.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_jobs_the_policy_names_get_no_network() {
+    let repo = temp("offline-repo");
+    let probe = "        - run: |\n            echo \"interfaces $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\\n' ' ')\"\n            curl -s --max-time 20 -o /dev/null -w 'example.com %{http_code}\\n' http://example.com/ || echo 'example.com unreachable'\n";
+    let workflow = format!(
+        "jobs:\n  test-unit:\n    runner: linux\n    resources:\n      network: full\n    steps:\n{probe}  build:\n    runner: linux\n    steps:\n{probe}"
+    );
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(repo.join("README"), "app\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "app"]);
+    let revision = git(&repo, &["rev-parse", "HEAD"]);
+
+    let server = start_with(
+        "offline",
+        runix_api::Policy {
+            offline_jobs: vec!["test*".into()],
+            ..runix_api::Policy::default()
+        },
+    );
+    let work = temp("offline-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "machine-o".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let auth = format!("Bearer {TOKEN}");
+    // The logs of the two jobs of a new pipeline, once both are done.
+    let run = || -> (String, String) {
+        let submitted: protocol::Submitted = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", &auth)
+            .send_json(protocol::Submit {
+                workflow: workflow.clone(),
+                source: protocol::Source {
+                    repository: repo.display().to_string(),
+                    revision: revision.clone(),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        let id = submitted.pipeline;
+        let started = Instant::now();
+        while view(&server, id).outcome.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(90));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let log = |job: usize| {
+            http()
+                .get(format!(
+                    "{server}{}",
+                    protocol::log(Task { pipeline: id, job })
+                ))
+                .header("Authorization", &auth)
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+        };
+        let v = view(&server, id);
+        let at = |name: &str| v.jobs.iter().position(|j| j.id == name).unwrap();
+        (log(at("test-unit")), log(at("build")))
+    };
+
+    // `test-unit` asks for the full network: it gets none, and says why; `build` keeps it.
+    let (test, build) = run();
+    assert!(
+        test.contains("policy: network: none, for the jobs `test*` (the policy of this server)"),
+        "{test}"
+    );
+    assert!(!build.contains("policy:"), "{build}");
+    if test.contains("not enforced: no network") {
+        skip(&test);
+    } else {
+        assert!(test.contains("no network (a "), "{test}");
+        assert!(test.contains("interfaces lo "), "{test}");
+        assert!(
+            test.contains("example.com unreachable") || test.contains("example.com 000"),
+            "{test}"
+        );
+    }
+
+    // Changed while the server runs: `build` too, and `test-unit` no longer.
+    let mut r = http()
+        .put(format!("{server}{}", protocol::POLICIES))
+        .header("Authorization", &auth)
+        .send_json(serde_json::json!({ "offline_jobs": ["bui*"] }))
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        200,
+        "{}",
+        r.body_mut().read_to_string().unwrap()
+    );
+    let (test, build) = run();
+    assert!(!test.contains("policy:"), "{test}");
+    assert!(
+        build.contains("policy: network: none, for the jobs `bui*` (the policy of this server)"),
+        "{build}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
 }

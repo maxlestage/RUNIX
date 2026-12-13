@@ -992,6 +992,10 @@ pub struct Policies {
     /// Nor unless its agent is at least this version (`0.2.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_agent_version: Option<String>,
+    /// The jobs whose ids match one of these patterns (`test*`) get no network, whatever
+    /// their workflow says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_jobs: Vec<String>,
 }
 
 /// A change of the security policies: only those it names change.
@@ -1028,6 +1032,9 @@ pub struct SetPolicies {
     /// The oldest version of the agent given jobs, or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_agent_version: Option<String>,
+    /// The patterns of the jobs kept off the network; an empty list: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_jobs: Option<Vec<String>>,
 }
 
 /// The quota of an organisation, set while the server runs (`PUT

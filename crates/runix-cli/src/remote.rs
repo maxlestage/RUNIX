@@ -64,6 +64,8 @@ pub struct ServerOptions {
     /// `--runner-capabilities`, `--min-agent-version`.
     pub runner_capabilities: Vec<String>,
     pub min_agent_version: Option<String>,
+    /// `--offline-jobs`.
+    pub offline_jobs: Vec<String>,
     pub require_signed_artifacts: bool,
     pub isolate_forks: bool,
     /// `--fork-network`: `none` or `restricted`.
@@ -161,6 +163,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         min_coverage,
         runner_capabilities,
         min_agent_version,
+        offline_jobs,
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -279,6 +282,11 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             .filter(|c| !c.is_empty())
             .collect(),
         min_agent_version,
+        offline_jobs: offline_jobs
+            .into_iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect(),
         require_signed_artifacts,
         isolate_forks,
         fork_network,
@@ -3778,6 +3786,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             "min-agent-version         {}",
             or_off(p.min_agent_version.clone())
         );
+        println!("offline-jobs              {}", ids(&p.offline_jobs));
     };
     let result = match command {
         C::List { json: true, .. } => api.get(protocol::POLICIES).and_then(print_json),
@@ -3798,6 +3807,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             min_coverage,
             runner_capabilities,
             min_agent_version,
+            offline_jobs,
             ..
         } => {
             let list =
@@ -3821,6 +3831,17 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // `a,b`, or `none` for none.
+            let names = |given: Option<String>| {
+                given.map(|list| match list.trim() {
+                    "none" => Vec::new(),
+                    list => list
+                        .split(',')
+                        .map(|c| c.trim().to_owned())
+                        .filter(|c| !c.is_empty())
+                        .collect(),
+                })
+            };
             let set = protocol::SetPolicies {
                 require_sbom,
                 block_vulnerabilities,
@@ -3832,15 +3853,9 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                 deny_licenses,
                 min_tests,
                 min_coverage,
-                runner_capabilities: runner_capabilities.map(|list| match list.trim() {
-                    "none" => Vec::new(),
-                    list => list
-                        .split(',')
-                        .map(|c| c.trim().to_owned())
-                        .filter(|c| !c.is_empty())
-                        .collect(),
-                }),
+                runner_capabilities: names(runner_capabilities),
                 min_agent_version,
+                offline_jobs: names(offline_jobs),
             };
             if set == protocol::SetPolicies::default() {
                 eprintln!(
