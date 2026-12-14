@@ -2335,6 +2335,12 @@ async fn register(
         }
     }
     organisations.sort();
+    // Its tags, as its owner gave them: each once.
+    let mut request = request;
+    request.profile.tags = match runix_runner_agent::tags(&request.profile.tags) {
+        Ok(tags) => tags,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, e).into_response(),
+    };
     let secret = match secret() {
         Ok(s) => s,
         Err(refusal) => return refusal.into_response(),
@@ -4365,5 +4371,6 @@ fn agent_view(a: &Agent, now: Instant) -> AgentView {
         certificate: a
             .certificate
             .map(|c| c.iter().map(|b| format!("{b:02x}")).collect()),
+        tags: a.profile.tags.clone(),
     }
 }

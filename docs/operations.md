@@ -311,6 +311,15 @@ organisations are placed among them alone; one no shared machine can take waits 
 which are reserved (`acme-box: reserved to acme`). `GET /api/v1/agents` and the web
 interface say what each agent is reserved to.
 
+`--tags gpu,eu-west` (on `agent run`, `register` and `install`) gives it tags: what no
+detection tells, a GPU, a region, a big disk. Each is letters, digits, `.`, `_`, `-` or
+`:`, 64 at most; the server refuses any other. A job whose `runner: { labels: [gpu] }`
+names tags is only given to a machine that has them all; the others say why it is not
+theirs (`linux-01: no tag gpu (it has none)`), and `runix pipeline inspect --here` says
+it of this machine. A machine with tags still takes the jobs that name none.
+`runix agent list` and `GET /api/v1/agents` (`tags`) say the tags of each agent; when
+they change, the agent registers again.
+
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
 `runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
 its machine uses (memory, load, the disk it works on: measured by the agent and sent

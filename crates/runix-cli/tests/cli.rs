@@ -4868,6 +4868,153 @@ fn ephemeral_runners_each_run_one_job_then_leave() {
     drop(server);
 }
 
+#[test]
+fn a_job_with_labels_runs_only_on_a_runner_with_those_tags() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-tags-token-0123456789";
+    let dir = folder("tags");
+    let work = dir.join("agent-work");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str], dir: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // `train` needs a machine tagged gpu; `lint` runs on any.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  train:\n    runner: {{ os: {os}, labels: [gpu] }}\n    steps:\n      - run: echo trained where the gpu is\n  lint:\n    runner: {os}\n    steps:\n      - run: echo linted anywhere\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    // This machine has no tag: the plan says so, job by job.
+    let out = bin()
+        .args(["pipeline", "inspect", "--here"])
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let inspect = text(&out.stdout);
+    assert!(
+        inspect.contains(&format!("train  {os} · gpu · real")),
+        "{inspect}"
+    );
+    assert!(inspect.contains(": no tag gpu (it has none)"), "{inspect}");
+    let (code, out, err) = with_token(&["pipeline", "submit"], &app);
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let ephemeral = |name: &str, tags: &[&str]| {
+        let mut command = bin();
+        command
+            .args(["runner", "run", "--ephemeral", "--name", name])
+            .args(["--server", &address])
+            .arg("--work")
+            .arg(&work)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null());
+        for tag in tags {
+            command.args(["--tags", tag]);
+        }
+        let out = command.output().unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    // A tag that cannot be one is refused before anything.
+    let (code, out, err) = ephemeral("odd", &["two words"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("--tags: `two words` is not a tag"), "{err}");
+    // A machine without tags is given lint, never train, though it comes first.
+    let (code, out, err) = ephemeral("plain", &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(" · lint (attempt 1)"), "{out}");
+    assert!(!out.contains(" · train (attempt 1)"), "{out}");
+    // The machine tagged gpu takes train.
+    let (code, out, err) = ephemeral("tagged", &["gpu,eu-west"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(" · tags [gpu, eu-west] · "), "{out}");
+    assert!(out.contains(" · train (attempt 1)"), "{out}");
+    let (code, log, err) = with_token(&["pipeline", "logs", "1"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(log.contains("trained where the gpu is"), "{log}");
+    assert!(log.contains("linted anywhere"), "{log}");
+    let (code, out, err) = with_token(&["pipeline", "list"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(" · passed · 2 jobs"), "{out}");
+
+    // The server lists the tags of an agent, which it registered with.
+    let kept = dir.join("kept-work");
+    let (code, out, err) = with_token(
+        &[
+            "runner",
+            "register",
+            "--name",
+            "gpu-box",
+            "--tags",
+            "gpu",
+            "--work",
+            kept.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, list, err) = with_token(&["runner", "list"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        list.contains(" gpu-box · ") && list.contains(", tags gpu"),
+        "{list}"
+    );
+    let (code, json, err) = with_token(&["runner", "list", "--json"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    let agents: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(agents[0]["tags"], serde_json::json!(["gpu"]), "{json}");
+    drop(server);
+}
+
 /// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
 struct Authority {
     params: rcgen::CertificateParams,

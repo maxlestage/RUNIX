@@ -216,6 +216,8 @@ pub struct Need {
     pub docker: bool,
     /// Starts services (containers) next to its steps: the machine needs Docker.
     pub services: bool,
+    /// The tags the machine must have, all of them (`gpu`, `eu-west`).
+    pub labels: Vec<String>,
 }
 
 impl Need {
@@ -226,6 +228,7 @@ impl Need {
             pool: job.pool.clone(),
             docker: job.container.is_some(),
             services: !job.services.is_empty(),
+            labels: job.labels.clone(),
         }
     }
 }
@@ -281,6 +284,24 @@ pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
             "{}: not in pool {pool} (it needs {})",
             m.name,
             pool_requirement(pool)
+        ));
+    }
+    let missing: Vec<&str> = need
+        .labels
+        .iter()
+        .filter(|l| !profile.tags.contains(l))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{}: no tag {} ({})",
+            m.name,
+            missing.join(", "),
+            if profile.tags.is_empty() {
+                "it has none".to_owned()
+            } else {
+                format!("it has {}", profile.tags.join(", "))
+            }
         ));
     }
     Ok(())
@@ -400,6 +421,7 @@ mod tests {
             .collect();
         let pools = runix_runner_agent::pools(platform, |n| caps.contains(&n));
         Profile {
+            tags: Vec::new(),
             machine: Machine {
                 name: name.to_owned(),
                 platform: platform.to_owned(),
@@ -443,6 +465,7 @@ mod tests {
             pool: pool.map(str::to_owned),
             docker,
             services: false,
+            labels: Vec::new(),
         }
     }
 
@@ -722,5 +745,41 @@ mod tests {
             fits(&need(None, None, None, true), fleet[1].profile),
             Err("linux-02: no Docker to run the container".to_owned())
         );
+    }
+
+    #[test]
+    fn a_job_with_labels_goes_only_to_a_machine_with_those_tags() {
+        let mut fleet = fleet();
+        let mut gpu = machine("linux-03", "linux", "x86_64", &["git"]);
+        gpu.tags = vec!["gpu".to_owned(), "eu-west".to_owned()];
+        fleet.push(Slot {
+            profile: Box::leak(Box::new(gpu)),
+            online: true,
+            running: 0,
+            capacity: 2,
+        });
+        let mut n = need(Some("linux"), None, None, false);
+        n.labels = vec!["gpu".to_owned()];
+        // linux-01 comes first and is as free: without the label, it would get the job.
+        assert_eq!(place(&n, &fleet), Placement::On(4));
+        n.labels.push("eu-west".to_owned());
+        assert_eq!(place(&n, &fleet), Placement::On(4));
+        n.labels = vec!["tpu".to_owned(), "gpu".to_owned()];
+        match place(&n, &fleet) {
+            Placement::Nowhere(why) => {
+                assert!(
+                    why.contains(&"linux-01: no tag tpu, gpu (it has none)".to_owned()),
+                    "{why:?}"
+                );
+                assert!(
+                    why.contains(&"linux-03: no tag tpu (it has gpu, eu-west)".to_owned()),
+                    "{why:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Without labels, a tagged machine runs any job it can.
+        let plain = need(Some("linux"), Some("x86_64"), None, false);
+        assert!(fits(&plain, fleet[4].profile).is_ok());
     }
 }

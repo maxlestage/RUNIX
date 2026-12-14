@@ -380,6 +380,28 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             (Some(_), Some(_)) => say("use `runner:` or `machine:`, not both".to_owned()),
             _ => {}
         }
+        if let Some(model::Runner::Spec(spec)) = &job.runner {
+            for label in &spec.labels {
+                // `${{ matrix.* }}` is filled in later: the text around it is checked.
+                let mut bare = label.trim().to_owned();
+                while let (Some(start), Some(end)) = (bare.find("${{"), bare.find("}}")) {
+                    if end < start {
+                        break;
+                    }
+                    bare.replace_range(start..end + 2, "x");
+                }
+                let tag = !bare.is_empty()
+                    && bare.len() <= 64
+                    && bare
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'));
+                if !tag {
+                    say(format!(
+                        "runner: `{label}` is not a tag (letters, digits, `.`, `_`, `-` and `:`, 64 at most)"
+                    ));
+                }
+            }
+        }
         if job.steps.is_empty() {
             say("it has no step".to_owned());
         }
@@ -984,5 +1006,20 @@ mod services {
             };
             assert!(problems.contains(said), "{to}: {problems}");
         }
+    }
+}
+
+#[cfg(test)]
+mod labels {
+    #[test]
+    fn the_labels_of_a_runner_are_tags() {
+        let ok = "jobs:\n  b:\n    runner: { os: linux, labels: [gpu, 'cuda:${{ matrix.v }}'] }\n    matrix:\n      v: ['12.4']\n    steps:\n      - run: make\n";
+        assert!(crate::parse(ok).is_ok());
+        let bad = ok.replace("gpu,", "'two words',");
+        let problems = crate::parse(&bad).unwrap_err().problems().join("\n");
+        assert!(
+            problems.contains("runner: `two words` is not a tag"),
+            "{problems}"
+        );
     }
 }

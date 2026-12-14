@@ -1681,4 +1681,7 @@ pub struct AgentView {
     /// it is bound; none without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,
+    /// The tags its owner gave it (`runix agent run --tags gpu`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }

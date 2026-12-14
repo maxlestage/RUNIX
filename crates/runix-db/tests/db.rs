@@ -19,6 +19,7 @@ fn database() -> Option<Postgres> {
 
 fn profile() -> Profile {
     Profile {
+        tags: vec!["gpu".into(), "eu-west".into()],
         machine: Machine {
             name: "mac-mini".into(),
             platform: "macos".into(),

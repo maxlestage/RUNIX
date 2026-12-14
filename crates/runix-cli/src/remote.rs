@@ -529,6 +529,8 @@ pub struct AgentRun {
     pub keep: bool,
     /// The organisations it is reserved to; none: shared.
     pub organisations: Vec<String>,
+    /// Its tags, as given.
+    pub tags: Vec<String>,
     /// One job, then it leaves.
     pub ephemeral: bool,
 }
@@ -567,7 +569,14 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             None => return ExitCode::FAILURE,
         }
     };
-    let profile = runix_runner_agent::detect(&work);
+    let mut profile = runix_runner_agent::detect(&work);
+    profile.tags = match runix_runner_agent::tags(&options.tags) {
+        Ok(tags) => tags,
+        Err(e) => {
+            eprintln!("{} --tags: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let config = runix_runner::Config {
         server: options.server,
         token,
@@ -579,12 +588,17 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         organisations: options.organisations,
     };
     println!(
-        "{} agent {} · {} {} · pools [{}] · {} · {}",
+        "{} agent {} · {} {} · pools [{}]{} · {} · {}",
         paint.ok("●"),
         config.name,
         profile.machine.platform,
         profile.machine.architecture,
         profile.pools.join(", "),
+        if profile.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" · tags [{}]", profile.tags.join(", "))
+        },
         if options.ephemeral {
             "ephemeral: one job, then it leaves".to_owned()
         } else {
@@ -634,7 +648,14 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
     }
-    let profile = runix_runner_agent::detect(&work);
+    let mut profile = runix_runner_agent::detect(&work);
+    profile.tags = match runix_runner_agent::tags(&options.tags) {
+        Ok(tags) => tags,
+        Err(e) => {
+            eprintln!("{} --tags: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let config = runix_runner::Config {
         server: options.server,
         token,
@@ -4049,6 +4070,9 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         }
         if !a.organisations.is_empty() {
             state.push(format!("reserved to {}", a.organisations.join(", ")));
+        }
+        if !a.tags.is_empty() {
+            state.push(format!("tags {}", a.tags.join(", ")));
         }
         let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
         let machine = a.machine.as_ref().map_or(String::new(), |m| {
