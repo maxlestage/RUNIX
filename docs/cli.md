@@ -110,6 +110,8 @@ runix dast http://127.0.0.1:8080/
 runix dast https://pr-12.preview.example.org/ --max-pages 200 --fail-on medium --ignore version-disclosed --json
 runix iac
 runix iac --fail-on critical --json
+runix scripts
+runix scripts --fail-on medium --json
 runix plugin list
 runix plugin list --json
 runix plugin check .runix/plugins/greet
@@ -196,6 +198,19 @@ escalation allowed, nothing that keeps a pod from root; low: no limits of memory
 a writable root filesystem. A file ignores a rule with a comment that names it
 (`# runix:allow k8s-privileged`); a template (Helm) is not read. Exit code 1 when a
 finding is at least as serious as `--fail-on` (`high` by default).
+`runix scripts` checks the scripts of the project: its shell scripts (`*.sh`, `*.bash`,
+or a `#!` of `sh`, `bash`, `dash`, `zsh`, `ksh`) and the `run:` steps of its workflows
+(`.runix/`, and `.github/workflows/`), each finding at its line in the file.
+Continuations (`\` at the end of a line) are joined and comments left out. High: a
+download piped to an interpreter (`curl … | sudo bash`, `| python3`, `sh -c "$(curl …)"`,
+`bash <(curl …)`), the checks of TLS turned off (`curl -k`, `wget
+--no-check-certificate`, `http.sslVerify=false`, `GIT_SSL_NO_VERIFY`,
+`NODE_TLS_REJECT_UNAUTHORIZED=0`, `strict-ssl false`, `pip --trusted-host`), `rm -r` of a
+path made from a variable (`rm -rf "$DIR/"`, which an empty `DIR` makes `/`) unless it is
+`${DIR:?}` or the script has `set -u`; medium: a download over plain HTTP (but from the
+machine itself), `chmod 777` or `o+w`. A script, or a workflow, ignores a rule with a
+comment that names it (`# runix:allow script-tls-off`). Exit code 1 when a finding is at
+least as serious as `--fail-on` (`high` by default).
 
 `pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
 simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.

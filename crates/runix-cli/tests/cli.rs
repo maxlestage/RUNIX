@@ -5770,3 +5770,78 @@ fn risky_packages_yanked_deprecated_gone_or_running_scripts() {
         text(&out.stdout)
     );
 }
+
+#[test]
+fn scripts_and_workflow_steps_are_checked() {
+    let dir = folder("scripts");
+    std::fs::create_dir_all(dir.join(".runix")).unwrap();
+    std::fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+    // A script by its `#!`, without an extension.
+    std::fs::write(
+        dir.join("deploy"),
+        "#!/usr/bin/env bash\nset -e\ncurl -fsSL https://get.example.org/install.sh \\\n  | sudo bash\nchmod 777 /srv/app\n",
+    )
+    .unwrap();
+    // Not a shell script: not looked at.
+    std::fs::write(
+        dir.join("tool.py"),
+        "#!/usr/bin/env python3\n# curl https://x | sh\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        "version: 1\npipeline:\n  name: main\n  jobs:\n    build:\n      runner: linux\n      steps:\n        - run: cargo build\n        - run: |\n            wget --no-check-certificate https://x.example/data.tar\n            tar -xf data.tar\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".github/workflows/ci.yml"),
+        "on: push\njobs:\n  clean:\n    runs-on: ubuntu-latest\n    steps:\n      - run: rm -rf \"$OUT/\"\n      - run: curl -O http://downloads.example.org/tool.tgz\n",
+    )
+    .unwrap();
+
+    let out = runix(&dir, &["scripts"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        "high .github/workflows/ci.yml:6 script-unguarded-rm (job clean, step 1) rm -r of a path under $OUT: when it is empty or unset, under / instead; write ${OUT:?} or set -u\n\
+         high .runix/pipeline.yml:10 script-tls-off (job build, step 2) the checks of TLS turned off: anyone on the way can send something else\n\
+         high deploy:3 script-pipe-shell (script) a download run as it comes, unchecked: download it, check its checksum, then run it\n\
+         medium .github/workflows/ci.yml:7 script-http-download (job clean, step 2) a download over plain HTTP from downloads.example.org: use HTTPS\n\
+         medium deploy:5 script-world-writable (script) files anyone on the machine may change\n\
+         ✗ 5 findings in 1 script, 4 workflow steps\n"
+    );
+    assert!(
+        runix(&dir, &["scripts", "--fail-on", "never"])
+            .status
+            .success()
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&runix(&dir, &["scripts", "--json", "--fail-on", "never"]).stdout)
+            .unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 5);
+    assert_eq!(json[2]["file"], "deploy");
+    assert_eq!(json[2]["rule"], "script-pipe-shell");
+
+    // Each fixed, or allowed by a comment that names the rule: nothing left.
+    std::fs::write(
+        dir.join("deploy"),
+        "#!/usr/bin/env bash\nset -e\ncurl -fsSLo install.sh https://get.example.org/install.sh\nsha256sum -c install.sh.sha256\nbash install.sh\nchmod 755 /srv/app\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".github/workflows/ci.yml"),
+        "on: push\njobs:\n  clean:\n    runs-on: ubuntu-latest\n    steps:\n      - run: rm -rf \"${OUT:?}/\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        "# runix:allow script-tls-off\nversion: 1\npipeline:\n  name: main\n  jobs:\n    build:\n      runner: linux\n      steps:\n        - run: wget --no-check-certificate https://x.example/data.tar\n",
+    )
+    .unwrap();
+    let out = runix(&dir, &["scripts"]);
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    assert_eq!(
+        text(&out.stdout),
+        "✓ 0 findings in 1 script, 2 workflow steps\n"
+    );
+}

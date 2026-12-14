@@ -320,6 +320,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The scripts of the project: its shell scripts and the `run:` steps of its
+    /// workflows, checked for downloads piped to an interpreter, the checks of TLS
+    /// turned off, downloads over plain HTTP, files anyone may change, and `rm -r` of a
+    /// path made from a variable that may be empty. A script ignores a rule with a
+    /// comment `runix:allow RULE`. Exit code 1 when one is at least as serious as
+    /// --fail-on.
+    Scripts {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// critical, high, medium, low, or never.
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// What is wrong, and right, with this machine (an agent's needs), the workflow of
     /// the project, a server (--server: version, token, services, clock) and a database
     /// (--database: PostgreSQL, migrations). It only reads. Exit code 1 on a problem.
@@ -2884,29 +2901,78 @@ fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
 
 /// `runix iac`.
 fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
-    use runix_security::vulns::Severity;
-    let threshold = match fail_on {
-        "never" => None,
-        other => match Severity::parse(other).filter(|s| *s > Severity::Unknown) {
-            Some(s) => Some(s),
-            None => {
-                eprintln!(
-                    "{} --fail-on: critical, high, medium, low or never",
-                    paint.err("✗")
-                );
-                return ExitCode::FAILURE;
-            }
-        },
+    let Some(threshold) = threshold_of(fail_on, paint) else {
+        return ExitCode::FAILURE;
     };
     if !project.is_dir() {
         eprintln!("{} {}: not a folder", paint.err("✗"), project.display());
         return ExitCode::FAILURE;
     }
     let scan = runix_security::iac::scan(project);
-    let failing = threshold.is_some_and(|t| scan.findings.iter().any(|f| f.severity >= t));
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let looked = format!(
+        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}",
+        scan.dockerfiles,
+        plural(scan.dockerfiles),
+        scan.manifests,
+        plural(scan.manifests),
+        scan.compose,
+        plural(scan.compose),
+    );
+    findings(&scan.findings, threshold, &looked, json, paint)
+}
+
+/// `runix scripts`.
+fn scripts(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
+    let Some(threshold) = threshold_of(fail_on, paint) else {
+        return ExitCode::FAILURE;
+    };
+    if !project.is_dir() {
+        eprintln!("{} {}: not a folder", paint.err("✗"), project.display());
+        return ExitCode::FAILURE;
+    }
+    let scan = runix_security::scripts::scan(project);
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let looked = format!(
+        "{} script{}, {} workflow step{}",
+        scan.scripts,
+        plural(scan.scripts),
+        scan.steps,
+        plural(scan.steps),
+    );
+    findings(&scan.findings, threshold, &looked, json, paint)
+}
+
+/// The level of --fail-on (`Some(None)`: never), or `None` when it is no level.
+fn threshold_of(fail_on: &str, paint: &Paint) -> Option<Option<runix_security::vulns::Severity>> {
+    use runix_security::vulns::Severity;
+    match fail_on {
+        "never" => Some(None),
+        other => match Severity::parse(other).filter(|s| *s > Severity::Unknown) {
+            Some(s) => Some(Some(s)),
+            None => {
+                eprintln!(
+                    "{} --fail-on: critical, high, medium, low or never",
+                    paint.err("✗")
+                );
+                None
+            }
+        },
+    }
+}
+
+/// Findings in files, as text or JSON, and whether one is at the threshold.
+fn findings(
+    found: &[runix_security::iac::Finding],
+    threshold: Option<runix_security::vulns::Severity>,
+    looked: &str,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_security::vulns::Severity;
+    let failing = threshold.is_some_and(|t| found.iter().any(|f| f.severity >= t));
     if json {
-        let list: Vec<serde_json::Value> = scan
-            .findings
+        let list: Vec<serde_json::Value> = found
             .iter()
             .map(|f| {
                 serde_json::json!({
@@ -2917,7 +2983,7 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
             .collect();
         println!("{}", serde_json::Value::Array(list));
     } else {
-        for f in &scan.findings {
+        for f in found {
             let label = f.severity.name();
             let mark = match f.severity {
                 Severity::Critical | Severity::High => paint.err(label),
@@ -2939,15 +3005,9 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
             paint.ok("✓")
         };
         println!(
-            "{mark} {} finding{} in {} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}",
-            scan.findings.len(),
-            if scan.findings.len() == 1 { "" } else { "s" },
-            scan.dockerfiles,
-            if scan.dockerfiles == 1 { "" } else { "s" },
-            scan.manifests,
-            if scan.manifests == 1 { "" } else { "s" },
-            scan.compose,
-            if scan.compose == 1 { "" } else { "s" },
+            "{mark} {} finding{} in {looked}",
+            found.len(),
+            if found.len() == 1 { "" } else { "s" },
         );
     }
     if failing {
@@ -4880,6 +4940,11 @@ fn main() -> ExitCode {
             fail_on,
             json,
         } => iac(&project, &fail_on, json, &paint),
+        Command::Scripts {
+            project,
+            fail_on,
+            json,
+        } => scripts(&project, &fail_on, json, &paint),
         Command::Doctor {
             server,
             token,
