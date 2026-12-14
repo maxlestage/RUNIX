@@ -692,7 +692,7 @@ jobs:
 
 ## Monorepos
 
-RUNIX reads the Cargo and npm workspaces of the project: `runix affected --since main`
+RUNIX reads the Cargo, npm and Go workspaces of the project: `runix affected --since main`
 lists the packages a change touches, directly or through what depends on them, and
 `runix pipeline run --since main` runs only the jobs whose `packages` are touched (when
 in doubt, every job runs). On the server, a push received by the webhook does the same
@@ -707,4 +707,19 @@ jobs:
     steps:
       - checkout
       - run: cargo test -p runix-api
+```
+
+In a Go workspace, the packages are the modules its `go.work` uses (`use ./api`, or a
+`use ( … )` block), each named by its module path, and a module depends on those of the
+workspace its `go.mod` requires; a change to `go.work` or `go.work.sum` runs every job,
+one to the `go.mod` or `go.sum` of a module only what it touches.
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    packages: [example.com/acme/api]
+    steps:
+      - checkout
+      - run: go test ./api/...
 ```

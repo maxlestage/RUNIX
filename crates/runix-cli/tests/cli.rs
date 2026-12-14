@@ -893,6 +893,91 @@ fn a_change_runs_only_the_jobs_of_what_it_touches() {
 }
 
 #[test]
+fn a_go_workspace_runs_only_the_jobs_of_the_modules_a_change_touches() {
+    let dir = folder("monorepo-go");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let os = std::env::consts::OS;
+    for (path, text) in [
+        (
+            "go.work",
+            "go 1.22\n\nuse (\n\t./core\n\t./api\n\t./gen\n)\n".to_owned(),
+        ),
+        (
+            "core/go.mod",
+            "module example.com/acme/core\n\ngo 1.22\n".to_owned(),
+        ),
+        ("core/core.go", "package core\n".to_owned()),
+        (
+            "api/go.mod",
+            "module example.com/acme/api\n\ngo 1.22\n\nrequire example.com/acme/core v0.0.0\n"
+                .to_owned(),
+        ),
+        ("api/api.go", "package api\n".to_owned()),
+        (
+            "gen/go.mod",
+            "module example.com/acme/gen\n\ngo 1.22\n".to_owned(),
+        ),
+        ("gen/main.go", "package main\n".to_owned()),
+        (
+            ".runix/.gitignore",
+            "runs/\nartifacts/\ncache/\nbenchmarks/\n".to_owned(),
+        ),
+        (
+            ".runix/pipeline.yml",
+            format!(
+                "jobs:\n  api:\n    runner: {os}\n    packages: [example.com/acme/api]\n    steps:\n      - run: echo api\n  gen:\n    runner: {os}\n    packages: [example.com/acme/gen]\n    steps:\n      - run: echo gen\n"
+            ),
+        ),
+    ] {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "workspace"]);
+    // core changes: api requires it, gen does not.
+    std::fs::write(dir.join("core/core.go"), "package core\n\nfunc X() {}\n").unwrap();
+
+    let out = runix(&dir, &["affected"]);
+    let text = self::text(&out.stdout);
+    assert!(
+        text.contains("● example.com/acme/core changed")
+            && text.contains("○ example.com/acme/api depends on a change"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 package untouched: example.com/acme/gen"),
+        "{text}"
+    );
+    let out = runix(&dir, &["pipeline", "run", "--since", "HEAD"]);
+    let text = self::text(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("api passed"), "{text}");
+    assert!(
+        text.contains("gen skipped: not affected: no change touches example.com/acme/gen"),
+        "{text}"
+    );
+    // The workspace itself: everything runs.
+    std::fs::write(dir.join("go.work.sum"), "\n").unwrap();
+    let out = runix(&dir, &["pipeline", "run", "--since", "HEAD"]);
+    let text = self::text(&out.stdout);
+    assert!(
+        text.contains("every job runs: go.work.sum can touch every package"),
+        "{text}"
+    );
+    assert!(text.contains("gen passed"), "{text}");
+}
+
+#[test]
 fn benchmarks_run_against_the_real_code_and_compare_with_the_previous_one() {
     let dir = folder("bench");
     for name in ["scheduler", "machine", "api", "queue", "pipeline"] {

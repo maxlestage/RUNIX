@@ -2,8 +2,9 @@
 //!
 //! The packages of the repository and what they depend on are read from the
 //! repository itself: a Cargo workspace (its members, their `path` dependencies,
-//! `workspace = true` ones included) or an npm/pnpm/yarn workspace (its `workspaces`,
-//! the dependencies between them). From the files a change touches come the packages
+//! `workspace = true` ones included), an npm/pnpm/yarn workspace (its `workspaces`,
+//! the dependencies between them) or a Go workspace (the modules `go.work` uses, named
+//! by their module path, and the `require`s between them). From the files a change touches come the packages
 //! it changes, then, transitively, every package that depends on them.
 //!
 //! Conservative: when the impact of a change is uncertain (a file outside every
@@ -30,7 +31,7 @@ pub struct Package {
 /// The packages of a repository and their dependencies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Graph {
-    /// `cargo`, `npm`, or both.
+    /// `cargo`, `npm`, `go`, or several.
     pub kinds: Vec<String>,
     pub packages: Vec<Package>,
 }
@@ -296,11 +297,89 @@ fn npm(root: &Path, graph: &mut Graph) -> Result<(), String> {
     Ok(())
 }
 
+/// The directives of a `go.work` or `go.mod` file: each name with its arguments, one
+/// entry per line of a block (`require ( … )`), comments left out.
+fn go_directives(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut block: Option<String> = None;
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let words: Vec<String> = line
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c| c == '"' || c == '`').to_owned())
+            .collect();
+        if let Some(name) = &block {
+            if line == ")" {
+                block = None;
+            } else {
+                out.push((name.clone(), words));
+            }
+            continue;
+        }
+        let (name, rest) = words.split_first().expect("a line that is not empty");
+        if rest == ["("] {
+            block = Some(name.clone());
+        } else {
+            out.push((name.clone(), rest.to_vec()));
+        }
+    }
+    out
+}
+
+fn go(root: &Path, graph: &mut Graph) -> Result<(), String> {
+    let Ok(text) = fs::read_to_string(root.join("go.work")) else {
+        return Ok(());
+    };
+    let croot = canonical(root);
+    let mut found: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (directive, args) in go_directives(&text) {
+        let Some(dir) = args.first().filter(|_| directive == "use") else {
+            continue;
+        };
+        let dir = root.join(dir);
+        let path = dir.join("go.mod");
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("go.work uses {}: {e}", relative(root, &dir)))?;
+        let directives = go_directives(&text);
+        let Some(name) = directives
+            .iter()
+            .find(|(d, a)| d == "module" && !a.is_empty())
+            .map(|(_, a)| a[0].clone())
+        else {
+            return Err(format!("{}: no module", relative(root, &path)));
+        };
+        let requires = directives
+            .into_iter()
+            .filter(|(d, a)| d == "require" && !a.is_empty())
+            .map(|(_, a)| a[0].clone())
+            .collect();
+        let dir = relative(&croot, &canonical(&dir));
+        // A module outside the repository is not one of its packages.
+        if dir.starts_with('/') || dir.starts_with("..") || Path::new(&dir).is_absolute() {
+            continue;
+        }
+        found.push((dir, name, requires));
+    }
+    let names: BTreeSet<String> = found.iter().map(|(_, n, _)| n.clone()).collect();
+    for (dir, name, deps) in found {
+        let mut deps: Vec<String> = deps.into_iter().filter(|d| names.contains(d)).collect();
+        deps.sort();
+        deps.dedup();
+        graph.packages.push(Package { name, dir, deps });
+    }
+    graph.kinds.push("go".into());
+    Ok(())
+}
+
 /// The packages of the repository at `root`.
 pub fn detect(root: &Path) -> Result<Graph, String> {
     let mut graph = Graph::default();
     cargo(root, &mut graph)?;
     npm(root, &mut graph)?;
+    go(root, &mut graph)?;
     Ok(graph)
 }
 
@@ -308,7 +387,11 @@ pub fn detect(root: &Path) -> Result<Graph, String> {
 fn uncertain(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let at_root = !path.contains('/');
-    (at_root && matches!(name, "Cargo.toml" | "package.json"))
+    (at_root
+        && matches!(
+            name,
+            "Cargo.toml" | "package.json" | "go.work" | "go.work.sum"
+        ))
         || matches!(
             name,
             "Cargo.lock"
@@ -342,7 +425,7 @@ impl Graph {
             return Affected::everything("what changed is not known");
         };
         if self.packages.is_empty() {
-            return Affected::everything("no workspace (Cargo or npm) was found");
+            return Affected::everything("no workspace (Cargo, npm or Go) was found");
         }
         let mut direct = BTreeSet::new();
         for path in changed {
@@ -586,6 +669,120 @@ mod tests {
         let mut plan = runix_workflow::plan(&workflow, &Default::default());
         apply(&mut plan, &graph, &graph.affected(None));
         assert!(plan.jobs.iter().all(|j| j.skip.is_none()));
+    }
+
+    #[test]
+    fn a_go_workspace_as_go_itself_reads_it() {
+        let root = repo(
+            "go",
+            &[
+                (
+                    "go.work",
+                    "go 1.22\n\n// The modules of the repository.\nuse (\n\t./core\n\t./api // the service\n\t\"./tools/gen\"\n)\nuse ./web\n",
+                ),
+                ("core/go.mod", "module example.com/acme/core\n\ngo 1.22\n"),
+                (
+                    "core/core.go",
+                    "package core\n\nfunc Name() string { return \"core\" }\n",
+                ),
+                (
+                    "api/go.mod",
+                    "module example.com/acme/api\n\ngo 1.22\n\nrequire example.com/acme/core v0.0.0\n",
+                ),
+                (
+                    "api/api.go",
+                    "package api\n\nimport \"example.com/acme/core\"\n\nfunc Name() string { return \"api of \" + core.Name() }\n",
+                ),
+                (
+                    "web/go.mod",
+                    "module example.com/acme/web\n\ngo 1.22\n\nrequire (\n\texample.com/acme/api v0.0.0\n\texample.com/acme/core v0.0.0 // indirect\n)\n",
+                ),
+                (
+                    "web/main.go",
+                    "package main\n\nimport \"example.com/acme/api\"\n\nfunc main() { println(api.Name()) }\n",
+                ),
+                (
+                    "tools/gen/go.mod",
+                    "module example.com/acme/gen\n\ngo 1.22\n",
+                ),
+                ("tools/gen/main.go", "package main\n\nfunc main() {}\n"),
+                // Not used by the workspace.
+                ("old/go.mod", "module example.com/acme/old\n\ngo 1.22\n"),
+            ],
+        );
+        let graph = detect(&root).unwrap();
+        assert_eq!(graph.kinds, ["go"]);
+        let names: Vec<(&str, &str, Vec<String>)> = graph
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.dir.as_str(), p.deps.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("example.com/acme/core", "core", vec![]),
+                (
+                    "example.com/acme/api",
+                    "api",
+                    vec!["example.com/acme/core".to_string()]
+                ),
+                ("example.com/acme/gen", "tools/gen", vec![]),
+                (
+                    "example.com/acme/web",
+                    "web",
+                    vec![
+                        "example.com/acme/api".to_string(),
+                        "example.com/acme/core".to_string()
+                    ]
+                ),
+            ]
+        );
+        let a = graph.affected(Some(&changed(&["core/core.go"])));
+        assert_eq!(
+            a.dependents,
+            BTreeSet::from(["example.com/acme/api".into(), "example.com/acme/web".into()])
+        );
+        assert!(!a.touches("example.com/acme/gen"));
+        let a = graph.affected(Some(&changed(&["api/go.sum"])));
+        assert_eq!(
+            a.direct,
+            BTreeSet::from(["example.com/acme/api".to_string()])
+        );
+        for path in ["go.work", "go.work.sum", "old/go.mod"] {
+            assert!(
+                graph.affected(Some(&changed(&[path]))).all.is_some(),
+                "{path}"
+            );
+        }
+        // The same modules as Go's own, which builds the workspace from them.
+        let go = |args: &[&str]| {
+            std::process::Command::new("go")
+                .args(args)
+                .current_dir(&root)
+                .env("GOPROXY", "off")
+                .env("GOTOOLCHAIN", "local")
+                .output()
+        };
+        match go(&["list", "-m"]) {
+            Ok(out) => {
+                assert!(out.status.success(), "{out:?}");
+                let mut listed: Vec<String> = String::from_utf8(out.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                listed.sort();
+                let mut ours: Vec<String> = graph.packages.iter().map(|p| p.name.clone()).collect();
+                ours.sort();
+                assert_eq!(listed, ours);
+                // web runs with api and core of the workspace, not of anywhere else.
+                let out = go(&["run", "./web"]).unwrap();
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(String::from_utf8_lossy(&out.stderr), "api of core\n");
+            }
+            Err(e) => eprintln!("skipped: no go here ({e})"),
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
