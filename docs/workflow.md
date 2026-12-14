@@ -692,7 +692,7 @@ jobs:
 
 ## Monorepos
 
-RUNIX reads the Cargo, npm and Go workspaces and the Maven reactor of the project: `runix affected --since main`
+RUNIX reads the Cargo, npm, Go and uv workspaces and the Maven reactor of the project: `runix affected --since main`
 lists the packages a change touches, directly or through what depends on them, and
 `runix pipeline run --since main` runs only the jobs whose `packages` are touched (when
 in doubt, every job runs). On the server, a push received by the webhook does the same
@@ -739,4 +739,21 @@ jobs:
     steps:
       - checkout
       - run: mvn -B -pl :api -am verify
+```
+
+In a Python workspace of uv, the packages are the members of `[tool.uv.workspace]`
+(`members` and `exclude`, with the root when it is a project itself), each named by its
+project name as Python packaging compares them (`Acme_Core` is `acme-core`); a member
+depends on the members among its `dependencies`, its extras
+(`[project.optional-dependencies]`) and its `[dependency-groups]`. A change to the root
+`pyproject.toml`, to `uv.lock` or to a `.python-version` runs every job.
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    packages: [acme-api]
+    steps:
+      - checkout
+      - run: uv run --package acme-api pytest packages/api
 ```

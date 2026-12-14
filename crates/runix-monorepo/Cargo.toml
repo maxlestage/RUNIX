@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "Monorepo intelligence for RUNIX: the packages of a Cargo, npm, Go or Maven workspace and their dependencies, the ones a change really touches (transitively), conservatively."
+description = "Monorepo intelligence for RUNIX: the packages of a Cargo, npm, Go, Maven or uv workspace and their dependencies, the ones a change really touches (transitively), conservatively."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
