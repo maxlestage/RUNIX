@@ -114,8 +114,14 @@ enum Outgoing {
         token: String,
         marker: String,
         body: String,
+        /// What is added to its end when its turn comes (what may take time, such as
+        /// asking OSV), so the comments still go out in order.
+        then: Option<Then>,
     },
 }
+
+/// The end of a comment, made when it goes out.
+pub(crate) type Then = Box<dyn FnOnce() -> String + Send>;
 
 /// The statuses go out one after the other, in the order they were made: a commit
 /// never shows pending after its result.
@@ -146,8 +152,12 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
             url,
             token,
             marker,
-            body,
+            mut body,
+            then,
         } => {
+            if let Some(then) = then {
+                body.push_str(&then());
+            }
             if let Err(e) = deliver_comment(agent, &url, &token, &marker, &body) {
                 tracing::warn!("comment not written to {url}: {e}");
             }
@@ -220,6 +230,17 @@ pub(crate) fn send(forge: &Forge, url: &str, status: Status) {
 
 /// The comment of a pipeline on its pull request, after those made before it.
 pub(crate) fn comment(forge: &Forge, url: &str, pipeline: &str, body: String) {
+    comment_then(forge, url, pipeline, body, None);
+}
+
+/// The same, its end made when it goes out.
+pub(crate) fn comment_then(
+    forge: &Forge,
+    url: &str,
+    pipeline: &str,
+    body: String,
+    then: Option<Then>,
+) {
     let Some(token) = forge.token.clone() else {
         return;
     };
@@ -229,6 +250,7 @@ pub(crate) fn comment(forge: &Forge, url: &str, pipeline: &str, body: String) {
             token,
             marker: marker(pipeline),
             body,
+            then,
         });
     }
 }
