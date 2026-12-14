@@ -1576,7 +1576,7 @@ pub(crate) async fn pipeline(
     let compared = v.replay_of.and_then(|o| {
         let original = inner.pipelines.iter().find(|p| p.id == o)?;
         let replay = inner.pipelines.iter().find(|p| p.id == id)?;
-        Some(crate::replay::comparison(original, replay))
+        Some(crate::replay::comparison(original, replay, &server.store))
     });
     if let Some(c) = compared {
         let _ = write!(

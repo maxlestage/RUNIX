@@ -51,6 +51,25 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   one is used (until then, both are accepted: a renewal whose answer was lost locks no
   agent out, a restart of the server neither). A revoked agent is refused with either.
   `GET /api/v1/agents` says when each renewed its secret last (`renewed_at`).
+- **HTTPS and mutual TLS**: `runix server --tls-cert server.pem --tls-key server.key`
+  serves HTTPS itself (TLS 1.2 and 1.3, rustls); `--agent-ca agents-ca.pem` then
+  requires of every request of the protocol of the agents (registering, renewing,
+  leaving, heartbeats, jobs, artifacts) a client certificate signed by that authority:
+  without one, 403 (`an agent presents a certificate signed by the authority of the
+  agents of this server (mutual TLS)`), whatever secret or token it holds; one of
+  another authority fails the handshake. An agent that registers with a certificate is
+  bound to it (its SHA-256, kept in PostgreSQL; `certificate` in `GET /api/v1/agents`):
+  its secret with another certificate, even of the same authority, is refused (`the agent
+  … is bound to the certificate it registered with`); with a new certificate, it
+  registers again. People and tools need no certificate: their token is their
+  credential. An agent (and the `runix` command) trusts the authority of
+  the server named by `RUNIX_TLS_CA`, and presents `RUNIX_TLS_CERT` with its key
+  `RUNIX_TLS_KEY` (PEM files):
+
+  ```sh
+  RUNIX_TLS_CA=ca.pem RUNIX_TLS_CERT=agent.pem RUNIX_TLS_KEY=agent.key \
+    runix runner run --server https://ci.example.org:7878
+  ```
 - **Ephemeral agents** (`runix runner run --ephemeral`) take one job, then leave: the
   server forgets them as agents (the jobs they ran keep their name) and refuses their
   secret, saying they left, after a restart too (PostgreSQL keeps it).
@@ -291,6 +310,15 @@ of the server. The other agents are shared: they take every job, and the jobs of
 organisations are placed among them alone; one no shared machine can take waits and says
 which are reserved (`acme-box: reserved to acme`). `GET /api/v1/agents` and the web
 interface say what each agent is reserved to.
+
+`--tags gpu,eu-west` (on `agent run`, `register` and `install`) gives it tags: what no
+detection tells, a GPU, a region, a big disk. Each is letters, digits, `.`, `_`, `-` or
+`:`, 64 at most; the server refuses any other. A job whose `runner: { labels: [gpu] }`
+names tags is only given to a machine that has them all; the others say why it is not
+theirs (`linux-01: no tag gpu (it has none)`), and `runix pipeline inspect --here` says
+it of this machine. A machine with tags still takes the jobs that name none.
+`runix agent list` and `GET /api/v1/agents` (`tags`) say the tags of each agent; when
+they change, the agent registers again.
 
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
 `runix agent list` says each agent, online or not, paused, reserved, its jobs, and what

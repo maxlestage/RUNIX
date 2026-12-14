@@ -110,6 +110,7 @@ fn http() -> ureq::Agent {
 
 fn profile() -> Profile {
     Profile {
+        tags: Vec::new(),
         machine: Machine {
             name: "builder".into(),
             platform: "linux".into(),

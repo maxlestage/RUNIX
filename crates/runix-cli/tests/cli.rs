@@ -4869,6 +4869,406 @@ fn ephemeral_runners_each_run_one_job_then_leave() {
 }
 
 #[test]
+fn a_job_with_labels_runs_only_on_a_runner_with_those_tags() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-tags-token-0123456789";
+    let dir = folder("tags");
+    let work = dir.join("agent-work");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str], dir: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // `train` needs a machine tagged gpu; `lint` runs on any.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  train:\n    runner: {{ os: {os}, labels: [gpu] }}\n    steps:\n      - run: echo trained where the gpu is\n  lint:\n    runner: {os}\n    steps:\n      - run: echo linted anywhere\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    // This machine has no tag: the plan says so, job by job.
+    let out = bin()
+        .args(["pipeline", "inspect", "--here"])
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let inspect = text(&out.stdout);
+    assert!(
+        inspect.contains(&format!("train  {os} · gpu · real")),
+        "{inspect}"
+    );
+    assert!(inspect.contains(": no tag gpu (it has none)"), "{inspect}");
+    let (code, out, err) = with_token(&["pipeline", "submit"], &app);
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    let ephemeral = |name: &str, tags: &[&str]| {
+        let mut command = bin();
+        command
+            .args(["runner", "run", "--ephemeral", "--name", name])
+            .args(["--server", &address])
+            .arg("--work")
+            .arg(&work)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null());
+        for tag in tags {
+            command.args(["--tags", tag]);
+        }
+        let out = command.output().unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    // A tag that cannot be one is refused before anything.
+    let (code, out, err) = ephemeral("odd", &["two words"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("--tags: `two words` is not a tag"), "{err}");
+    // A machine without tags is given lint, never train, though it comes first.
+    let (code, out, err) = ephemeral("plain", &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(" · lint (attempt 1)"), "{out}");
+    assert!(!out.contains(" · train (attempt 1)"), "{out}");
+    // The machine tagged gpu takes train.
+    let (code, out, err) = ephemeral("tagged", &["gpu,eu-west"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(" · tags [gpu, eu-west] · "), "{out}");
+    assert!(out.contains(" · train (attempt 1)"), "{out}");
+    let (code, log, err) = with_token(&["pipeline", "logs", "1"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(log.contains("trained where the gpu is"), "{log}");
+    assert!(log.contains("linted anywhere"), "{log}");
+    let (code, out, err) = with_token(&["pipeline", "list"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(" · passed · 2 jobs"), "{out}");
+
+    // The server lists the tags of an agent, which it registered with.
+    let kept = dir.join("kept-work");
+    let (code, out, err) = with_token(
+        &[
+            "runner",
+            "register",
+            "--name",
+            "gpu-box",
+            "--tags",
+            "gpu",
+            "--work",
+            kept.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, list, err) = with_token(&["runner", "list"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        list.contains(" gpu-box · ") && list.contains(", tags gpu"),
+        "{list}"
+    );
+    let (code, json, err) = with_token(&["runner", "list", "--json"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    let agents: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(agents[0]["tags"], serde_json::json!(["gpu"]), "{json}");
+    drop(server);
+}
+
+/// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
+struct Authority {
+    params: rcgen::CertificateParams,
+    key: rcgen::KeyPair,
+    pem: String,
+}
+
+impl Authority {
+    fn new(name: &str) -> Authority {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let pem = params.self_signed(&key).unwrap().pem();
+        Authority { params, key, pem }
+    }
+
+    /// A certificate and its key, in PEM.
+    fn sign(&self, name: &str, server: bool) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let names = if server {
+            vec!["127.0.0.1".to_owned(), "localhost".to_owned()]
+        } else {
+            Vec::new()
+        };
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.extended_key_usages = vec![if server {
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth
+        } else {
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth
+        }];
+        let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+}
+
+#[test]
+fn agents_present_a_certificate_to_a_server_over_mutual_tls() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-mtls-token-0123456789";
+    let dir = folder("mtls");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let authority = Authority::new("RUNIX test authority");
+    let ca = write("ca.pem", &authority.pem);
+    let (cert, key) = authority.sign("runix server", true);
+    let (server_cert, server_key) = (write("server.pem", &cert), write("server.key", &key));
+    let (cert, key) = authority.sign("agent box", false);
+    let (agent_cert, agent_key) = (write("agent.pem", &cert), write("agent.key", &key));
+    // Another certificate of the same authority.
+    let (cert, key) = authority.sign("agent other", false);
+    let (other_cert, other_key) = (write("other.pem", &cert), write("other.key", &key));
+    // A certificate of another authority.
+    let (cert, key) = Authority::new("someone else").sign("intruder", false);
+    let (rogue_cert, rogue_key) = (write("rogue.pem", &cert), write("rogue.key", &key));
+
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--tls-cert"])
+            .arg(&server_cert)
+            .arg("--tls-key")
+            .arg(&server_key)
+            .arg("--agent-ca")
+            .arg(&ca)
+            .arg("--data")
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = std::io::BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("https://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let agents_line = lines.next().unwrap().unwrap();
+    assert!(
+        agents_line.contains("RUNIX_TLS_CERT, RUNIX_TLS_KEY: mutual TLS"),
+        "{agents_line}"
+    );
+    // The command, trusting the authority of the server, with a certificate or not.
+    let runix = |args: &[&str], cwd: &Path, certificate: Option<(&Path, &Path)>| {
+        let mut command = bin();
+        command
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(cwd)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .env("RUNIX_TLS_CA", &ca)
+            .env_remove("RUNIX_TLS_CERT")
+            .env_remove("RUNIX_TLS_KEY")
+            .stdin(Stdio::null());
+        if let Some((cert, key)) = certificate {
+            command
+                .env("RUNIX_TLS_CERT", cert)
+                .env("RUNIX_TLS_KEY", key);
+        }
+        let out = command.output().unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let work = dir.join("work");
+
+    // Without the authority of the server: its certificate is not trusted.
+    let out = bin()
+        .args(["runner", "list", "--server", &address])
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .env_remove("RUNIX_TLS_CA")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    // A person needs no certificate: the token is enough.
+    let (code, list, err) = runix(&["runner", "list"], &dir, None);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(list, "no agent\n");
+
+    // An agent without a certificate is refused, whatever its token.
+    let register = |certificate| {
+        runix(
+            &[
+                "runner",
+                "register",
+                "--name",
+                "box",
+                "--work",
+                work.to_str().unwrap(),
+            ],
+            &dir,
+            certificate,
+        )
+    };
+    let (code, out, err) = register(None);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        err.contains("an agent presents a certificate signed by the authority of the agents of this server (mutual TLS)"),
+        "{err}"
+    );
+    // One of another authority does not even get through the handshake.
+    let (code, out, err) = register(Some((&rogue_cert, &rogue_key)));
+    assert_eq!(code, Some(1), "{out}");
+    assert!(!err.is_empty());
+    let (code, list, err) = runix(&["runner", "list"], &dir, None);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(list, "no agent\n");
+
+    // Registered with its certificate, an agent is bound to it: its identity (its
+    // secret) with another certificate, even of the same authority, is refused.
+    let kept = dir.join("kept");
+    let (code, out, err) = runix(
+        &[
+            "runner",
+            "register",
+            "--name",
+            "keeper",
+            "--work",
+            kept.to_str().unwrap(),
+        ],
+        &dir,
+        Some((&agent_cert, &agent_key)),
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = runix(
+        &[
+            "runner",
+            "run",
+            "--name",
+            "keeper",
+            "--work",
+            kept.to_str().unwrap(),
+        ],
+        &dir,
+        Some((&other_cert, &other_key)),
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        err.contains("the agent keeper is bound to the certificate it registered with"),
+        "{err}"
+    );
+    let (code, list, err) = runix(&["runner", "list", "--json"], &dir, None);
+    assert_eq!(code, Some(0), "{err}");
+    let agents: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let bound = agents[0]["certificate"].as_str().unwrap_or_default();
+    assert_eq!(bound.len(), 64, "{list}");
+    let (code, _, err) = runix(&["runner", "revoke", "keeper", "--yes"], &dir, None);
+    assert_eq!(code, Some(0), "{err}");
+
+    // With its certificate, an agent registers, takes a job and runs it.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  hello:\n    runner: {}\n    steps:\n      - run: echo hello over mutual TLS\n",
+            std::env::consts::OS
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let (code, out, err) = runix(&["pipeline", "submit"], &app, None);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = runix(
+        &[
+            "runner",
+            "run",
+            "--ephemeral",
+            "--name",
+            "box",
+            "--work",
+            work.to_str().unwrap(),
+        ],
+        &dir,
+        Some((&agent_cert, &agent_key)),
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(" · hello (attempt 1)"), "{out}");
+    let (code, log, err) = runix(&["pipeline", "logs", "1"], &dir, None);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(log.contains("hello over mutual TLS"), "{log}");
+    drop(server);
+}
+
+#[test]
 fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline() {
     use std::io::BufRead;
     use std::process::Stdio;

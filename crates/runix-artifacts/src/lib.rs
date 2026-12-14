@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 mod bucket;
 pub mod bundle;
+pub mod diff;
 mod hashes;
 mod mirror;
 pub mod transfer;

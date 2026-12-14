@@ -713,6 +713,18 @@ enum Command {
         /// `never`. The one it renewed is refused once it used the new one.
         #[arg(long, default_value = "24h")]
         renew_agent_credentials: String,
+        /// Serve HTTPS with this certificate chain (PEM, the server's first), its key in
+        /// --tls-key.
+        #[arg(long, requires = "tls_key", value_name = "PEM")]
+        tls_cert: Option<PathBuf>,
+        /// The private key of --tls-cert (PEM).
+        #[arg(long, requires = "tls_cert", value_name = "PEM")]
+        tls_key: Option<PathBuf>,
+        /// Mutual TLS for the agents: every request of their protocol presents a
+        /// certificate signed by this authority (PEM), or is refused, whatever secret
+        /// it holds (with --tls-cert).
+        #[arg(long, requires = "tls_cert", value_name = "PEM")]
+        agent_ca: Option<PathBuf>,
         /// The token (better: RUNIX_TOKEN, which stays out of the list of processes).
         #[arg(long)]
         token: Option<String>,
@@ -2195,6 +2207,10 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
         /// Ephemeral: registered with the token, it takes one job, runs it in a folder
         /// of its own, reports it, removes that folder and leaves the server, which
         /// refuses its secret from then on. No identity is kept.
@@ -2224,6 +2240,10 @@ pub(crate) enum AgentCommand {
         /// Reserve it to these organisations: it takes their jobs only.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
     },
     /// Install the agent as a service of this machine, started with it and again when it
     /// stops: a unit of systemd on Linux (of the user; of the system with --system), a
@@ -2252,6 +2272,10 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
         /// A service of the system (Linux, as root) rather than of the user.
         #[arg(long)]
         system: bool,
@@ -4685,6 +4709,7 @@ fn main() -> ExitCode {
                     work,
                     keep,
                     organisations,
+                    tags,
                     system,
                     start,
                 },
@@ -4697,6 +4722,7 @@ fn main() -> ExitCode {
                 work,
                 keep,
                 organisations,
+                tags,
                 system,
                 start,
             },
@@ -4715,6 +4741,7 @@ fn main() -> ExitCode {
                     work,
                     keep,
                     organisations,
+                    tags,
                     ephemeral,
                 },
         } => remote::agent_run(
@@ -4726,6 +4753,7 @@ fn main() -> ExitCode {
                 work,
                 keep,
                 organisations,
+                tags,
                 ephemeral,
             },
             &paint,
@@ -4739,6 +4767,7 @@ fn main() -> ExitCode {
                     capacity,
                     work,
                     organisations,
+                    tags,
                 },
         } => remote::agent_register(
             remote::AgentRun {
@@ -4749,6 +4778,7 @@ fn main() -> ExitCode {
                 work,
                 keep: false,
                 organisations,
+                tags,
                 ephemeral: false,
             },
             &paint,
@@ -5314,6 +5344,9 @@ fn main() -> ExitCode {
             listen,
             offline_after,
             renew_agent_credentials,
+            tls_cert,
+            tls_key,
+            agent_ca,
             token,
             database,
             webhook_secret,
@@ -5376,6 +5409,14 @@ fn main() -> ExitCode {
                 listen,
                 offline_after,
                 renew_agent_credentials,
+                tls: match (tls_cert, tls_key) {
+                    (Some(cert), Some(key)) => Some(runix_api::tls::Tls {
+                        cert,
+                        key,
+                        agent_ca,
+                    }),
+                    _ => None,
+                },
                 token,
                 database,
                 webhook_secret,

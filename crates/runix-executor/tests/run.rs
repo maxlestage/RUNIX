@@ -357,6 +357,7 @@ fn every_run_is_recorded_and_a_retry_reuses_what_passed() {
 fn profile(platform: &str, arch: &str, caps: &[&'static str]) -> runix_runner_agent::Profile {
     use runix_runner_agent::{Capability, Machine, Profile};
     Profile {
+        tags: Vec::new(),
         machine: Machine {
             name: "box".into(),
             platform: platform.into(),

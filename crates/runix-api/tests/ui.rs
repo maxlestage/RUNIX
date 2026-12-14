@@ -79,6 +79,7 @@ fn sign_in(server: &str, token: &str) -> (u16, Option<String>) {
 
 fn profile() -> Profile {
     Profile {
+        tags: Vec::new(),
         machine: Machine {
             name: "box".into(),
             platform: "linux".into(),
