@@ -17,6 +17,7 @@ pub mod image;
 pub mod leaks;
 pub mod licenses;
 pub mod outdated;
+pub mod scripts;
 pub mod vulns;
 
 use base64::Engine;

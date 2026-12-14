@@ -82,7 +82,7 @@ fn is_dockerfile(name: &str) -> bool {
 }
 
 /// The rules a file ignores (`runix:allow RULE`, in a comment).
-fn allowed(text: &str) -> Vec<String> {
+pub(crate) fn allowed(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| l.split_once('#').map(|(_, c)| c))
         .filter_map(|c| c.split_once("runix:allow").map(|(_, r)| r))
