@@ -609,6 +609,7 @@ runix env rollback production --server http://127.0.0.1:7878
 runix env lock production --server http://127.0.0.1:7878
 runix env unlock production --server http://127.0.0.1:7878
 runix env set preview --server http://127.0.0.1:7878 --deploy "./preview-up.sh" --check "./preview-check.sh" --preview-url "https://pr-{number}.preview.example.org" --preview-destroy "./preview-down.sh" --preview-expires 72h
+runix env set preview --server http://127.0.0.1:7878 --deploy "./preview-up.sh" --preview-url "https://pr-{number}.preview.example.org" --preview-destroy "./preview-down.sh" --preview-service "db=postgres:16-alpine,port=5432,env=POSTGRES_PASSWORD=preview,ready=pg_isready -U postgres" --preview-service "cache=redis:7-alpine,port=6379"
 runix env previews --server http://127.0.0.1:7878
 ```
 
@@ -622,6 +623,18 @@ the preview is destroyed when the pull request is closed, merged or not, or once
 `--preview-expires` has passed since it was deployed. A pull request from a fork is
 never deployed. `runix env previews` lists the previews there are, their addresses and
 when they expire.
+
+`--preview-service NAME=IMAGE[,port=N][,env=KEY=VALUE]…[,ready=COMMAND]` (again for
+each) gives every preview a service of its own: a database, a cache, any image. Before
+the preview is deployed, its container (`runix-preview-pr-{number}-NAME`, labelled
+`runix.preview`) is started on the machine of the deployment, which needs Docker, unless
+it already runs: a preview deployed again keeps it, and its data. Its `port` is
+published on 127.0.0.1, at a port Docker chooses, and the deploy and check commands find
+it at `RUNIX_PREVIEW_{NAME}_HOST` and `RUNIX_PREVIEW_{NAME}_PORT` (`NAME` in capitals,
+`-` as `_`); `ready` runs in it until it succeeds, two minutes at most, or the preview
+fails with the last lines of the service. When the preview is destroyed, its command
+runs, then its services are removed, whatever that command said. Not with a plugin, nor
+on Windows. `runix env show` lists them.
 
 A release is signed when it is published (Ed25519): the server signs its version,
 repository, commit, pipeline, date of publication and the checksum of every file.
