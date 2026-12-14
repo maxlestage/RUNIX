@@ -1316,11 +1316,15 @@ fn clone(
     credential: Option<&credentials::GitCredential>,
     into: &Path,
 ) -> Result<(), String> {
+    // Its key and the hosts it trusts, over SSH, removed once the clone is done.
+    let prepared = credential
+        .map(credentials::GitCredential::prepare)
+        .transpose()?;
     let git = |args: &[&str], cwd: Option<&Path>| -> Result<(), String> {
         let mut cmd = Command::new("git");
         cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
-        if let Some(credential) = credential {
-            cmd.envs(credential.environment());
+        if let Some(prepared) = &prepared {
+            cmd.envs(prepared.environment().iter().map(|(k, v)| (k, v)));
         }
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
