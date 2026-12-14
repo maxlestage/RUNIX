@@ -99,6 +99,7 @@ fn a_replay_runs_the_same_commit_and_says_what_differs() {
       runner: {os}
       steps:
         - run: mkdir -p out && od -An -N16 -tx1 /dev/urandom > out/stamp.txt
+        - run: mkdir -p pkg && echo "built at $(od -An -N8 -tx1 /dev/urandom)" > pkg/built.txt && echo same > pkg/README && tar czf out/pkg.tar.gz -C pkg .
         - artifact: {{ upload: out, name: clock }}
 "#
         ),
@@ -212,9 +213,29 @@ fn a_replay_runs_the_same_commit_and_says_what_differs() {
     assert_eq!(steady.verdict, Verdict::Identical, "{steady:?}");
     let clock = c.jobs.iter().find(|j| j.id == "clock").unwrap();
     assert_eq!(clock.verdict, Verdict::Different);
+    // Where they differ, from the files the server keeps: the line of a text, the entry
+    // of an archive and its line.
+    let said = |path: &str| {
+        clock
+            .differences
+            .iter()
+            .find(|d| d.starts_with(&format!("artifact {path}: sha256 ")))
+            .unwrap_or_else(|| panic!("{path}: {clock:?}"))
+            .clone()
+    };
+    let stamp = said("clock/stamp.txt");
     assert!(
-        clock.differences[0].starts_with("artifact clock/stamp.txt: sha256 "),
-        "{clock:?}"
+        stamp.contains(" · line 1 of 1: `") && stamp.ends_with("(the only line that differs)"),
+        "{stamp}"
+    );
+    let pkg = said("clock/pkg.tar.gz");
+    assert!(
+        pkg.contains(" · archive: 1 of 3 entries changed (./built.txt)"),
+        "{pkg}"
+    );
+    assert!(
+        pkg.contains("./built.txt: line 1 of 1: `built at "),
+        "{pkg}"
     );
     // Unknown pipeline.
     assert_eq!(

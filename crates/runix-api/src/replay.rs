@@ -3,7 +3,9 @@
 //! job by job: the same result? the same artifacts, byte for byte (by SHA-256)? and,
 //! for context, which tools or system changed on the machine that ran it. The toolchains
 //! of its jobs are installed at the versions the original was given, not at what
-//! `lts` or `22` means by then.
+//! `lts` or `22` means by then. An artifact that differs says where, from the files the
+//! server keeps: its first line that differs, the entries of an archive that changed
+//! (or only their date), or its first byte that differs.
 
 use std::collections::BTreeMap;
 
@@ -48,8 +50,29 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
-/// One job of a replay against the same job of the original.
-pub(crate) fn compare_job(original: &JobView, replay: &JobView) -> JobComparison {
+/// Where the files of these two SHA-256 differ, read from `store` (each up to
+/// [`runix_artifacts::diff::LIMIT`]); none when one of them is not there to read.
+pub(crate) fn explained(
+    store: &runix_artifacts::Store,
+    before: &str,
+    after: &str,
+) -> Option<String> {
+    let read = |sha: &str| -> Option<Vec<u8>> {
+        if store.size(sha)? > runix_artifacts::diff::LIMIT {
+            return None;
+        }
+        std::fs::read(store.checked(sha).ok()?).ok()
+    };
+    runix_artifacts::diff::explain(&read(before)?, &read(after)?)
+}
+
+/// One job of a replay against the same job of the original; `explain` says where two
+/// files (by their SHA-256) differ, when it can.
+pub(crate) fn compare_job(
+    original: &JobView,
+    replay: &JobView,
+    explain: &dyn Fn(&str, &str) -> Option<String>,
+) -> JobComparison {
     let (JobState::Done(before), JobState::Done(after)) = (&original.state, &replay.state) else {
         return JobComparison {
             id: replay.id.clone(),
@@ -74,9 +97,10 @@ pub(crate) fn compare_job(original: &JobView, replay: &JobView) -> JobComparison
             Some(other) if other != sha => {
                 same = false;
                 differences.push(format!(
-                    "artifact {path}: sha256 {} → {}",
+                    "artifact {path}: sha256 {} → {}{}",
                     short(sha),
-                    short(other)
+                    short(other),
+                    explain(sha, other).map_or(String::new(), |why| format!(" · {why}"))
                 ));
             }
             None => {
@@ -138,14 +162,18 @@ pub(crate) fn compare_job(original: &JobView, replay: &JobView) -> JobComparison
     }
 }
 
-/// A replay against its original.
-pub(crate) fn comparison(original: &Pipeline, replay: &Pipeline) -> Comparison {
+/// A replay against its original, its artifacts that differ read from `store`.
+pub(crate) fn comparison(
+    original: &Pipeline,
+    replay: &Pipeline,
+    store: &runix_artifacts::Store,
+) -> Comparison {
     let (a, b) = (view(original), view(replay));
     let jobs: Vec<JobComparison> = a
         .jobs
         .iter()
         .zip(&b.jobs)
-        .map(|(x, y)| compare_job(x, y))
+        .map(|(x, y)| compare_job(x, y, &|a, b| explained(store, a, b)))
         .collect();
     let reproducible = if jobs.iter().any(|j| j.verdict == Verdict::Pending) {
         None
@@ -249,13 +277,18 @@ pub(crate) async fn compare(
     else {
         return refuse(StatusCode::BAD_REQUEST, "this pipeline is not a replay").into_response();
     };
-    Json(comparison(original, replay)).into_response()
+    Json(comparison(original, replay, &server.store)).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use runix_runner::protocol::{StoredArtifact, StoredFile, Tool};
+
+    /// Files the server does not hold: no detail.
+    fn none(_: &str, _: &str) -> Option<String> {
+        None
+    }
 
     fn job(state: JobState, files: &[(&str, &str)], tools: &[(&str, &str)]) -> JobView {
         JobView {
@@ -306,7 +339,7 @@ mod tests {
         let passed = JobState::Done(Status::Passed);
         let a = job(passed.clone(), &[("app", "a")], &[("cargo", "1.90")]);
         let b = job(passed.clone(), &[("app", "a")], &[("cargo", "1.91")]);
-        let c = compare_job(&a, &b);
+        let c = compare_job(&a, &b, &none);
         assert_eq!(c.verdict, Verdict::Identical);
         assert_eq!(c.differences, ["tool cargo: 1.90 → 1.91"]);
     }
@@ -316,7 +349,7 @@ mod tests {
         let passed = JobState::Done(Status::Passed);
         let a = job(passed.clone(), &[("app", "a"), ("old", "c")], &[]);
         let b = job(passed.clone(), &[("app", "b"), ("new", "d")], &[]);
-        let c = compare_job(&a, &b);
+        let c = compare_job(&a, &b, &none);
         assert_eq!(c.verdict, Verdict::Different);
         assert_eq!(
             c.differences,
@@ -330,14 +363,14 @@ mod tests {
             step: 2,
             code: Some(1),
         });
-        let c = compare_job(&a, &job(failed, &[("app", "a"), ("old", "c")], &[]));
+        let c = compare_job(&a, &job(failed, &[("app", "a"), ("old", "c")], &[]), &none);
         assert_eq!(c.verdict, Verdict::Different);
         assert_eq!(
             c.differences,
             ["result: passed → failed at step 2 (exit code 1)"]
         );
         let running = job(JobState::Running, &[], &[]);
-        assert_eq!(compare_job(&a, &running).verdict, Verdict::Pending);
+        assert_eq!(compare_job(&a, &running, &none).verdict, Verdict::Pending);
     }
 
     #[test]
@@ -352,13 +385,13 @@ mod tests {
         let mut b = a.clone();
         a.toolchains = vec![node("22.12.0")];
         b.toolchains = vec![node("22.12.0")];
-        let same = compare_job(&a, &b);
+        let same = compare_job(&a, &b, &none);
         assert_eq!(
             (same.verdict, same.differences.len()),
             (Verdict::Identical, 0)
         );
         b.toolchains = vec![node("22.13.1")];
-        let c = compare_job(&a, &b);
+        let c = compare_job(&a, &b, &none);
         assert_eq!(c.verdict, Verdict::Identical);
         assert_eq!(c.differences, ["toolchain node: 22.12.0 → 22.13.1"]);
     }
