@@ -551,7 +551,17 @@ Machines offline and jobs never run on the server are said.
 compares it with the original, job by job: the result, every artifact by its SHA-256,
 the tools of the machine. The toolchains of its jobs are installed at the versions the
 original was given (`node: "22"` that got 22.12.0 is replayed with 22.12.0, whatever is
-newest by then); another version is said.
+newest by then); another version is said. An artifact that differs says where, read
+from the files the server keeps (each up to 16 MB): a text, its first line that differs
+and how many do; an archive (tar, tar.gz, zip), the entries changed, new or gone, those
+whose content is the same but not their date or mode (a build that stamps its time), and
+where the first one changed differs; anything else, its sizes and its first byte that
+differs:
+
+```text
+≠ build
+    artifact dist/app.tar.gz: sha256 d4527f66723f → cbb1ccf52fdb · archive: 1 of 3 entries changed (./built.txt); ./built.txt: line 1 of 1: `built at 10:01` → `built at 10:02` (the only line that differs)
+```
 
 ## Secrets
 
