@@ -5050,7 +5050,7 @@ fn a_job_waits_for_a_machine_with_the_resources_it_asks_for() {
     std::fs::write(
         app.join(".runix/pipeline.yml"),
         format!(
-            "jobs:\n  small:\n    runner: {os}\n    resources:\n      cpu: 1\n      memory: 64MB\n    steps:\n      - run: echo small enough\n  huge:\n    runner: {os}\n    resources:\n      cpu: 100000\n    steps:\n      - run: echo too big\n"
+            "jobs:\n  small:\n    runner: {os}\n    resources:\n      cpu: 1\n      memory: 64MB\n    steps:\n      - run: echo small enough\n  huge:\n    runner: {os}\n    resources:\n      cpu: 100000\n    steps:\n      - run: echo too big\n  train:\n    runner: {os}\n    resources:\n      gpu: 1\n    steps:\n      - run: echo on a gpu\n"
         ),
     )
     .unwrap();
@@ -5101,8 +5101,11 @@ fn a_job_waits_for_a_machine_with_the_resources_it_asks_for() {
                 .unwrap();
         let small = view.jobs.iter().find(|j| j.id == "small").unwrap();
         let huge = view.jobs.iter().find(|j| j.id == "huge").unwrap();
+        let train = view.jobs.iter().find(|j| j.id == "train").unwrap();
         if small.state == runix_runner::protocol::JobState::Done(runix_executor::Status::Passed)
             && huge.waiting.is_some()
+            && (train.waiting.is_some()
+                || matches!(train.state, runix_runner::protocol::JobState::Done(_)))
         {
             break view;
         }
@@ -5124,6 +5127,25 @@ fn a_job_waits_for_a_machine_with_the_resources_it_asks_for() {
         )),
         "{view:?}"
     );
+    // A job that asks for a GPU: it waits on a machine without one, and runs on one
+    // that has one (the agent counts them: NVIDIA, or Metal on a Mac).
+    let gpus = runix_runner_agent::detect(&dir).machine.gpus;
+    let train = view.jobs.iter().find(|j| j.id == "train").unwrap();
+    if gpus == 0 {
+        assert!(
+            train
+                .waiting
+                .as_deref()
+                .is_some_and(|w| w.ends_with(": no GPU, the job asks for 1")),
+            "{view:?}"
+        );
+    } else {
+        assert_eq!(
+            train.state,
+            runix_runner::protocol::JobState::Done(runix_executor::Status::Passed),
+            "{view:?}"
+        );
+    }
     assert!(view.outcome.is_none(), "{view:?}");
     drop(server);
 }

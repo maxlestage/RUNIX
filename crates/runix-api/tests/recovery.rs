@@ -170,6 +170,7 @@ fn reports_sent_again_are_received_once() {
             profile: Profile {
                 tags: Vec::new(),
                 machine: Machine {
+                    gpus: 0,
                     name: "builder".into(),
                     platform: "linux".into(),
                     execution: "real".into(),

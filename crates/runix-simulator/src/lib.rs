@@ -129,6 +129,7 @@ pub fn parse_profile(text: &str) -> Result<Profile, String> {
     Ok(Profile {
         tags: Vec::new(),
         machine: Machine {
+            gpus: 0,
             name: spec.name,
             os_version: format!(
                 "{} {} (simulated)",
