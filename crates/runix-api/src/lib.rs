@@ -322,6 +322,9 @@ struct Agent {
     previous: Option<[u8; 32]>,
     /// When it last renewed its secret (seconds since 1970).
     renewed_at: Option<u64>,
+    /// The SHA-256 of the certificate it registered with (mutual TLS): every request of
+    /// it comes with that one, or is refused.
+    certificate: Option<[u8; 32]>,
     profile: Profile,
     capacity: usize,
     running: Vec<Task>,
@@ -430,6 +433,7 @@ impl Agent {
             secret: self.secret,
             previous: self.previous,
             renewed_at: self.renewed_at,
+            certificate: self.certificate,
             profile: self.profile.clone(),
             capacity: self.capacity,
             organisations: self.organisations.clone(),
@@ -874,6 +878,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             secret: row.secret,
             previous: row.previous,
             renewed_at: row.renewed_at,
+            certificate: row.certificate,
             profile: row.profile,
             capacity: row.capacity,
             running: Vec::new(),
@@ -1467,6 +1472,7 @@ fn routes(server: Server) -> Router {
             server.clone(),
             guard::limit,
         ))
+        .layer(axum::middleware::from_fn(tls::untrusted))
         .with_state(server)
 }
 
@@ -1834,6 +1840,20 @@ impl Inner {
                 .position(|a| same(&a.secret, &s) || a.previous.is_some_and(|p| same(&p, &s)))
         });
         match found {
+            // Bound to a certificate: it comes with that one, or not at all (its secret
+            // alone, taken, is not enough).
+            Some(i)
+                if self.agents[i].certificate.is_some()
+                    && self.agents[i].certificate != tls::certificate(headers) =>
+            {
+                Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the agent {} is bound to the certificate it registered with: this request comes with another, or none",
+                        self.agents[i].name
+                    ),
+                ))
+            }
             Some(i) => {
                 // It uses the secret it renewed to: the one before is refused from now on.
                 if let Some(s) = secret
@@ -2275,7 +2295,13 @@ fn secret() -> Result<String, Refusal> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-async fn register(State(server): State<Shared>, Json(request): Json<Register>) -> Response {
+async fn register(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<Register>,
+) -> Response {
+    // Bound to the certificate it registers with, when it presents one.
+    let certificate = tls::certificate(&headers);
     match server.identity(&request.token) {
         None => {
             return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
@@ -2323,6 +2349,7 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         secret: hash(&secret),
         previous: None,
         renewed_at: None,
+        certificate,
         profile: request.profile,
         capacity: request.capacity.max(1),
         running: Vec::new(),
@@ -4335,5 +4362,8 @@ fn agent_view(a: &Agent, now: Instant) -> AgentView {
         machine: a.machine.clone(),
         presence: a.online_periods(epoch_millis(SystemTime::now())),
         renewed_at: a.renewed_at,
+        certificate: a
+            .certificate
+            .map(|c| c.iter().map(|b| format!("{b:02x}")).collect()),
     }
 }

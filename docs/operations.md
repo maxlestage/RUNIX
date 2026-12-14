@@ -57,8 +57,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   leaving, heartbeats, jobs, artifacts) a client certificate signed by that authority:
   without one, 403 (`an agent presents a certificate signed by the authority of the
   agents of this server (mutual TLS)`), whatever secret or token it holds; one of
-  another authority fails the handshake. People and tools need no certificate: their
-  token is their credential. An agent (and the `runix` command) trusts the authority of
+  another authority fails the handshake. An agent that registers with a certificate is
+  bound to it (its SHA-256, kept in PostgreSQL; `certificate` in `GET /api/v1/agents`):
+  its secret with another certificate, even of the same authority, is refused (`the agent
+  … is bound to the certificate it registered with`); with a new certificate, it
+  registers again. People and tools need no certificate: their token is their
+  credential. An agent (and the `runix` command) trusts the authority of
   the server named by `RUNIX_TLS_CA`, and presents `RUNIX_TLS_CERT` with its key
   `RUNIX_TLS_KEY` (PEM files):
 

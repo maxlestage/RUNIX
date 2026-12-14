@@ -1677,4 +1677,8 @@ pub struct AgentView {
     /// When it last renewed its secret (seconds since 1970); none if it never did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewed_at: Option<u64>,
+    /// The SHA-256 (hex) of the certificate it registered with over mutual TLS, to which
+    /// it is bound; none without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
 }
