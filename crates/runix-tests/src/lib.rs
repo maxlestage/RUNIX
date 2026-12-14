@@ -9,6 +9,9 @@
 //! From that memory, across runs:
 //! - **flaky** tests: with the same code (the same commit, nothing uncommitted), they
 //!   passed once and failed another time;
+//! - **how they evolve**: for each flaky test, the commits it was flaky on, how many of
+//!   the runs of those commits it failed, its latest failure and how many runs it passed
+//!   since; nothing is hidden, a failure stays a failure;
 //! - **slow** tests: the slowest of the last run;
 //! - **duration regressions**: a test much slower than it used to be;
 //! - **duration estimated**: what the tests of the last run would take on the next,
@@ -228,6 +231,84 @@ pub fn flaky(runs: &[Run]) -> Vec<Flaky> {
             }
         })
         .collect()
+}
+
+/// How a flaky test evolved over the runs looked at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flakiness {
+    pub test: String,
+    /// The commits it passed and failed on, the latest first.
+    pub commits: Vec<String>,
+    /// The runs of those commits that ran it (passed or failed), and those it failed.
+    pub runs: usize,
+    pub failures: usize,
+    /// The latest run it failed in, whatever the code.
+    pub last_failure: u32,
+    /// The runs after that one that ran it: it passed in all of them.
+    pub passed_since: usize,
+}
+
+/// How each flaky test of `runs` (the latest first) evolved: those that failed the
+/// most lately first (the fewest runs passed since), then the most often failed.
+pub fn flakiness(runs: &[Run]) -> Vec<Flakiness> {
+    let found = flaky(runs);
+    let mut tests: Vec<&str> = found.iter().map(|f| f.test.as_str()).collect();
+    tests.sort_unstable();
+    tests.dedup();
+    let mut out: Vec<Flakiness> = tests
+        .into_iter()
+        .map(|test| {
+            let flaky_on: Vec<&str> = found
+                .iter()
+                .filter(|f| f.test == test)
+                .map(|f| f.commit.as_str())
+                .collect();
+            let mut commits: Vec<String> = Vec::new();
+            let (mut ran, mut failures) = (0, 0);
+            let (mut last_failure, mut passed_since) = (None, 0);
+            for run in runs {
+                let outcomes = run
+                    .cases
+                    .iter()
+                    .filter(|c| c.key() == test && c.outcome != Outcome::Skipped);
+                for case in outcomes {
+                    let failed = case.outcome == Outcome::Failed;
+                    if last_failure.is_none() {
+                        if failed {
+                            last_failure = Some(run.run);
+                        } else {
+                            passed_since += 1;
+                        }
+                    }
+                    if let Some(commit) = run.commit.as_deref()
+                        && flaky_on.contains(&commit)
+                    {
+                        ran += 1;
+                        failures += usize::from(failed);
+                        if !commits.iter().any(|c| c == commit) {
+                            commits.push(commit.to_owned());
+                        }
+                    }
+                }
+            }
+            Flakiness {
+                test: test.to_owned(),
+                commits,
+                runs: ran,
+                failures,
+                // A flaky test failed at least once.
+                last_failure: last_failure.unwrap_or_default(),
+                passed_since,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.passed_since
+            .cmp(&b.passed_since)
+            .then(b.failures.cmp(&a.failures))
+            .then(a.test.cmp(&b.test))
+    });
+    out
 }
 
 /// The slowest tests of a run, at most `count`, the slowest first.
@@ -701,6 +782,9 @@ pub struct Report {
     pub failed: Vec<TestCase>,
     pub slowest: Vec<TestCase>,
     pub flaky: Vec<Flaky>,
+    /// How each flaky test evolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flakiness: Vec<Flakiness>,
     pub regressions: Vec<Regression>,
     /// The coverage of the latest run that had a report of it, and whether it dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,6 +820,7 @@ pub fn analyze(runs: &[Run], slow: usize) -> Report {
             .collect(),
         slowest: slowest(&latest.cases, slow).into_iter().cloned().collect(),
         flaky: flaky(runs),
+        flakiness: flakiness(runs),
         coverage: None,
         estimate: estimate(runs),
         first: first(runs),
@@ -1152,6 +1237,72 @@ more</error></testcase></testsuite></testsuites>"#;
                 failed_in: vec![3]
             }]
         );
+    }
+
+    #[test]
+    fn how_flaky_tests_evolve_over_the_commits() {
+        use Outcome::*;
+        let run = |run: u32, commit: Option<&str>, cases: Vec<TestCase>| Run {
+            run,
+            commit: commit.map(str::to_owned),
+            cases,
+        };
+        // The latest first. `a` was flaky on `old` and on `new`, then passed twice;
+        // `b` was flaky on `new` and failed in the latest run; `c` never was flaky.
+        let runs = vec![
+            run(
+                9,
+                Some("next"),
+                vec![case("a", Passed, 1), case("b", Failed, 1)],
+            ),
+            run(8, None, vec![case("a", Skipped, 1), case("b", Passed, 1)]),
+            run(
+                7,
+                Some("next"),
+                vec![case("a", Passed, 1), case("c", Failed, 1)],
+            ),
+            run(
+                6,
+                Some("new"),
+                vec![case("a", Failed, 1), case("b", Failed, 1)],
+            ),
+            run(
+                5,
+                Some("new"),
+                vec![case("a", Passed, 1), case("b", Passed, 1)],
+            ),
+            run(
+                4,
+                Some("old"),
+                vec![case("a", Failed, 1), case("c", Passed, 1)],
+            ),
+            run(3, Some("old"), vec![case("a", Failed, 1)]),
+            run(2, Some("old"), vec![case("a", Passed, 1)]),
+        ];
+        assert_eq!(
+            flakiness(&runs),
+            vec![
+                Flakiness {
+                    test: "s::b".into(),
+                    commits: vec!["new".into()],
+                    runs: 2,
+                    failures: 1,
+                    last_failure: 9,
+                    passed_since: 0,
+                },
+                Flakiness {
+                    test: "s::a".into(),
+                    commits: vec!["new".into(), "old".into()],
+                    runs: 5,
+                    failures: 3,
+                    last_failure: 6,
+                    // #7 and #9; skipped in #8, which does not count.
+                    passed_since: 2,
+                },
+            ]
+        );
+        assert_eq!(analyze(&runs, 3).flakiness, flakiness(&runs));
+        assert!(flakiness(&runs[..2]).is_empty());
     }
 
     #[test]
