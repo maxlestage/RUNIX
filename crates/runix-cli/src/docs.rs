@@ -190,8 +190,15 @@ fn every_workflow_of_the_docs_is_valid() {
             }
             // The credentials of `--git-credentials`, by their own parser too.
             if block.starts_with("credentials:") {
-                if let Err(e) = runix_runner::credentials::read(&block, |_| Some("a-token".into()))
-                {
+                // A token, or a private key for the keys of SSH.
+                let env = |name: &str| {
+                    Some(if name.ends_with("_KEY") {
+                        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----".into()
+                    } else {
+                        "a-token".into()
+                    })
+                };
+                if let Err(e) = runix_runner::credentials::read(&block, env) {
                     panic!("docs/{page}:\n{block}\n{e}");
                 }
                 continue;

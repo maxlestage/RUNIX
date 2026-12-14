@@ -2558,7 +2558,10 @@ async fn next(
                         .iter()
                         .map(|(_, v)| v.0.clone())
                         .chain(peers.iter().map(|p| p.token.clone()))
-                        .chain(git.iter().map(|g| g.token.clone()))
+                        .chain(
+                            git.iter()
+                                .flat_map(runix_runner::credentials::GitCredential::secrets),
+                        )
                         .collect();
                     job.tools = tools_of(&agent.profile);
                     agent.running.push(task);

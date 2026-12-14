@@ -1211,6 +1211,8 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// Git, with the credential of a private repository in its environment (never on its
 /// command line).
 fn fetch(dir: &Path, args: &[&str], credential: Option<&GitCredential>) -> Result<String, String> {
+    // Over SSH, its key and the hosts it trusts, for as long as Git runs.
+    let prepared = credential.map(GitCredential::prepare).transpose()?;
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -1219,9 +1221,9 @@ fn fetch(dir: &Path, args: &[&str], credential: Option<&GitCredential>) -> Resul
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(
-            credential
-                .map(GitCredential::environment)
-                .unwrap_or_default(),
+            prepared
+                .iter()
+                .flat_map(|p| p.environment().iter().map(|(k, v)| (k, v))),
         )
         .output()
         .map_err(|e| format!("git: {e}"))?;

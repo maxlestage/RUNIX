@@ -1,7 +1,8 @@
 //! A private repository over HTTPS: the server reads its workflow, and the agent clones
 //! it, with the credential the server was given; a pull request from a fork gets none.
 //! The repository is served for real by `git http-backend` (Git's smart HTTP), behind
-//! a Basic authentication that refuses whoever does not give the token.
+//! a Basic authentication that refuses whoever does not give the token. And one over
+//! SSH, served by a real sshd that knows only its deploy key.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -308,12 +309,16 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
         url: format!("{address}/"),
         username: "ci".into(),
         token: GIT_TOKEN.into(),
+        ssh_key: None,
+        known_hosts: None,
     };
     // One that names another prefix: not used for this repository.
     let elsewhere = GitCredential {
         url: "https://git.example.org/".into(),
         username: "ci".into(),
         token: "a-token-of-another-forge".into(),
+        ssh_key: None,
+        known_hosts: None,
     };
     let home = server("home", vec![elsewhere.clone(), credential]);
     let work = temp("agent");
@@ -393,6 +398,189 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
         answer
             .to_string()
             .contains("cannot read .runix/pipeline.yml"),
+        "{answer}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}
+
+/// The path of a program, when it is installed (sshd is often outside the PATH).
+fn program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/usr/sbin".into(), "/usr/local/sbin".into()])
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+struct Sshd(std::process::Child);
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_repository_over_ssh_is_read_and_cloned_with_its_deploy_key() {
+    let required = std::env::var_os("RUNIX_REQUIRE_SSH").is_some();
+    let (Some(sshd), Some(_), Some(keygen)) =
+        (program("sshd"), program("ssh"), program("ssh-keygen"))
+    else {
+        assert!(!required, "ssh, sshd and ssh-keygen are needed");
+        eprintln!("skipped: no ssh, sshd or ssh-keygen here");
+        return;
+    };
+    let os = std::env::consts::OS;
+    let dir = temp("ssh");
+    let keygen = |file: &str| {
+        let out = Command::new(&keygen)
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "runix", "-f"])
+            .arg(dir.join(file))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    keygen("host_key");
+    keygen("other_host_key");
+    keygen("deploy_key");
+    std::fs::copy(dir.join("deploy_key.pub"), dir.join("authorized_keys")).unwrap();
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    if String::from_utf8_lossy(&Command::new("id").arg("-un").output().unwrap().stdout).trim()
+        == "root"
+    {
+        // Where sshd separates its privileges, when it runs as root.
+        let _ = std::fs::create_dir_all("/run/sshd");
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(
+        dir.join("sshd.conf"),
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\nPidFile {d}/sshd.pid\nAuthorizedKeysFile {d}/authorized_keys\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n",
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let _sshd = Sshd(
+        Command::new(&sshd)
+            .args(["-D", "-e", "-f"])
+            .arg(dir.join("sshd.conf"))
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("sshd.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "sshd: {}",
+            read("sshd.log")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The repository, and its bare copy that sshd serves.
+    let work_tree = temp("ssh-work-tree");
+    std::fs::create_dir_all(work_tree.join(".runix")).unwrap();
+    std::fs::write(
+        work_tree.join(".runix/pipeline.yml"),
+        format!(
+            "pipeline:\n  name: private\n  trigger:\n    push:\n      branches: [main]\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - checkout\n        - run: cat secret-sauce.txt\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(work_tree.join("secret-sauce.txt"), "only through ssh\n").unwrap();
+    git(&work_tree, &["init", "--quiet", "--initial-branch=main"]);
+    git(&work_tree, &["add", "."]);
+    git(&work_tree, &["commit", "--quiet", "-m", "private"]);
+    let sha = git(&work_tree, &["rev-parse", "HEAD"]);
+    let bare = dir.join("app.git");
+    git(
+        &dir,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            work_tree.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let prefix = format!("ssh://{user}@127.0.0.1:{port}/");
+    let repository = format!(
+        "{prefix}{}",
+        bare.display().to_string().trim_start_matches('/')
+    );
+    let known = |key: &str| format!("[127.0.0.1]:{port} {}", read(&format!("{key}.pub")));
+    let key = read("deploy_key");
+    let credential = |hosts: String| GitCredential {
+        url: prefix.clone(),
+        username: String::new(),
+        token: String::new(),
+        ssh_key: Some(key.clone()),
+        known_hosts: Some(hosts),
+    };
+
+    let home = server("ssh-home", vec![credential(known("host_key"))]);
+    let work = temp("ssh-agent");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: home.clone(),
+            token: TOKEN.into(),
+            name: "machine-ssh".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            // What the clone leaves on the machine is looked at below.
+            keep: true,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+
+    // A push: the server reads the workflow, the agent clones, both with the key.
+    let push = json!({
+        "ref": "refs/heads/main",
+        "before": "0".repeat(40),
+        "after": sha,
+        "created": true,
+        "repository": { "clone_url": repository, "full_name": "acme/app" },
+        "commits": [],
+    });
+    let (code, answer) = signed(&home, "push", &push);
+    assert_eq!(code, 201, "{answer}");
+    let (view, log) = finished(&home, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed), "{log}");
+    assert!(log.contains("  out | only through ssh"), "{log}");
+    // The key is nowhere: not in the log, nor in what the clone left on the machine.
+    let line = key
+        .lines()
+        .find(|l| !l.starts_with("-----"))
+        .unwrap()
+        .to_owned();
+    assert!(!log.contains(&line), "{log}");
+    assert_eq!(holding(&work, line.as_bytes()), Vec::<PathBuf>::new());
+
+    // A server that trusts another key for that host: Git refuses to give it the key.
+    let wary = server("ssh-wary", vec![credential(known("other_host_key"))]);
+    let (code, answer) = signed(&wary, "push", &push);
+    assert_eq!(code, 422, "{answer}");
+    assert!(
+        answer.to_string().contains("Host key verification failed"),
         "{answer}"
     );
 
