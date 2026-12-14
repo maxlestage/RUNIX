@@ -200,6 +200,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The packages of the project (its lockfiles) behind their latest version, as
+    /// their registries publish it (the sparse index of crates.io, the npm registry):
+    /// how far behind (major, minor, patch) and whether the update is breaking (out of
+    /// a caret requirement). With --fail-on any or breaking, the exit code is then 1.
+    Outdated {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// any, breaking, or never.
+        #[arg(long, default_value = "never")]
+        fail_on: String,
+        /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
+        #[arg(long)]
+        crates_index: Option<String>,
+        /// The npm registry (or RUNIX_NPM_REGISTRY).
+        #[arg(long)]
+        npm_registry: Option<String>,
+        /// Every package, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The licences of the packages of the project (its lockfiles): the SPDX
     /// expression of each one, from its package-lock.json, from the Cargo.toml of a
     /// crate as Cargo unpacked it, or from crates.io. With --deny or --allow, a policy:
@@ -3036,6 +3057,122 @@ fn dast(
     }
 }
 
+/// `runix outdated`.
+fn outdated(
+    project: &Path,
+    fail_on: &str,
+    crates_index: Option<String>,
+    npm_registry: Option<String>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_security::outdated::Registries;
+    if !matches!(fail_on, "any" | "breaking" | "never") {
+        eprintln!(
+            "{} --fail-on {fail_on}: any, breaking or never",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    let inventory = match runix_security::inventory(project) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let defaults = Registries::default();
+    let registries = Registries {
+        crates_index: crates_index
+            .or_else(|| std::env::var("RUNIX_CRATES_INDEX").ok())
+            .unwrap_or(defaults.crates_index),
+        npm: npm_registry
+            .or_else(|| std::env::var("RUNIX_NPM_REGISTRY").ok())
+            .unwrap_or(defaults.npm),
+    };
+    let packages = match runix_security::outdated::outdated(&inventory.components, &registries) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let behind = packages.iter().filter(|p| p.behind.is_some()).count();
+    let breaking = packages.iter().filter(|p| p.breaking).count();
+    let failed = match fail_on {
+        "any" => behind > 0,
+        "breaking" => breaking > 0,
+        _ => false,
+    };
+    if json {
+        let list: Vec<serde_json::Value> = packages
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "package": p.purl,
+                    "name": p.name,
+                    "version": p.version,
+                    "latest": p.latest,
+                    "behind": p.behind.map(|b| b.as_str()),
+                    "breaking": p.breaking,
+                    "note": p.note,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+    } else {
+        let mut listed: Vec<&runix_security::outdated::Package> =
+            packages.iter().filter(|p| p.behind.is_some()).collect();
+        // The most behind first, then by name.
+        listed.sort_by(|a, b| {
+            b.breaking
+                .cmp(&a.breaking)
+                .then(b.behind.cmp(&a.behind))
+                .then(a.name.cmp(&b.name))
+        });
+        for p in listed {
+            let level = p.behind.map(|b| b.as_str()).unwrap_or_default();
+            let (mark, kind) = if p.breaking {
+                (paint.wrap("33", "!"), format!("{level}, breaking"))
+            } else {
+                (paint.dim("·"), level.to_owned())
+            };
+            println!(
+                "{mark} {} {} {} {} · {kind}",
+                p.name,
+                p.version,
+                paint.dim("→"),
+                p.latest.as_deref().unwrap_or_default()
+            );
+        }
+        for p in packages.iter().filter(|p| p.note.is_some()) {
+            println!(
+                "{} {} {} · {}",
+                paint.dim("?"),
+                p.name,
+                p.version,
+                p.note.as_deref().unwrap_or_default()
+            );
+        }
+        let mark = if failed {
+            paint.err("✗")
+        } else if behind > 0 {
+            paint.wrap("33", "!")
+        } else {
+            paint.ok("✓")
+        };
+        println!(
+            "{mark} {behind} of {} packages behind their latest version, {breaking} of them breaking",
+            packages.len()
+        );
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// `runix licenses`.
 fn licenses(
     project: &Path,
@@ -4584,6 +4721,13 @@ fn main() -> ExitCode {
             ignore,
             json,
         } => dast(&url, max_pages, &fail_on, &ignore, json, &paint),
+        Command::Outdated {
+            project,
+            fail_on,
+            crates_index,
+            npm_registry,
+            json,
+        } => outdated(&project, &fail_on, crates_index, npm_registry, json, &paint),
         Command::Licenses {
             project,
             deny,

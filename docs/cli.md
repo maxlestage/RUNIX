@@ -100,6 +100,8 @@ runix vulns --image app.tar --fail-on high
 runix licenses
 runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
+runix outdated
+runix outdated --fail-on breaking --json
 runix leaks
 runix leaks --history --json
 runix dast http://127.0.0.1:8080/
@@ -146,6 +148,17 @@ only a file (`license-file`) has no SPDX expression and is listed as such. With
 SPDX licence then refused too), a package is refused when no way its expression allows
 avoids the refused licences (one side of an `OR`, every side of an `AND`), and the exit
 code is 1.
+`runix outdated` gives the packages of the lockfiles behind their latest version, as
+their clients find it: for a crate of crates.io, the latest version of its file in the
+sparse index (`--crates-index` or `RUNIX_CRATES_INDEX`), yanked ones left out, as
+`cargo info` gives it; for an npm package, the `latest` tag of the registry
+(`--npm-registry` or `RUNIX_NPM_REGISTRY`), as `npm view` gives it. A pre-release is
+the latest only for a package already on one; a crate of a Git repository or a local npm
+package is not looked up, and said so. Each package behind says how far (`major`,
+`minor`, `patch`: the first number that differs) and whether the update is breaking, out
+of the range of a caret requirement (`^1.2.3`, the default of Cargo and npm: another
+major, or another minor below 1.0.0). With `--fail-on any` (a package behind) or
+`--fail-on breaking`, the exit code is then 1.
 `runix leaks` looks for credentials of
 known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
 private keys) in the files of the project, and with `--history` in every commit of
