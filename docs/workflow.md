@@ -52,10 +52,14 @@ pipeline:
 ```
 
 Triggers: `push` (branches, tags, paths), `pull_request` and `merge_request` (`true`
-or a filter on the target branch), `tag`, `release`, `manual`, `webhook`, `cron`. A
-push or a pull request received by the server's Git webhook (see
+or a filter on the target branch and the paths), `tag`, `release`, `manual`, `webhook`,
+`cron`. A push or a pull request received by the server's Git webhook (see
 [operations](operations.md)) starts the pipeline when its trigger accepts it; a pull
-request from a fork never gets a secret.
+request from a fork never gets a secret. The paths of a pull request are those it
+changes since it left the branch it targets (its own commits, not those of that branch
+since): the server fetches both sides, from the fork too, and compares the head with
+the commit they share. When Git cannot tell (no commit shared, a repository out of
+reach), every path counts.
 
 A push whose last commit says so in its message starts no pipeline, as in Travis CI:
 `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip runix]` or `[runix skip]` anywhere in it
@@ -691,7 +695,9 @@ jobs:
 RUNIX reads the Cargo and npm workspaces of the project: `runix affected --since main`
 lists the packages a change touches, directly or through what depends on them, and
 `runix pipeline run --since main` runs only the jobs whose `packages` are touched (when
-in doubt, every job runs).
+in doubt, every job runs). On the server, a push received by the webhook does the same
+with the files it changes, and a pull request with the files it changes since it left
+the branch it targets.
 
 ```yaml
 jobs:

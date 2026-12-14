@@ -101,7 +101,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   one comment on it when it ends, replaced (not repeated) when the pull request is
   updated: its result and how long it took, each job with its duration, its tests and
   its coverage, the failed tests with their message, the artifacts kept (job, files,
-  size), and what the scans found (credentials in the logs and the artifacts). It also
+  size), its changes against the branch it targets (its commits, its files with the
+  lines added and removed, the first ten named), and what the scans found (credentials
+  in the logs and the artifacts). It also
   compares it with the last pipeline of the same name that ended on the branch the pull
   request targets, for the same repository: the jobs failing here that passed there
   (and the reverse), the new jobs and those no longer there, the tests failing here
