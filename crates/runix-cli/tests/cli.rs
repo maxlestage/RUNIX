@@ -5674,3 +5674,99 @@ fn outdated_packages_and_how_far_behind_they_are() {
         "✓ 0 of 1 packages behind their latest version, 0 of them breaking\n"
     );
 }
+
+#[test]
+fn risky_packages_yanked_deprecated_gone_or_running_scripts() {
+    let dir = folder("risky");
+    let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!(
+            "version = 4\n\n\
+             [[package]]\nname = \"serde\"\nversion = \"1.0.95\"\nsource = \"{crates_io}\"\n\n\
+             [[package]]\nname = \"log\"\nversion = \"0.4.22\"\nsource = \"{crates_io}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},
+            "node_modules/request":{"version":"2.88.2"},
+            "node_modules/esbuild":{"version":"0.19.0"},
+            "node_modules/gone":{"version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    let server = registry(vec![
+        (
+            "/se/rd/serde",
+            [
+                r#"{"name":"serde","vers":"1.0.95","yanked":true}"#,
+                r#"{"name":"serde","vers":"1.0.96","yanked":false}"#,
+            ]
+            .join("\n"),
+        ),
+        ("/3/l/log", r#"{"name":"log","vers":"0.4.22","yanked":false}"#.to_owned()),
+        (
+            "/request",
+            r#"{"dist-tags":{"latest":"2.88.2"},"versions":{"2.88.2":{"deprecated":"request has been deprecated"}}}"#.to_owned(),
+        ),
+        (
+            "/esbuild",
+            r#"{"dist-tags":{"latest":"0.19.0"},"versions":{"0.19.0":{"hasInstallScript":true}}}"#.to_owned(),
+        ),
+    ]);
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "risky",
+            ".",
+            "--crates-index",
+            &server,
+            "--npm-registry",
+            &server,
+        ];
+        args.extend_from_slice(extra);
+        runix(&dir, &args)
+    };
+
+    // A yanked crate and a package gone: high, the exit code is 1.
+    let out = run(&[]);
+    assert!(!out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        "✗ high · gone 1.0.0 · no longer in its registry\n\
+         ✗ high · serde 1.0.95 · yanked from crates.io\n\
+         ! medium · request 2.88.2 · deprecated: request has been deprecated\n\
+         · low · esbuild 0.19.0 · runs a script when installed\n\
+         ✗ 4 of 5 packages at risk: 2 high, 1 medium, 1 low\n"
+    );
+    assert!(run(&["--fail-on", "never"]).status.success());
+    assert!(!run(&["--fail-on", "often"]).status.success());
+    let json: serde_json::Value = serde_json::from_slice(&run(&["--json"]).stdout).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 4);
+    assert_eq!(json[0]["risk"], "missing");
+    assert_eq!(json[1]["package"], "pkg:cargo/serde@1.0.95");
+    assert_eq!(json[1]["risk"], "yanked");
+
+    // Without them, a deprecated version fails only from --fail-on medium.
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!("version = 4\n\n[[package]]\nname = \"log\"\nversion = \"0.4.22\"\nsource = \"{crates_io}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},
+            "node_modules/request":{"version":"2.88.2"},
+            "node_modules/esbuild":{"version":"0.19.0"}}}"#,
+    )
+    .unwrap();
+    assert!(run(&[]).status.success());
+    assert!(!run(&["--fail-on", "medium"]).status.success());
+    assert!(!run(&["--fail-on", "low"]).status.success());
+    let out = run(&["--fail-on", "medium"]);
+    assert!(
+        text(&out.stdout).ends_with("✗ 2 of 3 packages at risk: 0 high, 1 medium, 1 low\n"),
+        "{}",
+        text(&out.stdout)
+    );
+}
