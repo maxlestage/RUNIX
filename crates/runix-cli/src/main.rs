@@ -1299,6 +1299,16 @@ pub(crate) struct PreviewArgs {
     /// A preview is destroyed by itself this long after it is deployed (72h…).
     #[arg(long, requires = "preview_url")]
     preview_expires: Option<String>,
+    /// A service of each preview, a container of its own kept until the preview is
+    /// destroyed: `NAME=IMAGE[,port=N][,env=KEY=VALUE]…[,ready=COMMAND]`
+    /// (`db=postgres:16,port=5432,env=POSTGRES_PASSWORD=preview,ready=pg_isready`); its
+    /// commands find it at `RUNIX_PREVIEW_{NAME}_HOST` and `_PORT`. Again for each.
+    #[arg(
+        long = "preview-service",
+        value_name = "SERVICE",
+        requires = "preview_url"
+    )]
+    preview_services: Vec<String>,
 }
 
 // Parsed once, then taken apart, as `Command`.

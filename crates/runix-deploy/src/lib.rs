@@ -45,7 +45,10 @@
 //! own address (`{number}` in the URL is the number of the pull request); it is
 //! destroyed when the pull request is closed, or when it expires. Its commands get
 //! `RUNIX_WITH_VERSION` (the commit), `RUNIX_WITH_ENVIRONMENT` (`{name}-pr-{number}`),
-//! `RUNIX_WITH_PULL_REQUEST` and `RUNIX_WITH_URL`.
+//! `RUNIX_WITH_PULL_REQUEST` and `RUNIX_WITH_URL`. Its services (a database, a cache…)
+//! are containers of its own, started before it is deployed and kept from one
+//! deployment to the next (its data with them), removed when it is destroyed; its
+//! commands reach each one at `RUNIX_PREVIEW_{NAME}_HOST` and `_PORT`.
 
 use std::collections::BTreeMap;
 
@@ -613,12 +616,176 @@ pub struct Preview {
     /// It is destroyed by itself this many seconds after it was deployed.
     #[serde(default)]
     pub expires: Option<u64>,
+    /// The services of each preview: containers of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<PreviewService>,
 }
 
 impl Preview {
     /// The address of the preview of a pull request.
     pub fn url_for(&self, number: u64) -> String {
         self.url.replace("{number}", &number.to_string())
+    }
+}
+
+/// A service of each preview (a database, a cache…): a container of its own, of an
+/// image, started before the preview is deployed, kept from one deployment to the next
+/// with its data, removed when the preview is destroyed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewService {
+    /// `RUNIX_PREVIEW_{NAME}_HOST` and `_PORT` say where it is.
+    pub name: String,
+    pub image: String,
+    /// The port it listens on in its container: published on 127.0.0.1, at a port of
+    /// the machine chosen by Docker.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Its variables (`POSTGRES_PASSWORD=…`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// A command run in it until it succeeds (`pg_isready`), for two minutes at most,
+    /// before the preview is deployed.
+    #[serde(default)]
+    pub ready: Option<String>,
+}
+
+/// Quoted for the shell.
+fn shell(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+impl PreviewService {
+    /// `NAME=IMAGE[,port=N][,env=KEY=VALUE]…[,ready=COMMAND]`, as `--preview-service`
+    /// takes it.
+    pub fn parse(text: &str) -> Result<PreviewService, String> {
+        let mut parts = text.split(',');
+        let (name, image) = parts
+            .next()
+            .and_then(|p| p.split_once('='))
+            .ok_or("NAME=IMAGE[,port=N][,env=KEY=VALUE][,ready=COMMAND]")?;
+        let mut service = PreviewService {
+            name: name.trim().to_owned(),
+            image: image.trim().to_owned(),
+            port: None,
+            env: BTreeMap::new(),
+            ready: None,
+        };
+        for part in parts {
+            match part.split_once('=') {
+                Some(("port", port)) => {
+                    service.port = Some(
+                        port.trim()
+                            .parse()
+                            .map_err(|_| format!("port `{port}` is not a port"))?,
+                    );
+                }
+                Some(("env", pair)) => {
+                    let (key, value) = pair
+                        .split_once('=')
+                        .ok_or_else(|| format!("env `{pair}`: KEY=VALUE"))?;
+                    service.env.insert(key.to_owned(), value.to_owned());
+                }
+                Some(("ready", command)) => service.ready = Some(command.to_owned()),
+                _ => {
+                    return Err(format!("`{part}`: port=N, env=KEY=VALUE or ready=COMMAND"));
+                }
+            }
+        }
+        Ok(service)
+    }
+
+    /// The name of its variables: `RUNIX_PREVIEW_{NAME}_…`.
+    fn variable(&self) -> String {
+        self.name.to_ascii_uppercase().replace('-', "_")
+    }
+
+    /// Its container, for the preview a step deploys.
+    fn container(&self) -> String {
+        format!("\"runix-$RUNIX_WITH_ENVIRONMENT-{}\"", self.name)
+    }
+
+    /// What is wrong in it, if anything.
+    fn problems(&self) -> Vec<String> {
+        let at = format!("preview service `{}`", self.name);
+        let mut out = Vec::new();
+        // An image with its tag or its digest (`postgres:16`, `redis@sha256:…`).
+        if self.image.is_empty()
+            || !self
+                .image
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "./-_:@".contains(c))
+            || self.image.starts_with(['-', '.', '/', ':', '@'])
+        {
+            out.push(format!("{at}: `{}` is not an image", self.image));
+        }
+        if self.name.is_empty()
+            || self.name.len() > 32
+            || !self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            || self.name.starts_with('-')
+        {
+            out.push(format!(
+                "{at}: a name of lowercase letters, digits and `-`, 32 at most"
+            ));
+        }
+        if self.port == Some(0) {
+            out.push(format!("{at}: a port from 1 to 65535"));
+        }
+        for key in self.env.keys() {
+            if key.is_empty()
+                || key.starts_with(|c: char| c.is_ascii_digit())
+                || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                out.push(format!("{at}: `{key}` is not the name of a variable"));
+            }
+        }
+        if self.ready.as_deref().is_some_and(|r| r.trim().is_empty()) {
+            out.push(format!("{at}: `ready` is a command"));
+        }
+        out
+    }
+
+    /// Its container, started unless it already runs (a preview deployed again keeps
+    /// its data), then waited for until it is ready.
+    fn up(&self) -> String {
+        let c = self.container();
+        let mut run =
+            format!("docker run -d --name {c} --label \"runix.preview=$RUNIX_WITH_ENVIRONMENT\"");
+        for (key, value) in &self.env {
+            run.push_str(&format!(" -e {}", shell(&format!("{key}={value}"))));
+        }
+        if let Some(port) = self.port {
+            run.push_str(&format!(" -p 127.0.0.1::{port}"));
+        }
+        run.push_str(&format!(" {}", shell(&self.image)));
+        let mut out = format!(
+            "echo \"service {name}: {image}\"; docker inspect {c} >/dev/null 2>&1 || {run} >/dev/null || exit 1; docker start {c} >/dev/null || exit 1; ",
+            name = self.name,
+            image = self.image.replace('"', "")
+        );
+        if let Some(ready) = &self.ready {
+            out.push_str(&format!(
+                "runix_t=0; until docker exec {c} sh -c {} >/dev/null 2>&1; do runix_t=$((runix_t + 1)); if [ \"$runix_t\" -ge 120 ]; then echo \"service {name} is not ready after 120s\" >&2; docker logs --tail 20 {c} >&2; exit 1; fi; sleep 1; done; ",
+                shell(ready),
+                name = self.name
+            ));
+        }
+        out
+    }
+
+    /// Where it is, in the variables of the commands after.
+    fn lookup(&self) -> String {
+        let v = self.variable();
+        let mut out = format!("export RUNIX_PREVIEW_{v}_HOST=127.0.0.1; ");
+        if let Some(port) = self.port {
+            out.push_str(&format!(
+                "RUNIX_PREVIEW_{v}_PORT=\"$(docker port {} {port}/tcp | head -n 1 | sed 's/.*://')\"; export RUNIX_PREVIEW_{v}_PORT; ",
+                self.container()
+            ));
+        }
+        out
     }
 }
 
@@ -932,6 +1099,20 @@ impl Environment {
             }
             if self.instances != 1 {
                 out.push("preview: one instance per pull request".into());
+            }
+            if !p.services.is_empty() {
+                if self.plugin.is_some() {
+                    out.push("preview services: not with a plugin".into());
+                }
+                if self.runner == "windows" {
+                    out.push("preview services: not on a windows runner".into());
+                }
+            }
+            for (i, s) in p.services.iter().enumerate() {
+                out.extend(s.problems());
+                if p.services[..i].iter().any(|o| o.variable() == s.variable()) {
+                    out.push(format!("preview service `{}`: named twice", s.name));
+                }
             }
         }
         out
@@ -1372,14 +1553,32 @@ pub fn preview_workflow(env: &Environment, number: u64, commit: &str, teardown: 
         if teardown { "destroy" } else { "preview" },
         env.runner
     );
+    let services = &preview.services;
     if teardown {
-        out.push_str(&one("destroy", &preview.destroy));
+        if services.is_empty() {
+            out.push_str(&one("destroy", &preview.destroy));
+        } else {
+            // Destroyed, then its services removed, whatever the command said.
+            let lookup: String = services.iter().map(PreviewService::lookup).collect();
+            out.push_str(&one(
+                "destroy",
+                &format!(
+                    "{lookup}( {} ); runix_rc=$?; for runix_c in $(docker ps -aq --filter \"label=runix.preview=$RUNIX_WITH_ENVIRONMENT\"); do docker rm -f \"$runix_c\" >/dev/null; done; echo \"services removed\"; exit $runix_rc",
+                    preview.destroy
+                ),
+            ));
+        }
     } else {
-        out.push_str(&one("deploy", &env.deploy));
+        let up: String = services
+            .iter()
+            .map(|s| format!("{}{}", s.up(), s.lookup()))
+            .collect();
+        out.push_str(&one("deploy", &format!("{up}{}", env.deploy)));
+        let lookup: String = services.iter().map(PreviewService::lookup).collect();
         if env.plugin.is_some() {
             out.push_str(&one("check", ""));
         } else if let Some(check) = &env.check {
-            out.push_str(&one("check", check));
+            out.push_str(&one("check", &format!("{lookup}{check}")));
         }
     }
     out
@@ -1429,6 +1628,7 @@ mod tests {
             url: "https://pr-{number}.preview.example.org".into(),
             destroy: "./down.sh".into(),
             expires: Some(3600),
+            services: Vec::new(),
         });
         assert!(e.problems().is_empty(), "{:?}", e.problems());
         let text = preview_workflow(&e, 42, "0123456789abcdef", false);
@@ -1456,6 +1656,110 @@ mod tests {
         e.instances = 2;
         e.preview.as_mut().unwrap().url = "pr.example.org".into();
         assert_eq!(e.problems().len(), 2);
+    }
+
+    #[test]
+    fn the_services_of_a_preview_are_its_own_containers() {
+        let db = PreviewService::parse(
+            "db=postgres:16-alpine,port=5432,env=POSTGRES_PASSWORD=it's,ready=pg_isready -U postgres",
+        )
+        .unwrap();
+        assert_eq!(db.name, "db");
+        assert_eq!(db.image, "postgres:16-alpine");
+        assert_eq!(db.port, Some(5432));
+        assert_eq!(db.env["POSTGRES_PASSWORD"], "it's");
+        assert_eq!(db.ready.as_deref(), Some("pg_isready -U postgres"));
+        for (bad, why) in [
+            ("db", "NAME=IMAGE"),
+            ("db=postgres,port=x", "not a port"),
+            ("db=postgres,env=X", "KEY=VALUE"),
+            ("db=postgres,volume=/x", "port=N"),
+        ] {
+            let e = PreviewService::parse(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+
+        let mut e = env(Strategy::Rolling);
+        e.name = "preview".into();
+        e.instances = 1;
+        e.check = Some("curl -fs \"localhost:$RUNIX_PREVIEW_DB_PORT\"".into());
+        e.preview = Some(Preview {
+            url: "https://pr-{number}.preview.example.org".into(),
+            destroy: "./down.sh".into(),
+            expires: None,
+            services: vec![
+                db.clone(),
+                PreviewService::parse("search-index=getmeili/meilisearch:v1.10").unwrap(),
+            ],
+        });
+        assert_eq!(e.problems(), Vec::<String>::new());
+        let command = |teardown: bool, step: usize| {
+            let text = preview_workflow(&e, 42, "0123456789abcdef", teardown);
+            let wf = runix_workflow::parse(&text).unwrap_or_else(|err| panic!("{err}\n{text}"));
+            let plan = runix_workflow::plan(&wf, &Default::default());
+            let runix_workflow::Action::Run { command, .. } = &plan.jobs[0].actions[step] else {
+                panic!()
+            };
+            assert!(!command.contains('\n'), "{command}");
+            command.clone()
+        };
+        let deploy = command(false, 1);
+        assert!(
+            deploy.contains("docker inspect \"runix-$RUNIX_WITH_ENVIRONMENT-db\" >/dev/null 2>&1 || docker run -d --name \"runix-$RUNIX_WITH_ENVIRONMENT-db\" --label \"runix.preview=$RUNIX_WITH_ENVIRONMENT\" -e 'POSTGRES_PASSWORD=it'\\''s' -p 127.0.0.1::5432 'postgres:16-alpine'"),
+            "{deploy}"
+        );
+        assert!(
+            deploy.contains("sh -c 'pg_isready -U postgres'"),
+            "{deploy}"
+        );
+        assert!(
+            deploy.contains("export RUNIX_PREVIEW_SEARCH_INDEX_HOST=127.0.0.1"),
+            "{deploy}"
+        );
+        assert!(deploy.ends_with(&e.deploy), "{deploy}");
+        let check = command(false, 2);
+        assert!(
+            check.contains("RUNIX_PREVIEW_DB_PORT=\"$(docker port"),
+            "{check}"
+        );
+        assert!(!check.contains("docker run"), "{check}");
+        let destroy = command(true, 1);
+        assert!(destroy.contains("( ./down.sh ); runix_rc=$?;"), "{destroy}");
+        assert!(
+            destroy.contains("label=runix.preview=$RUNIX_WITH_ENVIRONMENT"),
+            "{destroy}"
+        );
+
+        let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
+            let mut w = e.clone();
+            change(&mut w);
+            let problems = w.problems();
+            assert!(
+                problems.iter().any(|p| p.contains(why)),
+                "{why}: {problems:?}"
+            );
+        };
+        fn services(w: &mut Environment) -> &mut Vec<PreviewService> {
+            &mut w.preview.as_mut().unwrap().services
+        }
+        wrong(&|w| services(w)[0].name = "DB".into(), "lowercase letters");
+        wrong(&|w| services(w)[1].name = "db".into(), "named twice");
+        wrong(
+            &|w| services(w)[0].image = "a b".into(),
+            "preview service `db`",
+        );
+        wrong(&|w| services(w)[0].port = Some(0), "a port from 1 to 65535");
+        wrong(
+            &|w| {
+                services(w)[0].env.insert("1X".into(), "y".into());
+            },
+            "not the name of a variable",
+        );
+        wrong(&|w| w.runner = "windows".into(), "not on a windows runner");
+        wrong(
+            &|w| w.plugin = Some("acme/deploy".into()),
+            "not with a plugin",
+        );
     }
 
     fn jobs(strategy: Strategy) -> Vec<(String, Vec<String>)> {
@@ -2307,6 +2611,7 @@ mod tests {
             url: "https://pr-{number}.example.org".into(),
             destroy: String::new(),
             expires: None,
+            services: Vec::new(),
         });
         assert_eq!(e.problems(), Vec::<String>::new());
         let steps = plugin_steps(&preview_workflow(&e, 7, "abc", false));
