@@ -325,9 +325,49 @@ fn deliver_comment(
     .map(|_| ())
 }
 
-/// The comment of a pipeline that ended: its result, each job, the tests that failed,
-/// and what the scans found.
-pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
+/// The last pipeline that ended on the branch a pull request targets, of the same
+/// workflow and repository (its statuses go to the same place, its commit aside).
+pub(crate) fn base_of<'a>(pipelines: &'a [Pipeline], pipeline: &Pipeline) -> Option<&'a Pipeline> {
+    let branch = pipeline.base.as_deref()?;
+    let place = |p: &Pipeline| {
+        p.status_url
+            .as_ref()
+            .map(|u| u.replace(&p.source.revision, ""))
+    };
+    let mine = place(pipeline)?;
+    pipelines.iter().rev().find(|p| {
+        p.id != pipeline.id
+            && p.done
+            && p.pull_request.is_none()
+            && p.branch.as_deref() == Some(branch)
+            && p.plan.name == pipeline.plan.name
+            && place(p).as_deref() == Some(mine.as_str())
+    })
+}
+
+/// How long a job took, when it ran.
+fn took(job: &crate::Job) -> Option<std::time::Duration> {
+    job.ended?.duration_since(job.started?).ok()
+}
+
+/// How long a pipeline took: from its first job that started to its last that ended.
+fn lasted(pipeline: &Pipeline) -> Option<std::time::Duration> {
+    let first = pipeline.jobs.iter().filter_map(|j| j.started).min()?;
+    let last = pipeline.jobs.iter().filter_map(|j| j.ended).max()?;
+    last.duration_since(first).ok()
+}
+
+fn passed(job: &crate::Job) -> bool {
+    matches!(
+        job.state,
+        runix_runner::protocol::JobState::Done(runix_executor::Status::Passed)
+    )
+}
+
+/// The comment of a pipeline that ended: its result and how long it took, each job,
+/// the tests that failed, its artifacts, how it compares with the last pipeline of the
+/// branch its pull request targets, and what the scans found.
+pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipeline>) -> String {
     use std::fmt::Write;
     let status = status_of(forge, pipeline);
     let mut out = marker(&pipeline.plan.name);
@@ -336,9 +376,12 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
         None => format!("pipeline #{}", pipeline.id),
     };
     let word = status.description.splitn(3, ' ').nth(2).unwrap_or("");
+    let total = lasted(pipeline)
+        .map(|d| format!(" · {}", crate::ui::took(d)))
+        .unwrap_or_default();
     let _ = write!(
         out,
-        "\n### RUNIX · `{}` · {title} · {word}\n\n| Job | Result | Tests | Coverage |\n|---|---|---|---|\n",
+        "\n### RUNIX · `{}` · {title} · {word}{total}\n\n| Job | Result | Duration | Tests | Coverage |\n|---|---|---|---|---|\n",
         pipeline.plan.name
     );
     let mut failed_tests = Vec::new();
@@ -363,9 +406,10 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
         let coverage = job.coverage.as_ref().map_or("–".to_owned(), |c| {
             format!("{:.1} % ({}/{} lines)", c.percent(), c.covered, c.lines)
         });
+        let duration = took(job).map_or("–".to_owned(), crate::ui::took);
         let _ = writeln!(
             out,
-            "| {} | {} | {tests} | {coverage} |",
+            "| {} | {} | {duration} | {tests} | {coverage} |",
             planned.id,
             result.replace('|', "/")
         );
@@ -390,6 +434,35 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
         if failed_tests.len() > 10 {
             let _ = writeln!(out, "- … and {} more", failed_tests.len() - 10);
         }
+    }
+    // What the jobs kept.
+    let kept: Vec<String> = pipeline
+        .jobs
+        .iter()
+        .zip(&pipeline.plan.jobs)
+        .flat_map(|(j, p)| {
+            j.artifacts.iter().map(move |a| {
+                format!(
+                    "`{}` ({}, {} file{}, {})",
+                    a.name,
+                    p.id,
+                    a.files.len(),
+                    if a.files.len() == 1 { "" } else { "s" },
+                    crate::folders::bytes(a.size())
+                )
+            })
+        })
+        .collect();
+    if !kept.is_empty() {
+        let _ = writeln!(
+            out,
+            "
+**Artifacts**: {}.",
+            kept.join(", ")
+        );
+    }
+    if let Some(branch) = &pipeline.base {
+        compare(&mut out, forge, pipeline, branch, base);
     }
     // The scans of the server: credentials in the logs and the artifacts.
     let in_logs: Vec<&str> = pipeline
@@ -424,6 +497,134 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline) -> String {
         let _ = writeln!(out, "credentials found {}: to revoke.", said.join(" and "));
     }
     out
+}
+
+/// How a pipeline compares with the last one of the branch its pull request targets:
+/// the jobs it broke or fixed, the tests that fail here only, how long it took, and the
+/// coverage.
+fn compare(
+    out: &mut String,
+    forge: &Forge,
+    pipeline: &Pipeline,
+    branch: &str,
+    base: Option<&Pipeline>,
+) {
+    use std::fmt::Write;
+    fn job<'a>(p: &'a Pipeline, id: &str) -> Option<&'a crate::Job> {
+        p.plan
+            .jobs
+            .iter()
+            .position(|j| j.id == id)
+            .map(|i| &p.jobs[i])
+    }
+    let Some(base) = base else {
+        let _ = writeln!(
+            out,
+            "\n**Compared with `{branch}`**: no pipeline of it ended yet."
+        );
+        return;
+    };
+    let link = match &status_of(forge, base).target {
+        Some(link) => format!("[pipeline #{}]({link})", base.id),
+        None => format!("pipeline #{}", base.id),
+    };
+    let _ = writeln!(out, "\n**Compared with `{branch}`** ({link}):\n");
+    let mut broken = Vec::new();
+    let mut fixed = Vec::new();
+    let mut new = Vec::new();
+    for (j, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
+        match job(base, &planned.id) {
+            Some(before) if passed(before) && !passed(j) => broken.push(planned.id.as_str()),
+            Some(before) if !passed(before) && passed(j) => fixed.push(planned.id.as_str()),
+            Some(_) => {}
+            None => new.push(planned.id.as_str()),
+        }
+    }
+    let gone: Vec<&str> = base
+        .plan
+        .jobs
+        .iter()
+        .filter(|b| !pipeline.plan.jobs.iter().any(|j| j.id == b.id))
+        .map(|b| b.id.as_str())
+        .collect();
+    if broken.is_empty() && fixed.is_empty() {
+        out.push_str("- jobs: the same results\n");
+    }
+    if !broken.is_empty() {
+        let _ = writeln!(out, "- failing here, passed there: {}", broken.join(", "));
+    }
+    if !fixed.is_empty() {
+        let _ = writeln!(out, "- passing here, failed there: {}", fixed.join(", "));
+    }
+    if !new.is_empty() {
+        let _ = writeln!(out, "- new jobs: {}", new.join(", "));
+    }
+    if !gone.is_empty() {
+        let _ = writeln!(out, "- jobs no longer there: {}", gone.join(", "));
+    }
+    // Tests that fail here and did not there.
+    let failing = |p: &Pipeline| -> std::collections::BTreeSet<String> {
+        p.jobs
+            .iter()
+            .flat_map(|j| j.tests.iter())
+            .filter(|c| c.outcome == runix_tests::Outcome::Failed)
+            .map(|c| format!("{}::{}", c.suite, c.name))
+            .collect()
+    };
+    let before = failing(base);
+    let now = failing(pipeline);
+    let started: Vec<&String> = now.difference(&before).collect();
+    let stopped = before.difference(&now).count();
+    if !started.is_empty() {
+        let shown: Vec<String> = started.iter().take(5).map(|t| format!("`{t}`")).collect();
+        let _ = writeln!(
+            out,
+            "- tests failing here only: {}{}",
+            shown.join(", "),
+            if started.len() > 5 {
+                format!(" and {} more", started.len() - 5)
+            } else {
+                String::new()
+            }
+        );
+    }
+    if stopped > 0 {
+        let _ = writeln!(
+            out,
+            "- tests that failed there and pass or are gone here: {stopped}"
+        );
+    }
+    if let (Some(here), Some(there)) = (lasted(pipeline), lasted(base)) {
+        let (h, t) = (here.as_secs_f64(), there.as_secs_f64());
+        let change = if t > 0.0 {
+            format!(", {:+.0} %", (h - t) / t * 100.0)
+        } else {
+            String::new()
+        };
+        let sign = if here >= there { "+" } else { "−" };
+        let _ = writeln!(
+            out,
+            "- duration: {} against {} ({sign}{}{change})",
+            crate::ui::took(here),
+            crate::ui::took(there),
+            crate::ui::took(here.abs_diff(there))
+        );
+    }
+    for (j, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
+        if let (Some(c), Some(b)) = (
+            j.coverage.as_ref(),
+            job(base, &planned.id).and_then(|b| b.coverage.as_ref()),
+        ) {
+            let _ = writeln!(
+                out,
+                "- coverage of {}: {:.1} % against {:.1} % ({:+.1})",
+                planned.id,
+                c.percent(),
+                b.percent(),
+                c.percent() - b.percent()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

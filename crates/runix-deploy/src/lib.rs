@@ -263,10 +263,11 @@ impl Docker {
     }
 
     /// The health check of an instance when none is given: its container still runs a
-    /// second after it started.
+    /// second after it started, and never restarted (`--restart` brings a container that
+    /// stops back, so running alone could be its next try).
     pub fn check(&self) -> String {
         format!(
-            "sleep 1; docker ps -q --filter \"name=^/{}$\" --filter status=running | grep -q .",
+            "sleep 1; [ \"$(docker inspect -f '{{{{.State.Running}}}} {{{{.RestartCount}}}}' \"{}\" 2>/dev/null)\" = 'true 0' ]",
             Self::NAME
         )
     }
@@ -1504,14 +1505,10 @@ mod tests {
             instance[0]
         );
         // Checked, unless told how: it still runs.
-        assert!(
-            instance[1].contains("--filter status=running"),
-            "{}",
-            instance[1]
-        );
+        assert!(instance[1].contains("{{.RestartCount}}"), "{}", instance[1]);
         e.check = Some("curl -fs localhost:8080".into());
         let text = workflow(&e, "1.2.0", Kind::Deploy);
-        assert!(text.contains("curl -fs localhost:8080") && !text.contains("status=running"));
+        assert!(text.contains("curl -fs localhost:8080") && !text.contains("RestartCount"));
 
         let wrong = |change: &dyn Fn(&mut Environment), why: &str| {
             let mut w = e.clone();

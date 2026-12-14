@@ -99,8 +99,15 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   (it wants a link). The statuses go out in the order they were made.
 - **Pull request comment**: with the same token, the pipeline of a pull request writes
   one comment on it when it ends, replaced (not repeated) when the pull request is
-  updated: its result, each job with its tests and its coverage, the failed tests with
-  their message, and what the scans found (credentials in the logs and the artifacts).
+  updated: its result and how long it took, each job with its duration, its tests and
+  its coverage, the failed tests with their message, the artifacts kept (job, files,
+  size), and what the scans found (credentials in the logs and the artifacts). It also
+  compares it with the last pipeline of the same name that ended on the branch the pull
+  request targets, for the same repository: the jobs failing here that passed there
+  (and the reverse), the new jobs and those no longer there, the tests failing here
+  only (the first five), how many failed there and no longer here, the duration
+  against that one, and the coverage of each job against its own there. When the
+  branch has no pipeline that ended, it says so.
   On GitLab, it is a note of the merge request; on Bitbucket, a comment of the pull
   request.
 - **Status badges**: `/badge.svg?branch=main` is an SVG image of the last pipeline of
