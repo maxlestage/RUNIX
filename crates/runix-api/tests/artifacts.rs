@@ -515,6 +515,7 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
     let profile = runix_runner_agent::Profile {
         tags: Vec::new(),
         machine: runix_runner_agent::Machine {
+            gpus: 0,
             name: "a".into(),
             platform: "linux".into(),
             execution: "real".into(),

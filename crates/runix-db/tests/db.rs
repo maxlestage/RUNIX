@@ -21,6 +21,7 @@ fn profile() -> Profile {
     Profile {
         tags: vec!["gpu".into(), "eu-west".into()],
         machine: Machine {
+            gpus: 0,
             name: "mac-mini".into(),
             platform: "macos".into(),
             execution: "real".into(),

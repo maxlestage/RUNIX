@@ -480,6 +480,7 @@ fn profile() -> Profile {
     Profile {
         tags: Vec::new(),
         machine: Machine {
+            gpus: 0,
             name: "elsewhere".into(),
             platform: "linux".into(),
             execution: "real".into(),

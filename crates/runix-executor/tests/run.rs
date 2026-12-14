@@ -359,6 +359,7 @@ fn profile(platform: &str, arch: &str, caps: &[&'static str]) -> runix_runner_ag
     Profile {
         tags: Vec::new(),
         machine: Machine {
+            gpus: 0,
             name: "box".into(),
             platform: platform.into(),
             execution: "real".into(),

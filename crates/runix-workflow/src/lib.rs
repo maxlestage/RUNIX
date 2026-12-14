@@ -757,6 +757,9 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             if r.cpu == Some(0) {
                 say("resources: cpu must be at least 1".to_owned());
             }
+            if r.gpu == Some(0) {
+                say("resources: gpu must be at least 1 (leave it out for none)".to_owned());
+            }
             for (what, size) in [("memory", &r.memory), ("disk", &r.disk)] {
                 if let Some(size) = size
                     && let Err(e) = units::parse_size(size)
@@ -1019,6 +1022,24 @@ mod labels {
         let problems = crate::parse(&bad).unwrap_err().problems().join("\n");
         assert!(
             problems.contains("runner: `two words` is not a tag"),
+            "{problems}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gpus {
+    #[test]
+    fn a_job_asks_for_one_gpu_or_more() {
+        let ok = "jobs:\n  t:\n    runner: linux\n    resources:\n      gpu: 2\n    steps:\n      - run: nvidia-smi\n";
+        let plan = crate::plan(&crate::parse(ok).unwrap(), &Default::default());
+        assert_eq!(plan.jobs[0].resources.as_ref().unwrap().gpu, Some(2));
+        let problems = crate::parse(&ok.replace("gpu: 2", "gpu: 0"))
+            .unwrap_err()
+            .problems()
+            .join("\n");
+        assert!(
+            problems.contains("resources: gpu must be at least 1"),
             "{problems}"
         );
     }
