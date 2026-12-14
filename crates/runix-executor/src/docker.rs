@@ -73,6 +73,10 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
     if let Some(cpu) = resources.cpu {
         args.extend(["--cpus".to_owned(), cpu.to_string()]);
     }
+    // Its GPUs, through the NVIDIA runtime of Docker.
+    if let Some(gpu) = resources.gpu {
+        args.extend(["--gpus".to_owned(), gpu.to_string()]);
+    }
     if let Some(memory) = resources.memory.as_deref().and_then(|m| parse_size(m).ok()) {
         // The same value for memory and swap: no swap beyond the limit.
         args.extend(["--memory".to_owned(), format!("{memory}b")]);
@@ -482,6 +486,7 @@ mod tests {
     #[test]
     fn resources_become_docker_options() {
         let resources = Resources {
+            gpu: Some(2),
             cpu: Some(4),
             memory: Some("8GB".into()),
             disk: Some("20GB".into()),
@@ -491,7 +496,7 @@ mod tests {
         };
         let (args, notes) = limits(Some(&resources));
         let text = args.join(" ");
-        assert!(text.contains("--cpus 4"), "{text}");
+        assert!(text.contains("--cpus 4 --gpus 2"), "{text}");
         assert!(
             text.contains("--memory 8589934592b --memory-swap 8589934592b"),
             "{text}"

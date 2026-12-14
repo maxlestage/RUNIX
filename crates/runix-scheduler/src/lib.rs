@@ -224,6 +224,8 @@ pub struct Need {
     pub memory: Option<u64>,
     /// The disk its `resources` give it, in bytes: the machine has at least as much free.
     pub disk: Option<u64>,
+    /// The GPUs its `resources` ask for: the machine has at least as many.
+    pub gpu: Option<u32>,
 }
 
 impl Need {
@@ -236,6 +238,7 @@ impl Need {
             services: !job.services.is_empty(),
             labels: job.labels.clone(),
             cpu: job.resources.as_ref().and_then(|r| r.cpu),
+            gpu: job.resources.as_ref().and_then(|r| r.gpu),
             memory: job
                 .resources
                 .as_ref()
@@ -334,6 +337,15 @@ pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
             m.cpus,
             if m.cpus == 1 { "" } else { "s" }
         ));
+    }
+    if let Some(gpu) = need.gpu
+        && gpu > m.gpus
+    {
+        return Err(match m.gpus {
+            0 => format!("{}: no GPU, the job asks for {gpu}", m.name),
+            1 => format!("{}: 1 GPU, the job asks for {gpu}", m.name),
+            n => format!("{}: {n} GPUs, the job asks for {gpu}", m.name),
+        });
     }
     if let Some(memory) = need.memory
         && m.memory > 0
@@ -494,6 +506,7 @@ mod tests {
         Profile {
             tags: Vec::new(),
             machine: Machine {
+                gpus: 0,
                 name: name.to_owned(),
                 platform: platform.to_owned(),
                 execution: "real".to_owned(),
@@ -540,6 +553,7 @@ mod tests {
             cpu: None,
             memory: None,
             disk: None,
+            gpu: None,
         }
     }
 
@@ -914,5 +928,32 @@ mod tests {
         assert_eq!(size(1536 << 20), "1.5 GB");
         assert_eq!(size(512 << 20), "512 MB");
         assert_eq!(size(10), "10 B");
+    }
+
+    #[test]
+    fn a_job_that_asks_for_gpus_goes_to_a_machine_that_has_them() {
+        let fleet = fleet();
+        let mut gpu = machine("linux-gpu", "linux", "x86_64", &["git"]);
+        gpu.machine.gpus = 2;
+        let gpu = Slot {
+            profile: Box::leak(Box::new(gpu)),
+            online: true,
+            running: 0,
+            capacity: 2,
+        };
+        let fleet: Vec<Slot> = fleet.into_iter().chain([gpu]).collect();
+        let mut n = need(Some("linux"), None, None, false);
+        n.gpu = Some(1);
+        assert_eq!(place(&n, &fleet), Placement::On(4));
+        assert_eq!(
+            fits(&n, fleet[0].profile),
+            Err("linux-01: no GPU, the job asks for 1".to_owned())
+        );
+        n.gpu = Some(4);
+        assert_eq!(
+            fits(&n, fleet[4].profile),
+            Err("linux-gpu: 2 GPUs, the job asks for 4".to_owned())
+        );
+        assert!(matches!(place(&n, &fleet), Placement::Nowhere(_)));
     }
 }

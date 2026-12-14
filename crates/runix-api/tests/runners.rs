@@ -146,6 +146,7 @@ fn registration(name: &str, capacity: usize, organisations: &[&str]) -> Register
         profile: Profile {
             tags: Vec::new(),
             machine: Machine {
+                gpus: 0,
                 name: name.into(),
                 platform: "linux".into(),
                 execution: "real".into(),

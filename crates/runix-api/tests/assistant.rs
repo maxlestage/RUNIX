@@ -112,6 +112,7 @@ fn profile() -> Profile {
     Profile {
         tags: Vec::new(),
         machine: Machine {
+            gpus: 0,
             name: "builder".into(),
             platform: "linux".into(),
             execution: "real".into(),

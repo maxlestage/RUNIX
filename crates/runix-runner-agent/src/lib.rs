@@ -33,6 +33,14 @@ pub struct Machine {
     pub memory: u64,
     /// Bytes free on the disk the agent works on.
     pub disk_free: u64,
+    /// Its GPUs that jobs can use: NVIDIA ones (`nvidia-smi`), or that of an Apple
+    /// chip (Metal).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gpus: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A capability, and what it rests on.
@@ -53,8 +61,8 @@ pub struct Profile {
     pub simulators: Vec<String>,
     /// The pools the machine may join, from its capabilities.
     pub pools: Vec<String>,
-    /// The tags its owner gave it (`gpu`, `eu-west`, `big-disk`): what no detection can
-    /// tell. A job whose `runner: { labels }` names tags runs only on a machine that has
+    /// The tags its owner gave it (`gpu`, `eu-west`, `big-disk`): what its owner says of
+    /// it. A job whose `runner: { labels }` names tags runs only on a machine that has
     /// them all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -123,7 +131,8 @@ pub fn detect(workdir: &Path) -> Profile {
         .unwrap_or_else(|_| platform.clone());
     // The disk whose mount point holds the working directory (the longest match).
     let disk_free = system::disk(workdir).map_or(0, |d| d.available);
-    let machine = Machine {
+    let mut machine = Machine {
+        gpus: 0,
         name: System::host_name().unwrap_or_else(|_| "unknown".to_owned()),
         platform: platform.clone(),
         execution: "real".to_owned(),
@@ -134,6 +143,22 @@ pub fn detect(workdir: &Path) -> Profile {
         disk_free,
     };
     let (mut capabilities, simulators) = tools::detect(&platform);
+    // Its GPUs: how many a job may ask for, and what they are.
+    let gpus = tools::gpus(&platform);
+    machine.gpus = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
+    capabilities.push(Capability {
+        name: "gpu".to_owned(),
+        available: !gpus.is_empty(),
+        detail: if gpus.is_empty() {
+            if platform == "macos" {
+                "no GPU with Metal".to_owned()
+            } else {
+                "no NVIDIA GPU (nvidia-smi)".to_owned()
+            }
+        } else {
+            gpus.join(", ")
+        },
+    });
     // The agent itself, and its version: what a server may require of its runners.
     capabilities.insert(
         0,

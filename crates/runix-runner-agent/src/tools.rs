@@ -259,6 +259,64 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
     (found, simulators)
 }
 
+/// The GPUs of this machine that jobs can use, by name: the NVIDIA ones its driver lists
+/// (`nvidia-smi`, Linux and Windows), on a Mac those with Metal (`system_profiler`).
+pub fn gpus(platform: &str) -> Vec<String> {
+    match platform {
+        "macos" => output("system_profiler", &["SPDisplaysDataType", "-json"])
+            .map(|json| metal_gpus(&json))
+            .unwrap_or_default(),
+        _ => output(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+        )
+        .map(|csv| nvidia_gpus(&csv))
+        .unwrap_or_default(),
+    }
+}
+
+/// The lines of `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`:
+/// `NVIDIA A100-SXM4-80GB, 81920` → `NVIDIA A100-SXM4-80GB (80 GB)`.
+pub fn nvidia_gpus(csv: &str) -> Vec<String> {
+    csv.lines()
+        .filter_map(|line| {
+            let (name, memory) = line.rsplit_once(',')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(match memory.trim().parse::<u64>() {
+                Ok(mib) => format!("{name} ({} GB)", (mib + 512) / 1024),
+                Err(_) => name.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The GPUs with Metal in `system_profiler SPDisplaysDataType -json`: `Apple M2 Pro (19
+/// cores)`.
+pub fn metal_gpus(json: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    value["SPDisplaysDataType"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gpu| gpu.get("spdisplays_mtlgpufamilysupport").is_some())
+        .filter_map(|gpu| {
+            let model = gpu["sppci_model"].as_str()?;
+            Some(match gpu["sppci_cores"].as_str() {
+                Some(cores) => format!("{model} ({cores} cores)"),
+                None => model.to_owned(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +359,21 @@ mod tests {
             let jvm = "echo Picked up JAVA_TOOL_OPTIONS: x >&2; echo openjdk 21 >&2";
             assert_eq!(version("sh", &["-c", jvm]).as_deref(), Some("openjdk 21"));
         }
+    }
+
+    #[test]
+    fn gpus_are_read_from_their_tools() {
+        assert_eq!(
+            nvidia_gpus("NVIDIA A100-SXM4-80GB, 81920\nNVIDIA GeForce RTX 4090, 24564\n"),
+            [
+                "NVIDIA A100-SXM4-80GB (80 GB)",
+                "NVIDIA GeForce RTX 4090 (24 GB)"
+            ]
+        );
+        assert_eq!(nvidia_gpus("Tesla T4, [N/A]"), ["Tesla T4"]);
+        assert!(nvidia_gpus("").is_empty());
+        let mac = r#"{"SPDisplaysDataType":[{"_name":"Apple M2 Pro","spdisplays_mtlgpufamilysupport":"spdisplays_metal3","sppci_bus":"spdisplays_builtin","sppci_cores":"19","sppci_device_type":"spdisplays_gpu","sppci_model":"Apple M2 Pro"},{"_name":"Display","sppci_model":"No Metal"}]}"#;
+        assert_eq!(metal_gpus(mac), ["Apple M2 Pro (19 cores)"]);
+        assert!(metal_gpus("not json").is_empty());
     }
 }
