@@ -6,6 +6,10 @@
 //! `minor` or `patch`, the first number of the version that differs, and whether the
 //! update is `breaking`, that is out of the range a caret requirement (`^1.2.3`, the
 //! default of Cargo and npm) allows: another major, or another minor below 1.0.0.
+//!
+//! The same answers tell the packages at risk ([`Risk`]): a version yanked from
+//! crates.io, a version its npm registry marks deprecated, a package (or a version) its
+//! registry no longer has, and an npm package that runs a script when installed.
 
 use std::cmp::Ordering;
 use std::time::Duration;
@@ -66,6 +70,59 @@ pub struct Package {
     pub breaking: bool,
     /// Why the latest version was not looked up or not found.
     pub note: Option<String>,
+    /// What makes the version in use a risk.
+    pub risks: Vec<Risk>,
+}
+
+/// What makes the version of a package in use a risk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Risk {
+    /// Yanked from crates.io: its authors withdrew it.
+    Yanked,
+    /// Its registry no longer has the package, or this version of it.
+    Missing,
+    /// Marked deprecated in its npm registry, with the message of its authors.
+    Deprecated(String),
+    /// Runs a script when installed (`preinstall`, `install`, `postinstall`, or a
+    /// native build).
+    InstallScript,
+}
+
+impl Risk {
+    /// `high`, `medium` or `low`.
+    pub fn level(&self) -> &'static str {
+        match self {
+            Risk::Yanked | Risk::Missing => "high",
+            Risk::Deprecated(_) => "medium",
+            Risk::InstallScript => "low",
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Risk::Yanked => "yanked",
+            Risk::Missing => "missing",
+            Risk::Deprecated(_) => "deprecated",
+            Risk::InstallScript => "install-script",
+        }
+    }
+
+    /// In a few words.
+    pub fn describe(&self) -> String {
+        match self {
+            Risk::Yanked => "yanked from crates.io".into(),
+            Risk::Missing => "no longer in its registry".into(),
+            Risk::Deprecated(why) => format!("deprecated: {why}"),
+            Risk::InstallScript => "runs a script when installed".into(),
+        }
+    }
+}
+
+/// What a registry says of a package: its latest version, and of the version in use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub latest: Option<Version>,
+    pub risks: Vec<Risk>,
 }
 
 /// Where a crate is in a sparse index: `1/a`, `2/ab`, `3/a/abc`, `se/rd/serde`.
@@ -105,6 +162,75 @@ pub fn latest_in_index(current: &Version, file: &str) -> Option<Version> {
             .filter(|e| e["yanked"].as_bool() != Some(true))
             .filter_map(|e| e["vers"].as_str()),
     )
+}
+
+/// What the file of a crate in a sparse index says of the version in use.
+pub fn found_in_index(current: &Version, file: &str) -> Found {
+    let entries: Vec<Value> = file
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let this = entries.iter().find(|e| {
+        e["vers"]
+            .as_str()
+            .and_then(|v| Version::parse(v).ok())
+            .is_some_and(|v| &v == current)
+    });
+    let risks = match this {
+        None => vec![Risk::Missing],
+        Some(e) if e["yanked"].as_bool() == Some(true) => vec![Risk::Yanked],
+        Some(_) => Vec::new(),
+    };
+    Found {
+        latest: latest_in_index(current, file),
+        risks,
+    }
+}
+
+/// What an npm registry document (abbreviated or full) says of the version in use.
+pub fn found_in_npm(current: &Version, doc: &Value) -> Found {
+    let versions = doc["versions"].as_object();
+    let tagged = doc["dist-tags"]["latest"]
+        .as_str()
+        .and_then(|v| Version::parse(v).ok());
+    // The `latest` tag, unless the package is on a pre-release: then the latest of all
+    // its versions.
+    let latest = match tagged {
+        Some(v) if current.pre.is_empty() => Some(v),
+        tagged => latest(
+            current,
+            versions
+                .into_iter()
+                .flat_map(|m| m.keys().map(String::as_str)),
+        )
+        .or(tagged),
+    };
+    let this = versions.and_then(|m| {
+        m.iter().find_map(|(v, meta)| {
+            Version::parse(v)
+                .ok()
+                .filter(|v| v == current)
+                .map(|_| meta)
+        })
+    });
+    let mut risks = Vec::new();
+    match this {
+        None => risks.push(Risk::Missing),
+        Some(meta) => {
+            if let Some(why) = meta["deprecated"].as_str().filter(|w| !w.is_empty()) {
+                risks.push(Risk::Deprecated(why.to_owned()));
+            }
+            let scripts = &meta["scripts"];
+            if meta["hasInstallScript"].as_bool() == Some(true)
+                || ["preinstall", "install", "postinstall"]
+                    .iter()
+                    .any(|k| scripts[*k].is_string())
+            {
+                risks.push(Risk::InstallScript);
+            }
+        }
+    }
+    Found { latest, risks }
 }
 
 /// How far behind `latest` the version `current` is (`None`: it is not), and whether
@@ -162,13 +288,13 @@ fn get(agent: &ureq::Agent, url: &str, accept: &str) -> Result<Option<String>, S
     }
 }
 
-/// The latest version of one package (`Ok(None)`: its registry does not know it).
+/// What the registry of one package says of it (`Ok(None)`: it does not know it).
 fn look_up(
     agent: &ureq::Agent,
     registries: &Registries,
     c: &Component,
     current: &Version,
-) -> Result<Option<Version>, String> {
+) -> Result<Option<Found>, String> {
     match c.ecosystem {
         "cargo" => {
             let url = format!(
@@ -176,7 +302,7 @@ fn look_up(
                 registries.crates_index.trim_end_matches('/'),
                 index_path(&c.name)
             );
-            Ok(get(agent, &url, "text/plain")?.and_then(|file| latest_in_index(current, &file)))
+            Ok(get(agent, &url, "text/plain")?.map(|file| found_in_index(current, &file)))
         }
         _ => {
             // A scoped name keeps its `@`; its `/` is encoded.
@@ -189,27 +315,13 @@ fn look_up(
                 return Ok(None);
             };
             let doc: Value = serde_json::from_str(&body).map_err(|e| format!("{url}: {e}"))?;
-            let tagged = doc["dist-tags"]["latest"]
-                .as_str()
-                .and_then(|v| Version::parse(v).ok());
-            // The `latest` tag, unless the package is on a pre-release: then the latest
-            // of all its versions.
-            Ok(match tagged {
-                Some(v) if current.pre.is_empty() => Some(v),
-                tagged => latest(
-                    current,
-                    doc["versions"]
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|m| m.keys().map(String::as_str)),
-                )
-                .or(tagged),
-            })
+            Ok(Some(found_in_npm(current, &doc)))
         }
     }
 }
 
-/// The latest version of each package (asked eight at a time), in the order given.
+/// The latest version of each package and what makes it a risk (asked eight at a time),
+/// in the order given.
 pub fn outdated(components: &[Component], registries: &Registries) -> Result<Vec<Package>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
@@ -226,6 +338,7 @@ pub fn outdated(components: &[Component], registries: &Registries) -> Result<Vec
             behind: None,
             breaking: false,
             note: None,
+            risks: Vec::new(),
         };
         let asked = match c.ecosystem {
             "cargo" => c.source.as_deref().is_some_and(from_crates_io),
@@ -245,14 +358,20 @@ pub fn outdated(components: &[Component], registries: &Registries) -> Result<Vec
             return Ok(package);
         };
         match look_up(&agent, registries, c, &current)? {
-            Some(latest) => {
-                if let Some((level, breaking)) = behind(&current, &latest) {
-                    package.behind = Some(level);
-                    package.breaking = breaking;
+            Some(found) => {
+                if let Some(latest) = found.latest {
+                    if let Some((level, breaking)) = behind(&current, &latest) {
+                        package.behind = Some(level);
+                        package.breaking = breaking;
+                    }
+                    package.latest = Some(latest.to_string());
                 }
-                package.latest = Some(latest.to_string());
+                package.risks = found.risks;
             }
-            None => package.note = Some("not found in its registry".into()),
+            None => {
+                package.note = Some("not found in its registry".into());
+                package.risks = vec![Risk::Missing];
+            }
         }
         Ok(package)
     };
@@ -312,6 +431,49 @@ mod tests {
             Some(v("2.0.0-rc.1"))
         );
         assert_eq!(latest_in_index(&v("1.0.0"), ""), None);
+    }
+
+    #[test]
+    fn a_version_yanked_or_gone_from_the_index_is_a_risk() {
+        let file = [
+            r#"{"name":"x","vers":"1.0.0","yanked":false}"#,
+            r#"{"name":"x","vers":"1.0.1","yanked":true}"#,
+            r#"{"name":"x","vers":"1.1.0","yanked":false}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            found_in_index(&v("1.0.1"), &file),
+            Found {
+                latest: Some(v("1.1.0")),
+                risks: vec![Risk::Yanked]
+            }
+        );
+        assert!(found_in_index(&v("1.0.0"), &file).risks.is_empty());
+        assert_eq!(found_in_index(&v("0.9.0"), &file).risks, [Risk::Missing]);
+    }
+
+    #[test]
+    fn a_deprecated_version_and_an_install_script_are_risks() {
+        let doc: Value = serde_json::from_str(
+            r#"{"dist-tags":{"latest":"3.0.0"},"versions":{
+                "1.0.0":{"deprecated":"use 3"},
+                "2.0.0":{"hasInstallScript":true},
+                "2.1.0":{"scripts":{"postinstall":"node build.js","test":"jest"}},
+                "3.0.0":{"deprecated":""}
+            }}"#,
+        )
+        .unwrap();
+        let risks = |version: &str| found_in_npm(&v(version), &doc).risks;
+        assert_eq!(risks("1.0.0"), [Risk::Deprecated("use 3".into())]);
+        assert_eq!(risks("2.0.0"), [Risk::InstallScript]);
+        assert_eq!(risks("2.1.0"), [Risk::InstallScript]);
+        // An empty message lifts a deprecation, as npm does.
+        assert!(risks("3.0.0").is_empty());
+        assert_eq!(risks("0.1.0"), [Risk::Missing]);
+        assert_eq!(found_in_npm(&v("1.0.0"), &doc).latest, Some(v("3.0.0")));
+        assert_eq!(Risk::Yanked.level(), "high");
+        assert_eq!(Risk::Deprecated(String::new()).level(), "medium");
+        assert_eq!(Risk::InstallScript.level(), "low");
     }
 
     #[test]

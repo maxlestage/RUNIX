@@ -1,10 +1,11 @@
 //! The latest versions of packages as their official clients give them: `cargo info`
-//! (from the sparse index of crates.io) and `npm view` (from the npm registry).
+//! (from the sparse index of crates.io) and `npm view` (from the npm registry), and the
+//! risks they tell: a yanked crate, a deprecated version, a package gone, install scripts.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-use runix_security::outdated::{Behind, Registries, outdated};
+use runix_security::outdated::{Behind, Registries, Risk, outdated};
 
 fn project() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("runix-outdated-{}", std::process::id()));
@@ -117,5 +118,72 @@ fn the_latest_versions_are_those_the_official_clients_give() {
         }
         None => eprintln!("npm is not here: the npm registry is not compared"),
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_risks_are_those_the_official_clients_tell() {
+    let dir = std::env::temp_dir().join(format!("runix-risky-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!(
+            "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.95\"\nsource = \"{crates_io}\"\n\n\
+             [[package]]\nname = \"rand\"\nversion = \"0.7.3\"\nsource = \"{crates_io}\"\n"
+        ),
+    )
+    .unwrap();
+    let missing = "runix-no-such-package-0d1e";
+    std::fs::write(
+        dir.join("package-lock.json"),
+        format!(
+            r#"{{"lockfileVersion":3,"packages":{{"":{{"name":"demo"}},
+            "node_modules/request":{{"version":"2.88.2","resolved":"https://registry.npmjs.org/request/-/request-2.88.2.tgz"}},
+            "node_modules/esbuild":{{"version":"0.19.0","resolved":"https://registry.npmjs.org/esbuild/-/esbuild-0.19.0.tgz"}},
+            "node_modules/{missing}":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/{missing}/-/{missing}-1.0.0.tgz"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let inventory = runix_security::inventory(&dir).unwrap();
+    let packages = match outdated(&inventory.components, &Registries::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: the registries are not reachable here ({e})");
+            return;
+        }
+    };
+    let risks = |name: &str| {
+        packages
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .risks
+            .clone()
+    };
+
+    // serde 1.0.95 was yanked: `cargo info` no longer finds it; rand 0.7.3 it finds.
+    assert_eq!(risks("serde"), [Risk::Yanked]);
+    assert!(client("cargo", &["info", "serde@1.0.95"]).is_none());
+    assert!(risks("rand").is_empty());
+    assert!(client("cargo", &["info", "rand@0.7.3"]).is_some());
+
+    let Some(deprecated) = client("npm", &["view", "request@2.88.2", "deprecated"]) else {
+        eprintln!("npm is not here: the npm registry is not compared");
+        return;
+    };
+    // request 2.88.2 deprecated, with the message `npm view` gives.
+    assert_eq!(
+        risks("request"),
+        [Risk::Deprecated(deprecated.trim().to_owned())]
+    );
+    // esbuild 0.19.0 runs a script when installed, as its `scripts` say.
+    assert_eq!(risks("esbuild"), [Risk::InstallScript]);
+    let scripts = client("npm", &["view", "esbuild@0.19.0", "scripts", "--json"]).unwrap();
+    assert!(scripts.contains("\"postinstall\""), "{scripts}");
+    // A package the registry does not have: npm does not find it either.
+    assert_eq!(risks(missing), [Risk::Missing]);
+    assert!(client("npm", &["view", missing, "version"]).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -200,6 +200,28 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The packages of the project (its lockfiles) at risk, as their registries tell
+    /// (the sparse index of crates.io, the npm registry): high, a version yanked from
+    /// crates.io or a package (or version) its registry no longer has; medium, a version
+    /// marked deprecated; low, an npm package that runs a script when installed. The exit
+    /// code is 1 when one is at --fail-on or above.
+    Risky {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// high, medium, low, or never.
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// The sparse index of crates.io (or RUNIX_CRATES_INDEX).
+        #[arg(long)]
+        crates_index: Option<String>,
+        /// The npm registry (or RUNIX_NPM_REGISTRY).
+        #[arg(long)]
+        npm_registry: Option<String>,
+        /// Every package at risk, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The packages of the project (its lockfiles) behind their latest version, as
     /// their registries publish it (the sparse index of crates.io, the npm registry):
     /// how far behind (major, minor, patch) and whether the update is breaking (out of
@@ -3057,30 +3079,14 @@ fn dast(
     }
 }
 
-/// `runix outdated`.
-fn outdated(
+/// The packages of the lockfiles of `project`, looked up in their registries.
+fn looked_up(
     project: &Path,
-    fail_on: &str,
     crates_index: Option<String>,
     npm_registry: Option<String>,
-    json: bool,
-    paint: &Paint,
-) -> ExitCode {
+) -> Result<Vec<runix_security::outdated::Package>, String> {
     use runix_security::outdated::Registries;
-    if !matches!(fail_on, "any" | "breaking" | "never") {
-        eprintln!(
-            "{} --fail-on {fail_on}: any, breaking or never",
-            paint.err("✗")
-        );
-        return ExitCode::FAILURE;
-    }
-    let inventory = match runix_security::inventory(project) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("{} {e}", paint.err("✗"));
-            return ExitCode::FAILURE;
-        }
-    };
+    let inventory = runix_security::inventory(project)?;
     let defaults = Registries::default();
     let registries = Registries {
         crates_index: crates_index
@@ -3090,7 +3096,129 @@ fn outdated(
             .or_else(|| std::env::var("RUNIX_NPM_REGISTRY").ok())
             .unwrap_or(defaults.npm),
     };
-    let packages = match runix_security::outdated::outdated(&inventory.components, &registries) {
+    runix_security::outdated::outdated(&inventory.components, &registries)
+}
+
+/// `runix risky`.
+fn risky(
+    project: &Path,
+    fail_on: &str,
+    crates_index: Option<String>,
+    npm_registry: Option<String>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let rank = |level: &str| match level {
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    };
+    if !matches!(fail_on, "high" | "medium" | "low" | "never") {
+        eprintln!(
+            "{} --fail-on {fail_on}: high, medium, low or never",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    let packages = match looked_up(project, crates_index, npm_registry) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    // Each risk of each package, the highest first, then by name.
+    let mut risks: Vec<(
+        &runix_security::outdated::Package,
+        &runix_security::outdated::Risk,
+    )> = packages
+        .iter()
+        .flat_map(|p| p.risks.iter().map(move |r| (p, r)))
+        .collect();
+    risks.sort_by(|a, b| {
+        rank(b.1.level())
+            .cmp(&rank(a.1.level()))
+            .then(a.0.name.cmp(&b.0.name))
+            .then(a.0.version.cmp(&b.0.version))
+    });
+    let failed = fail_on != "never" && risks.iter().any(|(_, r)| rank(r.level()) >= rank(fail_on));
+    if json {
+        let list: Vec<serde_json::Value> = risks
+            .iter()
+            .map(|(p, r)| {
+                serde_json::json!({
+                    "package": p.purl,
+                    "name": p.name,
+                    "version": p.version,
+                    "level": r.level(),
+                    "risk": r.kind(),
+                    "why": r.describe(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+    } else {
+        for (p, r) in &risks {
+            let mark = match r.level() {
+                "high" => paint.err("✗"),
+                "medium" => paint.wrap("33", "!"),
+                _ => paint.dim("·"),
+            };
+            println!(
+                "{mark} {} · {} {} · {}",
+                r.level(),
+                p.name,
+                p.version,
+                r.describe()
+            );
+        }
+        for p in packages.iter().filter(|p| p.risks.is_empty()) {
+            if let Some(note) = &p.note {
+                println!("{} {} {} · {note}", paint.dim("?"), p.name, p.version);
+            }
+        }
+        let count = |level: &str| risks.iter().filter(|(_, r)| r.level() == level).count();
+        let at_risk = packages.iter().filter(|p| !p.risks.is_empty()).count();
+        let mark = if failed {
+            paint.err("✗")
+        } else if at_risk > 0 {
+            paint.wrap("33", "!")
+        } else {
+            paint.ok("✓")
+        };
+        println!(
+            "{mark} {at_risk} of {} packages at risk: {} high, {} medium, {} low",
+            packages.len(),
+            count("high"),
+            count("medium"),
+            count("low")
+        );
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// `runix outdated`.
+fn outdated(
+    project: &Path,
+    fail_on: &str,
+    crates_index: Option<String>,
+    npm_registry: Option<String>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    if !matches!(fail_on, "any" | "breaking" | "never") {
+        eprintln!(
+            "{} --fail-on {fail_on}: any, breaking or never",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    let packages = match looked_up(project, crates_index, npm_registry) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -4721,6 +4849,13 @@ fn main() -> ExitCode {
             ignore,
             json,
         } => dast(&url, max_pages, &fail_on, &ignore, json, &paint),
+        Command::Risky {
+            project,
+            fail_on,
+            crates_index,
+            npm_registry,
+            json,
+        } => risky(&project, &fail_on, crates_index, npm_registry, json, &paint),
         Command::Outdated {
             project,
             fail_on,
