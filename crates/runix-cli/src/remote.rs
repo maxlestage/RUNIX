@@ -516,6 +516,8 @@ pub struct AgentRun {
     pub keep: bool,
     /// The organisations it is reserved to; none: shared.
     pub organisations: Vec<String>,
+    /// One job, then it leaves.
+    pub ephemeral: bool,
 }
 
 pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
@@ -527,9 +529,21 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
     }
+    // Ephemeral: a folder of its own, removed once it leaves; registered with the token.
+    let (work, mine) = if options.ephemeral {
+        let mine = work.join(format!("ephemeral-{}", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&mine) {
+            eprintln!("{} cannot use {}: {e}", paint.err("✗"), mine.display());
+            return ExitCode::FAILURE;
+        }
+        (mine.clone(), Some(mine))
+    } else {
+        (work, None)
+    };
     // Its identity, kept in its folder: registered before, it needs no token.
     let identity = work.join(runix_runner::IDENTITY);
-    let token = if options.token.is_none()
+    let token = if !options.ephemeral
+        && options.token.is_none()
         && std::env::var("RUNIX_TOKEN").map_or(true, |t| t.is_empty())
         && runix_runner::Identity::load(&identity).is_some()
     {
@@ -552,13 +566,17 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         organisations: options.organisations,
     };
     println!(
-        "{} agent {} · {} {} · pools [{}] · {} at a time · {}",
+        "{} agent {} · {} {} · pools [{}] · {} · {}",
         paint.ok("●"),
         config.name,
         profile.machine.platform,
         profile.machine.architecture,
         profile.pools.join(", "),
-        config.capacity,
+        if options.ephemeral {
+            "ephemeral: one job, then it leaves".to_owned()
+        } else {
+            format!("{} at a time", config.capacity)
+        },
         if config.organisations.is_empty() {
             "shared".to_owned()
         } else {
@@ -570,7 +588,18 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
     };
-    match runix_runner::serve_kept(&config, &profile, &identity, &stop, &say) {
+    let served = if options.ephemeral {
+        runix_runner::serve_once(&config, &profile, &stop, &say)
+    } else {
+        runix_runner::serve_kept(&config, &profile, &identity, &stop, &say)
+    };
+    // What an ephemeral agent made goes with it.
+    if let Some(mine) = mine
+        && !options.keep
+    {
+        let _ = std::fs::remove_dir_all(mine);
+    }
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));

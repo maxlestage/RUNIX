@@ -19,6 +19,9 @@ pub const REGISTER: &str = "/api/v1/agents/register";
 /// `POST`: an agent renews its secret (with the one it has). Answer [`Renewed`]; the
 /// secret it used is still accepted until it uses the new one.
 pub const RENEW: &str = "/api/v1/agents/renew";
+/// `POST`: an agent leaves by itself (an ephemeral agent, once it ran its job): its
+/// secret is refused from then on. Answer `204`; `409` while it runs a job.
+pub const LEAVE: &str = "/api/v1/agents/leave";
 /// `POST`: an agent is alive. Body [`Heartbeat`], answer `204`.
 pub const HEARTBEAT: &str = "/api/v1/agents/heartbeat";
 /// `POST`: an agent asks for a job. Answer [`Assignment`], or `204` when there is none.
