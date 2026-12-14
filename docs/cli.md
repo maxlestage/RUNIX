@@ -97,6 +97,7 @@ runix vulns
 runix vulns --fail-on high --json
 runix vulns --image alpine:3.19.0
 runix vulns --image app.tar --fail-on high
+runix vulns --sbom bom.cdx.json --fail-on high
 runix licenses
 runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
@@ -134,7 +135,10 @@ licence by its name when what the package writes is not an expression), its
 other advisories) about those packages: each known vulnerability once (under all its
 ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
 it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by
-default, or `high`, `medium`, `low`, `never`). With `--image`, it reads the packages
+default, or `high`, `medium`, `low`, `never`). With `--sbom FILE`, it reads the packages
+of an SBOM in JSON, whatever wrote it (CycloneDX, or SPDX without the subject the
+document describes), by their package URLs, so of any ecosystem OSV knows (npm, crates,
+PyPI, Maven, Go…). With `--image`, it reads the packages
 installed in a container image instead: an archive of `docker image save` (or an image
 of the local Docker, which it saves first), its layers laid one over the other with
 their whiteouts, then the package database of its distribution, Alpine (`apk`), Debian

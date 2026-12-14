@@ -181,7 +181,8 @@ enum Command {
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
     /// severity, its ids and the versions that fix it. Exit code 1 when one is at least
     /// as serious as --fail-on: a step that blocks a release. With --image, those of the
-    /// packages installed in a container image (Alpine, Debian, Ubuntu).
+    /// packages installed in a container image (Alpine, Debian, Ubuntu); with --sbom,
+    /// those an SBOM lists.
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
@@ -190,6 +191,10 @@ enum Command {
         /// of the local Docker (saved first).
         #[arg(long, conflicts_with = "project")]
         image: Option<String>,
+        /// An SBOM instead, in JSON (CycloneDX or SPDX, whatever wrote it): the packages
+        /// it lists, of any ecosystem OSV knows (npm, crates, PyPI, Maven, Go…).
+        #[arg(long, conflicts_with_all = ["project", "image"])]
+        sbom: Option<PathBuf>,
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "critical")]
         fail_on: String,
@@ -3453,9 +3458,11 @@ fn licenses(
 }
 
 /// `runix vulns`.
+#[allow(clippy::too_many_arguments)]
 fn vulns(
     project: &Path,
     image: Option<&str>,
+    sbom: Option<&Path>,
     fail_on: &str,
     osv: Option<String>,
     json: bool,
@@ -3476,15 +3483,35 @@ fn vulns(
         },
     };
     // The packages, and what they were read from.
-    let read = match image {
-        Some(image) => image_packages(image).map(|i| {
+    let read = match (image, sbom) {
+        (_, Some(sbom)) => std::fs::read_to_string(sbom)
+            .map_err(|e| format!("{}: {e}", sbom.display()))
+            .and_then(|text| {
+                runix_security::read_sbom(&text).ok_or_else(|| {
+                    format!(
+                        "{}: not an SBOM in JSON (CycloneDX or SPDX)",
+                        sbom.display()
+                    )
+                })
+            })
+            .map(|(format, components)| {
+                let format = if format == "cyclonedx" {
+                    "CycloneDX"
+                } else {
+                    "SPDX"
+                };
+                (components, format!("{}: {format}", sbom.display()))
+            }),
+        (Some(image), None) => image_packages(image).map(|i| {
             let mut name = format!("{} {}", i.distro.id, i.distro.version);
             if let Some(tag) = i.tags.first().filter(|t| t.as_str() != image) {
                 name = format!("{tag}, {name}");
             }
             (i.components, format!("{image}: {name}"))
         }),
-        None => runix_security::inventory(project).map(|i| (i.components, i.lockfiles.join(", "))),
+        (None, None) => {
+            runix_security::inventory(project).map(|i| (i.components, i.lockfiles.join(", ")))
+        }
     };
     let (components, origin) = match read {
         Ok(r) => r,
@@ -4898,10 +4925,19 @@ fn main() -> ExitCode {
         Command::Vulns {
             project,
             image,
+            sbom,
             fail_on,
             osv,
             json,
-        } => vulns(&project, image.as_deref(), &fail_on, osv, json, &paint),
+        } => vulns(
+            &project,
+            image.as_deref(),
+            sbom.as_deref(),
+            &fail_on,
+            osv,
+            json,
+            &paint,
+        ),
         Command::Dast {
             url,
             max_pages,

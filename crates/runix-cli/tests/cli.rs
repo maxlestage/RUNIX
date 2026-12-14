@@ -5845,3 +5845,126 @@ fn scripts_and_workflow_steps_are_checked() {
         "✓ 0 findings in 1 script, 2 workflow steps\n"
     );
 }
+
+/// A stand-in for OSV: lodash 4.17.20 has one flaw. It keeps the package URLs it was
+/// asked about.
+fn osv_of_lodash(asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+    stand_in(move |path, body| {
+        if path == "/v1/querybatch" {
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let queries = body["queries"].as_array().unwrap().clone();
+            let results: Vec<serde_json::Value> = queries
+                .iter()
+                .map(|q| {
+                    let purl = q["package"]["purl"].as_str().unwrap_or_default().to_owned();
+                    asked.lock().unwrap().push(purl.clone());
+                    if purl == "pkg:npm/lodash@4.17.20" {
+                        serde_json::json!({ "vulns": [{ "id": "GHSA-35jh-r3h4-6jhm" }] })
+                    } else {
+                        serde_json::json!({})
+                    }
+                })
+                .collect();
+            (200, serde_json::json!({ "results": results }))
+        } else {
+            (
+                200,
+                serde_json::json!({
+                    "id": "GHSA-35jh-r3h4-6jhm",
+                    "summary": "Command Injection in lodash",
+                    "aliases": ["CVE-2021-23337"],
+                    "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H" }],
+                    "affected": [{
+                        "package": { "name": "lodash", "ecosystem": "npm", "purl": "pkg:npm/lodash" },
+                        "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "0" }, { "fixed": "4.17.21" }] }]
+                    }]
+                }),
+            )
+        }
+    })
+}
+
+#[test]
+fn the_vulnerabilities_of_an_sbom_npm_wrote() {
+    let npm = |dir: &Path, args: &[&str]| {
+        Command::new("npm")
+            .args(args)
+            .current_dir(dir)
+            .env("npm_config_color", "false")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    let dir = folder("sbom-vulns");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0","dependencies":{"lodash":"4.17.20","@types/node":"18.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"name":"demo","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{
+            "":{"name":"demo","version":"1.0.0","dependencies":{"lodash":"4.17.20","@types/node":"18.0.0"}},
+            "node_modules/@types/node":{"version":"18.0.0","resolved":"https://registry.npmjs.org/@types/node/-/node-18.0.0.tgz","license":"MIT"},
+            "node_modules/lodash":{"version":"4.17.20","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz","license":"MIT"}}}"#,
+    )
+    .unwrap();
+    // The SBOMs npm itself writes, from the lockfile alone.
+    let (Some(cyclonedx), Some(spdx)) = (
+        npm(
+            &dir,
+            &["sbom", "--package-lock-only", "--sbom-format", "cyclonedx"],
+        ),
+        npm(
+            &dir,
+            &["sbom", "--package-lock-only", "--sbom-format", "spdx"],
+        ),
+    ) else {
+        eprintln!("skipped: npm sbom is not here");
+        return;
+    };
+    std::fs::write(dir.join("cdx.json"), cyclonedx).unwrap();
+    std::fs::write(dir.join("spdx.json"), spdx).unwrap();
+
+    for (file, format) in [("cdx.json", "CycloneDX"), ("spdx.json", "SPDX")] {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let osv = osv_of_lodash(asked.clone());
+        let out = runix(
+            &dir,
+            &["vulns", "--sbom", file, "--osv", &osv, "--fail-on", "high"],
+        );
+        let stdout = text(&out.stdout);
+        // lodash's flaw is high: the exit code is 1.
+        assert!(!out.status.success(), "{stdout}{}", text(&out.stderr));
+        assert_eq!(
+            stdout,
+            format!(
+                "high pkg:npm/lodash@4.17.20 GHSA-35jh-r3h4-6jhm CVE-2021-23337 Command Injection in lodash · fixed in 4.17.21\n\
+                 ✗ 1 vulnerability in 2 packages ({file}: {format})\n"
+            )
+        );
+        // The packages of the SBOM, not the project it describes.
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort();
+        assert_eq!(
+            asked,
+            ["pkg:npm/%40types/node@18.0.0", "pkg:npm/lodash@4.17.20"],
+            "{file}"
+        );
+    }
+
+    // Not an SBOM; and not with --image.
+    let out = runix(&dir, &["vulns", "--sbom", "package.json"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("package.json: not an SBOM in JSON (CycloneDX or SPDX)"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        !runix(&dir, &["vulns", "--sbom", "cdx.json", "--image", "x"])
+            .status
+            .success()
+    );
+}
