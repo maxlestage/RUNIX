@@ -312,7 +312,7 @@ which are reserved (`acme-box: reserved to acme`). `GET /api/v1/agents` and the 
 interface say what each agent is reserved to.
 
 `--tags gpu,eu-west` (on `agent run`, `register` and `install`) gives it tags: what no
-detection tells, a GPU, a region, a big disk. Each is letters, digits, `.`, `_`, `-` or
+detection tells, a region, a kind of hardware, a network it reaches. Each is letters, digits, `.`, `_`, `-` or
 `:`, 64 at most; the server refuses any other. A job whose `runner: { labels: [gpu] }`
 names tags is only given to a machine that has them all; the others say why it is not
 theirs (`linux-01: no tag gpu (it has none)`), and `runix pipeline inspect --here` says

@@ -135,6 +135,7 @@ fn profile(name: &str, platform: &str, caps: &[&str]) -> Profile {
     Profile {
         tags: Vec::new(),
         machine: Machine {
+            gpus: 0,
             name: name.into(),
             platform: platform.into(),
             execution: "real".into(),

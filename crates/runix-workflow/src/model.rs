@@ -434,6 +434,9 @@ pub struct Artifact {
 pub struct Resources {
     #[serde(default)]
     pub cpu: Option<u32>,
+    /// GPUs: the machine has at least as many (and a container is given them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<u32>,
     /// A size, e.g. `8GB`.
     #[serde(default)]
     pub memory: Option<String>,

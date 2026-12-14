@@ -2207,7 +2207,7 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
-        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
@@ -2240,7 +2240,7 @@ pub(crate) enum AgentCommand {
         /// Reserve it to these organisations: it takes their jobs only.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
-        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
@@ -2272,7 +2272,7 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
-        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
@@ -5661,6 +5661,7 @@ fn agent_status(json: bool, paint: &Paint) -> ExitCode {
     println!("    cpu: {}", m.cpus);
     println!("    memory: {}", size(m.memory));
     println!("    disk free: {}", size(m.disk_free));
+    println!("    gpu: {}", m.gpus);
     println!("capabilities:");
     let width = profile
         .capabilities

@@ -458,6 +458,7 @@ mod tests {
         let profile = |capabilities: &[(&str, bool, &str)]| Profile {
             tags: Vec::new(),
             machine: Machine {
+                gpus: 0,
                 name: "box".into(),
                 platform: "linux".into(),
                 execution: "real".into(),
