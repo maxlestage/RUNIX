@@ -8,6 +8,10 @@
 //! again. A machine revoked is refused (told so), and the job it ran goes back to the
 //! queue. Only a role with `runners` manages them.
 //!
+//! A machine renews its secret: the one it used stays accepted until it uses the new one
+//! (a renewal whose answer was lost locks it out of nothing), then is refused; revoked,
+//! both are; a server that restarts in between holds to the same, from its database.
+//!
 //! A machine that does not comply with the policies of the runners (a capability, the
 //! version of its agent) is given no job, and the jobs waiting say why; it is held to
 //! them again as soon as they change.
@@ -513,4 +517,106 @@ fn a_runner_that_does_not_comply_is_given_no_job() {
     assert_eq!(code, 200, "{body}");
     assert!(agents().iter().all(|a| a.noncompliant.is_none()));
     assert_eq!(old.next().unwrap().expect("the job").task.pipeline, second);
+}
+
+/// What the server answers a request for a job with this secret.
+fn asking_with(server: &str, secret: &str) -> u16 {
+    http()
+        .post(format!("{server}{}", protocol::NEXT))
+        .header("Authorization", format!("Bearer {secret}"))
+        .send_json(serde_json::json!({}))
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[test]
+fn a_runner_renews_its_secret_and_the_one_before_is_refused_once_it_used_the_new_one() {
+    let server = start();
+    let mut a = Client::new(&server);
+    let registered = a.register(&registration("a", 1, &[])).unwrap();
+    // Every day, unless the server is told otherwise.
+    assert_eq!(registered.renew_every, 86_400);
+    let first = registered.secret;
+
+    // Renewed: the secret before is still accepted, the new one not used yet.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lost = a.renew().unwrap();
+    assert_ne!(lost.secret, first);
+    assert_eq!(lost.renew_every, 86_400);
+    assert_eq!(asking_with(&server, &first), 204);
+    // Its answer lost: renewed again with the secret before; the one lost is unknown.
+    let renewed = a.renew().unwrap();
+    assert_ne!(renewed.secret, lost.secret);
+    assert_eq!(asking_with(&server, &lost.secret), 401);
+    assert_eq!(asking_with(&server, &first), 204);
+    // The new one used: the one before is refused from then on.
+    a.use_secret(&renewed.secret);
+    assert!(a.next().unwrap().is_none());
+    assert_eq!(asking_with(&server, &first), 401);
+    assert_eq!(asking_with(&server, &renewed.secret), 204);
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    let renewed_at = agents[0].renewed_at.expect("when it renewed its secret");
+    assert!(
+        renewed_at >= before && renewed_at < before + 60,
+        "{renewed_at}"
+    );
+    // Its log says so.
+    let log: String = http()
+        .get(format!("{server}{}/a/log", protocol::AGENTS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert_eq!(log.matches("secret renewed").count(), 2, "{log}");
+
+    // Renewed, then revoked before it used the new one: both are refused, told so.
+    let mut b = Client::new(&server);
+    let old = b.register(&registration("b", 1, &[])).unwrap().secret;
+    let new = b.renew().unwrap().secret;
+    assert_eq!(manage(&server, TOKEN, "b", "revoke").0, 200);
+    assert_eq!(asking_with(&server, &old), 403);
+    assert_eq!(asking_with(&server, &new), 403);
+    // Nobody renews without a secret of an agent.
+    let mut nobody = Client::new(&server);
+    assert!(matches!(nobody.renew(), Err(Error::Refused(401, _))));
+}
+
+#[test]
+fn a_renewed_secret_holds_over_a_restart() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    let mut a = Client::new(&server);
+    let old = a.register(&registration("a", 1, &[])).unwrap().secret;
+    let new = a.renew().unwrap().secret;
+    drop(first);
+
+    // Another server on the same database: the new secret, not used yet, and the one
+    // before are both accepted; once the new one is used, the one before is not.
+    let (address, second) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    assert_eq!(asking_with(&server, &old), 204);
+    assert_eq!(asking_with(&server, &new), 204);
+    assert_eq!(asking_with(&server, &old), 401);
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert!(agents[0].renewed_at.is_some());
+    drop(second);
+
+    // Nor after another restart.
+    let (address, _third) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    assert_eq!(asking_with(&server, &old), 401);
+    assert_eq!(asking_with(&server, &new), 204);
 }

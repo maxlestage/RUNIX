@@ -45,6 +45,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   about in the last hour (an agent may be about to report them).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
+- **The secrets of the agents** are renewed every `--renew-agent-credentials` (24h by
+  default; `never`): each agent asks for a new one between two jobs, keeps it, then uses
+  it; the server keeps only their SHA-256 and refuses the one before as soon as the new
+  one is used (until then, both are accepted: a renewal whose answer was lost locks no
+  agent out, a restart of the server neither). A revoked agent is refused with either.
+  `GET /api/v1/agents` says when each renewed its secret last (`renewed_at`).
 - **Organisations and their quotas**: an organisation is the owner of the projects of
   its pipelines (`acme` for `https://github.com/acme/api.git`). `--quota acme=4` lets
   acme run 4 jobs at once at most, on all the machines together, `--quota '*=8'` every

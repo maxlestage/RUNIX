@@ -4591,6 +4591,163 @@ fn a_runner_registered_once_runs_without_a_token_and_stays_the_same_agent() {
 }
 
 #[test]
+fn a_runner_renews_its_secret_between_jobs_and_the_one_before_is_refused() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-renew-token-0123456789";
+    let dir = folder("renew");
+    let work = dir.join("agent-work");
+    // Renewed every second, for the test.
+    let mut server = Child(
+        bin()
+            .args([
+                "server",
+                "--listen",
+                "127.0.0.1:0",
+                "--renew-agent-credentials",
+                "1s",
+            ])
+            .arg("--data")
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str], dir: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let agent = |work: &Path| {
+        Child(
+            bin()
+                .args(["runner", "run", "--name", "box", "--server", &address])
+                .arg("--work")
+                .arg(work)
+                .env("NO_COLOR", "1")
+                .env_remove("RUNIX_TOKEN")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let (code, _, err) = with_token(
+        &[
+            "runner",
+            "register",
+            "--name",
+            "box",
+            "--work",
+            work.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let identity = work.join("agent.json");
+    let secret = || -> String {
+        let kept: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&identity).unwrap()).unwrap();
+        kept["secret"].as_str().unwrap().to_owned()
+    };
+    let registered = secret();
+    let old = dir.join("old-work");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::copy(&identity, old.join("agent.json")).unwrap();
+
+    // Running, it renews its secret, and keeps it in its identity (still for its owner
+    // only).
+    let running = agent(&work);
+    let mut seen = vec![registered.clone()];
+    for _ in 0..200 {
+        let now = secret();
+        if !seen.contains(&now) {
+            seen.push(now);
+        }
+        if seen.len() >= 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(seen.len() >= 3, "renewed {} time(s)", seen.len() - 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&identity).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // It takes jobs all the same.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  hello:\n    runner: {}\n    steps:\n      - run: echo hello after a renewal\n",
+            std::env::consts::OS
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let (code, out, err) = with_token(&["pipeline", "submit", "--wait"], &app);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, log, err) = with_token(&["pipeline", "logs", "1"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(log.contains("hello after a renewal"), "{log}");
+    // Its log says so, as the server noted it and as the agent said it.
+    let (code, log, err) = with_token(&["runner", "logs", "box"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        log.contains("secret renewed: the one before is refused once the new one is used"),
+        "{log}"
+    );
+    assert!(log.lines().any(|l| l.ends_with("secret renewed")), "{log}");
+    drop(running);
+
+    // The identity of its registration, kept elsewhere: refused, as its secret is.
+    let mut stale = agent(&old);
+    let status = stale.0.wait().unwrap();
+    assert!(!status.success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut stale.0.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(
+        err.contains("the server does not know this agent any more"),
+        "{err}"
+    );
+    drop(server);
+}
+
+#[test]
 fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline() {
     use std::io::BufRead;
     use std::process::Stdio;
