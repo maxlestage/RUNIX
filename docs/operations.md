@@ -51,6 +51,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   one is used (until then, both are accepted: a renewal whose answer was lost locks no
   agent out, a restart of the server neither). A revoked agent is refused with either.
   `GET /api/v1/agents` says when each renewed its secret last (`renewed_at`).
+- **Ephemeral agents** (`runix runner run --ephemeral`) take one job, then leave: the
+  server forgets them as agents (the jobs they ran keep their name) and refuses their
+  secret, saying they left, after a restart too (PostgreSQL keeps it).
 - **Organisations and their quotas**: an organisation is the owner of the projects of
   its pipelines (`acme` for `https://github.com/acme/api.git`). `--quota acme=4` lets
   acme run 4 jobs at once at most, on all the machines together, `--quota '*=8'` every
