@@ -168,6 +168,7 @@ fn reports_sent_again_are_received_once() {
             capacity: 1,
             organisations: Vec::new(),
             profile: Profile {
+                tags: Vec::new(),
                 machine: Machine {
                     name: "builder".into(),
                     platform: "linux".into(),

@@ -95,7 +95,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 
 | Key | What it does |
 |---|---|
-| `runner` | Where it runs: an operating system or a label (`linux`, `macos`, `windows`), or `{ os, arch, labels }` |
+| `runner` | Where it runs: an operating system or a label (`linux`, `macos`, `windows`), or `{ os, arch, labels }`: `labels` are tags its machine must have, all of them (`labels: [gpu, eu-west]`, `${{ matrix.NAME }}` filled in), those its owner gave it with `runix agent run --tags`; a machine without them is never given the job, and says why (`gpu-less: no tag gpu (it has none)`) |
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one |
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |

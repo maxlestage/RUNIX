@@ -127,6 +127,7 @@ pub fn parse_profile(text: &str) -> Result<Profile, String> {
         disk: None,
     });
     Ok(Profile {
+        tags: Vec::new(),
         machine: Machine {
             name: spec.name,
             os_version: format!(

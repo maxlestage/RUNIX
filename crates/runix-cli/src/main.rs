@@ -2207,6 +2207,10 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
         /// Ephemeral: registered with the token, it takes one job, runs it in a folder
         /// of its own, reports it, removes that folder and leaves the server, which
         /// refuses its secret from then on. No identity is kept.
@@ -2236,6 +2240,10 @@ pub(crate) enum AgentCommand {
         /// Reserve it to these organisations: it takes their jobs only.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
     },
     /// Install the agent as a service of this machine, started with it and again when it
     /// stops: a unit of systemd on Linux (of the user; of the system with --system), a
@@ -2264,6 +2272,10 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Its tags (`gpu,eu-west`): what no detection tells, for the jobs whose
+        /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
         /// A service of the system (Linux, as root) rather than of the user.
         #[arg(long)]
         system: bool,
@@ -4697,6 +4709,7 @@ fn main() -> ExitCode {
                     work,
                     keep,
                     organisations,
+                    tags,
                     system,
                     start,
                 },
@@ -4709,6 +4722,7 @@ fn main() -> ExitCode {
                 work,
                 keep,
                 organisations,
+                tags,
                 system,
                 start,
             },
@@ -4727,6 +4741,7 @@ fn main() -> ExitCode {
                     work,
                     keep,
                     organisations,
+                    tags,
                     ephemeral,
                 },
         } => remote::agent_run(
@@ -4738,6 +4753,7 @@ fn main() -> ExitCode {
                 work,
                 keep,
                 organisations,
+                tags,
                 ephemeral,
             },
             &paint,
@@ -4751,6 +4767,7 @@ fn main() -> ExitCode {
                     capacity,
                     work,
                     organisations,
+                    tags,
                 },
         } => remote::agent_register(
             remote::AgentRun {
@@ -4761,6 +4778,7 @@ fn main() -> ExitCode {
                 work,
                 keep: false,
                 organisations,
+                tags,
                 ephemeral: false,
             },
             &paint,

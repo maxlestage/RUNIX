@@ -190,6 +190,9 @@ pub struct PlannedJob {
     pub arch: Option<String>,
     /// The pool of machines it runs in (`mac-native`…), when it names one.
     pub pool: Option<String>,
+    /// The tags its machine must have, all of them (`runner: { labels: [gpu] }`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// The longest it may run, in seconds.
     pub timeout: Option<u64>,
     pub retry: Option<RetryPolicy>,
@@ -355,6 +358,13 @@ fn target(job: &Job, values: &IndexMap<String, String>) -> (String, Execution) {
             let mut t = fill(&spec.os, values);
             if let Some(arch) = &spec.arch {
                 t.push_str(&format!(" · {}", fill(arch, values)));
+            }
+            let mut seen: Vec<String> = Vec::new();
+            for label in spec.labels.iter().map(|l| fill(l, values)) {
+                if !seen.contains(&label) {
+                    t.push_str(&format!(" · {label}"));
+                    seen.push(label);
+                }
             }
             (t, Execution::Real)
         }
@@ -565,6 +575,18 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .as_ref()
                     .and_then(|m| m.pool.as_ref())
                     .map(|p| fill(p, &values)),
+                labels: match &job.runner {
+                    Some(Runner::Spec(spec)) => {
+                        let mut labels: Vec<String> = Vec::new();
+                        for label in spec.labels.iter().map(|l| fill(l, &values)) {
+                            if !labels.contains(&label) {
+                                labels.push(label);
+                            }
+                        }
+                        labels
+                    }
+                    _ => Vec::new(),
+                },
                 timeout: timeout_of(job),
                 retry: job.retry.as_ref().map(|r| RetryPolicy {
                     max: r.max,
@@ -719,5 +741,26 @@ mod tests {
             })
             .collect();
         assert_eq!(whens, [When::Success, When::Failure, When::Always]);
+    }
+
+    #[test]
+    fn the_labels_of_a_runner_are_the_tags_its_machine_needs() {
+        let workflow = crate::parse(
+            "jobs:\n  train:\n    runner: { os: linux, labels: [gpu, 'cuda-${{ matrix.cuda }}', gpu] }\n    matrix:\n      cuda: ['12']\n    steps:\n      - run: nvidia-smi\n  lint:\n    runner: linux\n    steps:\n      - run: make lint\n",
+        )
+        .unwrap();
+        let planned = plan(&workflow, &crate::Context::default());
+        let train = planned.jobs.iter().find(|j| j.job == "train").unwrap();
+        assert_eq!(train.labels, ["gpu", "cuda-12"]);
+        assert_eq!(train.target, "linux · gpu · cuda-12");
+        assert_eq!(train.os.as_deref(), Some("linux"));
+        let lint = planned.jobs.iter().find(|j| j.job == "lint").unwrap();
+        assert!(lint.labels.is_empty());
+        // Kept as JSON without them when there are none, and read back.
+        let json = serde_json::to_value(lint).unwrap();
+        assert!(json.get("labels").is_none(), "{json}");
+        let back: PlannedJob =
+            serde_json::from_value(serde_json::to_value(train).unwrap()).unwrap();
+        assert_eq!(back.labels, train.labels);
     }
 }

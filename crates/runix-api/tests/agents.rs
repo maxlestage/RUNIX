@@ -133,6 +133,7 @@ fn repository(name: &str) -> (PathBuf, String) {
 
 fn profile(name: &str, platform: &str, caps: &[&str]) -> Profile {
     Profile {
+        tags: Vec::new(),
         machine: Machine {
             name: name.into(),
             platform: platform.into(),

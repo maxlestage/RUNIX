@@ -235,6 +235,7 @@ runix runner run --server https://ci.example.org --name mac-mini --capacity 2 --
 runix runner list --server https://ci.example.org
 runix agent register --server http://ci.example.org:7878 --organisations acme --work /var/lib/runix-acme
 runix agent run --server http://ci.example.org:7878 --organisations acme
+runix agent run --server http://ci.example.org:7878 --tags gpu,eu-west
 runix agent list --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
 runix agent logs mac-mini --server http://ci.example.org:7878 --timestamps
@@ -328,7 +329,7 @@ credential are kept in `agent.json` in its working folder (`--work`), readable b
 owner only, without the token. `runix agent run` with that folder then needs no token,
 and every restart is the same agent: paused or not, its history, never a new one. An
 agent that ran with a token keeps its identity the same way. When its name, capacity,
-organisations or machine change, it registers again if it has the token (else it says
+organisations, tags or machine change, it registers again if it has the token (else it says
 so and stays as it was); revoked, it stops and does not come back. It renews its secret
 between two jobs as often as the server says (`runix server --renew-agent-credentials`,
 24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the

@@ -99,6 +99,7 @@ fn log(server: &str, pipeline: u64) -> String {
 
 fn profile(name: &str) -> Profile {
     Profile {
+        tags: Vec::new(),
         machine: Machine {
             name: name.into(),
             platform: "linux".into(),
