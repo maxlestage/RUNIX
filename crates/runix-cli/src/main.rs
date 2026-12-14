@@ -1309,6 +1309,15 @@ pub(crate) struct PreviewArgs {
         requires = "preview_url"
     )]
     preview_services: Vec<String>,
+    /// The end-to-end tests of each preview: a command run against it once it is
+    /// deployed and checked (its address in `RUNIX_WITH_URL`); the pull request is told
+    /// what they said, and a preview whose tests fail stays deployed.
+    #[arg(long, value_name = "COMMAND", requires = "preview_url")]
+    preview_tests: Option<String>,
+    /// The JUnit XML report (or folder of them) the end-to-end tests write: the pull
+    /// request is told how many tests ran and which failed.
+    #[arg(long, value_name = "PATH", requires = "preview_tests")]
+    preview_report: Option<String>,
 }
 
 // Parsed once, then taken apart, as `Command`.

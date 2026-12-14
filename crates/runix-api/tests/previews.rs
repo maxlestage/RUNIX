@@ -427,6 +427,106 @@ fn a_preview_is_destroyed_when_it_expires() {
     s.agent.join().unwrap().unwrap();
 }
 
+/// What the end-to-end tests of the test below do: the home page is served at the
+/// address of the preview, and the payment page is not broken; a JUnit report says so.
+const E2E: &str = r#"#!/bin/sh
+# $1: the address of the preview; $2: what was deployed there.
+home=0; pays=0
+grep -q "$1" "$2" || home=1
+grep -q broken "$2" && pays=1
+report() {
+  if [ "$2" = 0 ]; then echo "<testcase classname=\"e2e\" name=\"$1\" time=\"0.1\"/>"
+  else echo "<testcase classname=\"e2e\" name=\"$1\" time=\"0.1\"><failure message=\"$3\"/></testcase>"; fi
+}
+{
+  echo '<?xml version="1.0"?><testsuite name="e2e" tests="2">'
+  report home $home "not served"
+  report pays $pays "the payment page is broken"
+  echo '</testsuite>'
+} > results.xml
+[ $home = 0 ] && [ $pays = 0 ]
+"#;
+
+#[test]
+fn a_preview_is_tested_end_to_end_and_its_pull_request_told() {
+    let s = setup_with("e2e", None, |env| {
+        let file = env["check"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("test -s ")
+            .to_owned();
+        env["preview"]["tests"] = json!(format!("sh e2e.sh \"$RUNIX_WITH_URL\" {file}"));
+        env["preview"]["report"] = json!("results.xml");
+    });
+    std::fs::write(s.repo.join("e2e.sh"), E2E).unwrap();
+    git(&s.repo, &["add", "e2e.sh"]);
+    git(&s.repo, &["commit", "--quiet", "-m", "end-to-end tests"]);
+    let sha = git(&s.repo, &["rev-parse", "HEAD"]);
+    let file = s.out.join("pr-1");
+
+    // Deployed, then tested: the pull request is told they passed.
+    pull_request(&s.server, &s.forge, &s.repo, (1, "opened", false), &sha);
+    let body = preview_comment(&s.comments, "**End-to-end tests passed**");
+    assert!(
+        body.contains(&format!(
+            "**Deployed**: https://pr-1.preview.example.org at `{}`",
+            &sha[..12]
+        )) && body.contains("**End-to-end tests passed** (2 tests)"),
+        "{body}"
+    );
+    let previews = get_json(&s.server, protocol::PREVIEWS);
+    assert_eq!(
+        previews[0]["e2e"],
+        json!({ "passed": true, "tests": 2 }),
+        "{previews}"
+    );
+
+    // A commit that breaks the payment page: still deployed, and its tests failed.
+    std::fs::write(s.repo.join("app.txt"), "the app, broken").unwrap();
+    git(&s.repo, &["commit", "--quiet", "-am", "broken"]);
+    let broken = git(&s.repo, &["rev-parse", "HEAD"]);
+    pull_request(
+        &s.server,
+        &s.forge,
+        &s.repo,
+        (1, "synchronize", false),
+        &broken,
+    );
+    let body = preview_comment(&s.comments, "**End-to-end tests failed**");
+    assert!(
+        body.contains(&format!(
+            "**Deployed**: https://pr-1.preview.example.org at `{}`",
+            &broken[..12]
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "**End-to-end tests failed** (2 tests, exit code 1): 1 of 2 failed\n- `e2e::pays`"
+        ),
+        "{body}"
+    );
+    assert!(std::fs::read_to_string(&file).unwrap().contains("broken"));
+    let previews = get_json(&s.server, protocol::PREVIEWS);
+    let p = &previews[0];
+    assert_eq!(
+        (&p["commit"], &p["state"], &p["e2e"]),
+        (
+            &json!(broken),
+            &json!("succeeded"),
+            &json!({ "passed": false, "code": 1, "tests": 2, "failed": ["e2e::pays"] })
+        ),
+        "{previews}"
+    );
+
+    // Closed: the preview whose tests failed is destroyed all the same.
+    pull_request(&s.server, &s.forge, &s.repo, (1, "closed", false), &broken);
+    wait_until("the preview destroyed", || !file.exists());
+
+    s.stop.store(true, Ordering::Relaxed);
+    s.agent.join().unwrap().unwrap();
+}
+
 fn docker(args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("docker")
         .args(args)

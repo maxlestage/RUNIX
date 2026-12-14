@@ -619,7 +619,32 @@ pub struct Preview {
     /// The services of each preview: containers of its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<PreviewService>,
+    /// Its end-to-end tests: a shell command run against it once it is deployed and
+    /// checked, with its address (`RUNIX_WITH_URL`) and its services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<String>,
+    /// The JUnit XML report (or folder of them) its tests write, read even when they
+    /// fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
 }
+
+/// What the end-to-end tests of a preview said.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2e {
+    pub passed: bool,
+    /// The exit code of their command, when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    /// The tests of their report: how many, and those that failed (`suite::name`).
+    #[serde(default)]
+    pub tests: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+}
+
+/// The `with:` value that marks the step of the end-to-end tests of a preview.
+pub const E2E_PHASE: &str = "e2e";
 
 impl Preview {
     /// The address of the preview of a pull request.
@@ -1108,6 +1133,23 @@ impl Environment {
                     out.push("preview services: not on a windows runner".into());
                 }
             }
+            match &p.tests {
+                Some(t) if t.trim().is_empty() || t.contains(['\n', '\r']) => {
+                    out.push("preview tests: one command, on one line".into());
+                }
+                Some(_) if self.plugin.is_some() => {
+                    out.push("preview tests: not with a plugin".into());
+                }
+                None if p.report.is_some() => {
+                    out.push("preview report: written by its tests, which are needed".into());
+                }
+                _ => {}
+            }
+            if let Some(r) = &p.report
+                && (r.trim().is_empty() || r.contains(['\n', '\r']))
+            {
+                out.push("preview report: a path, on one line".into());
+            }
             for (i, s) in p.services.iter().enumerate() {
                 out.extend(s.problems());
                 if p.services[..i].iter().any(|o| o.variable() == s.variable()) {
@@ -1250,6 +1292,9 @@ pub struct Deployment {
     /// A preview: where the comment of its pull request goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comments_url: Option<String>,
+    /// A preview: what its end-to-end tests said, once they ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2e: Option<E2e>,
 }
 
 /// The preview environment of a pull request, as it is now.
@@ -1268,6 +1313,9 @@ pub struct PreviewView {
     /// When it is destroyed by itself (seconds since 1970), once deployed.
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// What its end-to-end tests said, once they ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2e: Option<E2e>,
 }
 
 /// An environment with its journal, the latest deployment first.
@@ -1580,6 +1628,15 @@ pub fn preview_workflow(env: &Environment, number: u64, commit: &str, teardown: 
         } else if let Some(check) = &env.check {
             out.push_str(&one("check", &format!("{lookup}{check}")));
         }
+        // Tested once deployed and checked; their report read even when they fail.
+        if let Some(tests) = &preview.tests {
+            let mut values = values.to_vec();
+            values.push(("phase", E2E_PHASE.to_owned()));
+            out.push_str(&step(env, "e2e", &format!("{lookup}{tests}"), &values));
+            if let Some(report) = &preview.report {
+                out.push_str(&format!("        - tests: {}\n", quote(report)));
+            }
+        }
     }
     out
 }
@@ -1629,6 +1686,8 @@ mod tests {
             destroy: "./down.sh".into(),
             expires: Some(3600),
             services: Vec::new(),
+            tests: None,
+            report: None,
         });
         assert!(e.problems().is_empty(), "{:?}", e.problems());
         let text = preview_workflow(&e, 42, "0123456789abcdef", false);
@@ -1691,6 +1750,8 @@ mod tests {
                 db.clone(),
                 PreviewService::parse("search-index=getmeili/meilisearch:v1.10").unwrap(),
             ],
+            tests: Some("npx playwright test --reporter=junit".into()),
+            report: Some("results.xml".into()),
         });
         assert_eq!(e.problems(), Vec::<String>::new());
         let command = |teardown: bool, step: usize| {
@@ -1723,6 +1784,26 @@ mod tests {
             "{check}"
         );
         assert!(!check.contains("docker run"), "{check}");
+        // The end-to-end tests: against the preview and its services, then their report.
+        let e2e = command(false, 3);
+        assert!(
+            e2e.contains("RUNIX_PREVIEW_DB_PORT=\"$(docker port")
+                && e2e.ends_with("npx playwright test --reporter=junit"),
+            "{e2e}"
+        );
+        let text = preview_workflow(&e, 42, "0123456789abcdef", false);
+        let plan =
+            runix_workflow::plan(&runix_workflow::parse(&text).unwrap(), &Default::default());
+        let runix_workflow::Action::Run { with, .. } = &plan.jobs[0].actions[3] else {
+            panic!()
+        };
+        assert_eq!(with["phase"], E2E_PHASE);
+        assert_eq!(with["url"], "https://pr-42.preview.example.org");
+        assert!(
+            matches!(&plan.jobs[0].actions[4], runix_workflow::Action::Tests { report, .. } if report == "results.xml"),
+            "{:?}",
+            plan.jobs[0].actions[4]
+        );
         let destroy = command(true, 1);
         assert!(destroy.contains("( ./down.sh ); runix_rc=$?;"), "{destroy}");
         assert!(
@@ -1756,6 +1837,14 @@ mod tests {
             "not the name of a variable",
         );
         wrong(&|w| w.runner = "windows".into(), "not on a windows runner");
+        wrong(
+            &|w| w.preview.as_mut().unwrap().tests = Some("a\nb".into()),
+            "preview tests: one command",
+        );
+        wrong(
+            &|w| w.preview.as_mut().unwrap().tests = None,
+            "preview report: written by its tests",
+        );
         wrong(
             &|w| w.plugin = Some("acme/deploy".into()),
             "not with a plugin",
@@ -2612,6 +2701,8 @@ mod tests {
             destroy: String::new(),
             expires: None,
             services: Vec::new(),
+            tests: None,
+            report: None,
         });
         assert_eq!(e.problems(), Vec::<String>::new());
         let steps = plugin_steps(&preview_workflow(&e, 7, "abc", false));
