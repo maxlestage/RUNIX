@@ -196,6 +196,7 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         paused: false,
         pull_request: original.pull_request,
         base: None,
+        changes: None,
         fork: original.fork,
         status_url: None,
         comments_url: None,

@@ -461,6 +461,9 @@ pub(crate) fn comment_of(forge: &Forge, pipeline: &Pipeline, base: Option<&Pipel
             kept.join(", ")
         );
     }
+    if let Some(changes) = &pipeline.changes {
+        changes.summary(&mut out);
+    }
     if let Some(branch) = &pipeline.base {
         compare(&mut out, forge, pipeline, branch, base);
     }

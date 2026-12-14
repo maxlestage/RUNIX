@@ -440,3 +440,93 @@ fn skip_ci_in_the_message_of_the_commit_pushed_starts_no_pipeline() {
     assert_eq!(code, 201, "{answer}");
     assert_eq!(pipelines(&server), 1);
 }
+
+/// A pull request of GitHub, from `head` (a branch of `from`) into `main` of `repo`.
+fn pull_request(repo: &Repo, from: &Repo, head: &str, sha: &str) -> serde_json::Value {
+    let side = |r: &Repo, name: &str| serde_json::json!({ "clone_url": r.0.display().to_string(), "full_name": name });
+    serde_json::json!({
+        "action": "opened",
+        "number": 7,
+        "pull_request": {
+            "number": 7,
+            "head": { "ref": head, "sha": sha, "repo": side(from, "fork/app") },
+            "base": { "ref": "main", "sha": "0", "repo": side(repo, "acme/app") },
+        },
+        "repository": side(repo, "acme/app"),
+    })
+}
+
+#[test]
+fn a_pull_request_runs_only_what_its_changes_touch() {
+    let server = start(Some(SECRET));
+    let repo = Repo::new("pr-changes");
+    let os = std::env::consts::OS;
+    repo.commit(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n"),
+        ("crates/core/src/lib.rs", ""),
+        ("crates/api/Cargo.toml", "[package]\nname = \"api\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\n"),
+        ("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n"),
+        ("README.md", "app\n"),
+        (
+            ".runix/pipeline.yml",
+            &format!(
+                "pipeline:\n  name: app\n  trigger:\n    pull_request:\n      paths: ['crates/**']\n  jobs:\n    api:\n      runner: {os}\n      packages: [api]\n      steps:\n        - run: 'true'\n    cli:\n      runner: {os}\n      packages: [cli]\n      steps:\n        - run: 'true'\n"
+            ),
+        ),
+    ]);
+    // A fork of it, whose branches move on from there.
+    let fork = Repo::new("pr-changes-fork");
+    fork.git(&["pull", "--quiet", &repo.0.display().to_string(), "main"]);
+
+    // The docs only: `paths:` keeps the pull request from starting.
+    fork.git(&["checkout", "--quiet", "-b", "docs"]);
+    let docs = fork.commit(&[("README.md", "app, documented\n")]);
+    let (code, answer) = hook(
+        &server,
+        "pull_request",
+        &pull_request(&repo, &fork, "docs", &docs),
+        SECRET,
+    );
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        answer["skipped"],
+        "a pull request into `main` does not start this pipeline"
+    );
+
+    // Core, in two commits, while `main` moved on with something else: only what the
+    // pull request changes counts, so api runs and cli does not.
+    fork.git(&["checkout", "--quiet", "-b", "core", "main"]);
+    fork.commit(&[("crates/core/src/lib.rs", "pub fn x() {}\n")]);
+    let core = fork.commit(&[("crates/core/src/more.rs", "pub fn y() {}\n")]);
+    repo.commit(&[("crates/cli/src/main.rs", "fn main() {}\n")]);
+    let (code, answer) = hook(
+        &server,
+        "pull_request",
+        &pull_request(&repo, &fork, "core", &core),
+        SECRET,
+    );
+    assert_eq!(code, 201, "{answer}");
+    assert_eq!(answer["affected"]["dependents"], serde_json::json!(["api"]));
+    let v = view(&server, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(v.jobs[0].state, JobState::Queued);
+    assert_eq!(
+        v.jobs[1].state,
+        JobState::Done(Status::Skipped(
+            "not affected: no change touches cli".into()
+        ))
+    );
+
+    // A branch that shares no commit with `main`: its changes are not known, so every
+    // path and every job counts.
+    fork.git(&["checkout", "--quiet", "--orphan", "alone"]);
+    let alone = fork.commit(&[("crates/cli/src/lib.rs", "")]);
+    let (code, answer) = hook(
+        &server,
+        "pull_request",
+        &pull_request(&repo, &fork, "alone", &alone),
+        SECRET,
+    );
+    assert_eq!(code, 201, "{answer}");
+    assert!(answer["affected"]["all"].is_string(), "{answer}");
+}

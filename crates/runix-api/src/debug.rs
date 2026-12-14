@@ -86,6 +86,7 @@ pub(crate) async fn start(
         paused: false,
         pull_request: original.pull_request,
         base: None,
+        changes: None,
         fork: original.fork,
         // Its result is reported nowhere: it is not a result of the branch.
         status_url: None,
