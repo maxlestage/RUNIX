@@ -494,6 +494,12 @@ async fn pull_request(server: &Shared, body: &[u8]) -> Response {
             number: pr.number,
             head_reference: pr.head.reference,
             head_sha: pr.head.sha,
+            target_url: pr
+                .base
+                .repo
+                .map(|r| r.clone_url)
+                .or_else(|| event.repository.as_ref().map(|r| r.clone_url.clone()))
+                .unwrap_or_else(|| head.clone_url.clone()),
             clone_url: head.clone_url,
             target: pr.base.reference,
             fork,
@@ -521,6 +527,8 @@ struct Proposed {
     head_sha: String,
     /// The repository it comes from.
     clone_url: String,
+    /// The repository it targets (the same, unless it comes from a fork).
+    target_url: String,
     /// The branch it targets.
     target: String,
     fork: bool,
@@ -544,6 +552,51 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
         }
         Proposal::Changed => {}
     }
+    // What it changes since it left the branch it targets; unknown when Git cannot
+    // tell, and then every path and every package counts as touched.
+    let changes = {
+        let head_credential = credential_for(server, &pr.clone_url);
+        let target_credential = credential_for(server, &pr.target_url);
+        let (target_url, target, head_url, head_reference, head) = (
+            pr.target_url.clone(),
+            pr.target.clone(),
+            pr.clone_url.clone(),
+            pr.head_reference.clone(),
+            pr.head_sha.clone(),
+        );
+        let read = tokio::task::spawn_blocking(move || {
+            scratch(|dir| {
+                crate::changes::read(
+                    dir,
+                    &crate::changes::Sides {
+                        target_url: &target_url,
+                        target: &target,
+                        target_credential: target_credential.as_ref(),
+                        head_url: &head_url,
+                        head_reference: &head_reference,
+                        head: &head,
+                        head_credential: head_credential.as_ref(),
+                    },
+                )
+            })
+        })
+        .await;
+        match read {
+            Ok(Ok(changes)) => Some(changes),
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "the changes of pull request {} are not known: {e}",
+                    pr.number
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!("the changes of pull request {}: {e}", pr.number);
+                None
+            }
+        }
+    };
+    let paths = changes.as_ref().map(crate::changes::Changes::paths);
     let origin = Origin {
         pull_request: Some(pr.number),
         fallback: Some(pr.target.clone()),
@@ -558,6 +611,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
         status_url: pr.status_url,
         comments_url: pr.comments_url,
         workflow: None,
+        changes,
     };
     let context = Context {
         branch: Some(pr.head_reference.clone()),
@@ -566,7 +620,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
     };
     let git_event = GitEvent::PullRequest {
         target: pr.target,
-        paths: Vec::new(),
+        paths: paths.clone(),
     };
     let source = Source {
         repository: pr.clone_url,
@@ -578,7 +632,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
         format!("refs/heads/{}", pr.head_reference),
         git_event,
         context,
-        None,
+        paths,
         origin,
     )
     .await
@@ -800,6 +854,7 @@ async fn bitbucket_pull_request(server: &Shared, body: &[u8], closed: bool) -> R
             head_reference: pr.source.branch.name,
             head_sha: sha.hash,
             clone_url: head.clone_url(),
+            target_url: event.repository.clone_url(),
             target: pr.destination.branch.name,
             fork,
         },
@@ -947,6 +1002,7 @@ async fn gitlab_merge_request(server: &Shared, body: &[u8]) -> Response {
             head_reference: mr.source_branch,
             head_sha: mr.last_commit.id,
             clone_url: mr.source.git_http_url,
+            target_url: event.project.git_http_url.clone(),
             target: mr.target_branch,
             fork: mr.source_project_id != mr.target_project_id,
         },
@@ -1109,7 +1165,7 @@ pub(crate) fn head_of(
         .ok_or_else(|| format!("no branch {branch} in {repository}"))
 }
 
-fn hash(text: &str) -> bool {
+pub(crate) fn hash(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -1137,6 +1193,15 @@ fn changed_between(
         let names = run_git(dir, &["diff", "--name-only", "--no-renames", before, after])?;
         Ok(names.lines().map(str::to_owned).collect())
     })
+}
+
+/// Git in a folder, with the credential of a private repository when given.
+pub(crate) fn git_in(
+    dir: &Path,
+    args: &[&str],
+    credential: Option<&GitCredential>,
+) -> Result<String, String> {
+    fetch(dir, args, credential)
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {

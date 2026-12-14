@@ -18,6 +18,7 @@ mod access;
 mod artifacts;
 mod assistant;
 mod badge;
+mod changes;
 mod cluster;
 mod control;
 mod cron;
@@ -551,6 +552,8 @@ struct Pipeline {
     /// The branch that pull request targets: its comment compares it with the last
     /// pipeline there.
     base: Option<String>,
+    /// What that pull request changes, for its comment.
+    changes: Option<crate::changes::Changes>,
     /// That pull request comes from a fork: no secret for its jobs.
     fork: bool,
     /// Where its status is reported, at the Git forge.
@@ -581,6 +584,8 @@ pub(crate) struct Origin {
     /// The branch whose kept folders its jobs restore when theirs has none: the branch a
     /// pull request targets, or the default branch of the repository.
     pub(crate) fallback: Option<String>,
+    /// What its pull request changes, when Git could tell.
+    pub(crate) changes: Option<crate::changes::Changes>,
 }
 
 impl Pipeline {
@@ -1032,6 +1037,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             paused: stored.pipeline.paused,
             pull_request: stored.pipeline.pull_request,
             base: None,
+            changes: None,
             fork: stored.pipeline.fork,
             status_url: stored.pipeline.status_url,
             comments_url: stored.pipeline.comments_url,
@@ -3244,6 +3250,7 @@ impl Inner {
                 .fallback
                 .clone()
                 .filter(|_| origin.pull_request.is_some()),
+            changes: origin.changes.clone(),
             fork: origin.fork,
             status_url: origin.status_url.clone(),
             comments_url: origin.comments_url.clone(),

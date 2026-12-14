@@ -292,6 +292,12 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         "{body}"
     );
     assert!(
+        body.contains(
+            "**Changes** against `main`: 1 commit, 2 files, +1 −1\n\n- `ok` (deleted, +0 −0)\n- `report.xml` (+1 −1)\n"
+        ),
+        "{body}"
+    );
+    assert!(
         body.contains("**Compared with `main`**: no pipeline of it ended yet."),
         "{body}"
     );
@@ -321,6 +327,12 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         body.contains(&format!(
             "**Compared with `main`** ([pipeline #{base}](https://ci.example.org/pipelines/{base})):"
         )),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "**Changes** against `main`: 2 commits, 3 files, +2 −1\n\n- `notes` (added, +1 −0)\n"
+        ),
         "{body}"
     );
     assert!(
@@ -354,6 +366,12 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     );
     assert!(!body.contains("Failed tests"), "{body}");
     assert!(body.contains("- jobs: the same results"), "{body}");
+    assert!(
+        body.contains(
+            "**Changes** against `main`: 3 commits, 1 file, +1 −0\n\n- `notes` (added, +1 −0)\n"
+        ),
+        "{body}"
+    );
     assert!(!body.contains("tests failing here only"), "{body}");
     assert_eq!(comments.lock().unwrap().len(), 1);
     let v = view(third);
