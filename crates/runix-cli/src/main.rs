@@ -762,6 +762,11 @@ enum Command {
         /// (`container:`); the others are not run. (A fork is never given a secret.)
         #[arg(long)]
         isolate_forks: bool,
+        /// Policy: the pipeline of a pull request from a fork waits, none of its jobs
+        /// run, until someone with the `approve` permission approves it (`runix pipeline
+        /// approve ID`).
+        #[arg(long)]
+        approve_forks: bool,
         /// Policy: the network of the jobs of a pull request from a fork, whatever
         /// their workflow says: `none`, or `restricted` to the hosts of --fork-hosts
         /// only (their own `hosts` are not used).
@@ -1801,6 +1806,9 @@ pub(crate) enum PolicyCommand {
         /// The jobs of a pull request from a fork run only in a container.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         isolate_forks: Option<bool>,
+        /// The pipeline of a pull request from a fork waits for an approval.
+        #[arg(long, value_name = "on|off", value_parser = switch)]
+        approve_forks: Option<bool>,
         /// The badges of the branches are served to everybody.
         #[arg(long, value_name = "on|off", value_parser = switch)]
         public_badges: Option<bool>,
@@ -2643,6 +2651,15 @@ enum PipelineCommand {
     },
     /// Resume a paused pipeline.
     Resume {
+        pipeline: u64,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Approve a pipeline of a pull request from a fork that waits for an approval
+    /// (`runix server --approve-forks`): its jobs run. Needs the `approve` permission.
+    Approve {
         pipeline: u64,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
@@ -4816,6 +4833,14 @@ fn main() -> ExitCode {
                     token,
                 },
         } => remote::control(pipeline, "resume", None, &server, token, &paint),
+        Command::Pipeline {
+            command:
+                PipelineCommand::Approve {
+                    pipeline,
+                    server,
+                    token,
+                },
+        } => remote::control(pipeline, "approve", None, &server, token, &paint),
         Command::Server {
             action: Some(action),
             ..
@@ -4906,6 +4931,7 @@ fn main() -> ExitCode {
             offline_jobs,
             require_signed_artifacts,
             isolate_forks,
+            approve_forks,
             fork_network,
             fork_hosts,
             quotas,
@@ -4969,6 +4995,7 @@ fn main() -> ExitCode {
                 offline_jobs,
                 require_signed_artifacts,
                 isolate_forks,
+                approve_forks,
                 fork_network,
                 fork_hosts,
                 quotas,

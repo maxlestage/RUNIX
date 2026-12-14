@@ -48,6 +48,7 @@ pub(crate) async fn start(
             Err(e) => return refuse(StatusCode::BAD_REQUEST, format!("time: {e}")).into_response(),
         },
     };
+    let approve_forks = server.rules().approve_forks;
     let mut inner = server.inner.lock().await;
     let Some(original) = inner.pipelines.iter().find(|p| p.id == id) else {
         return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
@@ -83,7 +84,9 @@ pub(crate) async fn start(
         done: false,
         created: std::time::SystemTime::now(),
         traced: false,
-        paused: false,
+        // The code of a fork, run again: it waits for an approval again.
+        paused: original.fork && approve_forks,
+        held: original.fork && approve_forks,
         pull_request: original.pull_request,
         base: None,
         changes: None,

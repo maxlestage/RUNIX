@@ -163,6 +163,9 @@ pub struct Policy {
     pub require_signed_artifacts: bool,
     /// The jobs of a pull request from a fork run only in a container.
     pub isolate_forks: bool,
+    /// The pipeline of a pull request from a fork waits, none of its jobs run, until
+    /// someone with the `approve` permission approves it.
+    pub approve_forks: bool,
     /// The network of the jobs of a pull request from a fork, whatever their workflow
     /// says (`--fork-network`): none, or only the hosts of `fork_hosts`.
     pub fork_network: Option<runix_workflow::model::Network>,
@@ -288,6 +291,7 @@ impl Default for Policy {
             offline_jobs: Vec::new(),
             require_signed_artifacts: false,
             isolate_forks: false,
+            approve_forks: false,
             fork_network: None,
             fork_hosts: Vec::new(),
             public_badges: false,
@@ -548,6 +552,10 @@ struct Pipeline {
     traced: bool,
     /// None of its jobs is handed out until it is resumed.
     paused: bool,
+    /// It waits for an approval (a pull request from a fork, under `--approve-forks`):
+    /// paused until someone with the `approve` permission approves it; resuming it
+    /// does not.
+    held: bool,
     /// The pull request it tests.
     pull_request: Option<u64>,
     /// The branch that pull request targets: its comment compares it with the last
@@ -571,6 +579,9 @@ struct Pipeline {
 pub(crate) struct Origin {
     pub(crate) pull_request: Option<u64>,
     pub(crate) fork: bool,
+    /// It waits for an approval before any of its jobs runs (a fork, under
+    /// `--approve-forks`).
+    pub(crate) held: bool,
     /// Its jobs run only in a container (a fork, under `--isolate-forks`).
     pub(crate) isolated: bool,
     /// The network its jobs get, and the only hosts they may reach (a fork, under
@@ -600,6 +611,7 @@ impl Pipeline {
             plan: self.plan.clone(),
             approve: self.approve.clone(),
             paused: self.paused,
+            held: self.held,
             pull_request: self.pull_request,
             fork: self.fork,
             status_url: self.status_url.clone(),
@@ -1036,6 +1048,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
             paused: stored.pipeline.paused,
+            held: stored.pipeline.held,
             pull_request: stored.pipeline.pull_request,
             base: None,
             changes: None,
@@ -1125,6 +1138,10 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/pipelines/{pipeline}/cancel", post(control::cancel))
         .route("/api/v1/pipelines/{pipeline}/pause", post(control::pause))
         .route("/api/v1/pipelines/{pipeline}/resume", post(control::resume))
+        .route(
+            "/api/v1/pipelines/{pipeline}/approve",
+            post(control::approve_pipeline),
+        )
         .route(
             "/api/v1/pipelines/{pipeline}/jobs/{job}/cancel",
             post(control::cancel_one),
@@ -1903,9 +1920,14 @@ impl Inner {
                 String::new()
             };
             if pipeline.paused {
+                let why = if pipeline.held {
+                    HELD
+                } else {
+                    "the pipeline is paused"
+                };
                 for i in 0..pipeline.jobs.len() {
                     if ready(pipeline, i) {
-                        pipeline.jobs[i].waiting = Some("the pipeline is paused".into());
+                        pipeline.jobs[i].waiting = Some(why.into());
                     }
                 }
                 continue;
@@ -2060,6 +2082,10 @@ fn tools_of(profile: &Profile) -> Vec<protocol::Tool> {
     );
     tools
 }
+
+/// What the jobs of a pipeline that waits for an approval wait for.
+pub(crate) const HELD: &str =
+    "a pull request from a fork: the pipeline waits for someone who may approve it";
 
 /// A manual job a person approved: on the pipeline, or in advance when submitting it
 /// (`all` approves every one). A job that is not manual is approved by nobody.
@@ -3252,7 +3278,8 @@ impl Inner {
             done: false,
             created: SystemTime::now(),
             traced: false,
-            paused: false,
+            paused: origin.held,
+            held: origin.held,
             pull_request: origin.pull_request,
             base: origin
                 .fallback
@@ -3375,6 +3402,7 @@ fn view(p: &Pipeline) -> PipelineView {
         name: p.plan.name.clone(),
         priority: p.plan.priority,
         paused: p.paused,
+        held: p.held,
         source: p.source.clone(),
         branch: p.branch.clone(),
         outcome: done.map(|jobs| runix_executor::outcome_of(&p.plan, &jobs)),

@@ -310,6 +310,50 @@ pub(crate) async fn pause(
     .await
 }
 
+/// `POST /api/v1/pipelines/{pipeline}/approve`: a pipeline of a pull request from a
+/// fork that waits for an approval runs. The audit trail says who approved it.
+pub(crate) async fn approve_pipeline(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(refusal) = server.user(&headers) {
+        return refusal.into_response();
+    }
+    let mut inner = server.inner.lock().await;
+    let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
+        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
+    };
+    if !pipeline.held {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!("pipeline {id} does not wait for an approval"),
+        )
+        .into_response();
+    }
+    pipeline.held = false;
+    pipeline.paused = false;
+    for job in &mut pipeline.jobs {
+        if job.waiting.as_deref() == Some(crate::HELD) {
+            job.waiting = None;
+        }
+    }
+    settle(pipeline);
+    if let Some(db) = &server.db
+        && let Err(e) = db.set_held(id, false, false).await
+    {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
+    }
+    inner.explain();
+    server.persist(&mut inner).await;
+    let pipeline = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == id)
+        .expect("found above");
+    Json(view(pipeline)).into_response()
+}
+
 /// `POST /api/v1/pipelines/{pipeline}/resume`.
 pub(crate) async fn resume(
     State(server): State<Shared>,
@@ -317,6 +361,14 @@ pub(crate) async fn resume(
     Path(id): Path<u64>,
 ) -> Response {
     act(&server, &headers, id, |pipeline| {
+        if pipeline.held {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "pipeline {id} is of a pull request from a fork and waits for an approval, not a resume: `runix pipeline approve {id}`, by someone with the approve permission"
+                ),
+            ));
+        }
         pipeline.paused = false;
         for job in &mut pipeline.jobs {
             if job.waiting.as_deref() == Some("the pipeline is paused") {

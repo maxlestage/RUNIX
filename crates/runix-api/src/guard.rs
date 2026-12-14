@@ -139,7 +139,8 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("POST", "/api/v1/pipelines/{pipeline}/replay" | "/pipelines/{pipeline}/replay")
         | ("POST", "/api/v1/pipelines/{pipeline}/cancel")
         | ("POST", "/api/v1/pipelines/{pipeline}/pause")
-        | ("POST", "/api/v1/pipelines/{pipeline}/resume") => {
+        | ("POST", "/api/v1/pipelines/{pipeline}/resume")
+        | ("POST", "/api/v1/pipelines/{pipeline}/approve") => {
             (format!("pipeline.{last}"), on("pipeline"))
         }
         ("PUT", "/api/v1/environments/{name}") => ("environment.set".to_owned(), on("environment")),

@@ -51,6 +51,8 @@ pub struct PipelineRow {
     pub approve: Vec<String>,
     /// None of its jobs is handed out.
     pub paused: bool,
+    /// It waits for an approval (a pull request from a fork): paused until then.
+    pub held: bool,
     /// The pull request it tests.
     pub pull_request: Option<u64>,
     /// That pull request comes from a fork.
@@ -337,8 +339,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -355,6 +357,7 @@ impl Db {
         .bind(&pipeline.comments_url)
         .bind(&pipeline.tag)
         .bind(&pipeline.workflow)
+        .bind(pipeline.held)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -623,6 +626,17 @@ impl Db {
     pub async fn set_paused(&self, pipeline: u64, paused: bool) -> Result<(), Error> {
         sqlx::query("UPDATE pipelines SET paused = $2 WHERE id = $1")
             .bind(int(pipeline))
+            .bind(paused)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// A pipeline that waited for an approval, approved: it runs.
+    pub async fn set_held(&self, pipeline: u64, held: bool, paused: bool) -> Result<(), Error> {
+        sqlx::query("UPDATE pipelines SET held = $2, paused = $3 WHERE id = $1")
+            .bind(int(pipeline))
+            .bind(held)
             .bind(paused)
             .execute(&self.pool)
             .await?;
@@ -1398,7 +1412,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1419,6 +1433,7 @@ impl Db {
                     .try_get::<Option<i64>, _>("replay_of")?
                     .and_then(|n| u64::try_from(n).ok()),
                 paused: row.try_get("paused")?,
+                held: row.try_get("held")?,
                 pull_request: row
                     .try_get::<Option<i64>, _>("pull_request")?
                     .and_then(|n| u64::try_from(n).ok()),

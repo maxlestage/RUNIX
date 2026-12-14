@@ -94,6 +94,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/pipelines/{pipeline}/replay" => Run,
         "/api/v1/deployments/{id}/{action}"
         | "/deployments/{id}/{action}"
+        | "/api/v1/pipelines/{pipeline}/approve"
         | "/api/v1/pipelines/{pipeline}/jobs/{job}/approve"
         | "/pipelines/{pipeline}/jobs/{job}/approve" => Approve,
         "/api/v1/pipelines/{pipeline}/jobs/{job}/debug"
