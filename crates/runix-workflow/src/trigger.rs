@@ -29,7 +29,8 @@ pub enum GitEvent {
     PullRequest {
         /// The branch it would merge into.
         target: String,
-        paths: Vec<String>,
+        /// The paths it changes; none when they are not known (every path counts then).
+        paths: Option<Vec<String>>,
     },
     /// A schedule of `cron:` that came due, for the head of a branch.
     Cron {
@@ -204,7 +205,10 @@ pub fn starts(trigger: Option<&Trigger>, event: &GitEvent) -> Result<(), String>
                 .or(trigger.merge_request.as_ref());
             match switch {
                 Some(Switch::On(true)) => Ok(()),
-                Some(Switch::Filter(f)) if any(&f.branches, target) && touches(&f.paths, paths) => {
+                Some(Switch::Filter(f))
+                    if any(&f.branches, target)
+                        && paths.as_ref().is_none_or(|paths| touches(&f.paths, paths)) =>
+                {
                     Ok(())
                 }
                 Some(Switch::Filter(_)) => Err(format!(
@@ -294,7 +298,7 @@ mod tests {
     fn pull_requests() {
         let pr = |target: &str| GitEvent::PullRequest {
             target: target.into(),
-            paths: vec!["src/lib.rs".into()],
+            paths: Some(vec!["src/lib.rs".into()]),
         };
         let t = trigger("    pull_request: true");
         assert!(starts(Some(&t), &pr("main")).is_ok());
@@ -303,6 +307,19 @@ mod tests {
         assert!(starts(Some(&t), &pr("dev")).is_err());
         let t = trigger("    push:\n      branches: [main]");
         assert!(starts(Some(&t), &pr("main")).is_err());
+        // Its paths: those it changes, or every path when they are not known.
+        let t = trigger("    pull_request:\n      paths: ['src/**']");
+        assert!(starts(Some(&t), &pr("main")).is_ok());
+        let docs = GitEvent::PullRequest {
+            target: "main".into(),
+            paths: Some(vec!["README.md".into()]),
+        };
+        assert!(starts(Some(&t), &docs).is_err());
+        let unknown = GitEvent::PullRequest {
+            target: "main".into(),
+            paths: None,
+        };
+        assert!(starts(Some(&t), &unknown).is_ok());
     }
 
     #[test]
