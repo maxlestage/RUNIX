@@ -170,6 +170,11 @@ fn get_json(server: &str, path: &str) -> Value {
 /// A server, an agent, a repository whose pipeline passes, and an environment that
 /// makes previews into files.
 fn setup(name: &str, expires: Option<u64>) -> Setup {
+    setup_with(name, expires, |_| {})
+}
+
+/// The same, its environment changed first.
+fn setup_with(name: &str, expires: Option<u64>, change: impl FnOnce(&mut Value)) -> Setup {
     let (forge, comments) = forge();
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
@@ -209,7 +214,7 @@ fn setup(name: &str, expires: Option<u64>) -> Setup {
 
     let out = temp(&format!("{name}-out"));
     let file = format!("'{}'/pr-\"$RUNIX_WITH_PULL_REQUEST\"", out.display());
-    let env = json!({
+    let mut env = json!({
         "name": "preview",
         "strategy": "rolling",
         "instances": 1,
@@ -225,6 +230,7 @@ fn setup(name: &str, expires: Option<u64>) -> Setup {
             "expires": expires,
         },
     });
+    change(&mut env);
     let mut r = http()
         .put(format!("{server}{}", protocol::environment("preview")))
         .header("Authorization", format!("Bearer {TOKEN}"))
@@ -416,6 +422,134 @@ fn a_preview_is_destroyed_when_it_expires() {
             .unwrap()
             .is_empty()
     );
+
+    s.stop.store(true, Ordering::Relaxed);
+    s.agent.join().unwrap().unwrap();
+}
+
+fn docker(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The containers of the previews of a pull request, removed when dropped.
+struct Containers(String);
+
+impl Drop for Containers {
+    fn drop(&mut self) {
+        if let Some(ids) = docker(&[
+            "ps",
+            "-aq",
+            "--filter",
+            &format!("label=runix.preview={}", self.0),
+        ]) {
+            for id in ids.lines() {
+                let _ = docker(&["rm", "-f", id]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_preview_keeps_its_services_until_it_is_destroyed() {
+    if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() || !cfg!(target_os = "linux") {
+        eprintln!("skipped: no Docker here");
+        return;
+    }
+    // Pulled first, so the preview does not wait for it; a registry can fail once.
+    assert!(
+        (0..3).any(|_| docker(&["pull", "-q", "redis:7-alpine"]).is_some()),
+        "redis:7-alpine could not be pulled"
+    );
+    let number = 1000 + u64::from(std::process::id() % 100_000);
+    let _containers = Containers(format!("preview-pr-{number}"));
+    let s = setup_with("services", None, |env| {
+        let file = env["check"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("test -s ")
+            .to_owned();
+        // Each deployment counts itself in the cache, and says where it found it.
+        env["deploy"] = json!(format!(
+            "docker exec \"runix-$RUNIX_WITH_ENVIRONMENT-cache\" redis-cli INCR deploys >> {file}.count && echo \"$RUNIX_PREVIEW_CACHE_HOST:$RUNIX_PREVIEW_CACHE_PORT\" > {file}.where && echo deployed > {file}"
+        ));
+        env["check"] = json!(format!(
+            "test -s {file} && test -n \"$RUNIX_PREVIEW_CACHE_PORT\""
+        ));
+        env["preview"]["services"] = json!([{
+            "name": "cache",
+            "image": "redis:7-alpine",
+            "port": 6379,
+            "ready": "redis-cli ping",
+        }]);
+    });
+    let container = format!("runix-preview-pr-{number}-cache");
+    let file = s.out.join(format!("pr-{number}"));
+    let count = s.out.join(format!("pr-{number}.count"));
+    let at = s.out.join(format!("pr-{number}.where"));
+
+    let answer = pull_request(
+        &s.server,
+        &s.forge,
+        &s.repo,
+        (number, "opened", false),
+        &s.sha,
+    );
+    assert!(answer["pipeline"].is_u64(), "{answer}");
+    wait_until("the preview deployed with its cache", || file.exists());
+    preview_comment(&s.comments, "**Deployed**");
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "1\n");
+    // Published on the machine, where its commands were told.
+    let address = std::fs::read_to_string(&at).unwrap().trim().to_owned();
+    assert!(address.starts_with("127.0.0.1:"), "{address}");
+    let mut stream = std::net::TcpStream::connect(&address).unwrap();
+    std::io::Write::write_all(&mut stream, b"PING\r\n").unwrap();
+    let mut answer = [0u8; 7];
+    std::io::Read::read_exact(&mut stream, &mut answer).unwrap();
+    assert_eq!(&answer, b"+PONG\r\n");
+    assert_eq!(
+        docker(&[
+            "inspect",
+            "-f",
+            "{{.State.Running}} {{index .Config.Labels \"runix.preview\"}}",
+            &container
+        ])
+        .as_deref(),
+        Some(format!("true preview-pr-{number}").as_str())
+    );
+
+    // A new commit: deployed again, the same cache and what it holds.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(s.repo.join("app.txt"), "the app, changed").unwrap();
+    git(&s.repo, &["commit", "--quiet", "-am", "changed"]);
+    let changed = git(&s.repo, &["rev-parse", "HEAD"]);
+    pull_request(
+        &s.server,
+        &s.forge,
+        &s.repo,
+        (number, "synchronize", false),
+        &changed,
+    );
+    wait_until("the preview deployed again", || file.exists());
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "1\n2\n");
+
+    // Closed: destroyed, and its cache with it.
+    pull_request(
+        &s.server,
+        &s.forge,
+        &s.repo,
+        (number, "closed", false),
+        &changed,
+    );
+    wait_until("the preview destroyed", || !file.exists());
+    wait_until("its cache removed", || {
+        docker(&["inspect", &container]).is_none()
+    });
 
     s.stop.store(true, Ordering::Relaxed);
     s.agent.join().unwrap().unwrap();

@@ -4570,7 +4570,18 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 preview_url,
                 preview_destroy,
                 preview_expires,
+                preview_services,
             } = *preview;
+            let mut services = Vec::new();
+            for text in &preview_services {
+                match runix_deploy::PreviewService::parse(text) {
+                    Ok(s) => services.push(s),
+                    Err(e) => {
+                        eprintln!("{} --preview-service {text}: {e}", paint.err("✗"));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             let expires = match preview_expires
                 .as_deref()
                 .map(runix_workflow::units::parse_duration)
@@ -4586,6 +4597,7 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 url,
                 destroy: preview_destroy.unwrap_or_default(),
                 expires,
+                services,
             });
             let mut given = std::collections::BTreeMap::new();
             for input in &inputs {
@@ -4826,6 +4838,17 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 }
                 if let Some(verify) = &e.verify {
                     println!("  verified first by `{verify}`");
+                }
+                if let Some(p) = &e.preview {
+                    println!("  previews at {}", p.url);
+                    for s in &p.services {
+                        println!(
+                            "  service of each preview: {} ({}{})",
+                            s.name,
+                            s.image,
+                            s.port.map(|p| format!(", port {p}")).unwrap_or_default()
+                        );
+                    }
                 }
                 for d in &v.journal {
                     println!("  {}", deployment_line(d, paint));
