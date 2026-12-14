@@ -218,6 +218,12 @@ pub struct Need {
     pub services: bool,
     /// The tags the machine must have, all of them (`gpu`, `eu-west`).
     pub labels: Vec<String>,
+    /// The CPUs its `resources` give it: the machine has at least as many.
+    pub cpu: Option<u32>,
+    /// The memory its `resources` give it, in bytes: the machine has at least as much.
+    pub memory: Option<u64>,
+    /// The disk its `resources` give it, in bytes: the machine has at least as much free.
+    pub disk: Option<u64>,
 }
 
 impl Need {
@@ -229,6 +235,17 @@ impl Need {
             docker: job.container.is_some(),
             services: !job.services.is_empty(),
             labels: job.labels.clone(),
+            cpu: job.resources.as_ref().and_then(|r| r.cpu),
+            memory: job
+                .resources
+                .as_ref()
+                .and_then(|r| r.memory.as_deref())
+                .and_then(|m| runix_workflow::units::parse_size(m).ok()),
+            disk: job
+                .resources
+                .as_ref()
+                .and_then(|r| r.disk.as_deref())
+                .and_then(|d| runix_workflow::units::parse_size(d).ok()),
         }
     }
 }
@@ -243,6 +260,27 @@ fn pool_requirement(pool: &str) -> &'static str {
         "mac-release" => "a Mac with Xcode and a signing configuration",
         _ => "a machine registered in it",
     }
+}
+
+/// A size in bytes as a job writes it: `512 MB`, `16 GB`, `1.5 TB` (powers of 1024).
+pub fn size(bytes: u64) -> String {
+    let units = [
+        ("TB", 1u64 << 40),
+        ("GB", 1 << 30),
+        ("MB", 1 << 20),
+        ("KB", 1 << 10),
+    ];
+    for (unit, factor) in units {
+        if bytes >= factor {
+            let value = bytes as f64 / factor as f64;
+            return if (value - value.round()).abs() < 0.05 {
+                format!("{} {unit}", value.round())
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+    }
+    format!("{bytes} B")
 }
 
 /// Whether `profile` can run a job that needs `need`, or why not.
@@ -284,6 +322,39 @@ pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
             "{}: not in pool {pool} (it needs {})",
             m.name,
             pool_requirement(pool)
+        ));
+    }
+    // What it asks of the machine, against what the machine has (0: it did not say).
+    if let Some(cpu) = need.cpu
+        && cpu as usize > m.cpus
+    {
+        return Err(format!(
+            "{}: {} CPU{}, the job asks for {cpu}",
+            m.name,
+            m.cpus,
+            if m.cpus == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(memory) = need.memory
+        && m.memory > 0
+        && memory > m.memory
+    {
+        return Err(format!(
+            "{}: {} of memory, the job asks for {}",
+            m.name,
+            size(m.memory),
+            size(memory)
+        ));
+    }
+    if let Some(disk) = need.disk
+        && m.disk_free > 0
+        && disk > m.disk_free
+    {
+        return Err(format!(
+            "{}: {} of disk free, the job asks for {}",
+            m.name,
+            size(m.disk_free),
+            size(disk)
         ));
     }
     let missing: Vec<&str> = need
@@ -466,6 +537,9 @@ mod tests {
             docker,
             services: false,
             labels: Vec::new(),
+            cpu: None,
+            memory: None,
+            disk: None,
         }
     }
 
@@ -781,5 +855,64 @@ mod tests {
         // Without labels, a tagged machine runs any job it can.
         let plain = need(Some("linux"), Some("x86_64"), None, false);
         assert!(fits(&plain, fleet[4].profile).is_ok());
+    }
+
+    #[test]
+    fn a_job_goes_only_to_a_machine_with_the_resources_it_asks_for() {
+        // The fleet: 4 CPUs, 8 GB of memory and 100 GB free each.
+        let fleet = fleet();
+        let mut big = machine("linux-03", "linux", "x86_64", &["git"]);
+        big.machine.cpus = 16;
+        big.machine.memory = 64 << 30;
+        big.machine.disk_free = 500 << 30;
+        let big = Slot {
+            profile: Box::leak(Box::new(big)),
+            online: true,
+            running: 0,
+            capacity: 2,
+        };
+        let fleet: Vec<Slot> = fleet.into_iter().chain([big]).collect();
+        let mut n = need(Some("linux"), None, None, false);
+        n.cpu = Some(4);
+        n.memory = Some(8 << 30);
+        n.disk = Some(100 << 30);
+        // Exactly what the small ones have: the first of them.
+        assert_eq!(place(&n, &fleet), Placement::On(0));
+        n.cpu = Some(8);
+        assert_eq!(place(&n, &fleet), Placement::On(4));
+        assert_eq!(
+            fits(&n, fleet[0].profile),
+            Err("linux-01: 4 CPUs, the job asks for 8".to_owned())
+        );
+        n.cpu = None;
+        n.memory = Some(12 << 30);
+        assert_eq!(
+            fits(&n, fleet[1].profile),
+            Err("linux-02: 8 GB of memory, the job asks for 12 GB".to_owned())
+        );
+        assert_eq!(place(&n, &fleet), Placement::On(4));
+        n.memory = None;
+        n.disk = Some(150 << 30);
+        assert_eq!(
+            fits(&n, fleet[0].profile),
+            Err("linux-01: 100 GB of disk free, the job asks for 150 GB".to_owned())
+        );
+        n.disk = Some(1 << 40);
+        match place(&n, &fleet) {
+            Placement::Nowhere(why) => assert!(
+                why.contains(&"linux-03: 500 GB of disk free, the job asks for 1 TB".to_owned()),
+                "{why:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // A machine that does not say its memory or its disk is not held to them.
+        let mut unknown = machine("linux-04", "linux", "x86_64", &[]);
+        unknown.machine.memory = 0;
+        unknown.machine.disk_free = 0;
+        n.memory = Some(1 << 40);
+        assert!(fits(&n, &unknown).is_ok());
+        assert_eq!(size(1536 << 20), "1.5 GB");
+        assert_eq!(size(512 << 20), "512 MB");
+        assert_eq!(size(10), "10 B");
     }
 }
