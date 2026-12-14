@@ -5529,3 +5529,148 @@ fn on_a_terminal_what_cannot_be_undone_is_asked_and_never_in_a_script() {
     let _ = std::fs::remove_dir_all(&project);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A registry that answers `files` (path → body), 404 otherwise, one request a
+/// connection: its address.
+fn registry(files: Vec<(&'static str, String)>) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body) = match files.iter().find(|(p, _)| *p == path) {
+                Some((_, body)) => ("200 OK", body.clone()),
+                None => ("404 Not Found", String::new()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+#[test]
+fn outdated_packages_and_how_far_behind_they_are() {
+    let dir = folder("outdated");
+    let crates_io = "registry+https://github.com/rust-lang/crates.io-index";
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"serde\"\nversion = \"1.0.100\"\nsource = \"{crates_io}\"\n\n\
+             [[package]]\nname = \"rand\"\nversion = \"0.7.3\"\nsource = \"{crates_io}\"\n\n\
+             [[package]]\nname = \"log\"\nversion = \"0.4.22\"\nsource = \"{crates_io}\"\n\n\
+             [[package]]\nname = \"tool\"\nversion = \"0.1.0\"\nsource = \"git+https://example.org/tool#abc\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},
+            "node_modules/@scope/kit":{"version":"2.1.0","resolved":"https://registry.npmjs.org/@scope/kit/-/kit-2.1.0.tgz"}}}"#,
+    )
+    .unwrap();
+    let index = |versions: &[(&str, bool)]| {
+        versions
+            .iter()
+            .map(|(v, yanked)| format!(r#"{{"name":"x","vers":"{v}","yanked":{yanked}}}"#))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let server = registry(vec![
+        // serde: 1.0.230, its 1.1.0 yanked.
+        ("/se/rd/serde", index(&[("1.0.100", false), ("1.0.230", false), ("1.1.0", true)])),
+        // rand: 0.9.2, and a pre-release of 1.0.0 left out.
+        ("/ra/nd/rand", index(&[("0.7.3", false), ("0.9.2", false), ("1.0.0-alpha.1", false)])),
+        // log: already the latest.
+        ("/3/l/log", index(&[("0.4.22", false)])),
+        (
+            "/@scope%2Fkit",
+            r#"{"name":"@scope/kit","dist-tags":{"latest":"3.0.0"},"versions":{"2.1.0":{},"3.0.0":{}}}"#.to_owned(),
+        ),
+    ]);
+    let args = |extra: &[&str]| {
+        let mut a = vec![
+            "outdated",
+            ".",
+            "--crates-index",
+            &server,
+            "--npm-registry",
+            &server,
+        ];
+        a.extend_from_slice(extra);
+        a.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let run = |extra: &[&str]| {
+        let a = args(extra);
+        runix(&dir, &a.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+
+    let out = run(&[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert_eq!(
+        stdout,
+        "! @scope/kit 2.1.0 → 3.0.0 · major, breaking\n\
+         ! rand 0.7.3 → 0.9.2 · minor, breaking\n\
+         · serde 1.0.100 → 1.0.230 · patch\n\
+         ? tool 0.1.0 · not from crates.io\n\
+         ! 3 of 5 packages behind their latest version, 2 of them breaking\n"
+    );
+    // A policy: any package behind, or only a breaking update.
+    assert!(!run(&["--fail-on", "any"]).status.success());
+    assert!(!run(&["--fail-on", "breaking"]).status.success());
+    assert!(!run(&["--fail-on", "sometimes"]).status.success());
+
+    let json: serde_json::Value = serde_json::from_slice(&run(&["--json"]).stdout).unwrap();
+    let log = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "log")
+        .unwrap();
+    assert_eq!(log["latest"], "0.4.22");
+    assert!(log["behind"].is_null());
+    let serde = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "serde")
+        .unwrap();
+    assert_eq!(
+        (serde["behind"].as_str(), serde["breaking"].as_bool()),
+        (Some("patch"), Some(false))
+    );
+
+    // Up to date: nothing fails, even with --fail-on any.
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        format!("version = 4\n\n[[package]]\nname = \"log\"\nversion = \"0.4.22\"\nsource = \"{crates_io}\"\n"),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join("package-lock.json")).unwrap();
+    let out = run(&["--fail-on", "any"]);
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    assert_eq!(
+        text(&out.stdout),
+        "✓ 0 of 1 packages behind their latest version, 0 of them breaking\n"
+    );
+}
