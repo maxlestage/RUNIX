@@ -13,6 +13,7 @@ pub mod efficiency;
 mod folders;
 pub mod phases;
 pub mod protocol;
+pub mod tls;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,8 @@ pub struct Client {
     /// Every node it may talk to; `base` is one of them.
     servers: Vec<String>,
     secret: Option<String>,
+    /// Why it cannot talk to the server at all (its TLS files), said by every request.
+    broken: Option<String>,
 }
 
 /// Why a request failed.
@@ -82,9 +85,14 @@ impl std::fmt::Display for Error {
 
 impl Client {
     pub fn new(server: &str) -> Client {
+        let (tls, broken) = match tls::config() {
+            Ok(tls) => (tls, None),
+            Err(e) => (ureq::tls::TlsConfig::default(), Some(e)),
+        };
         let http = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
+            .tls_config(tls)
             .build()
             .into();
         let servers: Vec<String> = server
@@ -97,6 +105,15 @@ impl Client {
             base: servers.first().cloned().unwrap_or_default(),
             servers,
             secret: None,
+            broken,
+        }
+    }
+
+    /// Whether it can talk to a server at all: not when its TLS files are wrong.
+    fn ready(&self) -> Result<(), Error> {
+        match &self.broken {
+            Some(why) => Err(Error::Refused(0, why.clone())),
+            None => Ok(()),
         }
     }
 
@@ -288,6 +305,7 @@ impl Client {
         } else {
             Box::new(std::fs::File::open(path).map_err(unreadable)?)
         };
+        self.ready()?;
         let mut request = self
             .http
             .put(format!("{}{}", self.base, protocol::blob(sha256)))
@@ -320,6 +338,7 @@ impl Client {
     /// Of the folders the server keeps for the job of `task`, the archive of `key`, or
     /// else its newest; none when it keeps none.
     pub fn folders(&self, task: Task, key: &str) -> Result<Option<protocol::FolderArchive>, Error> {
+        self.ready()?;
         let mut request = self
             .http
             .get(format!("{}{}", self.base, protocol::folders(task)))
@@ -349,6 +368,7 @@ impl Client {
     /// against its SHA-256.
     pub fn folder_file(&self, task: Task, sha256: &str, target: &Path) -> Result<u64, Error> {
         use sha2::Digest;
+        self.ready()?;
         let mut request = self
             .http
             .get(format!(
@@ -414,6 +434,7 @@ impl Client {
         path: &str,
         body: &B,
     ) -> Result<Option<T>, Error> {
+        self.ready()?;
         let mut request = self.http.post(format!("{}{path}", self.base));
         if let Some(secret) = &self.secret {
             request = request.header("Authorization", format!("Bearer {secret}"));

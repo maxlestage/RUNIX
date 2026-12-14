@@ -51,6 +51,21 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   one is used (until then, both are accepted: a renewal whose answer was lost locks no
   agent out, a restart of the server neither). A revoked agent is refused with either.
   `GET /api/v1/agents` says when each renewed its secret last (`renewed_at`).
+- **HTTPS and mutual TLS**: `runix server --tls-cert server.pem --tls-key server.key`
+  serves HTTPS itself (TLS 1.2 and 1.3, rustls); `--agent-ca agents-ca.pem` then
+  requires of every request of the protocol of the agents (registering, renewing,
+  leaving, heartbeats, jobs, artifacts) a client certificate signed by that authority:
+  without one, 403 (`an agent presents a certificate signed by the authority of the
+  agents of this server (mutual TLS)`), whatever secret or token it holds; one of
+  another authority fails the handshake. People and tools need no certificate: their
+  token is their credential. An agent (and the `runix` command) trusts the authority of
+  the server named by `RUNIX_TLS_CA`, and presents `RUNIX_TLS_CERT` with its key
+  `RUNIX_TLS_KEY` (PEM files):
+
+  ```sh
+  RUNIX_TLS_CA=ca.pem RUNIX_TLS_CERT=agent.pem RUNIX_TLS_KEY=agent.key \
+    runix runner run --server https://ci.example.org:7878
+  ```
 - **Ephemeral agents** (`runix runner run --ephemeral`) take one job, then leave: the
   server forgets them as agents (the jobs they ran keep their name) and refuses their
   secret, saying they left, after a restart too (PostgreSQL keeps it).

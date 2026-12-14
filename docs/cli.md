@@ -333,6 +333,10 @@ so and stays as it was); revoked, it stops and does not come back. It renews its
 between two jobs as often as the server says (`runix server --renew-agent-credentials`,
 24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the
 one before is refused once the new one is used (the log of the agent says each renewal).
+Over a server that serves HTTPS with a private authority (`runix server --tls-cert
+--tls-key`), `RUNIX_TLS_CA` names that authority for the agent and the command; with
+`--agent-ca`, an agent also presents its certificate, `RUNIX_TLS_CERT` and
+`RUNIX_TLS_KEY` (mutual TLS), or is refused.
 `runix runner run --ephemeral` (with the token) is an agent for one job: it registers,
 takes one job, runs it in a folder of its own, reports it, removes that folder and leaves
 the server, which no longer lists it and refuses its secret from then on; no identity is

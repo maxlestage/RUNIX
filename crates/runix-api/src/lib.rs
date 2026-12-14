@@ -66,6 +66,7 @@ mod structured;
 mod system;
 mod telemetry;
 mod tests;
+pub mod tls;
 mod ui;
 
 pub use cluster::{Node, node};
@@ -1492,6 +1493,23 @@ pub fn run(
     node: Option<Node>,
     ready: impl FnOnce(std::net::SocketAddr),
 ) -> std::io::Result<()> {
+    run_with(address, config, database, node, None, ready)
+}
+
+/// [`run`], over HTTPS when `tls` says so (and mutual TLS for the agents when it names
+/// their authority).
+pub fn run_with(
+    address: &str,
+    config: Config,
+    database: Option<&str>,
+    node: Option<Node>,
+    tls: Option<tls::Tls>,
+    ready: impl FnOnce(std::net::SocketAddr),
+) -> std::io::Result<()> {
+    // What is wrong with its files is said before anything starts.
+    if let Some(tls) = &tls {
+        tls::server_config(tls)?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -1517,7 +1535,10 @@ pub fn run(
         };
         let listener = tokio::net::TcpListener::bind(address).await?;
         ready(listener.local_addr()?);
-        serve(listener, app).await
+        match &tls {
+            Some(tls) => tls::serve(listener, app, tls).await,
+            None => serve(listener, app).await,
+        }
     })
 }
 

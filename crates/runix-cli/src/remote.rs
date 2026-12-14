@@ -37,6 +37,7 @@ pub struct ServerOptions {
     pub listen: String,
     pub offline_after: u64,
     pub renew_agent_credentials: String,
+    pub tls: Option<runix_api::tls::Tls>,
     pub token: Option<String>,
     pub database: Option<String>,
     pub webhook_secret: Option<String>,
@@ -141,6 +142,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         listen,
         offline_after,
         renew_agent_credentials,
+        tls,
         token: given,
         database,
         webhook_secret,
@@ -454,17 +456,28 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         return ExitCode::FAILURE;
     }
     // Written without failing: nobody may be reading the output of a server.
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let mutual = tls.as_ref().is_some_and(|t| t.agent_ca.is_some());
     let ready = |address| {
         use std::io::Write;
         let mut out = std::io::stdout();
-        let _ = writeln!(out, "{} RUNIX server on http://{address}", paint.ok("✓"));
         let _ = writeln!(
             out,
-            "  agents: runix agent run --server http://{address}   (with RUNIX_TOKEN set)"
+            "{} RUNIX server on {scheme}://{address}",
+            paint.ok("✓")
         );
-        let _ = writeln!(out, "  web: http://{address}/");
+        let _ = writeln!(
+            out,
+            "  agents: runix agent run --server {scheme}://{address}   (with RUNIX_TOKEN set{})",
+            if mutual {
+                ", and RUNIX_TLS_CERT, RUNIX_TLS_KEY: mutual TLS"
+            } else {
+                ""
+            }
+        );
+        let _ = writeln!(out, "  web: {scheme}://{address}/");
         if hooks {
-            let _ = writeln!(out, "  git webhooks: http://{address}/api/v1/hooks/git");
+            let _ = writeln!(out, "  git webhooks: {scheme}://{address}/api/v1/hooks/git");
         }
     };
     if node.is_some() && database.is_none() {
@@ -476,7 +489,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
     }
     let node = node.map(|name| runix_api::Node {
         name,
-        address: advertise.unwrap_or_else(|| format!("http://{listen}")),
+        address: advertise.unwrap_or_else(|| format!("{scheme}://{listen}")),
     });
     if let Some(node) = &node {
         let _ = writeln_err(
@@ -493,7 +506,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             "no database (--database or RUNIX_DATABASE_URL): the state is lost when the server stops",
         );
     }
-    match runix_api::run(listen, config, database.as_deref(), node, ready) {
+    match runix_api::run_with(listen, config, database.as_deref(), node, tls, ready) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{} cannot serve on {listen}: {e}", paint.err("✗"));
@@ -686,6 +699,9 @@ const USER_AGENT: &str = concat!("runix/", env!("CARGO_PKG_VERSION"));
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(USER_AGENT)
+        // RUNIX_TLS_CA, RUNIX_TLS_CERT: as the agents (wrong files: said by the requests
+        // of the agents; here, the usual TLS).
+        .tls_config(runix_runner::tls::config().unwrap_or_default())
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()
