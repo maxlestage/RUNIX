@@ -242,6 +242,7 @@ mod tests {
             pull_request: None,
             fork: false,
             paused: false,
+            held: false,
             priority: Default::default(),
             branch: None,
         }

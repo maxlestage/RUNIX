@@ -1,7 +1,8 @@
 //! Pull requests: from the repository itself, its jobs get their secrets; from a fork,
 //! never; under `--isolate-forks`, a fork's jobs run only in a container; and under
 //! `--fork-network`, a fork's jobs get the network of the server, whatever they ask; and
-//! under `--offline-jobs`, the jobs it names get no network at all, from any pipeline.
+//! under `--offline-jobs`, the jobs it names get no network at all, from any pipeline;
+//! under `--approve-forks`, nothing of a fork runs until someone may approve it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -149,9 +150,9 @@ fn view(server: &str, id: u64) -> PipelineView {
 
 /// The base repository, on `main`, and a fork of it with a commit on `feature`; the
 /// commits the pull requests point at.
-fn repositories() -> (PathBuf, String, PathBuf, String) {
+fn repositories(name: &str) -> (PathBuf, String, PathBuf, String) {
     let os = std::env::consts::OS;
-    let base = temp("base");
+    let base = temp(&format!("{name}-base"));
     std::fs::create_dir_all(base.join(".runix")).unwrap();
     std::fs::write(
         base.join(".runix/pipeline.yml"),
@@ -169,7 +170,7 @@ fn repositories() -> (PathBuf, String, PathBuf, String) {
     git(&base, &["commit", "--quiet", "-m", "inside change"]);
     let inside = git(&base, &["rev-parse", "HEAD"]);
     git(&base, &["checkout", "--quiet", "main"]);
-    let fork = temp("fork");
+    let fork = temp(&format!("{name}-fork"));
     let out = Command::new("git")
         .args(["clone", "--quiet"])
         .arg(&base)
@@ -190,7 +191,7 @@ fn repositories() -> (PathBuf, String, PathBuf, String) {
 
 #[test]
 fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
-    let (base, inside, fork, outside) = repositories();
+    let (base, inside, fork, outside) = repositories("open");
     let server = start("open", false);
     // The secret is there for both repositories: only the origin decides.
     for repository in [&base, &fork] {
@@ -350,6 +351,183 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
     let (_, answer) = pull_request(&server, "opened", 1, (&base, "acme/app", &inside), &base);
     let v = view(&server, answer["pipeline"].as_u64().unwrap());
     assert!(!matches!(v.jobs[1].state, JobState::Done(_)), "{v:?}");
+}
+
+/// Sends `body` to `path` as `token`; the status and the body of the answer.
+fn post(server: &str, token: &str, path: &str, body: serde_json::Value) -> (u16, String) {
+    let mut r = http()
+        .post(format!("{server}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send_json(body)
+        .unwrap();
+    (r.status().as_u16(), r.body_mut().read_to_string().unwrap())
+}
+
+/// Under `--approve-forks`: nothing of a fork runs until someone who may approve
+/// approves its pipeline; resuming it does not; its replay waits again; the
+/// repository's own pull requests do not wait.
+#[test]
+fn a_fork_waits_for_an_approval_before_anything_runs() {
+    let (base, inside, fork, outside) = repositories("approval");
+    let server = start_with(
+        "approval",
+        runix_api::Policy {
+            approve_forks: true,
+            ..runix_api::Policy::default()
+        },
+    );
+    let (code, body) = post(
+        &server,
+        TOKEN,
+        protocol::TOKENS,
+        serde_json::json!({ "name": "dev", "role": "developer" }),
+    );
+    assert_eq!(code, 201, "{body}");
+    let developer = serde_json::from_str::<serde_json::Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let work = temp("approval-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "machine-approval".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let ended = |id: u64, job: usize| -> PipelineView {
+        let started = Instant::now();
+        loop {
+            let v = view(&server, id);
+            if matches!(v.jobs[job].state, JobState::Done(_)) {
+                return v;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // The repository's own pull request runs at once.
+    let (_, answer) = pull_request(&server, "opened", 1, (&base, "acme/app", &inside), &base);
+    let own = answer["pipeline"].as_u64().unwrap();
+    let v = ended(own, 1);
+    assert!(!v.held && !v.paused, "{v:?}");
+    assert_eq!(v.jobs[1].state, JobState::Done(Status::Passed), "{v:?}");
+
+    // A fork's: it waits, and says why.
+    let (code, answer) = pull_request(
+        &server,
+        "opened",
+        2,
+        (&fork, "stranger/app", &outside),
+        &base,
+    );
+    assert_eq!(code, 201, "{answer}");
+    let id = answer["pipeline"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let v = view(&server, id);
+    assert!(v.held && v.paused && v.fork, "{v:?}");
+    for job in &v.jobs[..2] {
+        assert_eq!(job.state, JobState::Queued, "{v:?}");
+        assert_eq!(
+            job.waiting.as_deref(),
+            Some("a pull request from a fork: the pipeline waits for someone who may approve it"),
+            "{v:?}"
+        );
+    }
+    let approve = format!("{}/approve", protocol::pipeline(id));
+    let resume = format!("{}/resume", protocol::pipeline(id));
+    // Resumed by whoever may run pipelines: no.
+    let (code, body) = post(&server, &developer, &resume, serde_json::json!({}));
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains(&format!(
+            "waits for an approval, not a resume: `runix pipeline approve {id}`"
+        )),
+        "{body}"
+    );
+    // Approved by a role without `approve`: no.
+    let (code, body) = post(&server, &developer, &approve, serde_json::json!({}));
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("approve"), "{body}");
+    assert!(view(&server, id).held);
+
+    // Approved: it runs, still without the secrets of the repository.
+    let (code, body) = post(&server, TOKEN, &approve, serde_json::json!({}));
+    assert_eq!(code, 200, "{body}");
+    let v = ended(id, 1);
+    assert!(!v.held && !v.paused, "{v:?}");
+    assert_eq!(v.jobs[1].state, JobState::Done(Status::Passed), "{v:?}");
+    let (code, body) = post(&server, TOKEN, &approve, serde_json::json!({}));
+    assert_eq!(code, 409, "{body}");
+    assert!(body.contains("does not wait for an approval"), "{body}");
+    // The audit trail says who approved it.
+    let trail = http()
+        .get(format!(
+            "{server}{}?action=pipeline.approve",
+            protocol::AUDIT
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(trail.contains(&format!("\"pipeline {id}\"")), "{trail}");
+    assert!(trail.contains("\"status\":200"), "{trail}");
+    assert!(trail.contains("\"status\":403"), "{trail}");
+
+    // Run again, its code waits again.
+    let (code, body) = post(
+        &server,
+        TOKEN,
+        &format!("{}/replay", protocol::pipeline(id)),
+        serde_json::json!({}),
+    );
+    assert!(code == 200 || code == 201, "{code} {body}");
+    let again: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let again = again["pipeline"].as_u64().unwrap();
+    assert!(view(&server, again).held);
+    let (code, _) = post(
+        &server,
+        TOKEN,
+        &format!("{}/cancel", protocol::pipeline(again)),
+        serde_json::json!({}),
+    );
+    assert_eq!(code, 200);
+
+    // The policy off, while the server runs: a fork's pipeline no longer waits.
+    let mut r = http()
+        .put(format!("{server}{}", protocol::POLICIES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "approve_forks": false }))
+        .unwrap();
+    assert!(
+        r.status().is_success(),
+        "{}",
+        r.body_mut().read_to_string().unwrap()
+    );
+    let (_, answer) = pull_request(
+        &server,
+        "synchronize",
+        2,
+        (&fork, "stranger/app", &outside),
+        &base,
+    );
+    let v = ended(answer["pipeline"].as_u64().unwrap(), 1);
+    assert!(!v.held, "{v:?}");
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
 }
 
 /// Under `--fork-network`: the jobs of a fork get the network the server allows, not the

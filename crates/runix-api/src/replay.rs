@@ -177,6 +177,7 @@ pub(crate) fn pinned(original: &Pipeline) -> runix_workflow::Plan {
 
 /// A new pipeline replaying `id`; its id.
 pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize)> {
+    let approve_forks = server.rules().approve_forks;
     let mut inner = server.inner.lock().await;
     let original = inner.pipelines.iter().find(|p| p.id == id)?;
     let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
@@ -193,7 +194,9 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         done: false,
         created: std::time::SystemTime::now(),
         traced: false,
-        paused: false,
+        // The code of a fork, run again: it waits for an approval again.
+        paused: original.fork && approve_forks,
+        held: original.fork && approve_forks,
         pull_request: original.pull_request,
         base: None,
         changes: None,

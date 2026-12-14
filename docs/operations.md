@@ -63,7 +63,10 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   repository when its trigger accepts it, and so does a pull request opened or updated
   (`pull_request:`), at its head commit, from the repository it comes from. A pull
   request from a fork is code from outside: no secret is ever given to its jobs (a job
-  that asks for one does not run), with `--isolate-forks` its jobs run only in a
+  that asks for one does not run), with `--approve-forks` its pipeline waits, none of
+  its jobs run, until someone with the `approve` permission approves it (`runix
+  pipeline approve ID`; resuming it is refused; its replays wait again), with
+  `--isolate-forks` its jobs run only in a
   container (`container:`), the others not at all, and with `--fork-network none` its
   jobs have no network, whatever their workflow says, or with `--fork-network
   restricted --fork-hosts github.com,*.crates.io` they reach only those hosts (through
@@ -749,7 +752,7 @@ together (`coverage:` steps), and a pipeline without a coverage report is refuse
 refusal says how many tests passed, or how many lines were covered (`pipeline #12
 covered 70.0% of its lines (7 of 10), below the 80% required`).
 
-These policies (the licences and the thresholds too, `0` to turn one off; those of the runners), `--require-signed-artifacts`, `--isolate-forks` and `--public-badges`
+These policies (the licences and the thresholds too, `0` to turn one off; those of the runners), `--require-signed-artifacts`, `--isolate-forks`, `--approve-forks` and `--public-badges`
 change while the server runs, at once:
 
 ```sh

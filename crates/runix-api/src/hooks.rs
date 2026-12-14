@@ -602,6 +602,7 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
         fallback: Some(pr.target.clone()),
         fork: pr.fork,
         isolated: pr.fork && server.rules().isolate_forks,
+        held: pr.fork && server.rules().approve_forks,
         network: server
             .config
             .policy
