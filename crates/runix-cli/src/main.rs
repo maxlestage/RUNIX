@@ -3582,6 +3582,25 @@ fn git_branch() -> Option<String> {
     (output.status.success() && !branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
+/// How a flaky test evolved, in one line.
+fn flakiness(f: &runix_tests::Flakiness) -> String {
+    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let since = match f.passed_since {
+        0 => "failed in the latest run that ran it".to_owned(),
+        1 => "passed in the run since".to_owned(),
+        n => format!("passed in the {n} runs since"),
+    };
+    format!(
+        "{} · flaky on {} · failed in {} of their {} · last failed in #{}, {}",
+        f.test,
+        plural(f.commits.len(), "commit"),
+        f.failures,
+        plural(f.runs, "run"),
+        f.last_failure,
+        since
+    )
+}
+
 fn seconds(duration: Duration) -> String {
     format!("{:.1}s", duration.as_secs_f64())
 }
@@ -5424,6 +5443,10 @@ pub(crate) fn print_tests(report: &runix_tests::Report, first: bool, paint: &Pai
                 runs(&f.passed_in),
                 runs(&f.failed_in)
             );
+        }
+        println!("over time:");
+        for f in &report.flakiness {
+            println!("  {}", flakiness(f));
         }
     }
     for r in &report.regressions {

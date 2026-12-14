@@ -811,6 +811,11 @@ fn test_reports_are_read_even_after_a_failure_and_flaky_tests_are_found() {
     );
     assert!(out.contains("test › app::login · commit "), "{out}");
     assert!(out.contains("passed in #1, #3, failed in #2"), "{out}");
+    // How it evolved: one commit, 1 failure of 3 runs, the latest in #2.
+    assert!(
+        out.contains("over time:\n  test › app::login · flaky on 1 commit · failed in 1 of their 3 runs · last failed in #2, passed in the run since"),
+        "{out}"
+    );
 
     // Uncommitted changes: the runs are not counted as the same code.
     std::fs::write(dir.join("NOTES.md"), "draft\n").unwrap();
