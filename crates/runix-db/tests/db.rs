@@ -99,6 +99,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         tag: Some("v1.0.0".into()),
         replay_of: None,
         paused: false,
+        held: true,
         pull_request: None,
         fork: false,
         status_url: None,
@@ -206,6 +207,10 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
     let again = Db::connect(&postgres.url).await.unwrap();
     assert_eq!(again.pipelines().await.unwrap(), stored);
     assert_eq!(again.agents().await.unwrap().len(), 1);
+    // Approved: no longer held, nor paused.
+    db.set_held(pipeline.id, false, false).await.unwrap();
+    let approved = &db.pipelines().await.unwrap()[0].pipeline;
+    assert!(!approved.held && !approved.paused);
 }
 
 #[tokio::test]
@@ -871,6 +876,7 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         tag: None,
         replay_of: None,
         paused: false,
+        held: false,
         pull_request: None,
         fork: false,
         status_url: None,

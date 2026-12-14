@@ -245,6 +245,7 @@ runix server --offline-jobs 'test*,lint'
 runix server --require-signed-artifacts
 runix server --artifact-hashes sha512,blake3
 runix server --isolate-forks
+runix server --approve-forks
 runix server --fork-network restricted --fork-hosts github.com,*.crates.io
 runix server --quota acme=4 --quota '*=8'
 runix org list --server http://127.0.0.1:7878
@@ -253,6 +254,7 @@ runix policy list --server http://127.0.0.1:7878
 runix policy set --require-sbom on --block-vulnerabilities high --server http://127.0.0.1:7878
 runix policy set --allow-licenses MIT,Apache-2.0 --deny-licenses none --server http://127.0.0.1:7878
 runix policy set --min-tests 0 --min-coverage 70 --server http://127.0.0.1:7878
+runix policy set --approve-forks off --server http://127.0.0.1:7878
 runix policy set --runner-capabilities docker --min-agent-version off --server http://127.0.0.1:7878
 runix policy set --offline-jobs none --server http://127.0.0.1:7878
 runix org quota acme 6 --server http://127.0.0.1:7878
@@ -430,6 +432,7 @@ runix pipeline simulate ci/pipeline.yml --server http://127.0.0.1:7878 --branch 
 runix pipeline replay 12 --server http://127.0.0.1:7878 --wait
 runix pipeline pause 12 --server http://127.0.0.1:7878
 runix pipeline resume 12 --server http://127.0.0.1:7878
+runix pipeline approve 12 --server http://127.0.0.1:7878
 runix pipeline cancel 12 --server http://127.0.0.1:7878
 runix pipeline cancel 12 --job test --server http://127.0.0.1:7878
 runix tests --server http://127.0.0.1:7878 --branch main --platform macos
@@ -441,8 +444,15 @@ runix pipeline list --server http://127.0.0.1:7878 --per-page 20 --page 2 --json
 `pipeline list --server` lists the pipelines of the server, the oldest first, each with
 its project, branch, state and jobs, then how many there are: narrowed by `--project`,
 `--branch`, `--name` and `--state` (`running`, `paused`, `passed`, `failed`, `hybrid`,
-`waiting`, `cancelled`), a page at a time with `--page` and `--per-page` (30 by
+`waiting`, `cancelled`; a pipeline of a fork that waits for its approval is listed as
+such), a page at a time with `--page` and `--per-page` (30 by
 default, 100 at most). Without `--server`, it lists the runs of this machine.
+
+`pipeline approve` runs a pipeline of a pull request from a fork that waits for an
+approval (a server started with `--approve-forks`): until then none of its jobs runs,
+each says why, and `pipeline resume` is refused. It needs the `approve` permission
+(owner, admin, maintainer), and the audit trail says who approved it
+(`pipeline.approve`). A replay or a debug run of such a pipeline waits again.
 
 ### Live events
 

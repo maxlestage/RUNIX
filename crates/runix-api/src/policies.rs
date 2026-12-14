@@ -1,7 +1,7 @@
 //! The security policies, changed while the server runs: those a release needs to be
 //! published (an SBOM, no known vulnerability at or above a level, no leaked credential,
 //! signed artifacts, the licences of its packages allowed, enough tests passed and lines
-//! covered), the runners that comply, the jobs kept off the network, the jobs of forks only in a container, the badges public. The
+//! covered), the runners that comply, the jobs kept off the network, the jobs of forks only in a container, the pipelines of forks waiting for an approval, the badges public. The
 //! server starts with those of its options; a policy changed is kept in PostgreSQL and
 //! wins over them at the next start. Every change goes into the audit trail, with what
 //! changed.
@@ -24,6 +24,7 @@ pub(crate) struct Rules {
     pub(crate) block_leaks: bool,
     pub(crate) require_signed_artifacts: bool,
     pub(crate) isolate_forks: bool,
+    pub(crate) approve_forks: bool,
     pub(crate) public_badges: bool,
     pub(crate) licenses: runix_security::licenses::Policy,
     pub(crate) min_tests: Option<u64>,
@@ -42,6 +43,7 @@ impl Rules {
             block_leaks: policy.block_leaks,
             require_signed_artifacts: policy.require_signed_artifacts,
             isolate_forks: policy.isolate_forks,
+            approve_forks: policy.approve_forks,
             public_badges: policy.public_badges,
             licenses: policy.licenses.clone(),
             min_tests: policy.min_tests,
@@ -59,6 +61,7 @@ impl Rules {
             block_leaks: self.block_leaks,
             require_signed_artifacts: self.require_signed_artifacts,
             isolate_forks: self.isolate_forks,
+            approve_forks: self.approve_forks,
             public_badges: self.public_badges,
             allow_licenses: self.licenses.allow.clone(),
             deny_licenses: self.licenses.deny.clone(),
@@ -82,6 +85,7 @@ impl Rules {
             "block_leaks" => self.block_leaks = flag()?,
             "require_signed_artifacts" => self.require_signed_artifacts = flag()?,
             "isolate_forks" => self.isolate_forks = flag()?,
+            "approve_forks" => self.approve_forks = flag()?,
             "public_badges" => self.public_badges = flag()?,
             "block_vulnerabilities" => {
                 self.block_vulnerabilities = match value {
@@ -292,6 +296,7 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
             set.require_signed_artifacts.map(Value::from),
         ),
         ("isolate_forks", set.isolate_forks.map(Value::from)),
+        ("approve_forks", set.approve_forks.map(Value::from)),
         ("public_badges", set.public_badges.map(Value::from)),
         ("allow_licenses", set.allow_licenses.map(Value::from)),
         ("deny_licenses", set.deny_licenses.map(Value::from)),

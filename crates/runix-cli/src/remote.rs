@@ -68,6 +68,7 @@ pub struct ServerOptions {
     pub offline_jobs: Vec<String>,
     pub require_signed_artifacts: bool,
     pub isolate_forks: bool,
+    pub approve_forks: bool,
     /// `--fork-network`: `none` or `restricted`.
     pub fork_network: Option<String>,
     /// `--fork-hosts`.
@@ -166,6 +167,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         offline_jobs,
         require_signed_artifacts,
         isolate_forks,
+        approve_forks,
         fork_network,
         fork_hosts,
         quotas,
@@ -289,6 +291,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             .collect(),
         require_signed_artifacts,
         isolate_forks,
+        approve_forks,
         fork_network,
         fork_hosts,
         public_badges,
@@ -1330,7 +1333,7 @@ pub fn tests(
     })
 }
 
-/// `runix pipeline cancel|pause|resume ID --server …`.
+/// `runix pipeline cancel|pause|resume|approve ID --server …`.
 pub fn control(
     pipeline: u64,
     action: &str,
@@ -1363,6 +1366,7 @@ pub fn control(
             let word = match action {
                 "cancel" => "cancelled",
                 "pause" => "paused",
+                "approve" => "approved: its jobs run",
                 _ => "resumed",
             };
             match &job {
@@ -1927,6 +1931,7 @@ pub fn pipelines(
     };
     for p in &list {
         let state = match p.outcome {
+            None if p.held => paint.wrap("33", "waits for an approval (a fork)"),
             None if p.paused => paint.wrap("33", "paused"),
             None => "running".to_owned(),
             Some(Outcome::Passed) => paint.ok("passed"),
@@ -3771,6 +3776,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             on(p.require_signed_artifacts)
         );
         println!("isolate-forks             {}", on(p.isolate_forks));
+        println!("approve-forks             {}", on(p.approve_forks));
         println!("public-badges             {}", on(p.public_badges));
         let ids = |l: &[String]| {
             if l.is_empty() {
@@ -3816,6 +3822,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             block_leaks,
             require_signed_artifacts,
             isolate_forks,
+            approve_forks,
             public_badges,
             allow_licenses,
             deny_licenses,
@@ -3864,6 +3871,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                 block_leaks,
                 require_signed_artifacts,
                 isolate_forks,
+                approve_forks,
                 public_badges,
                 allow_licenses,
                 deny_licenses,

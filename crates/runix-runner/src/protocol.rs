@@ -1165,6 +1165,9 @@ pub struct Policies {
     pub require_signed_artifacts: bool,
     /// The jobs of a pull request from a fork run only in a container.
     pub isolate_forks: bool,
+    /// The pipeline of a pull request from a fork waits for an approval.
+    #[serde(default)]
+    pub approve_forks: bool,
     /// The badges of the branches are served to everybody.
     pub public_badges: bool,
     /// A release is published only when each package of its SBOM has a licence among
@@ -1206,6 +1209,8 @@ pub struct SetPolicies {
     pub require_signed_artifacts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate_forks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve_forks: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_badges: Option<bool>,
     /// The licences allowed; an empty list: any.
@@ -1546,6 +1551,10 @@ pub struct PipelineView {
     /// Paused: none of its jobs is handed out until it is resumed.
     #[serde(default)]
     pub paused: bool,
+    /// It waits for an approval (a pull request from a fork, under
+    /// `--approve-forks`): paused until someone with `approve` approves it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// `GET`: the artifacts of every pipeline the token reaches, newest first, answer
