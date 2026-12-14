@@ -617,6 +617,7 @@ mod tests {
             url: None,
             repository: None,
             comments_url: None,
+            e2e: None,
         }
     }
 
@@ -773,6 +774,7 @@ mod tests {
             url: None,
             repository: None,
             comments_url: None,
+            e2e: None,
         };
         let deployments = [deploy(1, "staging", 1), deploy(2, "prod", 2)];
         let environments = compare(

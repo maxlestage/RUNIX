@@ -458,6 +458,12 @@ async fn environments_and_the_journal_are_kept() {
         url: Some("https://pr-7.example.org".into()),
         repository: Some("https://git.example.org/app.git".into()),
         comments_url: None,
+        e2e: Some(runix_deploy::E2e {
+            passed: false,
+            code: Some(1),
+            tests: 3,
+            failed: vec!["checkout::pays".into()],
+        }),
     };
     db.save_deployment(&d).await.unwrap();
     assert_eq!(db.environments().await.unwrap(), vec![env]);

@@ -4571,6 +4571,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 preview_destroy,
                 preview_expires,
                 preview_services,
+                preview_tests,
+                preview_report,
             } = *preview;
             let mut services = Vec::new();
             for text in &preview_services {
@@ -4598,6 +4600,8 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                 destroy: preview_destroy.unwrap_or_default(),
                 expires,
                 services,
+                tests: preview_tests,
+                report: preview_report,
             });
             let mut given = std::collections::BTreeMap::new();
             for input in &inputs {
@@ -4747,8 +4751,23 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                         _ => paint.err("failed"),
                     };
                     let short: String = p.commit.chars().take(12).collect();
+                    let e2e = match &p.e2e {
+                        Some(e) if e.passed => format!(" · {}", paint.ok("end-to-end tests passed")),
+                        Some(e) if e.failed.is_empty() => {
+                            format!(" · {}", paint.err("end-to-end tests failed"))
+                        }
+                        Some(e) => format!(
+                            " · {}",
+                            paint.err(&format!(
+                                "end-to-end tests failed ({} of {})",
+                                e.failed.len(),
+                                e.tests
+                            ))
+                        ),
+                        None => String::new(),
+                    };
                     println!(
-                        "#{} · {} · {} at {short} · {state}{}",
+                        "#{} · {} · {} at {short} · {state}{e2e}{}",
                         p.pull_request,
                         p.environment,
                         p.url,
@@ -4847,6 +4866,15 @@ pub fn env(command: crate::EnvCommand, paint: &Paint) -> ExitCode {
                             s.name,
                             s.image,
                             s.port.map(|p| format!(", port {p}")).unwrap_or_default()
+                        );
+                    }
+                    if let Some(tests) = &p.tests {
+                        println!(
+                            "  each preview tested end to end by `{tests}`{}",
+                            p.report
+                                .as_deref()
+                                .map(|r| format!(" (report {r})"))
+                                .unwrap_or_default()
                         );
                     }
                 }
