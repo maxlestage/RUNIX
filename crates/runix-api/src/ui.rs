@@ -1025,6 +1025,27 @@ pub(crate) async fn tests(
         }
         body.push_str("</ul>");
     }
+    if !report.flakiness.is_empty() {
+        body.push_str("<h2>Flaky over time</h2><ul class=\"list\">");
+        for f in &report.flakiness {
+            let plural =
+                |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+            let (badge, since) = match f.passed_since {
+                0 => ("bad", "failed last".to_owned()),
+                n => ("wait", format!("passed {} since", plural(n, "run"))),
+            };
+            let _ = write!(
+                body,
+                "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span><span class=\"badge {badge}\">{since}</span></div><p class=\"meta\">flaky on {} · failed in {} of {} · last failure <a href=\"/pipelines/{last}\">#{last}</a></p></li>",
+                esc(&f.test),
+                plural(f.commits.len(), "commit"),
+                f.failures,
+                plural(f.runs, "run"),
+                last = f.last_failure,
+            );
+        }
+        body.push_str("</ul>");
+    }
     body.push_str("<h2>Slowest</h2><ul class=\"list\">");
     for case in &report.slowest {
         let _ = write!(

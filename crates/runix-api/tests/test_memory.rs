@@ -178,6 +178,18 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
         (vec![1, 3], vec![2])
     );
     assert_eq!(flaky.commit, commit);
+    // How it evolved: flaky on that commit, 1 failure in 3 pipelines, passed since.
+    assert_eq!(
+        report.flakiness,
+        [runix_tests::Flakiness {
+            test: "test › app::login".into(),
+            commits: vec![commit.clone()],
+            runs: 3,
+            failures: 1,
+            last_failure: 2,
+            passed_since: 1,
+        }]
+    );
 
     // The coverage of the last pipeline (9 lines of 15), against the one before (13).
     let coverage = report.coverage.clone().expect("the coverage");
@@ -284,6 +296,12 @@ fn flaky_tests_are_found_across_pipelines_of_the_same_commit() {
     let html = page.body_mut().read_to_string().unwrap();
     assert!(
         html.contains("test › app::login") && html.contains("flaky"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Flaky over time")
+            && html.contains("passed 1 run since")
+            && html.contains("flaky on 1 commit · failed in 1 of 3 runs"),
         "{html}"
     );
     assert!(
