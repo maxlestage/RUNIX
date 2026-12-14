@@ -998,7 +998,8 @@ fn roadmap(ctx: &Ctx<'_>) -> Element {
             .child(
                 ol().class("phases")
                     .children(ROADMAP.iter().enumerate().map(|(i, phase)| {
-                        li().class(if i == 0 { "is-current" } else { "" })
+                        // Each phase is under way.
+                        li().class("is-current")
                             .attr("data-reveal", "")
                             .style(format!("--d:{}ms;--i:{i}", (i % 4) * 60))
                             .child(span().text(format!("{:02}", i + 1)))
