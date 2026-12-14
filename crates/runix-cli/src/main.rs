@@ -709,6 +709,10 @@ enum Command {
         /// the queue (when their retry allows it).
         #[arg(long, default_value_t = 30)]
         offline_after: u64,
+        /// How often each agent renews its secret, between two jobs: 24h, 7d…, or
+        /// `never`. The one it renewed is refused once it used the new one.
+        #[arg(long, default_value = "24h")]
+        renew_agent_credentials: String,
         /// The token (better: RUNIX_TOKEN, which stays out of the list of processes).
         #[arg(long)]
         token: Option<String>,
@@ -5301,6 +5305,7 @@ fn main() -> ExitCode {
             action: None,
             listen,
             offline_after,
+            renew_agent_credentials,
             token,
             database,
             webhook_secret,
@@ -5362,6 +5367,7 @@ fn main() -> ExitCode {
             remote::ServerOptions {
                 listen,
                 offline_after,
+                renew_agent_credentials,
                 token,
                 database,
                 webhook_secret,

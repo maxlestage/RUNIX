@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 /// `POST`: an agent registers. Body [`Register`], answer [`Registered`].
 pub const REGISTER: &str = "/api/v1/agents/register";
+/// `POST`: an agent renews its secret (with the one it has). Answer [`Renewed`]; the
+/// secret it used is still accepted until it uses the new one.
+pub const RENEW: &str = "/api/v1/agents/renew";
 /// `POST`: an agent is alive. Body [`Heartbeat`], answer `204`.
 pub const HEARTBEAT: &str = "/api/v1/agents/heartbeat";
 /// `POST`: an agent asks for a job. Answer [`Assignment`], or `204` when there is none.
@@ -359,6 +362,20 @@ pub struct Registered {
     pub secret: String,
     /// The agent is considered lost after this many seconds without a heartbeat.
     pub offline_after: u64,
+    /// Every how many seconds it renews its secret ([`RENEW`]), between two jobs; 0
+    /// (or a server that does not say): never.
+    #[serde(default)]
+    pub renew_every: u64,
+}
+
+/// A new secret for an agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Renewed {
+    /// Given once: the one it used is refused once it used this one.
+    pub secret: String,
+    /// Every how many seconds it renews it; 0: never.
+    #[serde(default)]
+    pub renew_every: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1654,4 +1671,7 @@ pub struct AgentView {
     /// days: the one going on ends now.
     #[serde(default)]
     pub presence: Vec<(u64, u64)>,
+    /// When it last renewed its secret (seconds since 1970); none if it never did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewed_at: Option<u64>,
 }

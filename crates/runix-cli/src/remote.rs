@@ -36,6 +36,7 @@ fn token(given: Option<String>, server: Option<&str>, paint: &Paint) -> Option<S
 pub struct ServerOptions {
     pub listen: String,
     pub offline_after: u64,
+    pub renew_agent_credentials: String,
     pub token: Option<String>,
     pub database: Option<String>,
     pub webhook_secret: Option<String>,
@@ -139,6 +140,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
     let ServerOptions {
         listen,
         offline_after,
+        renew_agent_credentials,
         token: given,
         database,
         webhook_secret,
@@ -300,6 +302,24 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         git_credentials,
         quotas,
         artifact_hashes,
+        renew_agent_credentials: if renew_agent_credentials == "never" {
+            None
+        } else {
+            match runix_workflow::units::parse_duration(&renew_agent_credentials) {
+                Ok(seconds) if seconds > 0 => Some(Duration::from_secs(seconds)),
+                Ok(_) => {
+                    eprintln!(
+                        "{} --renew-agent-credentials: no time at all",
+                        paint.err("✗")
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("{} --renew-agent-credentials: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        },
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint

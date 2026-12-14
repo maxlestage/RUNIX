@@ -329,7 +329,10 @@ owner only, without the token. `runix agent run` with that folder then needs no 
 and every restart is the same agent: paused or not, its history, never a new one. An
 agent that ran with a token keeps its identity the same way. When its name, capacity,
 organisations or machine change, it registers again if it has the token (else it says
-so and stays as it was); revoked, it stops and does not come back.
+so and stays as it was); revoked, it stops and does not come back. It renews its secret
+between two jobs as often as the server says (`runix server --renew-agent-credentials`,
+24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the
+one before is refused once the new one is used (the log of the agent says each renewal).
 
 `runix artifacts list` lists the artifacts the jobs kept, the newest pipeline first: the
 pipeline, the job, the artifact, its files and size, the project, the branch, the
