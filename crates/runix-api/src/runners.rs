@@ -150,6 +150,7 @@ pub(crate) async fn revoke(State(server): State<Shared>, Path(agent): Path<Strin
     inner.revoked.push(Revoked {
         name: gone.name,
         secret: gone.secret,
+        previous: gone.previous,
     });
     inner.explain();
     server.persist(inner).await;

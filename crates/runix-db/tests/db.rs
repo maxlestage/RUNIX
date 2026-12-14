@@ -70,6 +70,8 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         seq: 1,
         name: "mac-mini".into(),
         secret: [7; 32],
+        previous: None,
+        renewed_at: None,
         profile: profile(),
         capacity: 2,
         organisations: vec!["acme".into()],
@@ -79,6 +81,15 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             (1_700_000_000_000, 1_700_000_360_000),
             (1_700_000_900_000, 1_700_001_000_000),
         ],
+    };
+    db.save_agent(&agent).await.unwrap();
+    assert_eq!(db.agents().await.unwrap(), vec![agent.clone()]);
+    // It renews its secret: the new one is kept, and the one it renewed too.
+    let agent = AgentRow {
+        secret: [8; 32],
+        previous: Some([7; 32]),
+        renewed_at: Some(1_700_002_000),
+        ..agent
     };
     db.save_agent(&agent).await.unwrap();
     assert_eq!(db.agents().await.unwrap(), vec![agent.clone()]);
@@ -222,6 +233,8 @@ async fn the_database_refuses_what_makes_no_sense() {
         seq: 1,
         name: "a".into(),
         secret: [1; 32],
+        previous: None,
+        renewed_at: None,
         profile: profile(),
         capacity: 1,
         organisations: Vec::new(),

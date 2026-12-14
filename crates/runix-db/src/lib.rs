@@ -24,6 +24,10 @@ pub struct AgentRow {
     pub name: String,
     /// SHA-256 of its secret.
     pub secret: [u8; 32],
+    /// SHA-256 of the secret it renewed, still accepted until it uses the new one.
+    pub previous: Option<[u8; 32]>,
+    /// When it last renewed its secret (seconds since the epoch).
+    pub renewed_at: Option<u64>,
     pub profile: Profile,
     pub capacity: usize,
     /// The organisations it is reserved to; none when it is shared.
@@ -283,10 +287,11 @@ impl Db {
         sqlx::query(
             "INSERT INTO agents
                  (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                  revoked_at, presence)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (id) DO UPDATE SET name = $3, profile = $5, capacity = $6,
-                 organisations = $7, paused = $8, revoked_at = $9, presence = $10",
+                  revoked_at, presence, previous_sha256, renewed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
+                 capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
+                 presence = $10, previous_sha256 = $11, renewed_at = $12",
         )
         .bind(&agent.id)
         .bind(int(agent.seq))
@@ -298,6 +303,8 @@ impl Db {
         .bind(agent.paused)
         .bind(agent.revoked_at.map(int))
         .bind(Json(&agent.presence))
+        .bind(agent.previous.as_ref().map(|p| p.as_slice()))
+        .bind(agent.renewed_at.map(int))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -307,7 +314,7 @@ impl Db {
     pub async fn agents(&self) -> Result<Vec<AgentRow>, Error> {
         let rows = sqlx::query(
             "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                    revoked_at, presence
+                    revoked_at, presence, previous_sha256, renewed_at
              FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
@@ -315,6 +322,7 @@ impl Db {
         rows.into_iter()
             .map(|row| {
                 let secret: Vec<u8> = row.try_get("secret_sha256")?;
+                let previous: Option<Vec<u8>> = row.try_get("previous_sha256")?;
                 Ok(AgentRow {
                     id: row.try_get("id")?,
                     seq: u64::try_from(row.try_get::<i64, _>("seq")?).unwrap_or(0),
@@ -322,6 +330,13 @@ impl Db {
                     secret: secret
                         .try_into()
                         .map_err(|_| Error::Decode("secret_sha256: not 32 bytes".into()))?,
+                    previous: previous
+                        .map(|p| p.try_into())
+                        .transpose()
+                        .map_err(|_| Error::Decode("previous_sha256: not 32 bytes".into()))?,
+                    renewed_at: row
+                        .try_get::<Option<i64>, _>("renewed_at")?
+                        .and_then(|t| u64::try_from(t).ok()),
                     profile: decode("profile", row.try_get("profile")?)?,
                     capacity: usize::try_from(row.try_get::<i32, _>("capacity")?).unwrap_or(1),
                     organisations: decode("organisations", row.try_get("organisations")?)?,
