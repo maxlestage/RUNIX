@@ -713,6 +713,18 @@ enum Command {
         /// `never`. The one it renewed is refused once it used the new one.
         #[arg(long, default_value = "24h")]
         renew_agent_credentials: String,
+        /// Serve HTTPS with this certificate chain (PEM, the server's first), its key in
+        /// --tls-key.
+        #[arg(long, requires = "tls_key", value_name = "PEM")]
+        tls_cert: Option<PathBuf>,
+        /// The private key of --tls-cert (PEM).
+        #[arg(long, requires = "tls_cert", value_name = "PEM")]
+        tls_key: Option<PathBuf>,
+        /// Mutual TLS for the agents: every request of their protocol presents a
+        /// certificate signed by this authority (PEM), or is refused, whatever secret
+        /// it holds (with --tls-cert).
+        #[arg(long, requires = "tls_cert", value_name = "PEM")]
+        agent_ca: Option<PathBuf>,
         /// The token (better: RUNIX_TOKEN, which stays out of the list of processes).
         #[arg(long)]
         token: Option<String>,
@@ -5314,6 +5326,9 @@ fn main() -> ExitCode {
             listen,
             offline_after,
             renew_agent_credentials,
+            tls_cert,
+            tls_key,
+            agent_ca,
             token,
             database,
             webhook_secret,
@@ -5376,6 +5391,14 @@ fn main() -> ExitCode {
                 listen,
                 offline_after,
                 renew_agent_credentials,
+                tls: match (tls_cert, tls_key) {
+                    (Some(cert), Some(key)) => Some(runix_api::tls::Tls {
+                        cert,
+                        key,
+                        agent_ca,
+                    }),
+                    _ => None,
+                },
                 token,
                 database,
                 webhook_secret,
