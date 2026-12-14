@@ -2434,8 +2434,12 @@ async fn heartbeat(
     let mut inner = server.inner.lock().await;
     match inner.agent(&headers) {
         Ok(me) => {
-            if beat.machine.is_some() {
-                inner.agents[me].machine = beat.machine;
+            if let Some(load) = beat.machine {
+                // The disk it has free now is what a job that asks for disk is held to.
+                if load.disk_available > 0 {
+                    inner.agents[me].profile.machine.disk_free = load.disk_available;
+                }
+                inner.agents[me].machine = Some(load);
             }
             // What it said since: dated when received if it did not date it.
             inner.agents[me].heard(beat.log.into_iter().map(|line| Line {

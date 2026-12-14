@@ -5015,6 +5015,119 @@ fn a_job_with_labels_runs_only_on_a_runner_with_those_tags() {
     drop(server);
 }
 
+#[test]
+fn a_job_waits_for_a_machine_with_the_resources_it_asks_for() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-resources-token-0123456789";
+    let dir = folder("resources");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+
+    // `small` asks for what any machine has; `huge` for more CPUs than any has.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  small:\n    runner: {os}\n    resources:\n      cpu: 1\n      memory: 64MB\n    steps:\n      - run: echo small enough\n  huge:\n    runner: {os}\n    resources:\n      cpu: 100000\n    steps:\n      - run: echo too big\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let out = bin()
+        .args(["pipeline", "submit", "--server", &address])
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let _agent = Child(
+        bin()
+            .args(["agent", "run", "--name", "box", "--server", &address])
+            .arg("--work")
+            .arg(dir.join("agent-work"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    let started = std::time::Instant::now();
+    let view = loop {
+        let view: runix_runner::protocol::PipelineView =
+            ureq::get(format!("{address}{}", runix_runner::protocol::pipeline(1)))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap();
+        let small = view.jobs.iter().find(|j| j.id == "small").unwrap();
+        let huge = view.jobs.iter().find(|j| j.id == "huge").unwrap();
+        if small.state == runix_runner::protocol::JobState::Done(runix_executor::Status::Passed)
+            && huge.waiting.is_some()
+        {
+            break view;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{view:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    // The machine ran the job it could, and the other waits, saying why.
+    let huge = view.jobs.iter().find(|j| j.id == "huge").unwrap();
+    assert_eq!(huge.state, runix_runner::protocol::JobState::Queued);
+    // Named by its machine, as the scheduler names them.
+    let why = huge.waiting.as_deref().unwrap();
+    assert!(
+        why.ends_with(&format!(
+            ": {cpus} CPU{}, the job asks for 100000",
+            if cpus == 1 { "" } else { "s" }
+        )),
+        "{view:?}"
+    );
+    assert!(view.outcome.is_none(), "{view:?}");
+    drop(server);
+}
+
 /// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
 struct Authority {
     params: rcgen::CertificateParams,
