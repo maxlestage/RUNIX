@@ -43,6 +43,7 @@ everything but `/api/v1/nodes`.
 | Method | Path | Who | What |
 |---|---|---|---|
 | `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations it is reserved to if any (`organisations`); it gets its id and secret |
+| `POST` | `/api/v1/agents/renew` | agent | The agent renews its secret (`--renew-agent-credentials`, every day by default): a new one, given once, and every how many seconds it renews it (`renew_every`); the one it used is still accepted until it uses the new one, then refused |
 | `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs, what its machine uses and the lines of its own log written since the last; the answer names those of them cancelled, which it stops |
 | `POST` | `/api/v1/agents/jobs/next` | agent | The next job this machine can run, if any (204 otherwise) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/lines` | agent | Lines of a job's log; `?attempt=A&from=N` numbers them, and a batch sent again is kept once |

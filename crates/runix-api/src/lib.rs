@@ -191,7 +191,13 @@ pub struct Policy {
     /// (`--artifact-hashes sha512,blake3`): computed by the server from the bytes it
     /// holds, given with each file, its downloads and the archives.
     pub artifact_hashes: Vec<runix_artifacts::Hash>,
+    /// How often each agent renews its secret (`--renew-agent-credentials`), between
+    /// two jobs; none: it keeps the one of its registration.
+    pub renew_agent_credentials: Option<Duration>,
 }
+
+/// How often the agents renew their secret, unless the server is told otherwise.
+pub const RENEW_AGENT_CREDENTIALS: Duration = Duration::from_secs(24 * 3600);
 
 /// The most jobs of an organisation that run at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +306,7 @@ impl Default for Policy {
             git_credentials: Vec::new(),
             quotas: Vec::new(),
             artifact_hashes: Vec::new(),
+            renew_agent_credentials: Some(RENEW_AGENT_CREDENTIALS),
         }
     }
 }
@@ -309,6 +316,11 @@ struct Agent {
     name: String,
     /// SHA-256 of its secret.
     secret: [u8; 32],
+    /// SHA-256 of the secret it renewed: still accepted until it uses the new one, so
+    /// that a renewal whose answer was lost locks it out of nothing.
+    previous: Option<[u8; 32]>,
+    /// When it last renewed its secret (seconds since 1970).
+    renewed_at: Option<u64>,
     profile: Profile,
     capacity: usize,
     running: Vec<Task>,
@@ -348,6 +360,8 @@ struct Revoked {
     name: String,
     /// SHA-256 of its secret.
     secret: [u8; 32],
+    /// SHA-256 of the secret it renewed last, if it never used the new one.
+    previous: Option<[u8; 32]>,
 }
 
 impl Agent {
@@ -411,6 +425,8 @@ impl Agent {
             seq: self.seq,
             name: self.name.clone(),
             secret: self.secret,
+            previous: self.previous,
+            renewed_at: self.renewed_at,
             profile: self.profile.clone(),
             capacity: self.capacity,
             organisations: self.organisations.clone(),
@@ -843,6 +859,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             inner.revoked.push(Revoked {
                 name: row.name,
                 secret: row.secret,
+                previous: row.previous,
             });
             continue;
         }
@@ -850,6 +867,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             id: row.id,
             name: row.name,
             secret: row.secret,
+            previous: row.previous,
+            renewed_at: row.renewed_at,
             profile: row.profile,
             capacity: row.capacity,
             running: Vec::new(),
@@ -1102,6 +1121,7 @@ fn routes(server: Server) -> Router {
     secrets::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
+        .route(protocol::RENEW, post(renew))
         .route(protocol::SCHEDULES, get(cron::list))
         .route(protocol::HEARTBEAT, post(heartbeat))
         .route(protocol::NEXT, post(next))
@@ -1782,9 +1802,21 @@ impl Inner {
     /// The agent that sent the request; it is seen now.
     fn agent(&mut self, headers: &HeaderMap) -> Result<usize, Refusal> {
         let secret = bearer(headers).map(|s| hash(&s));
-        let found = secret.and_then(|s| self.agents.iter().position(|a| same(&a.secret, &s)));
+        let found = secret.and_then(|s| {
+            self.agents
+                .iter()
+                .position(|a| same(&a.secret, &s) || a.previous.is_some_and(|p| same(&p, &s)))
+        });
         match found {
             Some(i) => {
+                // It uses the secret it renewed to: the one before is refused from now on.
+                if let Some(s) = secret
+                    && self.agents[i].previous.is_some()
+                    && same(&self.agents[i].secret, &s)
+                {
+                    self.agents[i].previous = None;
+                    self.agents[i].stored = false;
+                }
                 // A machine cut off by a fault of the lab: nothing it says is heard.
                 if !self.unheard(i) {
                     self.agents[i].last_seen = Instant::now();
@@ -1797,7 +1829,11 @@ impl Inner {
                 Ok(i)
             }
             // Revoked: told so, and it stops (it does not register again).
-            None => match secret.and_then(|s| self.revoked.iter().find(|r| same(&r.secret, &s))) {
+            None => match secret.and_then(|s| {
+                self.revoked
+                    .iter()
+                    .find(|r| same(&r.secret, &s) || r.previous.is_some_and(|p| same(&p, &s)))
+            }) {
                 Some(r) => Err(refuse(
                     StatusCode::FORBIDDEN,
                     format!("the agent {} is revoked", r.name),
@@ -2252,6 +2288,8 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         id: id.clone(),
         name: request.name,
         secret: hash(&secret),
+        previous: None,
+        renewed_at: None,
         profile: request.profile,
         capacity: request.capacity.max(1),
         running: Vec::new(),
@@ -2281,6 +2319,43 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         agent: id,
         secret,
         offline_after: server.config.offline_after.as_secs().max(1),
+        renew_every: renew_every(&server.config.policy),
+    })
+    .into_response()
+}
+
+/// Every how many seconds the agents renew their secret: 0 for never.
+fn renew_every(policy: &Policy) -> u64 {
+    policy
+        .renew_agent_credentials
+        .map_or(0, |d| d.as_secs().max(1))
+}
+
+/// An agent renews its secret: a new one, given once; the one it used is still
+/// accepted until it uses the new one.
+async fn renew(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let fresh = match secret() {
+        Ok(s) => s,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let mut inner = server.inner.lock().await;
+    let me = match inner.agent(&headers) {
+        Ok(me) => me,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let Some(used) = bearer(&headers).map(|s| hash(&s)) else {
+        return refuse(StatusCode::UNAUTHORIZED, "unknown agent").into_response();
+    };
+    let agent = &mut inner.agents[me];
+    agent.previous = Some(used);
+    agent.secret = hash(&fresh);
+    agent.renewed_at = Some(epoch_millis(SystemTime::now()) / 1000);
+    agent.stored = false;
+    agent.note("secret renewed: the one before is refused once the new one is used");
+    server.persist(&mut inner).await;
+    Json(protocol::Renewed {
+        secret: fresh,
+        renew_every: renew_every(&server.config.policy),
     })
     .into_response()
 }
@@ -4226,5 +4301,6 @@ fn agent_view(a: &Agent, now: Instant) -> AgentView {
         noncompliant: a.noncompliant.clone(),
         machine: a.machine.clone(),
         presence: a.online_periods(epoch_millis(SystemTime::now())),
+        renewed_at: a.renewed_at,
     }
 }

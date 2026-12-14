@@ -127,6 +127,20 @@ impl Client {
         }
     }
 
+    /// A new secret for this agent, asked with the one it has, which it then uses. The
+    /// one before is still accepted until the new one is used.
+    pub fn renew(&mut self) -> Result<protocol::Renewed, Error> {
+        let renewed: protocol::Renewed = self
+            .post(protocol::RENEW, &serde_json::json!({}))?
+            .ok_or_else(|| Error::Refused(204, "no answer".into()))?;
+        Ok(renewed)
+    }
+
+    /// From now on, this secret.
+    pub fn use_secret(&mut self, secret: &str) {
+        self.secret = Some(secret.to_owned());
+    }
+
     pub fn register(&mut self, request: &Register) -> Result<Registered, Error> {
         let registered: Registered = self
             .post(protocol::REGISTER, request)?
@@ -669,6 +683,12 @@ pub struct Identity {
     /// What it registered as (its name, capacity, organisations and machine, without the
     /// token), as SHA-256: when that changes, it registers again.
     pub registered_as: String,
+    /// Every how many seconds it renews its secret; 0: never.
+    #[serde(default)]
+    pub renew_every: u64,
+    /// When it got its secret (seconds since 1970): renewed once `renew_every` went by.
+    #[serde(default)]
+    pub since: u64,
 }
 
 /// The file of the identity of an agent, in its working folder.
@@ -721,6 +741,8 @@ pub fn register_kept(config: &Config, profile: &Profile, path: &Path) -> Result<
         secret: registered.secret,
         offline_after: registered.offline_after,
         registered_as: Identity::fingerprint(&register),
+        renew_every: registered.renew_every,
+        since: protocol::now_millis() / 1000,
     };
     identity
         .save(path)
@@ -784,24 +806,32 @@ pub fn serve_as(
     let mut client = Client::new(&config.server);
     let register = registration(config, profile);
     let fingerprint = Identity::fingerprint(&register);
-    // Its identity is kept again whenever it registers.
-    let keep = |client: &Client, registered: &Registered| {
-        if let Some(path) = identity {
-            let kept = Identity {
-                server: client.server().to_owned(),
-                agent: registered.agent.clone(),
-                secret: registered.secret.clone(),
-                offline_after: registered.offline_after,
-                registered_as: fingerprint.clone(),
-            };
-            if let Err(e) = kept.save(path) {
+    // Its identity is kept again whenever it registers or renews its secret: whether
+    // it is.
+    let keep = |client: &Client, registered: &Registered| -> bool {
+        let Some(path) = identity else { return true };
+        let kept = Identity {
+            server: client.server().to_owned(),
+            agent: registered.agent.clone(),
+            secret: registered.secret.clone(),
+            offline_after: registered.offline_after,
+            registered_as: fingerprint.clone(),
+            renew_every: registered.renew_every,
+            since: protocol::now_millis() / 1000,
+        };
+        match kept.save(path) {
+            Ok(()) => true,
+            Err(e) => {
                 say(&format!(
                     "its identity is not kept in {}: {e}",
                     path.display()
                 ));
+                false
             }
         }
     };
+    // When its secret is to be renewed next: none, never.
+    let mut renew_at: Option<Instant> = None;
     let known = identity.and_then(Identity::load).filter(|kept| {
         config
             .server
@@ -819,10 +849,21 @@ pub fn serve_as(
             client.base = kept.server.clone();
             client.secret = Some(kept.secret.clone());
             say(&format!("resumed as {} with {}", kept.agent, kept.server));
+            // Its secret was renewed or given that long ago: renewed when due; kept by
+            // an agent that did not renew it yet, right away.
+            if kept.since == 0 {
+                renew_at = Some(Instant::now());
+            } else if kept.renew_every > 0 {
+                let age = (protocol::now_millis() / 1000).saturating_sub(kept.since);
+                renew_at = Some(
+                    Instant::now() + Duration::from_secs(kept.renew_every.saturating_sub(age)),
+                );
+            }
             Some(Registered {
                 agent: kept.agent,
                 secret: kept.secret,
                 offline_after: kept.offline_after,
+                renew_every: kept.renew_every,
             })
         }
         _ => None,
@@ -871,7 +912,9 @@ pub fn serve_as(
             client.server(),
             registered.agent
         ));
+        renew_at = renewal(registered.renew_every);
     }
+    let mut registered = registered;
     // A heartbeat well within the time after which the server counts the agent as lost.
     let beat = Duration::from_secs(registered.offline_after.max(3) / 3);
     // The first right away, so that the server knows what the machine uses.
@@ -1047,6 +1090,35 @@ pub fn serve_as(
                 }
                 last_beat = Some(Instant::now());
             }
+            // Its secret renewed when due, between two jobs: those running use the one
+            // they started with. Kept before it is used: a renewal not kept is not used,
+            // and the secret before stays accepted.
+            if !stopping
+                && running.is_empty()
+                && ended.is_empty()
+                && renew_at.is_some_and(|at| Instant::now() >= at)
+            {
+                match client.renew() {
+                    Ok(renewed) => {
+                        let next = Registered {
+                            secret: renewed.secret,
+                            renew_every: renewed.renew_every,
+                            ..registered.clone()
+                        };
+                        if keep(&client, &next) {
+                            client.use_secret(&next.secret);
+                            registered = next;
+                            say("secret renewed");
+                        }
+                        renew_at = renewal(renewed.renew_every);
+                    }
+                    Err(e @ (Error::Unreachable(_) | Error::Unknown)) => return Err(e),
+                    Err(e) => {
+                        say(&format!("secret not renewed: {e}"));
+                        renew_at = renewal(registered.renew_every);
+                    }
+                }
+            }
             let mut took = false;
             while !stopping && running.len() < config.capacity.max(1) {
                 let Some(assignment) = client.next()? else {
@@ -1133,8 +1205,9 @@ pub fn serve_as(
                 }
                 say("the server does not know this agent any more: registering again");
                 client.secret = None;
-                let registered = client.register(&register)?;
+                registered = client.register(&register)?;
                 keep(&client, &registered);
+                renew_at = renewal(registered.renew_every);
             }
             Err(e @ Error::Unreachable(_)) => {
                 failures += 1;
@@ -1159,6 +1232,11 @@ pub fn serve_as(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// When a secret got now is to be renewed: never for 0.
+fn renewal(every: u64) -> Option<Instant> {
+    (every > 0).then(|| Instant::now() + Duration::from_secs(every))
 }
 
 /// The server no longer expects this job (it gave it to another agent while this one
@@ -1389,6 +1467,8 @@ mod identity_tests {
             secret: "s".into(),
             offline_after: 30,
             registered_as: same,
+            renew_every: 86_400,
+            since: 1_700_000_000,
         };
         let path = dir.join(IDENTITY);
         identity.save(&path).unwrap();
