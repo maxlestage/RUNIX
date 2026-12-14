@@ -3,8 +3,10 @@
 //! The packages of the repository and what they depend on are read from the
 //! repository itself: a Cargo workspace (its members, their `path` dependencies,
 //! `workspace = true` ones included), an npm/pnpm/yarn workspace (its `workspaces`,
-//! the dependencies between them) or a Go workspace (the modules `go.work` uses, named
-//! by their module path, and the `require`s between them). From the files a change touches come the packages
+//! the dependencies between them), a Go workspace (the modules `go.work` uses, named
+//! by their module path, and the `require`s between them) or a Maven reactor (the
+//! `<modules>` of its `pom.xml`, at every level, named by their `artifactId`, with the
+//! modules of the reactor they depend on or inherit from). From the files a change touches come the packages
 //! it changes, then, transitively, every package that depends on them.
 //!
 //! Conservative: when the impact of a change is uncertain (a file outside every
@@ -31,7 +33,7 @@ pub struct Package {
 /// The packages of a repository and their dependencies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Graph {
-    /// `cargo`, `npm`, `go`, or several.
+    /// `cargo`, `npm`, `go`, `maven`, or several.
     pub kinds: Vec<String>,
     pub packages: Vec<Package>,
 }
@@ -374,12 +376,167 @@ fn go(root: &Path, graph: &mut Graph) -> Result<(), String> {
     Ok(())
 }
 
+/// A Maven artifact: its group and its artifact id.
+type Coordinates = (String, String);
+
+/// What RUNIX reads of a `pom.xml`.
+#[derive(Default)]
+struct Pom {
+    group: Option<String>,
+    artifact: Option<String>,
+    parent: Option<(String, String)>,
+    modules: Vec<String>,
+    /// Its dependencies (those it uses, not those it manages): group and artifact.
+    dependencies: Vec<(String, String)>,
+}
+
+fn pom(text: &str) -> Result<Pom, String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+    let mut path: Vec<String> = Vec::new();
+    let mut out = Pom::default();
+    let mut parent = (String::new(), String::new());
+    let mut dependency = (String::new(), String::new());
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| format!("{e} (at byte {})", reader.error_position()))?
+        {
+            Event::Start(tag) => path.push(tag.local_name().as_ref().to_owned()),
+            Event::End(_) => {
+                let at = path.join("/");
+                if at == "project/dependencies/dependency" {
+                    out.dependencies.push(std::mem::take(&mut dependency));
+                } else if at == "project/parent" {
+                    out.parent = Some(std::mem::take(&mut parent));
+                }
+                path.pop();
+            }
+            Event::Text(text) => {
+                let raw = text.xml10_content();
+                let value = quick_xml::escape::unescape(&raw)
+                    .map(|t| t.trim().to_owned())
+                    .unwrap_or_else(|_| raw.trim().to_owned());
+                match path.join("/").as_str() {
+                    "project/groupId" => out.group = Some(value),
+                    "project/artifactId" => out.artifact = Some(value),
+                    "project/parent/groupId" => parent.0 = value,
+                    "project/parent/artifactId" => parent.1 = value,
+                    "project/modules/module" => out.modules.push(value),
+                    "project/dependencies/dependency/groupId" => dependency.0 = value,
+                    "project/dependencies/dependency/artifactId" => dependency.1 = value,
+                    _ => {}
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn maven(root: &Path, graph: &mut Graph) -> Result<(), String> {
+    let Ok(text) = fs::read_to_string(root.join("pom.xml")) else {
+        return Ok(());
+    };
+    let top = pom(&text).map_err(|e| format!("pom.xml: {e}"))?;
+    if top.modules.is_empty() {
+        return Ok(());
+    }
+    let croot = canonical(root);
+    // Every module of the reactor, at every level: its folder, group, artifact, and the
+    // modules it names (group, artifact) as dependencies or as its parent.
+    let mut found: Vec<(String, String, String, Vec<Coordinates>)> = Vec::new();
+    let mut stack: Vec<(PathBuf, Pom)> = vec![(root.to_path_buf(), top)];
+    let mut seen = BTreeSet::new();
+    while let Some((dir, p)) = stack.pop() {
+        let rel = relative(&croot, &canonical(&dir));
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        for module in &p.modules {
+            let child = dir.join(module);
+            // A module may name its pom file rather than its folder.
+            let file = if child.extension().is_some_and(|e| e == "xml") {
+                child.clone()
+            } else {
+                child.join("pom.xml")
+            };
+            let text = fs::read_to_string(&file).map_err(|e| {
+                format!(
+                    "{}: module {module}: {e}",
+                    relative(&croot, &dir.join("pom.xml"))
+                )
+            })?;
+            let parsed = pom(&text).map_err(|e| format!("{}: {e}", relative(&croot, &file)))?;
+            let folder = file.parent().unwrap_or(&dir).to_path_buf();
+            stack.push((folder, parsed));
+        }
+        let Some(artifact) = p.artifact.clone() else {
+            return Err(format!(
+                "{}: no artifactId",
+                if rel.is_empty() {
+                    "pom.xml".to_owned()
+                } else {
+                    format!("{rel}/pom.xml")
+                }
+            ));
+        };
+        let group = p
+            .group
+            .clone()
+            .or_else(|| p.parent.as_ref().map(|(g, _)| g.clone()))
+            .unwrap_or_default();
+        let mut deps = p.dependencies.clone();
+        deps.extend(p.parent.clone());
+        found.push((rel, group, artifact, deps));
+    }
+    let known: BTreeSet<(String, String)> = found
+        .iter()
+        .map(|(_, g, a, _)| (g.clone(), a.clone()))
+        .collect();
+    let mut names = BTreeSet::new();
+    for (_, _, artifact, _) in &found {
+        if !names.insert(artifact.clone()) {
+            return Err(format!(
+                "two modules of the reactor are named {artifact}: not told apart by their artifactId"
+            ));
+        }
+    }
+    let mut modules = Vec::new();
+    for (dir, _, artifact, deps) in found {
+        // A group given as a property (`${project.groupId}`) is that of the reactor.
+        let mut deps: Vec<String> = deps
+            .into_iter()
+            .filter(|(g, a)| {
+                known.contains(&(g.clone(), a.clone()))
+                    || (g.starts_with("${") && names.contains(a))
+            })
+            .map(|(_, a)| a)
+            .filter(|a| *a != artifact)
+            .collect();
+        deps.sort();
+        deps.dedup();
+        modules.push(Package {
+            name: artifact,
+            dir,
+            deps,
+        });
+    }
+    modules.sort_by(|a, b| a.dir.cmp(&b.dir));
+    graph.packages.extend(modules);
+    graph.kinds.push("maven".into());
+    Ok(())
+}
+
 /// The packages of the repository at `root`.
 pub fn detect(root: &Path) -> Result<Graph, String> {
     let mut graph = Graph::default();
     cargo(root, &mut graph)?;
     npm(root, &mut graph)?;
     go(root, &mut graph)?;
+    maven(root, &mut graph)?;
     Ok(graph)
 }
 
@@ -390,7 +547,7 @@ fn uncertain(path: &str) -> bool {
     (at_root
         && matches!(
             name,
-            "Cargo.toml" | "package.json" | "go.work" | "go.work.sum"
+            "Cargo.toml" | "package.json" | "go.work" | "go.work.sum" | "pom.xml"
         ))
         || matches!(
             name,
@@ -406,6 +563,7 @@ fn uncertain(path: &str) -> bool {
         || path.starts_with(".runix/")
         || path.starts_with(".github/")
         || path.starts_with(".cargo/")
+        || path.starts_with(".mvn/")
 }
 
 impl Graph {
@@ -425,7 +583,7 @@ impl Graph {
             return Affected::everything("what changed is not known");
         };
         if self.packages.is_empty() {
-            return Affected::everything("no workspace (Cargo, npm or Go) was found");
+            return Affected::everything("no workspace (Cargo, npm, Go or Maven) was found");
         }
         let mut direct = BTreeSet::new();
         for path in changed {
@@ -781,6 +939,131 @@ mod tests {
                 assert_eq!(String::from_utf8_lossy(&out.stderr), "api of core\n");
             }
             Err(e) => eprintln!("skipped: no go here ({e})"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_maven_reactor_as_maven_itself_orders_it() {
+        let parent = |of: &str| {
+            format!(
+                "<parent><groupId>org.acme</groupId><artifactId>{of}</artifactId><version>1.0</version></parent>"
+            )
+        };
+        let root = repo(
+            "maven",
+            &[
+                (
+                    "pom.xml",
+                    "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>\n<groupId>org.acme</groupId><artifactId>parent</artifactId><version>1.0</version><packaging>pom</packaging>\n<!-- The modules. -->\n<modules><module>core</module><module>libs</module><module>web</module><module>tool</module></modules></project>\n",
+                ),
+                (
+                    "libs/pom.xml",
+                    &format!(
+                        "<project><modelVersion>4.0.0</modelVersion>{}<artifactId>libs</artifactId><packaging>pom</packaging><modules><module>api</module></modules></project>\n",
+                        parent("parent")
+                    ),
+                ),
+                (
+                    "core/pom.xml",
+                    &format!(
+                        "<project><modelVersion>4.0.0</modelVersion>{}<artifactId>core</artifactId></project>\n",
+                        parent("parent")
+                    ),
+                ),
+                (
+                    "tool/pom.xml",
+                    &format!(
+                        "<project><modelVersion>4.0.0</modelVersion>{}<artifactId>tool</artifactId></project>\n",
+                        parent("parent")
+                    ),
+                ),
+                (
+                    "libs/api/pom.xml",
+                    &format!(
+                        "<project><modelVersion>4.0.0</modelVersion>{}<artifactId>api</artifactId>\n<dependencies><dependency><groupId>${{project.groupId}}</groupId><artifactId>core</artifactId><version>${{project.version}}</version></dependency></dependencies></project>\n",
+                        parent("libs")
+                    ),
+                ),
+                (
+                    "web/pom.xml",
+                    &format!(
+                        "<project><modelVersion>4.0.0</modelVersion>{}<artifactId>web</artifactId>\n<dependencies><dependency><groupId>org.acme</groupId><artifactId>api</artifactId><version>1.0</version></dependency><dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version><scope>test</scope></dependency></dependencies>\n<dependencyManagement><dependencies><dependency><groupId>org.acme</groupId><artifactId>tool</artifactId><version>1.0</version></dependency></dependencies></dependencyManagement></project>\n",
+                        parent("parent")
+                    ),
+                ),
+                ("web/src/main/java/App.java", "class App {}\n"),
+                // Not a module of the reactor.
+                (
+                    "old/pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId><artifactId>old</artifactId><version>1.0</version></project>\n",
+                ),
+            ],
+        );
+        let graph = detect(&root).unwrap();
+        assert_eq!(graph.kinds, ["maven"]);
+        let names: Vec<(&str, &str, Vec<String>)> = graph
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.dir.as_str(), p.deps.clone()))
+            .collect();
+        let deps = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                ("parent", "", deps(&[])),
+                ("core", "core", deps(&["parent"])),
+                ("libs", "libs", deps(&["parent"])),
+                ("api", "libs/api", deps(&["core", "libs"])),
+                ("tool", "tool", deps(&["parent"])),
+                ("web", "web", deps(&["api", "parent"])),
+            ]
+        );
+        let a = graph.affected(Some(&changed(&["web/src/main/java/App.java"])));
+        assert_eq!(a.direct, BTreeSet::from(["web".to_string()]));
+        assert!(a.dependents.is_empty());
+        for path in ["pom.xml", ".mvn/maven.config"] {
+            assert!(
+                graph.affected(Some(&changed(&[path]))).all.is_some(),
+                "{path}"
+            );
+        }
+        // Outside the modules: in the folder of the parent, which every module inherits.
+        let a = graph.affected(Some(&changed(&["old/pom.xml"])));
+        assert_eq!(a.direct, BTreeSet::from(["parent".to_string()]));
+        assert_eq!(a.dependents.len(), 5);
+        // What Maven itself builds again when a module changes (`-pl :M -amd`): the
+        // module and every module of the reactor that depends on it, or inherits from it.
+        for module in ["core", "libs", "tool", "api"] {
+            let dir = &graph
+                .packages
+                .iter()
+                .find(|p| p.name == module)
+                .unwrap()
+                .dir;
+            let a = graph.affected(Some(&changed(&[&format!("{dir}/pom.xml")])));
+            let mut ours: Vec<String> = a.direct.iter().chain(&a.dependents).cloned().collect();
+            ours.sort();
+            let out = match std::process::Command::new("mvn")
+                .args(["-B", "-o", "-pl", &format!(":{module}"), "-amd", "validate"])
+                .current_dir(&root)
+                .output()
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    eprintln!("skipped: no mvn here ({e})");
+                    break;
+                }
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{text}");
+            let mut theirs: Vec<String> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("[INFO] Building "))
+                .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+                .collect();
+            theirs.sort();
+            assert_eq!(ours, theirs, "{module}: {text}");
         }
         let _ = fs::remove_dir_all(root);
     }
