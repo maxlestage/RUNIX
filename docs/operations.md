@@ -626,13 +626,17 @@ that fails (its last line of error is logged) stops no other channel.
 
 ## Private repositories
 
-`runix server --git-credentials git.yml` opens the private repositories over HTTPS:
+`runix server --git-credentials git.yml` opens the private repositories over HTTPS or
+SSH:
 
 ```yaml
 credentials:
   - url: https://git.example.org/acme/
     username: x-access-token
     token_env: RUNIX_GIT_ACME_TOKEN
+  - url: git@git.example.org:team/        # or ssh://git@git.example.org/team/
+    ssh_key_env: RUNIX_GIT_TEAM_KEY       # a private key: a deploy key of the forge
+    known_hosts_env: RUNIX_GIT_HOSTS      # the keys of the hosts (ssh-keyscan HOST)
 ```
 
 Each credential opens the repositories whose address starts with its `url` (the
@@ -642,10 +646,18 @@ and a token, GitLab `oauth2`, Bitbucket `x-token-auth`, Gitea and Forgejo the na
 the user. The server reads the workflow of such a repository with it, and gives it to
 each job of its pipelines for its clone, never to a pull request from a fork. Git gets
 it as an HTTP header for that `url` only, through its environment: it is never on a
-command line, nor written in the clone, and it is masked in the logs. Repositories over
-SSH (`git@…`, `ssh://…`) are opened by the SSH keys of the server and of the agents, as
-Git always does. `runix server install -- --git-credentials /etc/runix/git.yml` takes
-the path from `/`, and keeps the tokens with the other secrets of the service.
+command line, nor written in the clone, and it is masked in the logs. Over SSH
+(`git@host:…`, `ssh://…`), a credential is a private key, a deploy key the forge gives
+read access with, and the keys of the hosts it may be given to, as `known_hosts` lists
+them: for as long as Git runs, both are written in a folder of their own, readable by
+its user alone, then removed, and `ssh` uses that key only, with those hosts only
+(`StrictHostKeyChecking=yes`): a host whose key is not among them is refused (`Host key
+verification failed`), never trusted on first sight. The lines of the key are masked in
+the logs. A key may be given on one line, its line breaks written `\n`. Repositories
+over SSH that no credential covers are opened by the SSH keys of the server and of the
+agents, as Git always does. `runix server install -- --git-credentials
+/etc/runix/git.yml` takes the path from `/`, and keeps the tokens and keys with the
+other secrets of the service.
 
 ## Federation
 
