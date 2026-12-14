@@ -2195,6 +2195,11 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Ephemeral: registered with the token, it takes one job, runs it in a folder
+        /// of its own, reports it, removes that folder and leaves the server, which
+        /// refuses its secret from then on. No identity is kept.
+        #[arg(long, conflicts_with = "capacity")]
+        ephemeral: bool,
     },
     /// Register this machine with a server once, with a registration token: its
     /// identity (the agent it is, and its credential) is kept in its working folder,
@@ -4710,6 +4715,7 @@ fn main() -> ExitCode {
                     work,
                     keep,
                     organisations,
+                    ephemeral,
                 },
         } => remote::agent_run(
             remote::AgentRun {
@@ -4720,6 +4726,7 @@ fn main() -> ExitCode {
                 work,
                 keep,
                 organisations,
+                ephemeral,
             },
             &paint,
         ),
@@ -4742,6 +4749,7 @@ fn main() -> ExitCode {
                 work,
                 keep: false,
                 organisations,
+                ephemeral: false,
             },
             &paint,
         ),

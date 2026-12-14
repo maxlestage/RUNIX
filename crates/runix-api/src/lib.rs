@@ -362,6 +362,8 @@ struct Revoked {
     secret: [u8; 32],
     /// SHA-256 of the secret it renewed last, if it never used the new one.
     previous: Option<[u8; 32]>,
+    /// It left by itself (an ephemeral agent, once it ran its job).
+    left: bool,
 }
 
 impl Agent {
@@ -432,6 +434,7 @@ impl Agent {
             organisations: self.organisations.clone(),
             paused: self.paused,
             revoked_at: None,
+            left: false,
             presence: self.presence.clone(),
         }
     }
@@ -860,6 +863,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 name: row.name,
                 secret: row.secret,
                 previous: row.previous,
+                left: row.left,
             });
             continue;
         }
@@ -1122,6 +1126,7 @@ fn routes(server: Server) -> Router {
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::RENEW, post(renew))
+        .route(protocol::LEAVE, post(runners::leave))
         .route(protocol::SCHEDULES, get(cron::list))
         .route(protocol::HEARTBEAT, post(heartbeat))
         .route(protocol::NEXT, post(next))
@@ -1834,6 +1839,13 @@ impl Inner {
                     .iter()
                     .find(|r| same(&r.secret, &s) || r.previous.is_some_and(|p| same(&p, &s)))
             }) {
+                Some(r) if r.left => Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the agent {} left once it ran its job (ephemeral): its secret is refused",
+                        r.name
+                    ),
+                )),
                 Some(r) => Err(refuse(
                     StatusCode::FORBIDDEN,
                     format!("the agent {} is revoked", r.name),

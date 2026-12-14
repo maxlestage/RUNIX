@@ -333,6 +333,11 @@ so and stays as it was); revoked, it stops and does not come back. It renews its
 between two jobs as often as the server says (`runix server --renew-agent-credentials`,
 24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the
 one before is refused once the new one is used (the log of the agent says each renewal).
+`runix runner run --ephemeral` (with the token) is an agent for one job: it registers,
+takes one job, runs it in a folder of its own, reports it, removes that folder and leaves
+the server, which no longer lists it and refuses its secret from then on; no identity is
+kept. A fresh machine for each job, as from a pool of throwaway VMs or containers, runs
+it and stops.
 
 `runix artifacts list` lists the artifacts the jobs kept, the newest pipeline first: the
 pipeline, the job, the artifact, its files and size, the project, the branch, the
