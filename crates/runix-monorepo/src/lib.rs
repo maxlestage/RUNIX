@@ -6,7 +6,9 @@
 //! the dependencies between them), a Go workspace (the modules `go.work` uses, named
 //! by their module path, and the `require`s between them) or a Maven reactor (the
 //! `<modules>` of its `pom.xml`, at every level, named by their `artifactId`, with the
-//! modules of the reactor they depend on or inherit from). From the files a change touches come the packages
+//! modules of the reactor they depend on or inherit from) or a Python workspace of uv
+//! (the `[tool.uv.workspace]` members, named by their normalized project name, and the
+//! members among their dependencies, extras and dependency groups). From the files a change touches come the packages
 //! it changes, then, transitively, every package that depends on them.
 //!
 //! Conservative: when the impact of a change is uncertain (a file outside every
@@ -33,7 +35,7 @@ pub struct Package {
 /// The packages of a repository and their dependencies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Graph {
-    /// `cargo`, `npm`, `go`, `maven`, or several.
+    /// `cargo`, `npm`, `go`, `maven`, `uv`, or several.
     pub kinds: Vec<String>,
     pub packages: Vec<Package>,
 }
@@ -530,6 +532,109 @@ fn maven(root: &Path, graph: &mut Graph) -> Result<(), String> {
     Ok(())
 }
 
+/// A Python project name as Python packaging compares them (PEP 503): lowercase, every
+/// run of `-`, `_` and `.` one `-`.
+fn python_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in name.trim().chars() {
+        if matches!(c, '-' | '_' | '.') {
+            dash = true;
+        } else {
+            if dash && !out.is_empty() {
+                out.push('-');
+            }
+            dash = false;
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// The name a requirement (PEP 508: `acme-core>=1 ; python_version >= '3.10'`) is of.
+fn requirement_name(requirement: &str) -> String {
+    let end = requirement
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .unwrap_or(requirement.len());
+    python_name(&requirement[..end])
+}
+
+fn uv(root: &Path, graph: &mut Graph) -> Result<(), String> {
+    let Ok(text) = fs::read_to_string(root.join("pyproject.toml")) else {
+        return Ok(());
+    };
+    let top: toml::Table = text.parse().map_err(|e| format!("pyproject.toml: {e}"))?;
+    let Some(workspace) = top
+        .get("tool")
+        .and_then(|t| t.get("uv"))
+        .and_then(|t| t.get("workspace"))
+        .and_then(|v| v.as_table())
+    else {
+        return Ok(());
+    };
+    let mut dirs: Vec<PathBuf> = members(
+        root,
+        &strings(workspace.get("members")),
+        &strings(workspace.get("exclude")),
+    )
+    .into_iter()
+    .filter(|d| d.join("pyproject.toml").is_file())
+    .collect();
+    if top.contains_key("project") {
+        dirs.insert(0, root.to_path_buf());
+    }
+    let croot = canonical(root);
+    let mut found: Vec<(String, String, Vec<String>)> = Vec::new();
+    for dir in dirs {
+        let rel = relative(&croot, &canonical(&dir));
+        let file = if rel.is_empty() {
+            "pyproject.toml".to_owned()
+        } else {
+            format!("{rel}/pyproject.toml")
+        };
+        let text =
+            fs::read_to_string(dir.join("pyproject.toml")).map_err(|e| format!("{file}: {e}"))?;
+        let manifest: toml::Table = text.parse().map_err(|e| format!("{file}: {e}"))?;
+        let Some(project) = manifest.get("project") else {
+            return Err(format!("{file}: no [project]"));
+        };
+        let Some(name) = project.get("name").and_then(|n| n.as_str()) else {
+            return Err(format!("{file}: no project name"));
+        };
+        // What it requires: its dependencies, its extras and its dependency groups.
+        let mut requires = strings(project.get("dependencies"));
+        for table in [
+            project.get("optional-dependencies"),
+            manifest.get("dependency-groups"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_table())
+        {
+            for list in table.values() {
+                requires.extend(strings(Some(list)));
+            }
+        }
+        found.push((
+            rel,
+            python_name(name),
+            requires.iter().map(|r| requirement_name(r)).collect(),
+        ));
+    }
+    let names: BTreeSet<String> = found.iter().map(|(_, n, _)| n.clone()).collect();
+    for (dir, name, deps) in found {
+        let mut deps: Vec<String> = deps
+            .into_iter()
+            .filter(|d| names.contains(d) && *d != name)
+            .collect();
+        deps.sort();
+        deps.dedup();
+        graph.packages.push(Package { name, dir, deps });
+    }
+    graph.kinds.push("uv".into());
+    Ok(())
+}
+
 /// The packages of the repository at `root`.
 pub fn detect(root: &Path) -> Result<Graph, String> {
     let mut graph = Graph::default();
@@ -537,6 +642,7 @@ pub fn detect(root: &Path) -> Result<Graph, String> {
     npm(root, &mut graph)?;
     go(root, &mut graph)?;
     maven(root, &mut graph)?;
+    uv(root, &mut graph)?;
     Ok(graph)
 }
 
@@ -547,7 +653,12 @@ fn uncertain(path: &str) -> bool {
     (at_root
         && matches!(
             name,
-            "Cargo.toml" | "package.json" | "go.work" | "go.work.sum" | "pom.xml"
+            "Cargo.toml"
+                | "package.json"
+                | "go.work"
+                | "go.work.sum"
+                | "pom.xml"
+                | "pyproject.toml"
         ))
         || matches!(
             name,
@@ -559,6 +670,8 @@ fn uncertain(path: &str) -> bool {
                 | "rust-toolchain"
                 | "rust-toolchain.toml"
                 | ".npmrc"
+                | "uv.lock"
+                | ".python-version"
         )
         || path.starts_with(".runix/")
         || path.starts_with(".github/")
@@ -583,7 +696,7 @@ impl Graph {
             return Affected::everything("what changed is not known");
         };
         if self.packages.is_empty() {
-            return Affected::everything("no workspace (Cargo, npm, Go or Maven) was found");
+            return Affected::everything("no workspace (Cargo, npm, Go, Maven or uv) was found");
         }
         let mut direct = BTreeSet::new();
         for path in changed {
@@ -1064,6 +1177,105 @@ mod tests {
                 .collect();
             theirs.sort();
             assert_eq!(ours, theirs, "{module}: {text}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_uv_workspace_as_uv_itself_resolves_it() {
+        let root = repo(
+            "uv",
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"acme\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\", \"apps/web\"]\nexclude = [\"packages/gen\"]\n",
+                ),
+                (
+                    "packages/core/pyproject.toml",
+                    "[project]\nname = \"acme-core\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\n",
+                ),
+                (
+                    "packages/api/pyproject.toml",
+                    "[project]\nname = \"acme_api\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\ndependencies = [\"Acme.Core>=0.1 ; python_version >= '3.10'\"]\n[tool.uv.sources]\nacme-core = { workspace = true }\n",
+                ),
+                (
+                    "apps/web/pyproject.toml",
+                    "[project]\nname = \"web\"\nversion = \"0.1.0\"\nrequires-python = \">=3.10\"\n[project.optional-dependencies]\napi = [\"acme-api\"]\n[dependency-groups]\ndev = [\"acme-core\"]\n[tool.uv.sources]\nacme-api = { workspace = true }\nacme-core = { workspace = true }\n",
+                ),
+                ("apps/web/src/web/__init__.py", ""),
+                // Left out of the workspace.
+                (
+                    "packages/gen/pyproject.toml",
+                    "[project]\nname = \"gen\"\nversion = \"0.1.0\"\n",
+                ),
+            ],
+        );
+        let graph = detect(&root).unwrap();
+        assert_eq!(graph.kinds, ["uv"]);
+        let names: Vec<(&str, &str, Vec<String>)> = graph
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.dir.as_str(), p.deps.clone()))
+            .collect();
+        let deps = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                ("acme", "", deps(&[])),
+                ("web", "apps/web", deps(&["acme-api", "acme-core"])),
+                ("acme-api", "packages/api", deps(&["acme-core"])),
+                ("acme-core", "packages/core", deps(&[])),
+            ]
+        );
+        let a = graph.affected(Some(&changed(&["apps/web/src/web/__init__.py"])));
+        assert_eq!(a.direct, BTreeSet::from(["web".to_string()]));
+        for path in ["pyproject.toml", "uv.lock"] {
+            assert!(
+                graph.affected(Some(&changed(&[path]))).all.is_some(),
+                "{path}"
+            );
+        }
+        // What uv itself says depends on each member (`uv tree --invert --package`).
+        let uv = |args: &[&str]| {
+            std::process::Command::new("uv")
+                .args(args)
+                .current_dir(&root)
+                .env("UV_OFFLINE", "1")
+                .env("UV_PYTHON_DOWNLOADS", "never")
+                .output()
+        };
+        match uv(&["lock"]) {
+            Ok(out) => {
+                assert!(out.status.success(), "{out:?}");
+                for member in ["acme-core", "acme-api", "web"] {
+                    let dir = &graph
+                        .packages
+                        .iter()
+                        .find(|p| p.name == member)
+                        .unwrap()
+                        .dir;
+                    let a = graph.affected(Some(&changed(&[&format!("{dir}/pyproject.toml")])));
+                    let mut ours: Vec<String> =
+                        a.direct.iter().chain(&a.dependents).cloned().collect();
+                    ours.sort();
+                    let out = uv(&["tree", "--frozen", "--invert", "--package", member]).unwrap();
+                    assert!(out.status.success(), "{out:?}");
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let mut theirs: Vec<String> = text
+                        .lines()
+                        .filter_map(|l| {
+                            l.trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                                .split_whitespace()
+                                .next()
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    theirs.sort();
+                    theirs.dedup();
+                    assert_eq!(ours, theirs, "{member}: {text}");
+                }
+            }
+            Err(e) => eprintln!("skipped: no uv here ({e})"),
         }
         let _ = fs::remove_dir_all(root);
     }
