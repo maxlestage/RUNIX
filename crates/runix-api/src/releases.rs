@@ -451,36 +451,15 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
         .ok_or_else(unreadable)?;
     // The licences of its packages, as the SBOM declares them (`runix sbom --licenses`).
     if !policy.licenses.is_empty() {
-        let declared = runix_security::sbom_licenses(&text);
-        let refused: Vec<String> = packages
-            .iter()
-            .filter_map(|c| {
-                let licensed = runix_security::licenses::Licensed {
-                    purl: c.purl.clone(),
-                    name: c.name.clone(),
-                    version: c.version.clone(),
-                    license: declared.get(&c.purl).cloned(),
-                    from: "not in the SBOM".into(),
-                };
-                runix_security::licenses::refused(&policy.licenses, &licensed)
-                    .map(|why| format!("{} ({why})", c.purl))
-            })
-            .collect();
+        let refused = crate::compliance::licenses_refused(&policy.licenses, &text, &packages);
         if !refused.is_empty() {
-            const SHOWN: usize = 20;
-            let more = refused.len().saturating_sub(SHOWN);
             return Err(refuse(
                 StatusCode::CONFLICT,
                 format!(
-                    "policy: release {version} has {} package{} whose licence is not allowed: {}{}",
+                    "policy: release {version} has {} package{} whose licence is not allowed: {}",
                     refused.len(),
                     if refused.len() == 1 { "" } else { "s" },
-                    refused[..refused.len().min(SHOWN)].join(", "),
-                    if more > 0 {
-                        format!(", and {more} more")
-                    } else {
-                        String::new()
-                    }
+                    crate::compliance::first(&refused, 20)
                 ),
             ));
         }
@@ -500,11 +479,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
             format!("policy: the vulnerabilities cannot be checked, so nothing is published ({e})"),
         )
     })?;
-    let blocking: Vec<String> = findings
-        .iter()
-        .filter(|f| f.severity >= level)
-        .map(|f| format!("{} {} ({})", f.severity.name(), f.ids[0], f.purl))
-        .collect();
+    let blocking = crate::compliance::blocking(&findings, level);
     if blocking.is_empty() {
         Ok(())
     } else {

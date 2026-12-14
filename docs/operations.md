@@ -109,7 +109,14 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   (and the reverse), the new jobs and those no longer there, the tests failing here
   only (the first five), how many failed there and no longer here, the duration
   against that one, and the coverage of each job against its own there. When the
-  branch has no pipeline that ended, it says so.
+  branch has no pipeline that ended, it says so. When the server has release policies
+  (`--require-sbom`, `--block-vulnerabilities`, `--block-leaks`,
+  `--require-signed-artifacts`, the licences, `--min-tests`, `--min-coverage`), the
+  comment ends with its decision of compliance: whether a release of this pipeline
+  would be published, with every reason it would not (not only the first, as a refused
+  release says), and its security report: the SBOM found among its artifacts and, under
+  `--block-vulnerabilities`, the known vulnerabilities of its packages by severity, asked
+  of OSV when the comment goes out.
   On GitLab, it is a note of the merge request; on Bitbucket, a comment of the pull
   request.
 - **Status badges**: `/badge.svg?branch=main` is an SVG image of the last pipeline of
