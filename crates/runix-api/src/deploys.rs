@@ -11,7 +11,9 @@
 //! Previews: an environment with `preview:` gives every pull request whose pipeline
 //! passes its own environment, deployed at its head commit; the pull request is told
 //! its address, and the preview is destroyed when it is closed or when it expires. A
-//! pull request from a fork is code from outside: it is never deployed.
+//! pull request from a fork is code from outside: it is never deployed. Its end-to-end
+//! tests run against it once deployed; the pull request is told what they said, and a
+//! preview whose tests fail stays there.
 
 use std::collections::BTreeMap;
 
@@ -20,7 +22,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_deploy::{
-    DeployRequest, Deployment, DeploymentState, DeploymentView, Environment, EnvironmentView,
+    DeployRequest, Deployment, DeploymentState, DeploymentView, E2e, Environment, EnvironmentView,
     Incident, IncidentEvent, IncidentNote, IncidentState, Kind, PreviewView,
 };
 use runix_executor::{Outcome, Status};
@@ -137,6 +139,7 @@ fn record(
         url: None,
         repository: None,
         comments_url: None,
+        e2e: None,
     });
     inner.deploys_changed = true;
     inner.deployments.len() - 1
@@ -199,6 +202,33 @@ fn incident(
     true
 }
 
+/// What the end-to-end tests of a preview said: nothing when they did not run (the
+/// preview was not deployed, or has none).
+fn e2e(p: &crate::Pipeline) -> Option<E2e> {
+    let at = 1 + p.plan.jobs.first()?.actions.iter().position(|a| {
+        matches!(a, runix_workflow::Action::Run { with, .. }
+            if with.get("phase").map(String::as_str) == Some(runix_deploy::E2E_PHASE))
+    })?;
+    let job = p.jobs.first()?;
+    let (passed, code) = match &job.state {
+        JobState::Done(Status::Passed) => (true, None),
+        JobState::Done(Status::Failed { step, code }) if *step >= at => (false, *code),
+        JobState::Done(Status::TimedOut { step }) if *step >= at => (false, None),
+        _ => return None,
+    };
+    Some(E2e {
+        passed,
+        code,
+        tests: job.tests.len() as u64,
+        failed: job
+            .tests
+            .iter()
+            .filter(|t| t.outcome == runix_tests::Outcome::Failed)
+            .map(runix_tests::TestCase::key)
+            .collect(),
+    })
+}
+
 /// A deployment that failed: its id, its version and the version before it.
 type Failed = (u64, String, Option<String>);
 
@@ -222,6 +252,13 @@ pub(crate) fn progress(inner: &mut Inner) {
         };
         let v = view(p);
         let Some(outcome) = v.outcome else { continue };
+        let e2e = (d.kind == Kind::Preview).then(|| e2e(p)).flatten();
+        // Failing end-to-end tests do not undo the preview they tested: it is there.
+        let outcome = if e2e.as_ref().is_some_and(|e| !e.passed) {
+            Outcome::Passed
+        } else {
+            outcome
+        };
         let failure = p
             .jobs
             .iter()
@@ -259,6 +296,7 @@ pub(crate) fn progress(inner: &mut Inner) {
         );
         let d = &mut inner.deployments[index];
         d.finished_at = Some(now());
+        d.e2e = e2e;
         inner.deploys_changed = true;
         let preview = matches!(kind, Kind::Preview | Kind::Teardown);
         if preview {
@@ -515,6 +553,7 @@ pub(crate) fn previews(inner: &Inner) -> Vec<PreviewView> {
             kind: d.kind,
             state: d.state,
             expires_at: expires_at(inner, d),
+            e2e: d.e2e.clone(),
         })
         .collect()
 }
@@ -550,7 +589,10 @@ fn preview_comment(forge: &crate::Forge, d: &Deployment) -> String {
     let reason = d.reason.as_deref().unwrap_or("");
     out.push_str(&match (d.kind, d.state) {
         (Kind::Preview, DeploymentState::Succeeded) => {
-            format!("**Deployed**: {url} at `{short}`{pipeline}")
+            format!(
+                "**Deployed**: {url} at `{short}`{pipeline}{}",
+                d.e2e.as_ref().map(e2e_line).unwrap_or_default()
+            )
         }
         (Kind::Preview, DeploymentState::Cancelled) => format!("**Not deployed**: {reason}"),
         (Kind::Preview, _) => format!("**Not deployed** at `{short}`: {reason}{pipeline}"),
@@ -558,6 +600,38 @@ fn preview_comment(forge: &crate::Forge, d: &Deployment) -> String {
         _ => format!("**Not destroyed**: {reason}{pipeline}"),
     });
     out.push('\n');
+    out
+}
+
+/// What the pull request is told of the end-to-end tests of its preview.
+fn e2e_line(e: &E2e) -> String {
+    let mut about = match e.tests {
+        0 => Vec::new(),
+        1 => vec!["1 test".to_owned()],
+        n => vec![format!("{n} tests")],
+    };
+    about.extend(e.code.map(|c| format!("exit code {c}")));
+    let about = if about.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", about.join(", "))
+    };
+    let mut out = format!(
+        "\n\n**End-to-end tests {}**{about}",
+        if e.passed { "passed" } else { "failed" }
+    );
+    if e.passed {
+        return out;
+    }
+    if !e.failed.is_empty() {
+        out.push_str(&format!(": {} of {} failed", e.failed.len(), e.tests));
+        for name in e.failed.iter().take(10) {
+            out.push_str(&format!("\n- `{name}`"));
+        }
+        if e.failed.len() > 10 {
+            out.push_str(&format!("\n- and {} more", e.failed.len() - 10));
+        }
+    }
     out
 }
 

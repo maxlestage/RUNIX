@@ -610,6 +610,7 @@ runix env lock production --server http://127.0.0.1:7878
 runix env unlock production --server http://127.0.0.1:7878
 runix env set preview --server http://127.0.0.1:7878 --deploy "./preview-up.sh" --check "./preview-check.sh" --preview-url "https://pr-{number}.preview.example.org" --preview-destroy "./preview-down.sh" --preview-expires 72h
 runix env set preview --server http://127.0.0.1:7878 --deploy "./preview-up.sh" --preview-url "https://pr-{number}.preview.example.org" --preview-destroy "./preview-down.sh" --preview-service "db=postgres:16-alpine,port=5432,env=POSTGRES_PASSWORD=preview,ready=pg_isready -U postgres" --preview-service "cache=redis:7-alpine,port=6379"
+runix env set preview --server http://127.0.0.1:7878 --deploy "./preview-up.sh" --preview-url "https://pr-{number}.preview.example.org" --preview-destroy "./preview-down.sh" --preview-tests "npx playwright test --reporter=junit" --preview-report results.xml
 runix env previews --server http://127.0.0.1:7878
 ```
 
@@ -635,6 +636,15 @@ it at `RUNIX_PREVIEW_{NAME}_HOST` and `RUNIX_PREVIEW_{NAME}_PORT` (`NAME` in cap
 fails with the last lines of the service. When the preview is destroyed, its command
 runs, then its services are removed, whatever that command said. Not with a plugin, nor
 on Windows. `runix env show` lists them.
+
+`--preview-tests COMMAND` tests every preview end to end: once it is deployed and
+checked, the command runs against it on the same machine, with its address
+(`RUNIX_WITH_URL`) and its services; `--preview-report PATH` names the JUnit XML report
+(or folder of them) it writes, read even when the tests fail. The comment of the pull
+request says whether they passed, how many tests ran and which failed (ten at most,
+`suite::name`); `runix env previews` and `GET /api/v1/previews` say it too (`e2e`). A
+preview whose tests fail stays deployed, for whoever wants to see why, and is destroyed
+like any other.
 
 A release is signed when it is published (Ed25519): the server signs its version,
 repository, commit, pipeline, date of publication and the checksum of every file.
