@@ -136,6 +136,12 @@ impl Client {
         Ok(renewed)
     }
 
+    /// This agent leaves the server, which refuses its secret from then on.
+    pub fn leave(&self) -> Result<(), Error> {
+        self.post::<_, serde_json::Value>(protocol::LEAVE, &serde_json::json!({}))
+            .map(|_| ())
+    }
+
     /// From now on, this secret.
     pub fn use_secret(&mut self, secret: &str) {
         self.secret = Some(secret.to_owned());
@@ -778,6 +784,33 @@ pub fn serve_kept(
     )
 }
 
+/// An ephemeral agent: registered with the token of `config`, it takes one job, runs
+/// it, reports it, then leaves the server, which refuses its secret from then on. No
+/// identity is kept. Stopped before it took a job, it leaves too.
+pub fn serve_once(
+    config: &Config,
+    profile: &Profile,
+    stop: &AtomicBool,
+    say: &dyn Fn(&str),
+) -> Result<(), Error> {
+    serve_once_with(config, profile, stop, say, Arc::new(execute))
+}
+
+/// [`serve_once`], each job run by `play`.
+pub fn serve_once_with(
+    config: &Config,
+    profile: &Profile,
+    stop: &AtomicBool,
+    say: &dyn Fn(&str),
+    play: Play,
+) -> Result<(), Error> {
+    let config = Config {
+        capacity: 1,
+        ..config.clone()
+    };
+    serve_agent(&config, profile, None, stop, say, play, true)
+}
+
 /// [`serve_with`], as the agent of an identity kept in `identity` when there is one
 /// (registered with `runix agent register`, or by an earlier run): resumed without
 /// registering, unless what it is changed or the server no longer knows it, and then
@@ -789,6 +822,19 @@ pub fn serve_as(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
     play: Play,
+) -> Result<(), Error> {
+    serve_agent(config, profile, identity, stop, say, play, false)
+}
+
+/// The loop of an agent; `once`: an ephemeral one, which leaves after one job.
+fn serve_agent(
+    config: &Config,
+    profile: &Profile,
+    identity: Option<&Path>,
+    stop: &AtomicBool,
+    say: &dyn Fn(&str),
+    play: Play,
+    once: bool,
 ) -> Result<(), Error> {
     // What it says also goes to the server, with its heartbeats: its own log there.
     let outbox: Mutex<Vec<Line>> = Mutex::new(Vec::new());
@@ -914,7 +960,13 @@ pub fn serve_as(
         ));
         renew_at = renewal(registered.renew_every);
     }
+    // An ephemeral agent does not live long enough to renew its secret.
+    if once {
+        renew_at = None;
+    }
     let mut registered = registered;
+    // The jobs it took.
+    let mut taken = 0usize;
     // A heartbeat well within the time after which the server counts the agent as lost.
     let beat = Duration::from_secs(registered.offline_after.max(3) / 3);
     // The first right away, so that the server knows what the machine uses.
@@ -1120,12 +1172,13 @@ pub fn serve_as(
                 }
             }
             let mut took = false;
-            while !stopping && running.len() < config.capacity.max(1) {
+            while !stopping && running.len() < config.capacity.max(1) && !(once && taken > 0) {
                 let Some(assignment) = client.next()? else {
                     break;
                 };
                 last_beat = Some(Instant::now());
                 took = true;
+                taken += 1;
                 say(&format!(
                     "{} · {} (attempt {})",
                     assignment.pipeline, assignment.job.id, assignment.attempt
@@ -1183,7 +1236,16 @@ pub fn serve_as(
         match step {
             Ok(took) => {
                 failures = 0;
-                if stopping && running.is_empty() && ended.is_empty() {
+                let over = stopping || (once && taken > 0);
+                if over && running.is_empty() && ended.is_empty() {
+                    if once {
+                        // Its job reported (or none taken): it leaves, for good.
+                        client.leave()?;
+                        say(&format!(
+                            "{} left the server: ephemeral, its secret is refused from now on",
+                            registered.agent
+                        ));
+                    }
                     return Ok(());
                 }
                 if !took {

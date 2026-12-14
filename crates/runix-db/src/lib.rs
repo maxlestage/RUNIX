@@ -36,6 +36,9 @@ pub struct AgentRow {
     pub paused: bool,
     /// When it was revoked (seconds since the epoch): it is refused.
     pub revoked_at: Option<u64>,
+    /// It left by itself (an ephemeral agent, once it ran its job) rather than being
+    /// revoked.
+    pub left: bool,
     /// The periods it was online that ended, [from, to) in milliseconds since 1970.
     pub presence: Vec<(u64, u64)>,
 }
@@ -287,11 +290,12 @@ impl Db {
         sqlx::query(
             "INSERT INTO agents
                  (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                  revoked_at, presence, previous_sha256, renewed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  revoked_at, presence, previous_sha256, renewed_at, left_by_itself)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
                  capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
-                 presence = $10, previous_sha256 = $11, renewed_at = $12",
+                 presence = $10, previous_sha256 = $11, renewed_at = $12,
+                 left_by_itself = $13",
         )
         .bind(&agent.id)
         .bind(int(agent.seq))
@@ -305,6 +309,7 @@ impl Db {
         .bind(Json(&agent.presence))
         .bind(agent.previous.as_ref().map(|p| p.as_slice()))
         .bind(agent.renewed_at.map(int))
+        .bind(agent.left)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -314,7 +319,7 @@ impl Db {
     pub async fn agents(&self) -> Result<Vec<AgentRow>, Error> {
         let rows = sqlx::query(
             "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                    revoked_at, presence, previous_sha256, renewed_at
+                    revoked_at, presence, previous_sha256, renewed_at, left_by_itself
              FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
@@ -344,6 +349,7 @@ impl Db {
                     revoked_at: row
                         .try_get::<Option<i64>, _>("revoked_at")?
                         .and_then(|t| u64::try_from(t).ok()),
+                    left: row.try_get("left_by_itself")?,
                     presence: decode("presence", row.try_get("presence")?)?,
                 })
             })

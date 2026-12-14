@@ -4,7 +4,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_executor::Stream;
 use runix_runner::protocol::{JobState, Line};
@@ -151,8 +151,47 @@ pub(crate) async fn revoke(State(server): State<Shared>, Path(agent): Path<Strin
         name: gone.name,
         secret: gone.secret,
         previous: gone.previous,
+        left: false,
     });
     inner.explain();
     server.persist(inner).await;
     Json(view).into_response()
+}
+
+/// `POST /api/v1/agents/leave`: an agent leaves by itself (an ephemeral agent, once it
+/// ran its job): it is forgotten as an agent, and its secret refused from then on, as a
+/// revoked one, told why. Not while it runs a job.
+pub(crate) async fn leave(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let mut guard = server.inner.lock().await;
+    let inner = &mut *guard;
+    let i = match inner.agent(&headers) {
+        Ok(i) => i,
+        Err(r) => return r.into_response(),
+    };
+    let running = inner.agents[i].running.len();
+    if running > 0 {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!("it still runs {running} job(s): it leaves once they ended"),
+        )
+        .into_response();
+    }
+    if let Some(db) = &server.db {
+        let mut row = inner.agents[i].row();
+        row.revoked_at = Some(seconds_now());
+        row.left = true;
+        if let Err(e) = db.save_agent(&row).await {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+    }
+    let gone = inner.agents.remove(i);
+    inner.revoked.push(Revoked {
+        name: gone.name,
+        secret: gone.secret,
+        previous: gone.previous,
+        left: true,
+    });
+    inner.explain();
+    server.persist(inner).await;
+    StatusCode::NO_CONTENT.into_response()
 }

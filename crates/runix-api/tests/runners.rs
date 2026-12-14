@@ -12,6 +12,9 @@
 //! (a renewal whose answer was lost locks it out of nothing), then is refused; revoked,
 //! both are; a server that restarts in between holds to the same, from its database.
 //!
+//! An ephemeral machine leaves by itself once it ran its job (not while it runs it): it
+//! is no longer an agent, and its secret is refused, told why, after a restart too.
+//!
 //! A machine that does not comply with the policies of the runners (a capability, the
 //! version of its agent) is given no job, and the jobs waiting say why; it is held to
 //! them again as soon as they change.
@@ -619,4 +622,87 @@ fn a_renewed_secret_holds_over_a_restart() {
     let server = format!("http://{address}");
     assert_eq!(asking_with(&server, &old), 401);
     assert_eq!(asking_with(&server, &new), 204);
+}
+
+#[test]
+fn an_ephemeral_runner_leaves_once_it_ran_its_job_and_is_refused_from_then_on() {
+    let postgres = runix_db::scratch::Postgres::start().ok();
+    let (address, first) = start_at(postgres.as_ref().map(|p| p.url.as_str()));
+    let server = format!("http://{address}");
+    let mut one = Client::new(&server);
+    let secret = one.register(&registration("one", 1, &[])).unwrap().secret;
+    let other = register(&server, "other", 1, &[]).unwrap();
+
+    // Not while it runs a job.
+    submit(&server, "https://github.com/acme/api.git");
+    let job = one.next().unwrap().expect("the job");
+    match one.leave() {
+        Err(Error::Refused(409, why)) => assert!(why.contains("still runs 1 job"), "{why}"),
+        other => panic!("left while it ran a job: {other:?}"),
+    }
+    let result = runix_executor::JobResult {
+        id: job.job.id.clone(),
+        status: runix_executor::Status::Passed,
+        attempts: 1,
+        duration: Duration::from_millis(10),
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: None,
+        usage: None,
+        toolchains: Vec::new(),
+    };
+    one.report(job.task, job.attempt, result, Vec::new())
+        .unwrap();
+
+    // Its job reported: it leaves, and is refused from then on, told why.
+    one.leave().unwrap();
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(
+        agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        ["other"]
+    );
+    let refused = |server: &str| {
+        let mut answer = http()
+            .post(format!("{server}{}", protocol::NEXT))
+            .header("Authorization", format!("Bearer {secret}"))
+            .send_json(serde_json::json!({}))
+            .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let (status, why) = refused(&server);
+    assert_eq!(status, 403, "{why}");
+    assert!(
+        why.contains("the agent one left once it ran its job (ephemeral)"),
+        "{why}"
+    );
+    // The job it ran says who ran it.
+    let view: PipelineView = get(&server, "/api/v1/pipelines/1");
+    assert_eq!(
+        view.jobs[0].state,
+        protocol::JobState::Done(runix_executor::Status::Passed)
+    );
+    assert_eq!(view.jobs[0].agent.as_deref(), Some("one"));
+    drop(other);
+
+    // Another server on the same database: still refused, told why.
+    let Some(postgres) = postgres else {
+        eprintln!("restart skipped: no PostgreSQL in Docker here");
+        return;
+    };
+    drop(first);
+    let (address, _second) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    let (status, why) = refused(&server);
+    assert_eq!(status, 403, "{why}");
+    assert!(
+        why.contains("left once it ran its job (ephemeral)"),
+        "{why}"
+    );
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(agents.len(), 1);
 }

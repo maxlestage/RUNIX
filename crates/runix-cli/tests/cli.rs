@@ -4748,6 +4748,127 @@ fn a_runner_renews_its_secret_between_jobs_and_the_one_before_is_refused() {
 }
 
 #[test]
+fn ephemeral_runners_each_run_one_job_then_leave() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-ephemeral-token-0123456789";
+    let dir = folder("ephemeral");
+    let work = dir.join("agent-work");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str], dir: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // A pipeline of two jobs that may run side by side.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  one:\n    runner: {os}\n    steps:\n      - run: echo one on its own machine\n  two:\n    runner: {os}\n    steps:\n      - run: echo two on its own machine\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let (code, out, err) = with_token(&["pipeline", "submit"], &app);
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    // Each ephemeral agent takes one job, runs it, reports it, removes its folder and
+    // leaves: the server no longer lists it.
+    let ephemeral = |name: &str| {
+        let out = bin()
+            .args([
+                "runner",
+                "run",
+                "--ephemeral",
+                "--name",
+                name,
+                "--server",
+                &address,
+            ])
+            .arg("--work")
+            .arg(&work)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let mut ran = Vec::new();
+    for name in ["first", "second"] {
+        let (code, out, err) = ephemeral(name);
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(out.contains("ephemeral: one job, then it leaves"), "{out}");
+        assert!(
+            out.contains("left the server: ephemeral, its secret is refused from now on"),
+            "{out}"
+        );
+        let took: Vec<&str> = ["one", "two"]
+            .into_iter()
+            .filter(|job| out.contains(&format!(" · {job} (attempt 1)")))
+            .collect();
+        assert_eq!(took.len(), 1, "{out}");
+        ran.push(took[0]);
+        let (code, list, err) = with_token(&["runner", "list"], &dir);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(list, "no agent\n");
+        let left: Vec<_> = std::fs::read_dir(&work).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+    ran.sort();
+    assert_eq!(ran, ["one", "two"]);
+    let (code, log, err) = with_token(&["pipeline", "logs", "1"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(log.contains("one on its own machine"), "{log}");
+    assert!(log.contains("two on its own machine"), "{log}");
+    let (code, out, err) = with_token(&["pipeline", "list"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(" · passed · 2 jobs"), "{out}");
+    drop(server);
+}
+
+#[test]
 fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline() {
     use std::io::BufRead;
     use std::process::Stdio;
