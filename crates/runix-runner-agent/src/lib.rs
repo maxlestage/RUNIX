@@ -53,6 +53,11 @@ pub struct Profile {
     pub simulators: Vec<String>,
     /// The pools the machine may join, from its capabilities.
     pub pools: Vec<String>,
+    /// The tags its owner gave it (`gpu`, `eu-west`, `big-disk`): what no detection can
+    /// tell. A job whose `runner: { labels }` names tags runs only on a machine that has
+    /// them all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl Profile {
@@ -146,7 +151,35 @@ pub fn detect(workdir: &Path) -> Profile {
         capabilities,
         simulators,
         pools,
+        tags: Vec::new(),
     }
+}
+
+/// Whether `tag` may be a tag of a machine: letters, digits, `.`, `_`, `-` and `:`, at
+/// most 64, as a job names it.
+pub fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+}
+
+/// The tags given on a command line (`gpu,eu-west`): each once, in order, or the first
+/// that may not be one.
+pub fn tags(given: &[String]) -> Result<Vec<String>, String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in given.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        if !valid_tag(tag) {
+            return Err(format!(
+                "`{tag}` is not a tag: letters, digits, `.`, `_`, `-` and `:`, 64 at most"
+            ));
+        }
+        if !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    Ok(tags)
 }
 
 #[cfg(test)]
@@ -183,5 +216,19 @@ mod tests {
         assert!(pools("windows", |_| true).is_empty());
         assert_eq!(architecture("aarch64"), "arm64");
         assert_eq!(architecture("x86_64"), "x86_64");
+    }
+
+    #[test]
+    fn tags_are_checked_and_kept_once() {
+        let given = ["gpu".to_owned(), " eu-west ".to_owned(), "gpu".to_owned()];
+        assert_eq!(tags(&given).unwrap(), ["gpu", "eu-west"]);
+        assert!(
+            tags(&["two words".to_owned()])
+                .unwrap_err()
+                .contains("`two words`")
+        );
+        assert!(valid_tag("cuda:12.4"));
+        assert!(!valid_tag(""));
+        assert!(!valid_tag(&"x".repeat(65)));
     }
 }

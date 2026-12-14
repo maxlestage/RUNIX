@@ -456,6 +456,7 @@ mod tests {
     fn a_runner_complies_with_the_capabilities_and_the_version_required() {
         use runix_runner_agent::{AGENT, Capability, Machine, Profile};
         let profile = |capabilities: &[(&str, bool, &str)]| Profile {
+            tags: Vec::new(),
             machine: Machine {
                 name: "box".into(),
                 platform: "linux".into(),

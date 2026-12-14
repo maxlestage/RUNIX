@@ -513,6 +513,7 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
     let server = start(data.clone(), Vec::new());
     let mut agent = runix_runner::Client::new(&server);
     let profile = runix_runner_agent::Profile {
+        tags: Vec::new(),
         machine: runix_runner_agent::Machine {
             name: "a".into(),
             platform: "linux".into(),

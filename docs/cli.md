@@ -235,6 +235,7 @@ runix runner run --server https://ci.example.org --name mac-mini --capacity 2 --
 runix runner list --server https://ci.example.org
 runix agent register --server http://ci.example.org:7878 --organisations acme --work /var/lib/runix-acme
 runix agent run --server http://ci.example.org:7878 --organisations acme
+runix agent run --server http://ci.example.org:7878 --tags gpu,eu-west
 runix agent list --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
 runix agent logs mac-mini --server http://ci.example.org:7878 --timestamps
@@ -328,11 +329,15 @@ credential are kept in `agent.json` in its working folder (`--work`), readable b
 owner only, without the token. `runix agent run` with that folder then needs no token,
 and every restart is the same agent: paused or not, its history, never a new one. An
 agent that ran with a token keeps its identity the same way. When its name, capacity,
-organisations or machine change, it registers again if it has the token (else it says
+organisations, tags or machine change, it registers again if it has the token (else it says
 so and stays as it was); revoked, it stops and does not come back. It renews its secret
 between two jobs as often as the server says (`runix server --renew-agent-credentials`,
 24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the
 one before is refused once the new one is used (the log of the agent says each renewal).
+Over a server that serves HTTPS with a private authority (`runix server --tls-cert
+--tls-key`), `RUNIX_TLS_CA` names that authority for the agent and the command; with
+`--agent-ca`, an agent also presents its certificate, `RUNIX_TLS_CERT` and
+`RUNIX_TLS_KEY` (mutual TLS), or is refused.
 `runix runner run --ephemeral` (with the token) is an agent for one job: it registers,
 takes one job, runs it in a folder of its own, reports it, removes that folder and leaves
 the server, which no longer lists it and refuses its secret from then on; no identity is
@@ -551,7 +556,17 @@ Machines offline and jobs never run on the server are said.
 compares it with the original, job by job: the result, every artifact by its SHA-256,
 the tools of the machine. The toolchains of its jobs are installed at the versions the
 original was given (`node: "22"` that got 22.12.0 is replayed with 22.12.0, whatever is
-newest by then); another version is said.
+newest by then); another version is said. An artifact that differs says where, read
+from the files the server keeps (each up to 16 MB): a text, its first line that differs
+and how many do; an archive (tar, tar.gz, zip), the entries changed, new or gone, those
+whose content is the same but not their date or mode (a build that stamps its time), and
+where the first one changed differs; anything else, its sizes and its first byte that
+differs:
+
+```text
+≠ build
+    artifact dist/app.tar.gz: sha256 d4527f66723f → cbb1ccf52fdb · archive: 1 of 3 entries changed (./built.txt); ./built.txt: line 1 of 1: `built at 10:01` → `built at 10:02` (the only line that differs)
+```
 
 ## Secrets
 

@@ -478,6 +478,7 @@ pipeline:
 
 fn profile() -> Profile {
     Profile {
+        tags: Vec::new(),
         machine: Machine {
             name: "elsewhere".into(),
             platform: "linux".into(),

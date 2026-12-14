@@ -66,6 +66,7 @@ mod structured;
 mod system;
 mod telemetry;
 mod tests;
+pub mod tls;
 mod ui;
 
 pub use cluster::{Node, node};
@@ -321,6 +322,9 @@ struct Agent {
     previous: Option<[u8; 32]>,
     /// When it last renewed its secret (seconds since 1970).
     renewed_at: Option<u64>,
+    /// The SHA-256 of the certificate it registered with (mutual TLS): every request of
+    /// it comes with that one, or is refused.
+    certificate: Option<[u8; 32]>,
     profile: Profile,
     capacity: usize,
     running: Vec<Task>,
@@ -429,6 +433,7 @@ impl Agent {
             secret: self.secret,
             previous: self.previous,
             renewed_at: self.renewed_at,
+            certificate: self.certificate,
             profile: self.profile.clone(),
             capacity: self.capacity,
             organisations: self.organisations.clone(),
@@ -873,6 +878,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             secret: row.secret,
             previous: row.previous,
             renewed_at: row.renewed_at,
+            certificate: row.certificate,
             profile: row.profile,
             capacity: row.capacity,
             running: Vec::new(),
@@ -1466,6 +1472,7 @@ fn routes(server: Server) -> Router {
             server.clone(),
             guard::limit,
         ))
+        .layer(axum::middleware::from_fn(tls::untrusted))
         .with_state(server)
 }
 
@@ -1492,6 +1499,23 @@ pub fn run(
     node: Option<Node>,
     ready: impl FnOnce(std::net::SocketAddr),
 ) -> std::io::Result<()> {
+    run_with(address, config, database, node, None, ready)
+}
+
+/// [`run`], over HTTPS when `tls` says so (and mutual TLS for the agents when it names
+/// their authority).
+pub fn run_with(
+    address: &str,
+    config: Config,
+    database: Option<&str>,
+    node: Option<Node>,
+    tls: Option<tls::Tls>,
+    ready: impl FnOnce(std::net::SocketAddr),
+) -> std::io::Result<()> {
+    // What is wrong with its files is said before anything starts.
+    if let Some(tls) = &tls {
+        tls::server_config(tls)?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -1517,7 +1541,10 @@ pub fn run(
         };
         let listener = tokio::net::TcpListener::bind(address).await?;
         ready(listener.local_addr()?);
-        serve(listener, app).await
+        match &tls {
+            Some(tls) => tls::serve(listener, app, tls).await,
+            None => serve(listener, app).await,
+        }
     })
 }
 
@@ -1813,6 +1840,20 @@ impl Inner {
                 .position(|a| same(&a.secret, &s) || a.previous.is_some_and(|p| same(&p, &s)))
         });
         match found {
+            // Bound to a certificate: it comes with that one, or not at all (its secret
+            // alone, taken, is not enough).
+            Some(i)
+                if self.agents[i].certificate.is_some()
+                    && self.agents[i].certificate != tls::certificate(headers) =>
+            {
+                Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the agent {} is bound to the certificate it registered with: this request comes with another, or none",
+                        self.agents[i].name
+                    ),
+                ))
+            }
             Some(i) => {
                 // It uses the secret it renewed to: the one before is refused from now on.
                 if let Some(s) = secret
@@ -2254,7 +2295,13 @@ fn secret() -> Result<String, Refusal> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-async fn register(State(server): State<Shared>, Json(request): Json<Register>) -> Response {
+async fn register(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<Register>,
+) -> Response {
+    // Bound to the certificate it registers with, when it presents one.
+    let certificate = tls::certificate(&headers);
     match server.identity(&request.token) {
         None => {
             return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
@@ -2288,6 +2335,12 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         }
     }
     organisations.sort();
+    // Its tags, as its owner gave them: each once.
+    let mut request = request;
+    request.profile.tags = match runix_runner_agent::tags(&request.profile.tags) {
+        Ok(tags) => tags,
+        Err(e) => return refuse(StatusCode::BAD_REQUEST, e).into_response(),
+    };
     let secret = match secret() {
         Ok(s) => s,
         Err(refusal) => return refusal.into_response(),
@@ -2302,6 +2355,7 @@ async fn register(State(server): State<Shared>, Json(request): Json<Register>) -
         secret: hash(&secret),
         previous: None,
         renewed_at: None,
+        certificate,
         profile: request.profile,
         capacity: request.capacity.max(1),
         running: Vec::new(),
@@ -4314,5 +4368,9 @@ fn agent_view(a: &Agent, now: Instant) -> AgentView {
         machine: a.machine.clone(),
         presence: a.online_periods(epoch_millis(SystemTime::now())),
         renewed_at: a.renewed_at,
+        certificate: a
+            .certificate
+            .map(|c| c.iter().map(|b| format!("{b:02x}")).collect()),
+        tags: a.profile.tags.clone(),
     }
 }
