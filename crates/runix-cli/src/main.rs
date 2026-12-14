@@ -5817,7 +5817,12 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
             }
             Ok(names
                 .into_iter()
-                .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
+                // A key on one line, its line breaks written `\n`: read back as they were.
+                .filter_map(|name| {
+                    std::env::var(&name)
+                        .ok()
+                        .map(|value| (name, value.replace('\n', "\\n")))
+                })
                 .collect())
         }
         Ok(_) => Err("these are not options of `runix server`".into()),
