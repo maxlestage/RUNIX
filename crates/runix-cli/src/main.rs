@@ -181,7 +181,8 @@ enum Command {
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
     /// severity, its ids and the versions that fix it. Exit code 1 when one is at least
     /// as serious as --fail-on: a step that blocks a release. With --image, those of the
-    /// packages installed in a container image (Alpine, Debian, Ubuntu).
+    /// packages installed in a container image (Alpine, Debian, Ubuntu); with --sbom,
+    /// those an SBOM lists.
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
@@ -190,6 +191,10 @@ enum Command {
         /// of the local Docker (saved first).
         #[arg(long, conflicts_with = "project")]
         image: Option<String>,
+        /// An SBOM instead, in JSON (CycloneDX or SPDX, whatever wrote it): the packages
+        /// it lists, of any ecosystem OSV knows (npm, crates, PyPI, Maven, Go…).
+        #[arg(long, conflicts_with_all = ["project", "image"])]
+        sbom: Option<PathBuf>,
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "critical")]
         fail_on: String,
@@ -310,6 +315,23 @@ enum Command {
     /// comment `runix:allow RULE`. Exit code 1 when one is at least as serious as
     /// --fail-on.
     Iac {
+        /// The project.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        /// critical, high, medium, low, or never.
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The scripts of the project: its shell scripts and the `run:` steps of its
+    /// workflows, checked for downloads piped to an interpreter, the checks of TLS
+    /// turned off, downloads over plain HTTP, files anyone may change, and `rm -r` of a
+    /// path made from a variable that may be empty. A script ignores a rule with a
+    /// comment `runix:allow RULE`. Exit code 1 when one is at least as serious as
+    /// --fail-on.
+    Scripts {
         /// The project.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -2884,29 +2906,78 @@ fn leaks(project: &Path, history: bool, json: bool, paint: &Paint) -> ExitCode {
 
 /// `runix iac`.
 fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
-    use runix_security::vulns::Severity;
-    let threshold = match fail_on {
-        "never" => None,
-        other => match Severity::parse(other).filter(|s| *s > Severity::Unknown) {
-            Some(s) => Some(s),
-            None => {
-                eprintln!(
-                    "{} --fail-on: critical, high, medium, low or never",
-                    paint.err("✗")
-                );
-                return ExitCode::FAILURE;
-            }
-        },
+    let Some(threshold) = threshold_of(fail_on, paint) else {
+        return ExitCode::FAILURE;
     };
     if !project.is_dir() {
         eprintln!("{} {}: not a folder", paint.err("✗"), project.display());
         return ExitCode::FAILURE;
     }
     let scan = runix_security::iac::scan(project);
-    let failing = threshold.is_some_and(|t| scan.findings.iter().any(|f| f.severity >= t));
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let looked = format!(
+        "{} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}",
+        scan.dockerfiles,
+        plural(scan.dockerfiles),
+        scan.manifests,
+        plural(scan.manifests),
+        scan.compose,
+        plural(scan.compose),
+    );
+    findings(&scan.findings, threshold, &looked, json, paint)
+}
+
+/// `runix scripts`.
+fn scripts(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
+    let Some(threshold) = threshold_of(fail_on, paint) else {
+        return ExitCode::FAILURE;
+    };
+    if !project.is_dir() {
+        eprintln!("{} {}: not a folder", paint.err("✗"), project.display());
+        return ExitCode::FAILURE;
+    }
+    let scan = runix_security::scripts::scan(project);
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let looked = format!(
+        "{} script{}, {} workflow step{}",
+        scan.scripts,
+        plural(scan.scripts),
+        scan.steps,
+        plural(scan.steps),
+    );
+    findings(&scan.findings, threshold, &looked, json, paint)
+}
+
+/// The level of --fail-on (`Some(None)`: never), or `None` when it is no level.
+fn threshold_of(fail_on: &str, paint: &Paint) -> Option<Option<runix_security::vulns::Severity>> {
+    use runix_security::vulns::Severity;
+    match fail_on {
+        "never" => Some(None),
+        other => match Severity::parse(other).filter(|s| *s > Severity::Unknown) {
+            Some(s) => Some(Some(s)),
+            None => {
+                eprintln!(
+                    "{} --fail-on: critical, high, medium, low or never",
+                    paint.err("✗")
+                );
+                None
+            }
+        },
+    }
+}
+
+/// Findings in files, as text or JSON, and whether one is at the threshold.
+fn findings(
+    found: &[runix_security::iac::Finding],
+    threshold: Option<runix_security::vulns::Severity>,
+    looked: &str,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_security::vulns::Severity;
+    let failing = threshold.is_some_and(|t| found.iter().any(|f| f.severity >= t));
     if json {
-        let list: Vec<serde_json::Value> = scan
-            .findings
+        let list: Vec<serde_json::Value> = found
             .iter()
             .map(|f| {
                 serde_json::json!({
@@ -2917,7 +2988,7 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
             .collect();
         println!("{}", serde_json::Value::Array(list));
     } else {
-        for f in &scan.findings {
+        for f in found {
             let label = f.severity.name();
             let mark = match f.severity {
                 Severity::Critical | Severity::High => paint.err(label),
@@ -2939,15 +3010,9 @@ fn iac(project: &Path, fail_on: &str, json: bool, paint: &Paint) -> ExitCode {
             paint.ok("✓")
         };
         println!(
-            "{mark} {} finding{} in {} Dockerfile{}, {} Kubernetes object{}, {} Compose file{}",
-            scan.findings.len(),
-            if scan.findings.len() == 1 { "" } else { "s" },
-            scan.dockerfiles,
-            if scan.dockerfiles == 1 { "" } else { "s" },
-            scan.manifests,
-            if scan.manifests == 1 { "" } else { "s" },
-            scan.compose,
-            if scan.compose == 1 { "" } else { "s" },
+            "{mark} {} finding{} in {looked}",
+            found.len(),
+            if found.len() == 1 { "" } else { "s" },
         );
     }
     if failing {
@@ -3393,9 +3458,11 @@ fn licenses(
 }
 
 /// `runix vulns`.
+#[allow(clippy::too_many_arguments)]
 fn vulns(
     project: &Path,
     image: Option<&str>,
+    sbom: Option<&Path>,
     fail_on: &str,
     osv: Option<String>,
     json: bool,
@@ -3416,15 +3483,35 @@ fn vulns(
         },
     };
     // The packages, and what they were read from.
-    let read = match image {
-        Some(image) => image_packages(image).map(|i| {
+    let read = match (image, sbom) {
+        (_, Some(sbom)) => std::fs::read_to_string(sbom)
+            .map_err(|e| format!("{}: {e}", sbom.display()))
+            .and_then(|text| {
+                runix_security::read_sbom(&text).ok_or_else(|| {
+                    format!(
+                        "{}: not an SBOM in JSON (CycloneDX or SPDX)",
+                        sbom.display()
+                    )
+                })
+            })
+            .map(|(format, components)| {
+                let format = if format == "cyclonedx" {
+                    "CycloneDX"
+                } else {
+                    "SPDX"
+                };
+                (components, format!("{}: {format}", sbom.display()))
+            }),
+        (Some(image), None) => image_packages(image).map(|i| {
             let mut name = format!("{} {}", i.distro.id, i.distro.version);
             if let Some(tag) = i.tags.first().filter(|t| t.as_str() != image) {
                 name = format!("{tag}, {name}");
             }
             (i.components, format!("{image}: {name}"))
         }),
-        None => runix_security::inventory(project).map(|i| (i.components, i.lockfiles.join(", "))),
+        (None, None) => {
+            runix_security::inventory(project).map(|i| (i.components, i.lockfiles.join(", ")))
+        }
     };
     let (components, origin) = match read {
         Ok(r) => r,
@@ -4838,10 +4925,19 @@ fn main() -> ExitCode {
         Command::Vulns {
             project,
             image,
+            sbom,
             fail_on,
             osv,
             json,
-        } => vulns(&project, image.as_deref(), &fail_on, osv, json, &paint),
+        } => vulns(
+            &project,
+            image.as_deref(),
+            sbom.as_deref(),
+            &fail_on,
+            osv,
+            json,
+            &paint,
+        ),
         Command::Dast {
             url,
             max_pages,
@@ -4880,6 +4976,11 @@ fn main() -> ExitCode {
             fail_on,
             json,
         } => iac(&project, &fail_on, json, &paint),
+        Command::Scripts {
+            project,
+            fail_on,
+            json,
+        } => scripts(&project, &fail_on, json, &paint),
         Command::Doctor {
             server,
             token,

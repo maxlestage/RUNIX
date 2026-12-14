@@ -17,6 +17,7 @@ pub mod image;
 pub mod leaks;
 pub mod licenses;
 pub mod outdated;
+pub mod scripts;
 pub mod vulns;
 
 use base64::Engine;
@@ -657,8 +658,9 @@ fn from_purl(purl: &str) -> Option<Component> {
     })
 }
 
-/// The packages an SBOM lists, and its format (`cyclonedx` or `spdx`); `None` when the
-/// text is neither a CycloneDX nor an SPDX document in JSON.
+/// The packages an SBOM lists (not the subject it describes), and its format
+/// (`cyclonedx` or `spdx`); `None` when the text is neither a CycloneDX nor an SPDX
+/// document in JSON.
 pub fn read_sbom(text: &str) -> Option<(&'static str, Vec<Component>)> {
     let document: Value = serde_json::from_str(text).ok()?;
     let mut components: Vec<Component> = if document["bomFormat"] == "CycloneDX" {
@@ -672,10 +674,33 @@ pub fn read_sbom(text: &str) -> Option<(&'static str, Vec<Component>)> {
         .as_str()
         .is_some_and(|v| v.starts_with("SPDX-"))
     {
+        // What the document describes is the subject (the project, the image), not one
+        // of its packages: `documentDescribes`, or a DESCRIBES of the document.
+        let mut described: Vec<&str> = document["documentDescribes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        described.extend(
+            document["relationships"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| {
+                    r["relationshipType"] == "DESCRIBES" && r["spdxElementId"] == "SPDXRef-DOCUMENT"
+                })
+                .filter_map(|r| r["relatedSpdxElement"].as_str()),
+        );
         document["packages"]
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|p| {
+                !p["SPDXID"]
+                    .as_str()
+                    .is_some_and(|id| described.contains(&id))
+            })
             .flat_map(|p| p["externalRefs"].as_array().cloned().unwrap_or_default())
             .filter(|r| r["referenceType"] == "purl")
             .filter_map(|r| from_purl(r["referenceLocator"].as_str()?))
@@ -696,6 +721,32 @@ pub fn read_sbom(text: &str) -> Option<(&'static str, Vec<Component>)> {
 #[cfg(test)]
 mod reading {
     use super::*;
+
+    #[test]
+    fn the_subject_of_an_spdx_document_is_not_one_of_its_packages() {
+        let purl = |p: &str| json!([{ "referenceType": "purl", "referenceLocator": p }]);
+        let document = json!({
+            "spdxVersion": "SPDX-2.3",
+            "documentDescribes": ["SPDXRef-root"],
+            "packages": [
+                { "SPDXID": "SPDXRef-root", "externalRefs": purl("pkg:npm/app@1.0.0") },
+                { "SPDXID": "SPDXRef-image", "externalRefs": purl("pkg:oci/app@sha256%3Aab") },
+                { "SPDXID": "SPDXRef-a", "externalRefs": purl("pkg:pypi/requests@2.31.0") },
+                { "SPDXID": "SPDXRef-b", "externalRefs": purl("pkg:maven/org.example/lib@1.2") },
+            ],
+            "relationships": [
+                { "spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-image" },
+                { "spdxElementId": "SPDXRef-root", "relationshipType": "DEPENDS_ON", "relatedSpdxElement": "SPDXRef-a" },
+            ],
+        });
+        let (format, packages) = read_sbom(&document.to_string()).unwrap();
+        assert_eq!(format, "spdx");
+        let purls: Vec<&str> = packages.iter().map(|c| c.purl.as_str()).collect();
+        assert_eq!(
+            purls,
+            ["pkg:maven/org.example/lib@1.2", "pkg:pypi/requests@2.31.0"]
+        );
+    }
 
     #[test]
     fn an_sbom_written_is_read_back() {

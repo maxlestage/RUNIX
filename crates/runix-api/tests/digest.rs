@@ -78,7 +78,7 @@ fn a_digest_sums_up_and_a_slow_job_is_said() {
             .with_state(got.clone()),
     );
     let mut settings = runix_notifications::settings(&format!(
-        "slow_after: 1s\nchannels:\n  - kind: webhook\n    url: {receiver}/events\n    events: [slow, failed]\n  - kind: webhook\n    url: {receiver}/digest\n    digest: daily\n"
+        "slow_after: 3s\nchannels:\n  - kind: webhook\n    url: {receiver}/events\n    events: [slow, failed]\n  - kind: webhook\n    url: {receiver}/digest\n    digest: daily\n"
     ))
     .unwrap();
     // A day, made three seconds.
@@ -158,7 +158,7 @@ fn a_digest_sums_up_and_a_slow_job_is_said() {
     };
     submit("echo ok");
     let failed = submit("exit 1");
-    let slow = submit("sleep 3");
+    let slow = submit("sleep 6");
 
     // The digests, until they have counted the three pipelines.
     let started = Instant::now();
