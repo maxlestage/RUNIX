@@ -548,6 +548,9 @@ struct Pipeline {
     paused: bool,
     /// The pull request it tests.
     pull_request: Option<u64>,
+    /// The branch that pull request targets: its comment compares it with the last
+    /// pipeline there.
+    base: Option<String>,
     /// That pull request comes from a fork: no secret for its jobs.
     fork: bool,
     /// Where its status is reported, at the Git forge.
@@ -1028,6 +1031,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             approve: stored.pipeline.approve,
             paused: stored.pipeline.paused,
             pull_request: stored.pipeline.pull_request,
+            base: None,
             fork: stored.pipeline.fork,
             status_url: stored.pipeline.status_url,
             comments_url: stored.pipeline.comments_url,
@@ -1583,6 +1587,7 @@ impl Server {
     fn trace(&self, inner: &mut Inner) {
         let now = SystemTime::now();
         let mut ended = Vec::new();
+        let mut comments = Vec::new();
         for pipeline in inner.pipelines.iter_mut().filter(|p| !p.traced) {
             for job in &mut pipeline.jobs {
                 match job.state {
@@ -1606,12 +1611,7 @@ impl Server {
                 );
             }
             if let Some(url) = &pipeline.comments_url {
-                forge::comment(
-                    &self.config.forge,
-                    url,
-                    &pipeline.plan.name,
-                    forge::comment_of(&self.config.forge, pipeline),
-                );
+                comments.push((url.clone(), pipeline.id));
             }
             let Some(endpoint) = &self.config.otlp else {
                 continue;
@@ -1633,6 +1633,19 @@ impl Server {
                         .or_default() += 1;
                 }
             });
+        }
+        // The comments of the pull requests, each compared with its target branch.
+        for (url, id) in comments {
+            let Some(pipeline) = inner.pipelines.iter().find(|p| p.id == id) else {
+                continue;
+            };
+            let base = forge::base_of(&inner.pipelines, pipeline);
+            forge::comment(
+                &self.config.forge,
+                &url,
+                &pipeline.plan.name,
+                forge::comment_of(&self.config.forge, pipeline, base),
+            );
         }
         // A pull request whose pipeline passed: its previews.
         for id in ended {
@@ -3227,6 +3240,10 @@ impl Inner {
             traced: false,
             paused: false,
             pull_request: origin.pull_request,
+            base: origin
+                .fallback
+                .clone()
+                .filter(|_| origin.pull_request.is_some()),
             fork: origin.fork,
             status_url: origin.status_url.clone(),
             comments_url: origin.comments_url.clone(),

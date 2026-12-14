@@ -1075,7 +1075,7 @@ fn cpu_time(ms: u64) -> String {
 }
 
 /// A duration read by people: `42s`, `3m 05s`, `1h 02m`.
-fn took(d: Duration) -> String {
+pub(crate) fn took(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..60 => format!("{s}s"),
