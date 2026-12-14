@@ -1,6 +1,7 @@
 //! The comment of a pull request's pipeline: written when it ends, replaced when the
 //! pull request is updated, with the jobs, their durations, the failed tests, the
-//! artifacts, the comparison with the branch it targets and the scans.
+//! artifacts, the comparison with the branch it targets and the scans; and the decision
+//! of compliance, the release policies of the server applied to it, with a stand-in OSV.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,7 +46,8 @@ fn serve(app: axum::Router) -> String {
     address
 }
 
-/// The forge: the comments of pull request 1, and statuses accepted.
+/// The forge: the comments of pull request 1, and statuses accepted. And OSV, as it
+/// answers: minimist 1.2.0 has a critical flaw.
 fn forge() -> (String, Comments) {
     let comments: Comments = Arc::default();
     let app =
@@ -53,6 +55,39 @@ fn forge() -> (String, Comments) {
             .route(
                 "/repos/acme/app/statuses/{sha}",
                 axum::routing::post(|| async { axum::http::StatusCode::CREATED }),
+            )
+            .route(
+                "/v1/querybatch",
+                axum::routing::post(|Json(body): Json<Value>| async move {
+                    let results: Vec<Value> = body["queries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|q| {
+                            if q["package"]["purl"] == "pkg:npm/minimist@1.2.0" {
+                                json!({ "vulns": [{ "id": "GHSA-xvch-5gv4-984h" }] })
+                            } else {
+                                json!({})
+                            }
+                        })
+                        .collect();
+                    Json(json!({ "results": results }))
+                }),
+            )
+            .route(
+                "/v1/vulns/{id}",
+                get(|UrlPath(id): UrlPath<String>| async move {
+                    Json(json!({
+                        "id": id,
+                        "summary": "Prototype Pollution in minimist",
+                        "aliases": ["CVE-2021-44906"],
+                        "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }],
+                        "affected": [{
+                            "package": { "ecosystem": "npm", "name": "minimist", "purl": "pkg:npm/minimist" },
+                            "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "1.0.0" }, { "fixed": "1.2.6" }] }]
+                        }]
+                    }))
+                }),
             )
             .route(
                 "/repos/acme/app/issues/1/comments",
@@ -380,6 +415,172 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
     assert_eq!(
         (coverage.covered, coverage.lines, coverage.files.len()),
         (4, 5, 2)
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}
+
+/// A CycloneDX SBOM of npm packages, each with its licence.
+fn sbom(packages: &[(&str, &str, &str)]) -> String {
+    let components: Vec<Value> = packages
+        .iter()
+        .map(|(name, version, license)| {
+            json!({ "type": "library", "name": name, "version": version,
+                "purl": format!("pkg:npm/{name}@{version}"),
+                "licenses": [{ "license": { "id": license } }] })
+        })
+        .collect();
+    json!({ "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components })
+        .to_string()
+}
+
+#[test]
+fn the_comment_says_whether_a_release_of_the_pipeline_would_be_published() {
+    let (forge, comments) = forge();
+    let mut policy = runix_api::Policy {
+        require_sbom: true,
+        block_vulnerabilities: Some(runix_security::vulns::Severity::Critical),
+        min_tests: Some(3),
+        osv: forge.clone(),
+        ..runix_api::Policy::default()
+    };
+    policy.licenses.deny = vec!["GPL-3.0-only".into()];
+    let config = runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: Some(HOOK.into()),
+        data: temp("policy-data"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy,
+        forge: runix_api::Forge {
+            token: Some("forge-token-for-comments".into()),
+            public_url: Some("https://ci.example.org".into()),
+        },
+        notify: runix_notifications::Settings::default(),
+        oidc: None,
+        github: None,
+        bucket: None,
+    };
+    let server = serve(runix_api::router(config));
+    let repo = temp("policy-repo");
+    let os = std::env::consts::OS;
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    std::fs::write(
+        repo.join(".runix/pipeline.yml"),
+        format!(
+            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - checkout\n        - tests: report.xml\n        - artifact:\n            upload: sbom.json\n            name: sbom\n"
+        ),
+    )
+    .unwrap();
+    // Two tests pass; a package has a critical flaw, another a refused licence.
+    std::fs::write(repo.join("report.xml"), GREEN).unwrap();
+    std::fs::write(
+        repo.join("sbom.json"),
+        sbom(&[
+            ("minimist", "1.2.0", "MIT"),
+            ("readline-gpl", "2.0.0", "GPL-3.0-only"),
+        ]),
+    )
+    .unwrap();
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "first"]);
+    git(&repo, &["checkout", "--quiet", "-b", "feature"]);
+    std::fs::write(repo.join("notes"), "one\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "notes"]);
+    let refused = git(&repo, &["rev-parse", "HEAD"]);
+
+    let work = temp("policy-work");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            server: server.clone(),
+            token: TOKEN.into(),
+            name: "machine-b".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let wait_for = |what: &str| {
+        let started = Instant::now();
+        loop {
+            {
+                let c = comments.lock().unwrap();
+                if c.len() == 1 && c[0].1.contains(what) {
+                    return c[0].1.clone();
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{what}: {:?}",
+                comments.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let first = pull_request(&server, &forge, &repo, "opened", &refused);
+    let body = wait_for(&format!("pipeline #{first}"));
+    assert!(body.contains("· passed"), "{body}");
+    assert!(
+        body.contains(
+            "**Compliance**: a release of this pipeline would be refused (the release policies of the server):\n\n\
+             - 2 tests passed, 3 required (`tests:` steps)\n\
+             - 1 package whose licence is not allowed: pkg:npm/readline-gpl@2.0.0 ("
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "- 1 known vulnerability at or above critical: critical GHSA-xvch-5gv4-984h (pkg:npm/minimist@1.2.0)\n"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "**Security**: SBOM `sbom/sbom.json` (CycloneDX, 2 packages); 1 known vulnerability (OSV): 1 critical."
+        ),
+        "{body}"
+    );
+
+    // The flaw fixed, the licence replaced, a third test: it would be published.
+    std::fs::write(
+        repo.join("report.xml"),
+        r#"<testsuite name="app"><testcase classname="app" name="a"/><testcase classname="app" name="b"/><testcase classname="app" name="c"/></testsuite>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("sbom.json"),
+        sbom(&[("minimist", "1.2.6", "MIT"), ("readline", "2.0.0", "MIT")]),
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "fixed"]);
+    let fixed = git(&repo, &["rev-parse", "HEAD"]);
+    let second = pull_request(&server, &forge, &repo, "synchronize", &fixed);
+    let body = wait_for(&format!("pipeline #{second}"));
+    assert!(
+        body.contains(
+            "**Compliance**: a release of this pipeline would be published (the release policies of the server).\n"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "**Security**: SBOM `sbom/sbom.json` (CycloneDX, 2 packages); no known vulnerability (OSV)."
+        ),
+        "{body}"
     );
 
     stop.store(true, Ordering::Relaxed);

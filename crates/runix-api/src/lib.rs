@@ -20,6 +20,7 @@ mod assistant;
 mod badge;
 mod changes;
 mod cluster;
+mod compliance;
 mod control;
 mod cron;
 mod debug;
@@ -1646,11 +1647,15 @@ impl Server {
                 continue;
             };
             let base = forge::base_of(&inner.pipelines, pipeline);
-            forge::comment(
+            // The release policies, applied to it: decided when the comment goes out.
+            let then = compliance::gather(self, pipeline)
+                .map(|check| Box::new(move || check.run()) as forge::Then);
+            forge::comment_then(
                 &self.config.forge,
                 &url,
                 &pipeline.plan.name,
                 forge::comment_of(&self.config.forge, pipeline, base),
+                then,
             );
         }
         // A pull request whose pipeline passed: its previews.
