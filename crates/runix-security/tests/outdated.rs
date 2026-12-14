@@ -44,6 +44,10 @@ fn client(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program)
         .args(args)
         .current_dir(std::env::temp_dir())
+        // Plain text, whatever the CI asks of Cargo and npm.
+        .env("CARGO_TERM_COLOR", "never")
+        .env("NO_COLOR", "1")
+        .env("npm_config_color", "false")
         .output()
         .ok()?;
     out.status
