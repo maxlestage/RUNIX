@@ -3002,6 +3002,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "regex",
+ "semver",
  "serde-saphyr",
  "serde_json",
  "tar",
