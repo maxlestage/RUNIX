@@ -102,6 +102,8 @@ runix licenses --deny GPL-3.0-only,AGPL-3.0-only
 runix licenses --allow MIT,Apache-2.0,ISC --json
 runix outdated
 runix outdated --fail-on breaking --json
+runix risky
+runix risky --fail-on medium --json
 runix leaks
 runix leaks --history --json
 runix dast http://127.0.0.1:8080/
@@ -159,6 +161,12 @@ package is not looked up, and said so. Each package behind says how far (`major`
 of the range of a caret requirement (`^1.2.3`, the default of Cargo and npm: another
 major, or another minor below 1.0.0). With `--fail-on any` (a package behind) or
 `--fail-on breaking`, the exit code is then 1.
+`runix risky` asks the same registries what makes the version in use a risk: high, a
+version yanked from crates.io (Cargo no longer resolves it) or a package, or a version of
+it, its registry no longer has; medium, a version its npm registry marks deprecated, with
+the message of its authors; low, an npm package that runs a script when installed
+(`preinstall`, `install`, `postinstall`, or a native build). The exit code is 1 when a
+risk is at `--fail-on` or above (`high` by default; `medium`, `low`, or `never`).
 `runix leaks` looks for credentials of
 known services (AWS, GitHub, GitLab, Slack, Stripe, npm, PyPI, SendGrid, Google API keys,
 private keys) in the files of the project, and with `--history` in every commit of
