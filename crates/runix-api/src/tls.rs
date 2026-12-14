@@ -37,6 +37,32 @@ pub(crate) struct Peer {
     pub verified: bool,
 }
 
+/// The SHA-256 (hex) of the certificate the client presented and the server verified,
+/// set by the server on each request, never taken from the client: what an agent is
+/// bound to.
+pub(crate) const CERTIFICATE: &str = "x-runix-client-certificate";
+
+/// The certificate the request came with, verified by the server.
+pub(crate) fn certificate(headers: &axum::http::HeaderMap) -> Option<[u8; 32]> {
+    let text = headers.get(CERTIFICATE)?.to_str().ok()?;
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Without TLS, no certificate: what a client says of one is dropped.
+pub(crate) async fn untrusted(mut request: Request, next: Next) -> Response {
+    if request.extensions().get::<Peer>().is_none() {
+        request.headers_mut().remove(CERTIFICATE);
+    }
+    next.run(request).await
+}
+
 /// The longest a TLS handshake may take.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -155,12 +181,21 @@ pub async fn serve(
             let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(tcp)).await else {
                 return;
             };
+            // The certificate the client presented, verified: its SHA-256.
+            let presented: Option<String> = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|leaf| {
+                    use sha2::Digest;
+                    sha2::Sha256::digest(leaf.as_ref())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect()
+                });
             let peer = Peer {
-                verified: stream
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .is_some_and(|c| !c.is_empty()),
+                verified: presented.is_some(),
             };
             let service =
                 hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
@@ -169,6 +204,14 @@ pub async fn serve(
                         .extensions_mut()
                         .insert(ConnectInfo::<SocketAddr>(address));
                     request.extensions_mut().insert(peer);
+                    // Said by the server alone.
+                    request.headers_mut().remove(CERTIFICATE);
+                    if let Some(value) = presented
+                        .as_deref()
+                        .and_then(|p| axum::http::HeaderValue::from_str(p).ok())
+                    {
+                        request.headers_mut().insert(CERTIFICATE, value);
+                    }
                     app.clone().oneshot(request)
                 });
             let _ = hyper::server::conn::http1::Builder::new()

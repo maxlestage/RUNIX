@@ -28,6 +28,8 @@ pub struct AgentRow {
     pub previous: Option<[u8; 32]>,
     /// When it last renewed its secret (seconds since the epoch).
     pub renewed_at: Option<u64>,
+    /// SHA-256 of the certificate it registered with (mutual TLS), to which it is bound.
+    pub certificate: Option<[u8; 32]>,
     pub profile: Profile,
     pub capacity: usize,
     /// The organisations it is reserved to; none when it is shared.
@@ -290,12 +292,13 @@ impl Db {
         sqlx::query(
             "INSERT INTO agents
                  (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                  revoked_at, presence, previous_sha256, renewed_at, left_by_itself)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                  revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
+                  certificate_sha256)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
                  capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
                  presence = $10, previous_sha256 = $11, renewed_at = $12,
-                 left_by_itself = $13",
+                 left_by_itself = $13, certificate_sha256 = $14",
         )
         .bind(&agent.id)
         .bind(int(agent.seq))
@@ -310,6 +313,7 @@ impl Db {
         .bind(agent.previous.as_ref().map(|p| p.as_slice()))
         .bind(agent.renewed_at.map(int))
         .bind(agent.left)
+        .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -319,7 +323,8 @@ impl Db {
     pub async fn agents(&self) -> Result<Vec<AgentRow>, Error> {
         let rows = sqlx::query(
             "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                    revoked_at, presence, previous_sha256, renewed_at, left_by_itself
+                    revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
+                    certificate_sha256
              FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
@@ -328,6 +333,7 @@ impl Db {
             .map(|row| {
                 let secret: Vec<u8> = row.try_get("secret_sha256")?;
                 let previous: Option<Vec<u8>> = row.try_get("previous_sha256")?;
+                let certificate: Option<Vec<u8>> = row.try_get("certificate_sha256")?;
                 Ok(AgentRow {
                     id: row.try_get("id")?,
                     seq: u64::try_from(row.try_get::<i64, _>("seq")?).unwrap_or(0),
@@ -342,6 +348,10 @@ impl Db {
                     renewed_at: row
                         .try_get::<Option<i64>, _>("renewed_at")?
                         .and_then(|t| u64::try_from(t).ok()),
+                    certificate: certificate
+                        .map(|c| c.try_into())
+                        .transpose()
+                        .map_err(|_| Error::Decode("certificate_sha256: not 32 bytes".into()))?,
                     profile: decode("profile", row.try_get("profile")?)?,
                     capacity: usize::try_from(row.try_get::<i32, _>("capacity")?).unwrap_or(1),
                     organisations: decode("organisations", row.try_get("organisations")?)?,

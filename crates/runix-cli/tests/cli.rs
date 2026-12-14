@@ -4932,6 +4932,9 @@ fn agents_present_a_certificate_to_a_server_over_mutual_tls() {
     let (server_cert, server_key) = (write("server.pem", &cert), write("server.key", &key));
     let (cert, key) = authority.sign("agent box", false);
     let (agent_cert, agent_key) = (write("agent.pem", &cert), write("agent.key", &key));
+    // Another certificate of the same authority.
+    let (cert, key) = authority.sign("agent other", false);
+    let (other_cert, other_key) = (write("other.pem", &cert), write("other.key", &key));
     // A certificate of another authority.
     let (cert, key) = Authority::new("someone else").sign("intruder", false);
     let (rogue_cert, rogue_key) = (write("rogue.pem", &cert), write("rogue.key", &key));
@@ -5030,6 +5033,47 @@ fn agents_present_a_certificate_to_a_server_over_mutual_tls() {
     let (code, list, err) = runix(&["runner", "list"], &dir, None);
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(list, "no agent\n");
+
+    // Registered with its certificate, an agent is bound to it: its identity (its
+    // secret) with another certificate, even of the same authority, is refused.
+    let kept = dir.join("kept");
+    let (code, out, err) = runix(
+        &[
+            "runner",
+            "register",
+            "--name",
+            "keeper",
+            "--work",
+            kept.to_str().unwrap(),
+        ],
+        &dir,
+        Some((&agent_cert, &agent_key)),
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = runix(
+        &[
+            "runner",
+            "run",
+            "--name",
+            "keeper",
+            "--work",
+            kept.to_str().unwrap(),
+        ],
+        &dir,
+        Some((&other_cert, &other_key)),
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        err.contains("the agent keeper is bound to the certificate it registered with"),
+        "{err}"
+    );
+    let (code, list, err) = runix(&["runner", "list", "--json"], &dir, None);
+    assert_eq!(code, Some(0), "{err}");
+    let agents: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let bound = agents[0]["certificate"].as_str().unwrap_or_default();
+    assert_eq!(bound.len(), 64, "{list}");
+    let (code, _, err) = runix(&["runner", "revoke", "keeper", "--yes"], &dir, None);
+    assert_eq!(code, Some(0), "{err}");
 
     // With its certificate, an agent registers, takes a job and runs it.
     let app = dir.join("app");
