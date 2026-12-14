@@ -692,7 +692,7 @@ jobs:
 
 ## Monorepos
 
-RUNIX reads the Cargo, npm and Go workspaces of the project: `runix affected --since main`
+RUNIX reads the Cargo, npm and Go workspaces and the Maven reactor of the project: `runix affected --since main`
 lists the packages a change touches, directly or through what depends on them, and
 `runix pipeline run --since main` runs only the jobs whose `packages` are touched (when
 in doubt, every job runs). On the server, a push received by the webhook does the same
@@ -722,4 +722,21 @@ jobs:
     steps:
       - checkout
       - run: go test ./api/...
+```
+
+In a Maven reactor, the packages are the `<modules>` of its `pom.xml`, at every level
+(a module that aggregates others included), each named by its `artifactId`; a module
+depends on the modules of the reactor among its `<dependencies>` (not those it only
+manages) and on its `<parent>`, so a change to a parent touches every module that
+inherits from it, as `mvn -pl :core -amd` would build again. A change to the root
+`pom.xml` or to `.mvn/` runs every job.
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    packages: [api]
+    steps:
+      - checkout
+      - run: mvn -B -pl :api -am verify
 ```
