@@ -56,6 +56,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
 | `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256; as it is, or compressed (`Content-Encoding: gzip`: inflated as it arrives, its SHA-256 and size limit checked on what it inflates to; 400 for a body that is not a whole gzip, 415 for another encoding). The agents send a file compressed when that makes it smaller |
 | `POST` | `/api/v1/artifacts/collect` | token | Collect the artifacts now: what expired, the files deleted, the bytes freed |
+| `GET` | `/api/v1/agents/{agent}` | token (runners) | An agent (its id or its name) and its history: the agent as `GET /api/v1/agents` lists it, `totals` (the jobs it ran: `jobs`, `passed`, `failed`, `other`, `running`, and `busy`, the milliseconds they ran) and `jobs`, the last 100 it ran, the newest first (pipeline, job, state, attempts, `started_at`, `ended_at`) |
 | `POST` | `/api/v1/agents/{agent}/pause` | token (runners) | The agent (its id or its name) takes no new job, and finishes those it runs |
 | `POST` | `/api/v1/agents/{agent}/resume` | token (runners) | It takes jobs again |
 | `GET` | `/api/v1/system/log` | token (admin) | The server's own log, the last 1000 events it kept at its `--log-level` (`LEVEL target: message key=value…`: each request, a status a forge refused, a node that took the lead, what the database refused); `?timestamps=`, `?level=`, `?format=jsonl` as for the log of a job |

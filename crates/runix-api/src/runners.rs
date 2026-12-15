@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_executor::Stream;
-use runix_runner::protocol::{JobState, Line};
+use runix_runner::protocol::{AGENT_HISTORY, AgentDetail, AgentJob, AgentTotals, JobState, Line};
 
 use crate::{Inner, Refusal, Revoked, Shared, refuse, settle};
 
@@ -98,6 +98,79 @@ pub(crate) async fn log(
         crate::log_text(&lines, 0, how),
     )
         .into_response()
+}
+
+/// `GET /api/v1/agents/{agent}`: the agent, the jobs it ran (those whose last attempt it
+/// ran, of the pipelines the token sees), the newest first, and what they add up to.
+pub(crate) async fn show(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    let who = match crate::access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let mut inner = server.inner.lock().await;
+    inner.sweep(server.config.offline_after);
+    inner.explain();
+    server.persist(&mut inner).await;
+    let i = match find(&inner, &agent) {
+        Ok(i) => i,
+        Err(r) => return r.into_response(),
+    };
+    let a = &inner.agents[i];
+    let now = crate::epoch_millis(std::time::SystemTime::now());
+    let mut totals = AgentTotals::default();
+    let mut jobs: Vec<AgentJob> = Vec::new();
+    for p in inner
+        .pipelines
+        .iter()
+        .filter(|p| who.covers(&p.source.repository))
+    {
+        for (n, (j, planned)) in p.jobs.iter().zip(&p.plan.jobs).enumerate() {
+            if j.agent_id.as_deref() != Some(a.id.as_str()) {
+                continue;
+            }
+            let started_at = j.started.map(crate::epoch_millis);
+            let ended_at = j.ended.map(crate::epoch_millis);
+            totals.jobs += 1;
+            match &j.state {
+                JobState::Running => totals.running += 1,
+                JobState::Done(s) if s.is_failure() => totals.failed += 1,
+                JobState::Done(s) if s.lets_through() => totals.passed += 1,
+                JobState::Done(_) => totals.other += 1,
+                JobState::Queued => {}
+            }
+            if let Some(from) = started_at {
+                let to = match j.state {
+                    JobState::Running => now,
+                    _ => ended_at.unwrap_or(from),
+                };
+                totals.busy += to.saturating_sub(from);
+            }
+            jobs.push(AgentJob {
+                pipeline: p.id,
+                pipeline_name: p.plan.name.clone(),
+                repository: p.source.repository.clone(),
+                job: n,
+                job_id: planned.id.clone(),
+                state: j.state.clone(),
+                attempts: j.attempts,
+                started_at,
+                ended_at,
+            });
+        }
+    }
+    // The newest first: by when they started, then by pipeline.
+    jobs.sort_by_key(|x| std::cmp::Reverse((x.started_at, x.pipeline, x.job)));
+    jobs.truncate(AGENT_HISTORY);
+    Json(AgentDetail {
+        agent: crate::agent_view(a, std::time::Instant::now()),
+        totals,
+        jobs,
+    })
+    .into_response()
 }
 
 /// `POST /api/v1/agents/{agent}/resume`: it takes jobs again.

@@ -5150,6 +5150,186 @@ fn a_job_waits_for_a_machine_with_the_resources_it_asks_for() {
     drop(server);
 }
 
+#[test]
+fn an_agent_shows_the_jobs_it_ran_and_what_they_add_up_to() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-agent-show-token-0123456789";
+    let dir = folder("agent-show");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str], dir: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // One job passes, the other fails.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: echo built\n  check:\n    runner: {os}\n    steps:\n      - run: exit 3\n"
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "pipeline"]);
+    let (code, out, err) = with_token(&["pipeline", "submit"], &app);
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    // Before it ran anything, an agent has no history.
+    let kept = dir.join("agent-work");
+    let (code, out, err) = with_token(
+        &[
+            "agent",
+            "register",
+            "--name",
+            "box",
+            "--work",
+            kept.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = with_token(&["agent", "show", "box"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(" box · "), "{out}");
+    assert!(
+        out.contains("0 job(s): 0 passed, 0 failed, 0 other, 0 running · ran 0ms"),
+        "{out}"
+    );
+    assert!(out.contains("no job run"), "{out}");
+
+    let agent = Child(
+        bin()
+            .args(["agent", "run", "--server", &address, "--work"])
+            .arg(&kept)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let started = std::time::Instant::now();
+    loop {
+        let view: runix_runner::protocol::PipelineView =
+            ureq::get(format!("{address}{}", runix_runner::protocol::pipeline(1)))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap();
+        if view.outcome.is_some() {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{view:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    drop(agent);
+
+    // Its history: each job, how it ended, and what they add up to.
+    let (code, out, err) = with_token(&["agent", "show", "box"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("2 job(s): 1 passed, 1 failed, 0 other, 0 running · ran "),
+        "{out}"
+    );
+    let build = out.lines().find(|l| l.contains(" · build · ")).unwrap();
+    assert!(
+        build.starts_with("  #1 ") && build.contains(" · passed · "),
+        "{out}"
+    );
+    let check = out.lines().find(|l| l.contains(" · check · ")).unwrap();
+    assert!(
+        check.starts_with("  #1 ") && check.contains(" · failed · "),
+        "{out}"
+    );
+    let (code, json, err) = with_token(&["agent", "show", "box", "--json"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    let detail: runix_runner::protocol::AgentDetail = serde_json::from_str(&json).unwrap();
+    assert_eq!(detail.agent.name, "box");
+    let totals = &detail.totals;
+    assert_eq!(
+        (
+            totals.jobs,
+            totals.passed,
+            totals.failed,
+            totals.other,
+            totals.running
+        ),
+        (2, 1, 1, 0, 0),
+        "{json}"
+    );
+    assert_eq!(detail.jobs.len(), 2, "{json}");
+    let mut ran = 0;
+    for job in &detail.jobs {
+        assert_eq!((job.pipeline, job.attempts), (1, 1), "{json}");
+        let (from, to) = (job.started_at.unwrap(), job.ended_at.unwrap());
+        assert!(from <= to, "{json}");
+        ran += to - from;
+    }
+    assert_eq!(totals.busy, ran, "{json}");
+    // The newest first.
+    assert!(
+        detail.jobs[0].started_at >= detail.jobs[1].started_at,
+        "{json}"
+    );
+
+    // An agent the server does not know, and a caller without a token, are refused.
+    let (code, _, err) = with_token(&["agent", "show", "nobody"], &dir);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("no agent nobody"), "{err}");
+    assert!(matches!(
+        ureq::get(format!("{address}{}", runix_runner::protocol::agent("box"))).call(),
+        Err(ureq::Error::StatusCode(401))
+    ));
+    drop(server);
+}
+
 /// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
 struct Authority {
     params: rcgen::CertificateParams,
