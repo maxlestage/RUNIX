@@ -471,3 +471,148 @@ fn an_approval_outlives_its_server() {
     assert_eq!(v.jobs[1].state, JobState::Queued, "{v:?}");
     assert_eq!(v.outcome, None);
 }
+
+#[test]
+fn an_agent_stopped_while_its_server_is_away_delivers_its_result_when_it_starts_again() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let server = format!("http://{address}");
+
+    let repo = temp("queue-repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "app"]);
+    let source = Source {
+        repository: repo.display().to_string(),
+        revision: git(&["rev-parse", "HEAD"]),
+    };
+    let os = std::env::consts::OS;
+    let id = submit(
+        &server,
+        &format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: for i in $(seq 1 20); do echo line $i; sleep 0.1; done\n      - run: mkdir -p out && echo built > out/app\n      - artifact: {{ upload: out, name: dist }}\n"
+        ),
+        &source,
+    );
+
+    // An agent that keeps its identity in its folder, as `runix agent run` does.
+    let work = temp("queue-work");
+    let identity = work.join(runix_runner::IDENTITY);
+    let config = runix_runner::Config {
+        server: server.clone(),
+        token: TOKEN.into(),
+        name: "machine-a".into(),
+        capacity: 1,
+        work: work.clone(),
+        poll: Duration::from_millis(50),
+        keep: false,
+        organisations: Vec::new(),
+    };
+    let profile = runix_runner_agent::detect(&work);
+    let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let run = |stop: Arc<AtomicBool>| {
+        let (config, profile, identity, said) = (
+            config.clone(),
+            profile.clone(),
+            identity.clone(),
+            said.clone(),
+        );
+        std::thread::spawn(move || {
+            let say = |text: &str| said.lock().unwrap().push(text.to_owned());
+            runix_runner::serve_kept(&config, &profile, &identity, &stop, &say)
+        })
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = run(stop.clone());
+
+    // The server stops in the middle of the job; the job ends while it is away, and the
+    // agent is stopped before it comes back.
+    let started = Instant::now();
+    while !log(&server, id).contains("line 3") {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(first);
+    let started = Instant::now();
+    while !said.lock().unwrap().iter().any(|l| l.contains("Passed")) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            said.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(agent.join().unwrap().is_err(), "the server is away");
+    let queue = work.join(runix_runner::QUEUE);
+    let kept: Vec<_> = std::fs::read_dir(&queue).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(
+        said.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("1 result(s) not delivered to the server, kept in")),
+        "{:?}",
+        said.lock().unwrap()
+    );
+
+    // The server comes back on its database, then the agent starts again: it delivers
+    // what it kept, once, and keeps nothing.
+    let _second = start_at(&address, Some(&postgres.url));
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = run(stop.clone());
+    let started = Instant::now();
+    let v = loop {
+        let v = view(&server, id);
+        if v.outcome.is_some() {
+            break v;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{v:?} {:?}",
+            said.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(v.jobs[0].state, JobState::Done(Status::Passed), "{v:?}");
+    assert_eq!(v.jobs[0].attempts, 1);
+    assert_eq!(v.jobs[0].agent.as_deref(), Some("machine-a"));
+    assert_eq!(v.jobs[0].artifacts.len(), 1, "{v:?}");
+    let text = log(&server, id);
+    for i in 1..=20 {
+        let wanted = format!("line {i}");
+        assert_eq!(
+            text.lines().filter(|l| l.ends_with(&wanted)).count(),
+            1,
+            "{wanted}: {text}"
+        );
+    }
+    assert!(
+        said.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("1 result(s) kept while the server did not have them")),
+        "{:?}",
+        said.lock().unwrap()
+    );
+    assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0);
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap().unwrap();
+}

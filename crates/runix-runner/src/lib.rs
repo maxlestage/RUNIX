@@ -552,6 +552,71 @@ struct Ended {
     share: Option<Share>,
 }
 
+/// The folder, in the working folder of an agent, where the results the server does
+/// not have yet are kept: delivered at its next start if it stops before.
+pub const QUEUE: &str = "queue";
+
+/// A result kept on disk until the server has it.
+#[derive(Serialize, Deserialize)]
+struct Queued {
+    task: Task,
+    attempt: u32,
+    result: JobResult,
+    /// The lines the server does not have yet, and how many it has.
+    lines: Vec<Line>,
+    sent: u64,
+    stored: Option<Vec<StoredArtifact>>,
+    dir: PathBuf,
+}
+
+impl Ended {
+    fn file(queue: &Path, task: Task, attempt: u32) -> PathBuf {
+        queue.join(format!("{}-{}-{attempt}.json", task.pipeline, task.job))
+    }
+
+    /// Kept in `queue`, written whole then put in its place.
+    fn keep(&self, queue: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(queue)?;
+        let queued = Queued {
+            task: self.task,
+            attempt: self.attempt,
+            result: self.result.clone(),
+            lines: self.lines.lock().map(|l| l.clone()).unwrap_or_default(),
+            sent: self.sent,
+            stored: self.stored.clone(),
+            dir: self.dir.clone(),
+        };
+        let path = Ended::file(queue, self.task, self.attempt);
+        let partial = path.with_extension("json.partial");
+        std::fs::write(&partial, serde_json::to_vec(&queued)?)?;
+        std::fs::rename(partial, path)
+    }
+
+    /// The results kept in `queue`, oldest pipeline and job first.
+    fn kept(queue: &Path) -> Vec<Ended> {
+        let Ok(entries) = std::fs::read_dir(queue) else {
+            return Vec::new();
+        };
+        let mut kept: Vec<Ended> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| serde_json::from_slice::<Queued>(&std::fs::read(e.path()).ok()?).ok())
+            .map(|q| Ended {
+                task: q.task,
+                attempt: q.attempt,
+                result: q.result,
+                lines: Arc::new(Mutex::new(q.lines)),
+                sent: q.sent,
+                stored: q.stored,
+                dir: q.dir,
+                share: None,
+            })
+            .collect();
+        kept.sort_by_key(|e| (e.task.pipeline, e.task.job, e.attempt));
+        kept
+    }
+}
+
 /// What is read of a body, counted as it goes.
 struct Counted {
     inner: Box<dyn std::io::Read + Send>,
@@ -993,7 +1058,16 @@ fn serve_agent(
     // The first right away, so that the server knows what the machine uses.
     let mut last_beat: Option<Instant> = None;
     let mut running: HashMap<Task, Running> = HashMap::new();
-    let mut ended: Vec<Ended> = Vec::new();
+    // Its results not delivered yet are kept on disk, by an agent that keeps its
+    // identity: delivered when it starts again, if it stops before.
+    let queue = identity.map(|_| config.work.join(QUEUE));
+    let mut ended: Vec<Ended> = queue.as_deref().map(Ended::kept).unwrap_or_default();
+    if !ended.is_empty() {
+        say(&format!(
+            "{} result(s) kept while the server did not have them: delivering them",
+            ended.len()
+        ));
+    }
     let mut failures = 0u32;
 
     loop {
@@ -1001,24 +1075,37 @@ fn serve_agent(
         let step = (|| -> Result<bool, Error> {
             // What the jobs printed, and the jobs that ended.
             let mut done = Vec::new();
+            // A server that does not answer: the jobs that ended are still taken as
+            // ended (and kept), then it is said.
+            let mut away: Option<Error> = None;
             for (&task, job) in running.iter_mut() {
-                given_back(
-                    flush(&client, task, job.attempt, &job.lines, &mut job.sent),
-                    say,
-                )?;
-                // What was typed in its shell, handed to it; the end, its end of input.
-                if let Some(to) = &job.typed
-                    && !job.handle.is_finished()
-                {
-                    let typed = match client.typed(task, job.attempt) {
-                        Err(Error::Refused(409, _)) => protocol::Typed::default(),
+                if away.is_none() {
+                    let talked = (|| -> Result<(), Error> {
+                        given_back(
+                            flush(&client, task, job.attempt, &job.lines, &mut job.sent),
+                            say,
+                        )?;
+                        // What was typed in its shell, handed to it; the end, its end of
+                        // input.
+                        if let Some(to) = &job.typed
+                            && !job.handle.is_finished()
+                        {
+                            let typed = match client.typed(task, job.attempt) {
+                                Err(Error::Refused(409, _)) => protocol::Typed::default(),
+                                other => other?,
+                            };
+                            for line in typed.lines {
+                                let _ = to.send(line);
+                            }
+                            if typed.end {
+                                job.typed = None;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    match talked {
+                        Err(e @ Error::Unreachable(_)) => away = Some(e),
                         other => other?,
-                    };
-                    for line in typed.lines {
-                        let _ = to.send(line);
-                    }
-                    if typed.end {
-                        job.typed = None;
                     }
                 }
                 if job.handle.is_finished() {
@@ -1052,7 +1139,7 @@ fn serve_agent(
                 {
                     note.shared = true;
                 }
-                ended.push(Ended {
+                let job = Ended {
                     task,
                     attempt: job.attempt,
                     result,
@@ -1061,7 +1148,19 @@ fn serve_agent(
                     stored: None,
                     dir: job.dir,
                     share: job.share,
-                });
+                };
+                if let Some(queue) = &queue
+                    && let Err(e) = job.keep(queue)
+                {
+                    say(&format!(
+                        "its result is not kept in {}: {e}",
+                        queue.display()
+                    ));
+                }
+                ended.push(job);
+            }
+            if let Some(e) = away {
+                return Err(e);
             }
             // Their results, in order, until the server has them.
             while let Some(job) = ended.first_mut() {
@@ -1117,6 +1216,9 @@ fn serve_agent(
                     say,
                 )?;
                 let job = ended.remove(0);
+                if let Some(queue) = &queue {
+                    let _ = std::fs::remove_file(Ended::file(queue, job.task, job.attempt));
+                }
                 if !config.keep {
                     let _ = std::fs::remove_dir_all(&job.dir);
                 }
@@ -1303,10 +1405,23 @@ fn serve_agent(
                 }
                 if stopping && running.is_empty() {
                     if !ended.is_empty() {
-                        say(&format!(
-                            "stopped: {} result(s) not delivered to the server",
-                            ended.len()
-                        ));
+                        match &queue {
+                            Some(queue) => {
+                                // As they are now: their lines, their artifacts sent.
+                                for job in &ended {
+                                    let _ = job.keep(queue);
+                                }
+                                say(&format!(
+                                    "stopped: {} result(s) not delivered to the server, kept in {}: delivered at the next start",
+                                    ended.len(),
+                                    queue.display()
+                                ));
+                            }
+                            None => say(&format!(
+                                "stopped: {} result(s) not delivered to the server",
+                                ended.len()
+                            )),
+                        }
                     }
                     return Err(e);
                 }
