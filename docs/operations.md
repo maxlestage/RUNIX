@@ -171,6 +171,7 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
 ```sh
 RUNIX_TOKEN=… RUNIX_DATABASE_URL=postgres://runix@db/runix runix server install --listen 0.0.0.0:7878 --start -- --artifact-retention 7d
 runix server start
+runix server stop
 runix server status
 runix server uninstall
 ```
@@ -189,7 +190,8 @@ installed, `RUNIX_DATABASE_URL`, `RUNIX_WEBHOOK_SECRET`, `RUNIX_FORGE_TOKEN`,
 `VAULT_TOKEN` (a HashiCorp Vault the secrets set with `--from-vault` are read from, and those set with `--dynamic-from-vault` issued by; its token may read those paths and revoke leases, `sys/leases/revoke`) go in `~/.config/runix/server.env` (Linux)
 or in the property list (macOS), readable by its owner only; `--database`, `--token`
 and the like are refused after `--`. `runix server start` starts the service installed
-(`systemctl start`, or `launchctl bootstrap`). `runix server status` says it is
+(`systemctl start`, or `launchctl bootstrap`), `runix server stop` stops it, still
+installed (`systemctl stop`, or `launchctl bootout`). `runix server status` says it is
 installed, the state its manager gives it (`active`, `inactive`, `failed`; on a Mac,
 `running` or not loaded), the address it is reached at, then asks the server itself,
 with the token of the service, for its health and its alerts, as `runix status` does;
@@ -456,6 +458,8 @@ in its environment, addresses and networks separated by commas (`10.1.2.0/24,
 
 ```sh
 RUNIX_TOKEN=… runix agent install --server https://ci.example.org --capacity 2 --start
+runix agent stop
+runix agent start
 runix agent uninstall
 ```
 
@@ -472,7 +476,10 @@ command line: in `~/.config/runix/agent.env` (Linux) or in the property list (ma
 readable by its owner only. Without `--start`, it says how to start it (`systemctl
 --user enable --now runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
 service of Linux runs when the user is logged in, or always after `loginctl
-enable-linger`. `runix agent uninstall` stops it and removes its files.
+enable-linger`. `runix agent start` and `runix agent stop` start and stop the service
+installed (`systemctl start`/`stop`, or `launchctl bootstrap`/`bootout`), which stays
+installed and starts again with its machine; what its manager refuses is said, and the
+command fails. `runix agent uninstall` stops it and removes its files.
 
 ## A cluster of nodes
 

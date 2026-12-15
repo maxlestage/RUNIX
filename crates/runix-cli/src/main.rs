@@ -1074,6 +1074,13 @@ enum ServerCommand {
         #[arg(long)]
         system: bool,
     },
+    /// Stop the service of the server installed here: it stays installed, and starts
+    /// again with its machine.
+    Stop {
+        /// The service of the system (Linux, as root).
+        #[arg(long)]
+        system: bool,
+    },
     /// The service of the server installed here: its state, its address, and the
     /// health of the server it runs (every service checked, the alerts), asked with its
     /// own token. Fails when no server is installed or it is not healthy.
@@ -2296,6 +2303,19 @@ pub(crate) enum AgentCommand {
     },
     /// Stop the service of the agent and remove it.
     Uninstall {
+        /// The service of the system (Linux, as root).
+        #[arg(long)]
+        system: bool,
+    },
+    /// Start the service of the agent installed here (`runix agent install`).
+    Start {
+        /// The service of the system (Linux, as root).
+        #[arg(long)]
+        system: bool,
+    },
+    /// Stop the service of the agent installed here: it stays installed, and starts
+    /// again with its machine (its server finds it offline, as when its machine stops).
+    Stop {
         /// The service of the system (Linux, as root).
         #[arg(long)]
         system: bool,
@@ -4760,6 +4780,12 @@ fn main() -> ExitCode {
             command: AgentCommand::Uninstall { system },
         } => service::uninstall(service::Kind::Agent, system, &paint),
         Command::Agent {
+            command: AgentCommand::Start { system },
+        } => service::start(service::Kind::Agent, system, &paint),
+        Command::Agent {
+            command: AgentCommand::Stop { system },
+        } => service::stop(service::Kind::Agent, system, &paint),
+        Command::Agent {
             command:
                 AgentCommand::Run {
                     server,
@@ -5369,6 +5395,7 @@ fn main() -> ExitCode {
             ServerCommand::Start { system } => {
                 service::start(service::Kind::Server, system, &paint)
             }
+            ServerCommand::Stop { system } => service::stop(service::Kind::Server, system, &paint),
             ServerCommand::Status { system } => service::status(system, &paint),
         },
         Command::Server {
