@@ -586,6 +586,7 @@ fn a_mac_agent_tests_every_platform_of_apple() {
         poll: Duration::from_millis(200),
         keep: false,
         organisations: Vec::new(),
+        projects: Vec::new(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
