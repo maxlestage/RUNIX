@@ -243,6 +243,8 @@ runix agent pause mac-mini --server http://ci.example.org:7878
 runix agent logs mac-mini --server http://ci.example.org:7878 --timestamps
 runix agent resume mac-mini --server http://ci.example.org:7878
 runix agent revoke agent-3 --server http://ci.example.org:7878
+runix agent stop
+runix agent start
 runix agent uninstall
 runix kubernetes manifests --image runix:0.1.0 --agents 2 | kubectl apply -f -
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
@@ -313,6 +315,7 @@ runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --i
 runix server upgrade --database postgres://runix@db/runix --check
 runix server install --listen 0.0.0.0:7878 --start -- --artifact-retention 7d
 runix server start
+runix server stop
 runix server status
 runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
