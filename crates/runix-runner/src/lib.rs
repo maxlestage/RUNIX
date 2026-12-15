@@ -48,6 +48,8 @@ pub struct Config {
     pub keep: bool,
     /// The organisations it is reserved to: it takes their jobs only. None: shared.
     pub organisations: Vec<String>,
+    /// The projects it is reserved to (`acme/api`): it takes their jobs too.
+    pub projects: Vec<String>,
 }
 
 /// A connection to the server, as one agent.
@@ -811,12 +813,16 @@ impl Identity {
     pub fn fingerprint(register: &Register) -> String {
         let mut profile = register.profile.clone();
         profile.machine.disk_free = 0;
-        let what = serde_json::json!({
+        let mut what = serde_json::json!({
             "name": register.name,
             "capacity": register.capacity,
             "organisations": register.organisations,
             "profile": profile,
         });
+        // Only when there are some: the agents registered before stay the same.
+        if !register.projects.is_empty() {
+            what["projects"] = serde_json::json!(register.projects);
+        }
         runix_cache::sha256(what.to_string().as_bytes())
     }
 }
@@ -849,6 +855,7 @@ fn registration(config: &Config, profile: &Profile) -> Register {
         capacity: config.capacity.max(1),
         profile: profile.clone(),
         organisations: config.organisations.clone(),
+        projects: config.projects.clone(),
     }
 }
 
@@ -1648,6 +1655,7 @@ mod identity_tests {
             poll: Duration::from_secs(1),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let register = registration(&config, &profile);
         let same = Identity::fingerprint(&register);

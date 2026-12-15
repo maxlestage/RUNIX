@@ -5330,6 +5330,84 @@ fn an_agent_shows_the_jobs_it_ran_and_what_they_add_up_to() {
     drop(server);
 }
 
+#[test]
+fn an_agent_reserved_to_a_project_says_so() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-projects-token-0123456789";
+    let dir = folder("projects");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str]| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let work = dir.join("work");
+    let work = work.to_str().unwrap();
+    // What is not a project is refused.
+    let (code, out, err) = with_token(&[
+        "agent",
+        "register",
+        "--name",
+        "odd",
+        "--projects",
+        "acme",
+        "--work",
+        work,
+    ]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("`acme` is not a project"), "{err}");
+    let (code, out, err) = with_token(&[
+        "agent",
+        "register",
+        "--name",
+        "api-box",
+        "--organisations",
+        "tools",
+        "--projects",
+        "acme/api",
+        "--work",
+        work,
+    ]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, list, err) = with_token(&["agent", "list"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(list.contains(" api-box · "), "{list}");
+    assert!(list.contains("reserved to tools, acme/api"), "{list}");
+    let (code, json, err) = with_token(&["agent", "list", "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let agents: Vec<runix_runner::protocol::AgentView> = serde_json::from_str(&json).unwrap();
+    assert_eq!(agents[0].projects, ["acme/api"], "{json}");
+    drop(server);
+}
+
 /// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
 struct Authority {
     params: rcgen::CertificateParams,

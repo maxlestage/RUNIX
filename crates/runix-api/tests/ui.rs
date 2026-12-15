@@ -137,6 +137,7 @@ fn signing_in_then_following_a_pipeline_down_to_its_log() {
     let mut agent = Client::new(&server);
     agent
         .register(&Register {
+            projects: Vec::new(),
             token: TOKEN.into(),
             name: "box".into(),
             capacity: 1,
@@ -231,6 +232,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -343,6 +345,7 @@ fn the_pipeline_page_draws_its_jobs_as_a_graph() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -426,6 +429,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -638,6 +642,7 @@ fn a_failed_job_runs_again_from_its_page() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -725,6 +730,7 @@ fn the_page_of_a_job_shows_its_history() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -898,6 +904,7 @@ fn the_page_of_a_job_shows_what_it_consumed() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -988,6 +995,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -1107,6 +1115,7 @@ fn each_line_of_a_log_says_when_it_was_written() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -1203,6 +1212,7 @@ fn the_lines_of_a_log_have_a_level_to_show_or_keep() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -1334,6 +1344,7 @@ fn a_structured_log_is_read_and_given_as_structured_data() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -1472,6 +1483,7 @@ fn an_agent_has_a_page_with_its_log() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -1568,6 +1580,7 @@ fn the_log_of_a_pipeline_is_the_lines_of_its_jobs_as_they_were_written() {
             name: "box".into(),
             capacity: 2,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -1707,6 +1720,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -2070,6 +2084,7 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
             name: "box".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();

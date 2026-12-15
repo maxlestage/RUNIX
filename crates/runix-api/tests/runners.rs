@@ -139,6 +139,7 @@ fn waiting(server: &str, pipeline: u64) -> Option<String> {
 
 fn registration(name: &str, capacity: usize, organisations: &[&str]) -> Register {
     Register {
+        projects: Vec::new(),
         token: TOKEN.into(),
         name: name.into(),
         capacity,
@@ -232,6 +233,70 @@ fn a_runner_reserved_to_an_organisation_takes_its_jobs_only() {
         [
             ("acme-box", vec!["acme".to_owned()]),
             ("shared", Vec::new())
+        ]
+    );
+}
+
+#[test]
+fn a_runner_reserved_to_a_project_takes_its_jobs_only() {
+    let server = start();
+    let reserved_to = |name: &str, organisations: &[&str], projects: &[&str]| {
+        let mut client = Client::new(&server);
+        let mut register = registration(name, 4, organisations);
+        register.projects = projects.iter().map(|p| (*p).to_owned()).collect();
+        client.register(&register).map(|_| client)
+    };
+    for bad in ["acme", "acme/", "acme/*", "a b/c", "/api"] {
+        match reserved_to("bad", &[], &[bad]) {
+            Err(Error::Refused(400, why)) => assert!(why.contains("is not a project"), "{why}"),
+            Err(e) => panic!("{bad}: {e}"),
+            Ok(_) => panic!("{bad}: registered"),
+        }
+    }
+    // Reserved to acme/api (as its repository is written, or its path) and to the
+    // organisation tools.
+    let api = reserved_to(
+        "api-box",
+        &["tools"],
+        &["https://github.com/ACME/api.git", "acme/api"],
+    )
+    .unwrap();
+
+    // Another project of acme waits, and says why.
+    let web = submit(&server, "https://github.com/acme/web.git");
+    assert!(api.next().unwrap().is_none());
+    assert_eq!(
+        waiting(&server, web).as_deref(),
+        Some("api-box: reserved to tools, acme/api")
+    );
+    // Its project, and its organisation, go to it.
+    let mine = submit(&server, "git@github.com:acme/api.git");
+    let job = api.next().unwrap().expect("the job of acme/api");
+    assert_eq!(job.task.pipeline, mine);
+    let lint = submit(&server, "https://github.com/tools/lint.git");
+    let job = api.next().unwrap().expect("the job of tools");
+    assert_eq!(job.task.pipeline, lint);
+    assert!(api.next().unwrap().is_none());
+    assert!(waiting(&server, web).is_some());
+
+    // A shared machine takes the other project.
+    let shared = reserved_to("shared", &[], &[]).unwrap();
+    let job = shared.next().unwrap().expect("the job of acme/web");
+    assert_eq!(job.task.pipeline, web);
+
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(
+        agents
+            .iter()
+            .map(|a| (a.name.as_str(), a.organisations.clone(), a.projects.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "api-box",
+                vec!["tools".to_owned()],
+                vec!["acme/api".to_owned()]
+            ),
+            ("shared", Vec::new(), Vec::new())
         ]
     );
 }
@@ -346,7 +411,10 @@ fn a_runner_paused_or_revoked_stays_so_over_a_restart() {
     };
     let (address, first) = start_at(Some(&postgres.url));
     let server = format!("http://{address}");
-    let a = register(&server, "a", 1, &["acme"]).unwrap();
+    let mut a = Client::new(&server);
+    let mut reserved = registration("a", 1, &["acme"]);
+    reserved.projects = vec!["other/lib".into()];
+    a.register(&reserved).unwrap();
     let mut b = Client::new(&server);
     let secret = b.register(&registration("b", 1, &[])).unwrap().secret;
     let c = register(&server, "c", 1, &[]).unwrap();
@@ -366,12 +434,19 @@ fn a_runner_paused_or_revoked_stays_so_over_a_restart() {
                 a.id.as_str(),
                 a.name.as_str(),
                 a.paused,
-                a.organisations.clone()
+                a.organisations.clone(),
+                a.projects.clone()
             ))
             .collect::<Vec<_>>(),
         [
-            ("agent-1", "a", true, vec!["acme".to_owned()]),
-            ("agent-3", "c", false, Vec::new()),
+            (
+                "agent-1",
+                "a",
+                true,
+                vec!["acme".to_owned()],
+                vec!["other/lib".to_owned()]
+            ),
+            ("agent-3", "c", false, Vec::new(), Vec::new()),
         ]
     );
     let mut refused = http()

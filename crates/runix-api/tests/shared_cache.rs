@@ -103,6 +103,7 @@ impl Agent {
     fn start(server: &str, name: &str) -> Agent {
         let work = temp(&format!("work-{name}"));
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.to_owned(),
             token: TOKEN.into(),
             name: name.into(),

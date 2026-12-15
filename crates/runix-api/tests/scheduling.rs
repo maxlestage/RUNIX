@@ -130,6 +130,7 @@ fn agent(server: &str, name: &str) -> (Client, String) {
             name: name.into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(name),
         })
         .unwrap();

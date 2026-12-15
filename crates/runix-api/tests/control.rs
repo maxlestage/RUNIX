@@ -94,6 +94,7 @@ impl Lab {
 
     fn agent(&mut self) {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: self.server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),

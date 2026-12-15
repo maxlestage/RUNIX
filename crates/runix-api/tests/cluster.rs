@@ -184,6 +184,7 @@ fn a_standby_node_takes_over_when_the_leader_dies() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: format!("{b},{a}"),
             token: TOKEN.into(),
             name: "machine-a".into(),

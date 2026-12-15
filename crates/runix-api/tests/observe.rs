@@ -209,6 +209,7 @@ fn metrics_health_and_alerts_follow_what_happens() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),
@@ -480,6 +481,7 @@ fn metrics_health_and_alerts_follow_what_happens() {
         capacity: 1,
         profile: runix_runner_agent::detect(&work),
         organisations: Vec::new(),
+        projects: Vec::new(),
     })
     .unwrap();
     let mut load = protocol::MachineLoad {

@@ -529,6 +529,8 @@ pub struct AgentRun {
     pub keep: bool,
     /// The organisations it is reserved to; none: shared.
     pub organisations: Vec<String>,
+    /// The projects it is reserved to (`acme/api`).
+    pub projects: Vec<String>,
     /// Its tags, as given.
     pub tags: Vec<String>,
     /// One job, then it leaves.
@@ -586,6 +588,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         poll: Duration::from_secs(1),
         keep: options.keep,
         organisations: options.organisations,
+        projects: options.projects,
     };
     println!(
         "{} agent {} · {} {} · pools [{}]{} · {} · {}",
@@ -604,10 +607,19 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         } else {
             format!("{} at a time", config.capacity)
         },
-        if config.organisations.is_empty() {
+        if config.organisations.is_empty() && config.projects.is_empty() {
             "shared".to_owned()
         } else {
-            format!("reserved to {}", config.organisations.join(", "))
+            format!(
+                "reserved to {}",
+                config
+                    .organisations
+                    .iter()
+                    .chain(&config.projects)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         }
     );
     let stop = AtomicBool::new(false);
@@ -665,6 +677,7 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
         poll: Duration::from_secs(1),
         keep: false,
         organisations: options.organisations,
+        projects: options.projects,
     };
     let path = work.join(runix_runner::IDENTITY);
     match runix_runner::register_kept(&config, &profile, &path) {
@@ -1322,6 +1335,7 @@ pub fn simulator(command: crate::SimulatorCommand, paint: &Paint) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let config = runix_runner::Config {
+        projects: Vec::new(),
         server,
         token,
         name: machine.machine.name.clone(),
@@ -4088,8 +4102,14 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         if let Some(why) = &a.noncompliant {
             state.push(format!("not compliant: {why}"));
         }
-        if !a.organisations.is_empty() {
-            state.push(format!("reserved to {}", a.organisations.join(", ")));
+        if !a.organisations.is_empty() || !a.projects.is_empty() {
+            let reserved: Vec<&str> = a
+                .organisations
+                .iter()
+                .chain(&a.projects)
+                .map(String::as_str)
+                .collect();
+            state.push(format!("reserved to {}", reserved.join(", ")));
         }
         if !a.tags.is_empty() {
             state.push(format!("tags {}", a.tags.join(", ")));

@@ -2207,6 +2207,10 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Reserve it to these projects (`acme/api`, the path of their repository): it
+        /// takes their jobs, and those of the organisations of `--organisations`, only.
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
         /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
@@ -2240,6 +2244,9 @@ pub(crate) enum AgentCommand {
         /// Reserve it to these organisations: it takes their jobs only.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Reserve it to these projects (`acme/api`): it takes their jobs only.
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
         /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
@@ -2272,6 +2279,10 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
+        /// Reserve it to these projects (`acme/api`, the path of their repository): it
+        /// takes their jobs, and those of the organisations of `--organisations`, only.
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
         /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
@@ -4724,6 +4735,7 @@ fn main() -> ExitCode {
                     work,
                     keep,
                     organisations,
+                    projects,
                     tags,
                     system,
                     start,
@@ -4737,6 +4749,7 @@ fn main() -> ExitCode {
                 work,
                 keep,
                 organisations,
+                projects,
                 tags,
                 system,
                 start,
@@ -4756,6 +4769,7 @@ fn main() -> ExitCode {
                     work,
                     keep,
                     organisations,
+                    projects,
                     tags,
                     ephemeral,
                 },
@@ -4768,6 +4782,7 @@ fn main() -> ExitCode {
                 work,
                 keep,
                 organisations,
+                projects,
                 tags,
                 ephemeral,
             },
@@ -4782,6 +4797,7 @@ fn main() -> ExitCode {
                     capacity,
                     work,
                     organisations,
+                    projects,
                     tags,
                 },
         } => remote::agent_register(
@@ -4793,6 +4809,7 @@ fn main() -> ExitCode {
                 work,
                 keep: false,
                 organisations,
+                projects,
                 tags,
                 ephemeral: false,
             },

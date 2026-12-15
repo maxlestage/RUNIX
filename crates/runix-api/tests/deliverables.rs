@@ -169,6 +169,7 @@ fn the_deliverables_of_a_tagged_release_are_attached_signed_and_served() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "builder".into(),
