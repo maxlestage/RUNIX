@@ -143,6 +143,7 @@ fn a_digest_sums_up_and_a_slow_job_is_said() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),

@@ -257,6 +257,7 @@ fn a_signed_push_starts_the_pipeline_at_that_commit() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "here".into(),

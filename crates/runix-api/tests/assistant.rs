@@ -139,6 +139,7 @@ fn failed_pipeline(server: &str) -> u64 {
     let mut agent = Client::new(server);
     agent
         .register(&Register {
+            projects: Vec::new(),
             token: TOKEN.into(),
             name: "builder".into(),
             capacity: 1,

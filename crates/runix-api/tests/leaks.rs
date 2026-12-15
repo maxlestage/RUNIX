@@ -107,6 +107,7 @@ fn a_credential_printed_by_a_job_is_redacted_and_raised() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),

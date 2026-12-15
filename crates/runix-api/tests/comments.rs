@@ -258,6 +258,7 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -507,6 +508,7 @@ fn the_comment_says_whether_a_release_of_the_pipeline_would_be_published() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

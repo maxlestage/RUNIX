@@ -225,6 +225,7 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -399,6 +400,7 @@ fn a_fork_waits_for_an_approval_before_anything_runs() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -572,6 +574,7 @@ fn a_fork_gets_the_network_of_the_policy_whatever_it_asks() {
                 poll: Duration::from_millis(50),
                 keep: false,
                 organisations: Vec::new(),
+                projects: Vec::new(),
             };
             let profile = runix_runner_agent::detect(&work);
             let stop = stop.clone();
@@ -717,6 +720,7 @@ fn the_jobs_the_policy_names_get_no_network() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

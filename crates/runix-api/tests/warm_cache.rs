@@ -86,6 +86,7 @@ fn repository() -> (PathBuf, String) {
 fn agent(server: &str, name: &str, stop: &Arc<AtomicBool>) -> PathBuf {
     let work = temp(name);
     let config = Config {
+        projects: Vec::new(),
         server: server.to_owned(),
         token: TOKEN.into(),
         name: name.into(),

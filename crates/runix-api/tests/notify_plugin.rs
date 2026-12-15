@@ -166,6 +166,7 @@ fn a_plugin_of_the_server_gets_the_notifications_it_asked_for() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),

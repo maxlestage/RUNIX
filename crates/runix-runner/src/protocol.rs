@@ -356,6 +356,11 @@ pub struct Register {
     /// `acme/api`): it takes their jobs only. None: it is shared, and takes every job.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub organisations: Vec<String>,
+    /// The projects it is reserved to (`acme/api`, the path of their repository): it
+    /// takes their jobs too, and those of no other project unless its organisation is
+    /// among `organisations`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1660,6 +1665,9 @@ pub struct AgentView {
     /// The organisations it is reserved to; none when it is shared.
     #[serde(default)]
     pub organisations: Vec<String>,
+    /// The projects it is reserved to (`acme/api`); with no organisation either, shared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
     /// It takes no new job (`runix agent pause`); it finishes those it runs.
     #[serde(default)]
     pub paused: bool,

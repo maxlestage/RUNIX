@@ -161,6 +161,7 @@ fn a_replay_installs_the_toolchains_at_the_versions_of_the_original() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

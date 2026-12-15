@@ -84,6 +84,7 @@ impl Lab {
         let stop = Arc::new(AtomicBool::new(false));
         let agent = {
             let config = runix_runner::Config {
+                projects: Vec::new(),
                 server: server.clone(),
                 token: TOKEN.into(),
                 name: "machine-a".into(),
@@ -332,6 +333,7 @@ fn a_file_just_received_is_never_deleted() {
             name: "uploader".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: runix_runner_agent::detect(&temp("grace-probe")),
         })
         .unwrap();

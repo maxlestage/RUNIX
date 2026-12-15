@@ -166,6 +166,7 @@ fn client(server: &str, name: &str, profile: Profile) -> Client {
             name: name.into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile,
         })
         .unwrap();
@@ -199,6 +200,7 @@ fn an_agent_runs_the_jobs_of_a_pipeline_for_real() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -432,6 +434,7 @@ fn nothing_works_without_a_token() {
         name: "stranger".into(),
         capacity: 1,
         organisations: Vec::new(),
+        projects: Vec::new(),
         profile: profile("stranger", "linux", &[]),
     });
     assert!(
@@ -523,6 +526,7 @@ fn a_server_that_restarts_carries_on_where_it_was() {
             name: "builder".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile("builder", "linux", &["git"]),
         })
         .unwrap();
@@ -642,6 +646,7 @@ fn a_pipeline_whose_jobs_allowed_to_fail_failed_still_passes() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -728,6 +733,7 @@ fn fast_finish_ends_a_pipeline_and_its_agent_stops_what_still_runs() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
