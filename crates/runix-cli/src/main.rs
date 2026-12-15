@@ -2300,6 +2300,20 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// An agent of a server and its history: its machine, the jobs it ran (the newest
+    /// first, the last 100, of the pipelines the token sees) and what they add up to
+    /// (passed, failed, the time they ran).
+    Show {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// The log of an agent of a server: what it said (registered, the jobs it took and
     /// how they ended, the server it could not reach…) and what the server noted about
     /// it (offline, back online, paused), the last 500 lines.
@@ -4676,6 +4690,7 @@ fn main() -> ExitCode {
         Command::Agent {
             command:
                 command @ (AgentCommand::List { .. }
+                | AgentCommand::Show { .. }
                 | AgentCommand::Pause { .. }
                 | AgentCommand::Resume { .. }
                 | AgentCommand::Revoke { .. }),

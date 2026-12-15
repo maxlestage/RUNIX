@@ -1685,3 +1685,60 @@ pub struct AgentView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
+
+/// `GET`: an agent, the jobs it ran (the newest first) and what they add up to, an
+/// [`AgentDetail`]. The agent is named by its id (`agent-3`) or its name.
+pub fn agent(agent: &str) -> String {
+    format!("{AGENTS}/{agent}")
+}
+
+/// An agent, with its history: the jobs it ran, and what they add up to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentDetail {
+    #[serde(flatten)]
+    pub agent: AgentView,
+    /// What the jobs it ran add up to.
+    pub totals: AgentTotals,
+    /// The jobs it ran, the newest first: those whose last attempt it ran, of the
+    /// pipelines the caller sees; the latest [`AGENT_HISTORY`] of them.
+    pub jobs: Vec<AgentJob>,
+}
+
+/// How many of the jobs an agent ran an [`AgentDetail`] lists.
+pub const AGENT_HISTORY: usize = 100;
+
+/// What the jobs an agent ran add up to: all of them, not only those listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTotals {
+    /// The jobs it ran, or runs.
+    pub jobs: usize,
+    pub passed: usize,
+    /// Failed, or ran out of time.
+    pub failed: usize,
+    /// Cancelled, or ended otherwise (skipped, unavailable).
+    pub other: usize,
+    /// Those it runs now.
+    pub running: usize,
+    /// The time its jobs ran, added up, in milliseconds (those it runs, until now).
+    pub busy: u64,
+}
+
+/// A job an agent ran.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentJob {
+    pub pipeline: u64,
+    /// The name of the pipeline.
+    pub pipeline_name: String,
+    pub repository: String,
+    /// Where the job is in its pipeline.
+    pub job: usize,
+    /// The id of the job.
+    pub job_id: String,
+    pub state: JobState,
+    pub attempts: u32,
+    /// Milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+}

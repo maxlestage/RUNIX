@@ -324,6 +324,10 @@ A token with the `runners` permission (owner, admin, runner-admin) manages them:
 `runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
 its machine uses (memory, load, the disk it works on: measured by the agent and sent
 with each heartbeat);
+`runix agent show mac-mini` (`GET /api/v1/agents/{agent}`) gives its history: the jobs
+it ran, the newest first (the last 100: pipeline, job, how it ended, how long it ran,
+the attempt), and what they add up to (`2 job(s): 1 passed, 1 failed, 0 other, 0
+running · ran 4.2s`); a job counts for the agent that ran its last attempt;
 `runix agent pause mac-mini` (by its name, or its id `agent-3`) takes no new job for it
 and lets it finish those it runs, the jobs waiting saying so (`mac-mini: paused`), until
 `runix agent resume mac-mini`; `runix agent revoke agent-3` refuses it from then on (it

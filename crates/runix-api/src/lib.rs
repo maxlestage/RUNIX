@@ -1153,7 +1153,7 @@ fn routes(server: Server) -> Router {
         .route(protocol::AGENTS, get(agents))
         .route(
             "/api/v1/agents/{agent}",
-            axum::routing::delete(runners::revoke),
+            get(runners::show).delete(runners::revoke),
         )
         .route("/api/v1/agents/{agent}/pause", post(runners::pause))
         .route("/api/v1/agents/{agent}/log", get(runners::log))
@@ -4354,7 +4354,7 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
 }
 
 /// An agent, as the API shows it.
-fn agent_view(a: &Agent, now: Instant) -> AgentView {
+pub(crate) fn agent_view(a: &Agent, now: Instant) -> AgentView {
     AgentView {
         id: a.id.clone(),
         name: a.name.clone(),

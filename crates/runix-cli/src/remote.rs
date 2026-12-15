@@ -2195,6 +2195,17 @@ fn listed(
     })
 }
 
+/// A time in milliseconds, as a person reads it: `850ms`, `12.3s`, `4m 05s`, `2h 03m`.
+fn spent(ms: u64) -> String {
+    let s = ms / 1000;
+    match ms {
+        0..1_000 => format!("{ms}ms"),
+        1_000..60_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        60_000..3_600_000 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
 /// A job state in a word.
 fn state_word(state: &protocol::JobState) -> &'static str {
     use protocol::JobState;
@@ -4036,9 +4047,18 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         return crate::ask::declined(paint);
     }
     use crate::AgentCommand as C;
-    let json = matches!(command, C::List { json: true, .. });
+    let json = matches!(
+        command,
+        C::List { json: true, .. } | C::Show { json: true, .. }
+    );
     let (server, token, agent, action) = match command {
         C::List { server, token, .. } => (server, token, None, ""),
+        C::Show {
+            agent,
+            server,
+            token,
+            ..
+        } => (server, token, Some(agent), "show"),
         C::Pause {
             agent,
             server,
@@ -4108,6 +4128,49 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
                 }
                 for a in &list {
                     println!("{}", line(a));
+                }
+            }),
+        (Some(agent), "show") if json => api.get(&protocol::agent(&agent)).and_then(print_json),
+        (Some(agent), "show") => api
+            .get(&protocol::agent(&agent))
+            .and_then(parse::<protocol::AgentDetail>)
+            .map(|d| {
+                println!("{}", line(&d.agent));
+                let t = &d.totals;
+                println!(
+                    "{} job(s): {} passed, {} failed, {} other, {} running · ran {}",
+                    t.jobs,
+                    t.passed,
+                    t.failed,
+                    t.other,
+                    t.running,
+                    spent(t.busy)
+                );
+                if d.jobs.is_empty() {
+                    println!("no job run");
+                }
+                for j in &d.jobs {
+                    let word = state_word(&j.state);
+                    let state = match &j.state {
+                        protocol::JobState::Done(s) if s.is_failure() => paint.err(word),
+                        protocol::JobState::Done(Status::Passed) => paint.ok(word),
+                        _ => word.to_owned(),
+                    };
+                    let ran = match (j.started_at, j.ended_at) {
+                        (Some(from), Some(to)) => format!(" · {}", spent(to.saturating_sub(from))),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "  #{} {} · {} · {state}{ran}{}",
+                        j.pipeline,
+                        j.pipeline_name,
+                        j.job_id,
+                        if j.attempts > 1 {
+                            format!(" · attempt {}", j.attempts)
+                        } else {
+                            String::new()
+                        }
+                    );
                 }
             }),
         (Some(agent), "revoke") => api
@@ -6253,6 +6316,16 @@ pub fn cache(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_time_spent_is_written_as_a_person_reads_it() {
+        use super::spent;
+        assert_eq!(spent(0), "0ms");
+        assert_eq!(spent(850), "850ms");
+        assert_eq!(spent(12_340), "12.3s");
+        assert_eq!(spent(245_000), "4m 05s");
+        assert_eq!(spent(7_380_000), "2h 03m");
+    }
+
     #[test]
     fn moments_are_dates_times_or_how_long_ago() {
         let now = 1_796_341_200; // 2026-12-03T23:40:00Z
