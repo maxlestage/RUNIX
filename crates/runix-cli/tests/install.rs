@@ -595,3 +595,101 @@ fn an_installed_server_serves() {
     assert!(data.is_dir());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// `runix agent start`, `runix agent stop` and `runix server stop` ask the manager of the
+/// services (here a `systemctl` that notes what it is asked, first on the PATH) to start
+/// and stop the service installed, and say what it answered when it refuses.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_installed_agent_is_started_and_stopped_by_its_manager() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = folder("start-stop");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let asked = home.join("asked");
+    let fake = bin.join("systemctl");
+    // It notes each call; it refuses to stop when `refuse` is there.
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{asked}'\nif [ \"$2\" = stop ] && [ -e '{refuse}' ]; then echo 'Failed to stop runix-agent.service: Access denied' >&2; exit 1; fi\n",
+            asked = asked.display(),
+            refuse = home.join("refuse").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let runix = |token: Option<&str>, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+        command
+            .args(args)
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("RUNIX_TOKEN")
+            .env("NO_COLOR", "1");
+        if let Some(t) = token {
+            command.env("RUNIX_TOKEN", t);
+        }
+        let out = command.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let calls = || std::fs::read_to_string(&asked).unwrap_or_default();
+
+    // Nothing installed: nothing asked.
+    for (args, word) in [
+        (&["agent", "start"][..], "agent"),
+        (&["agent", "stop"][..], "agent"),
+        (&["server", "stop"][..], "server"),
+    ] {
+        let (ok, said) = runix(None, args);
+        assert!(
+            !ok && said.contains(&format!(
+                "no {word} is installed here: runix {word} install"
+            )),
+            "{args:?}: {said}"
+        );
+    }
+    assert_eq!(calls(), "");
+
+    let (ok, said) = runix(
+        Some(TOKEN),
+        &["agent", "install", "--server", "http://127.0.0.1:7878"],
+    );
+    assert!(ok, "{said}");
+    let before = calls().lines().count();
+    let (ok, said) = runix(None, &["agent", "start"]);
+    assert!(ok && said.contains("the agent is started"), "{said}");
+    let (ok, said) = runix(None, &["agent", "stop"]);
+    assert!(ok && said.contains("the agent is stopped"), "{said}");
+    let asked_now: Vec<String> = calls().lines().skip(before).map(str::to_owned).collect();
+    assert_eq!(
+        asked_now,
+        [
+            "--user start runix-agent.service",
+            "--user stop runix-agent.service"
+        ]
+    );
+    // Refused by its manager: said, and a failure.
+    std::fs::write(home.join("refuse"), "").unwrap();
+    let (ok, said) = runix(None, &["agent", "stop"]);
+    assert!(
+        !ok && said.contains("Failed to stop runix-agent.service: Access denied"),
+        "{said}"
+    );
+    std::fs::remove_file(home.join("refuse")).unwrap();
+    // Still installed: it stops, it is not removed.
+    assert!(
+        home.join(".config/systemd/user/runix-agent.service")
+            .exists()
+    );
+    let (ok, said) = runix(None, &["agent", "uninstall"]);
+    assert!(ok, "{said}");
+    let _ = std::fs::remove_dir_all(&home);
+}

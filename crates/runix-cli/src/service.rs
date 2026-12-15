@@ -876,7 +876,32 @@ fn state(kind: Kind, system: bool) -> String {
     }
 }
 
-/// `runix server start`: starts the service installed here.
+/// `runix agent stop`, `runix server stop`: stops the service installed here, which
+/// stays installed (it starts again with its machine, or with `start`).
+pub fn stop(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
+    let fail = |why: String| {
+        eprintln!("{} {why}", paint.err("✗"));
+        ExitCode::FAILURE
+    };
+    let word = kind.word();
+    match installed(kind, system) {
+        Ok(Some(_)) => {}
+        Ok(None) => return fail(format!("no {word} is installed here: runix {word} install")),
+        Err(e) => return fail(e),
+    }
+    let stopped = if cfg!(target_os = "macos") {
+        domain().and_then(|d| run("launchctl", &["bootout", &format!("{d}/{}", kind.label())]))
+    } else {
+        systemctl(system, &["stop", &kind.unit()])
+    };
+    if let Err(e) = stopped {
+        return fail(e);
+    }
+    println!("{} the {word} is stopped", paint.ok("✓"));
+    ExitCode::SUCCESS
+}
+
+/// `runix agent start`, `runix server start`: starts the service installed here.
 pub fn start(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
     let fail = |why: String| {
         eprintln!("{} {why}", paint.err("✗"));
