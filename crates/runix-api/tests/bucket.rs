@@ -198,6 +198,7 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "builder".into(),
@@ -254,6 +255,7 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
             capacity: 1,
             profile: runix_runner_agent::detect(&work),
             organisations: Vec::new(),
+            projects: Vec::new(),
         })
         .unwrap()
         .body_mut()

@@ -238,6 +238,7 @@ fn gitlab_starts_pipelines_and_is_told_their_results() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),

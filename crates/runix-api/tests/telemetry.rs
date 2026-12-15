@@ -230,6 +230,7 @@ fn the_trace_of_a_pipeline_reaches_a_real_collector() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),

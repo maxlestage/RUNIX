@@ -325,6 +325,7 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: home.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),
@@ -546,6 +547,7 @@ fn a_private_repository_over_ssh_is_read_and_cloned_with_its_deploy_key() {
             // What the clone leaves on the machine is looked at below.
             keep: true,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

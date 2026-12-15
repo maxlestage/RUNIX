@@ -249,6 +249,7 @@ fn a_release_is_published_only_as_the_policies_say() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "builder".into(),

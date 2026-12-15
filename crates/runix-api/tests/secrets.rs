@@ -237,6 +237,7 @@ fn secrets_are_scoped_given_by_name_and_masked() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "deployer".into(),
@@ -365,6 +366,7 @@ fn a_temporary_secret_is_given_until_its_time_is_up() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -493,6 +495,7 @@ fn a_secret_of_an_organisation_goes_to_all_its_repositories() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -619,6 +622,7 @@ fn a_secret_kept_for_some_jobs_is_kept_from_the_others() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -769,6 +773,7 @@ fn a_secret_kept_for_approved_jobs_waits_for_a_person() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -935,6 +940,7 @@ fn a_secret_kept_for_some_pipelines_is_kept_from_the_others() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -1140,6 +1146,7 @@ fn a_secret_kept_in_vault_follows_its_value_there() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -1414,6 +1421,7 @@ fn a_dynamic_secret_is_issued_for_each_job_and_revoked_after_it() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

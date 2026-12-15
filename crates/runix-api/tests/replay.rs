@@ -144,6 +144,7 @@ fn a_replay_runs_the_same_commit_and_says_what_differs() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "builder".into(),

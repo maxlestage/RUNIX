@@ -235,6 +235,7 @@ fn the_events_say_what_happens_as_it_happens() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -507,6 +508,7 @@ fn a_token_limited_to_projects_hears_of_their_pipelines_only() {
             name: "idle".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();
@@ -690,6 +692,7 @@ fn the_same_events_are_sent_as_server_sent_events() {
             name: "idle".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: profile(),
         })
         .unwrap();

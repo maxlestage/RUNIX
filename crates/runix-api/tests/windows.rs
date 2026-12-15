@@ -102,6 +102,7 @@ fn a_windows_agent_runs_the_windows_jobs_in_powershell_and_cmd() {
         poll: Duration::from_millis(50),
         keep: false,
         organisations: Vec::new(),
+        projects: Vec::new(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();

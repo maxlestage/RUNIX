@@ -163,6 +163,7 @@ fn artifacts_go_from_the_agent_to_the_server_and_back() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "builder".into(),
@@ -535,6 +536,7 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
             name: "a".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile,
         })
         .unwrap();
@@ -644,6 +646,7 @@ fn a_failed_job_keeps_what_tells_why() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -788,6 +791,7 @@ fn artifacts_travel_compressed_when_they_shrink() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -944,6 +948,7 @@ fn the_newest_version_of_an_artifact_has_a_stable_address() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();

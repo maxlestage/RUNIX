@@ -47,6 +47,8 @@ pub struct Install {
     pub keep: bool,
     /// The organisations it is reserved to; none: shared.
     pub organisations: Vec<String>,
+    /// The projects it is reserved to (`acme/api`).
+    pub projects: Vec<String>,
     /// Its tags.
     pub tags: Vec<String>,
     /// A unit of the system (Linux, as root) rather than of the user.
@@ -163,6 +165,9 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     }
     if !install.organisations.is_empty() {
         out.extend(["--organisations".into(), install.organisations.join(",")]);
+    }
+    if !install.projects.is_empty() {
+        out.extend(["--projects".into(), install.projects.join(",")]);
     }
     if !install.tags.is_empty() {
         out.extend(["--tags".into(), install.tags.join(",")]);
@@ -641,6 +646,7 @@ mod tests {
             work: Some(PathBuf::from("/var/runix 100%")),
             keep: true,
             organisations: vec!["acme".into(), "other".into()],
+            projects: vec!["third/app".into()],
             tags: vec!["gpu".into()],
             system: false,
             start: false,
@@ -659,7 +665,7 @@ mod tests {
         assert!(text.contains(
             "ExecStart=\"/usr/local/bin/runix\" \"agent\" \"run\" \"--server\" \"https://ci.example.org\" \
              \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\" \
-             \"--organisations\" \"acme,other\" \"--tags\" \"gpu\"\n"
+             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\"\n"
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));

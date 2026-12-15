@@ -153,6 +153,7 @@ fn agent(server: &str) -> Client {
     let mut client = Client::new(server);
     client
         .register(&Register {
+            projects: Vec::new(),
             token: TOKEN.into(),
             name: "builder".into(),
             capacity: 4,

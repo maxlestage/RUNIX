@@ -134,6 +134,7 @@ fn each_channel_gets_what_it_asked_for_in_its_format() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -284,6 +285,7 @@ fn a_runner_that_goes_offline_and_comes_back_is_told() {
             name: "mac mini".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: runix_runner_agent::detect(&temp("runner-work")),
         })
         .unwrap();
