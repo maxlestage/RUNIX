@@ -179,6 +179,7 @@ fn a_server_moves_to_another_database_and_carries_on() {
         let work = temp(&format!("work-{name}"));
         let stop = Arc::new(AtomicBool::new(false));
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server,
             token: TOKEN.into(),
             name: "machine-a".into(),

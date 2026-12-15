@@ -238,6 +238,7 @@ fn a_stuck_job_and_a_failure_arrive_by_email() {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "machine-a".into(),

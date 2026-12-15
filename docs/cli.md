@@ -235,6 +235,7 @@ runix runner run --server https://ci.example.org --name mac-mini --capacity 2 --
 runix runner list --server https://ci.example.org
 runix agent register --server http://ci.example.org:7878 --organisations acme --work /var/lib/runix-acme
 runix agent run --server http://ci.example.org:7878 --organisations acme
+runix agent run --server http://ci.example.org:7878 --projects acme/api
 runix agent run --server http://ci.example.org:7878 --tags gpu,eu-west
 runix agent list --server http://ci.example.org:7878
 runix agent show mac-mini --server http://ci.example.org:7878

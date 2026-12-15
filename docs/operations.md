@@ -308,8 +308,12 @@ registers: the scheduler only gives it the jobs it can run, and says why a job w
 projects, `acme` for `acme/api`): it takes their jobs only, and keeps that over a restart
 of the server. The other agents are shared: they take every job, and the jobs of other
 organisations are placed among them alone; one no shared machine can take waits and says
-which are reserved (`acme-box: reserved to acme`). `GET /api/v1/agents` and the web
-interface say what each agent is reserved to.
+which are reserved (`acme-box: reserved to acme`). `--projects acme/api` reserves it to
+projects (the path of their repository, `acme/api` for
+`https://github.com/acme/api.git`) as well, or instead: with both, it takes the jobs of
+the organisations and of the projects named, and those of no other
+(`api-box: reserved to tools, acme/api`); kept over a restart too. `GET /api/v1/agents`
+(`organisations`, `projects`) and the web interface say what each agent is reserved to.
 
 `--tags gpu,eu-west` (on `agent run`, `register` and `install`) gives it tags: what no
 detection tells, a region, a kind of hardware, a network it reaches. Each is letters, digits, `.`, `_`, `-` or

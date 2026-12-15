@@ -334,6 +334,8 @@ struct Agent {
     stored: bool,
     /// The organisations it is reserved to: it takes their jobs only. None: shared.
     organisations: Vec<String>,
+    /// The projects it is reserved to (`acme/api`): it takes their jobs too.
+    projects: Vec<String>,
     /// Its order of registration.
     seq: u64,
     /// It takes no new job; it finishes those it runs.
@@ -395,38 +397,51 @@ impl Agent {
         self.heard([Line::now(Stream::Runix, text)]);
     }
 
-    /// Why it may not take the jobs of `organisation`, if it may not: it is paused, or
-    /// reserved to others.
-    fn refusal(&self, organisation: &str) -> Option<String> {
+    /// Why it may not take the jobs of `project` (`acme/api`), if it may not: it is
+    /// paused, or reserved to other organisations or projects.
+    fn refusal(&self, project: &str) -> Option<String> {
+        let organisation = project.split('/').next().unwrap_or_default();
         if let Some(why) = &self.noncompliant {
             Some(format!("{}: not compliant ({why})", self.name))
         } else if self.paused {
             Some(format!("{}: paused", self.name))
-        } else if !self.organisations.is_empty()
+        } else if self.reserved()
             && !self.organisations.iter().any(|o| o == organisation)
+            && !self.projects.iter().any(|p| p == project)
         {
             Some(format!(
                 "{}: reserved to {}",
                 self.name,
-                self.organisations.join(", ")
+                self.organisations
+                    .iter()
+                    .chain(&self.projects)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
         } else {
             None
         }
     }
 
-    /// It may take the jobs of `organisation`.
-    fn serves(&self, organisation: &str) -> bool {
-        self.refusal(organisation).is_none()
+    /// It is reserved to some organisations or projects.
+    fn reserved(&self) -> bool {
+        !self.organisations.is_empty() || !self.projects.is_empty()
+    }
+
+    /// It may take the jobs of `project`.
+    fn serves(&self, project: &str) -> bool {
+        self.refusal(project).is_none()
     }
 
     /// Some jobs are not for it.
     fn restricted(&self) -> bool {
-        self.paused || self.noncompliant.is_some() || !self.organisations.is_empty()
+        self.paused || self.noncompliant.is_some() || self.reserved()
     }
 
     fn row(&self) -> AgentRow {
         AgentRow {
+            projects: self.projects.clone(),
             id: self.id.clone(),
             seq: self.seq,
             name: self.name.clone(),
@@ -887,6 +902,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             online: true,
             stored: true,
             organisations: row.organisations,
+            projects: row.projects,
             seq: row.seq,
             paused: row.paused,
             noncompliant: None,
@@ -1995,7 +2011,8 @@ impl Inner {
                 .unzip()
         };
         let (real, simulated) = (slots(false), slots(true));
-        // With a machine reserved to some organisations, a need is placed once for each.
+        // With a machine reserved to some organisations or projects, a need is placed
+        // once for each project.
         let reserved = self.agents.iter().any(Agent::restricted);
         let mut placed: Vec<(bool, Need, String, (Placement, bool))> = Vec::new();
         let running = running_by_organisation(&self.pipelines);
@@ -2004,7 +2021,7 @@ impl Inner {
                 continue;
             }
             let organisation = if reserved {
-                runix_auth::organisation_of(&pipeline.source.repository)
+                runix_auth::project_of(&pipeline.source.repository)
             } else {
                 String::new()
             };
@@ -2335,6 +2352,30 @@ async fn register(
         }
     }
     organisations.sort();
+    // The projects it is reserved to: paths of repositories, `acme/api`, each once.
+    let mut projects = Vec::new();
+    for p in &request.projects {
+        let p = runix_auth::project_of(p);
+        let parts: Vec<&str> = p.split('/').collect();
+        if parts.len() < 2
+            || parts.iter().any(|part| {
+                part.is_empty()
+                    || !part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            })
+        {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("`{p}` is not a project: the path of a repository, as acme/api"),
+            )
+            .into_response();
+        }
+        if !projects.contains(&p) {
+            projects.push(p);
+        }
+    }
+    projects.sort();
     // Its tags, as its owner gave them: each once.
     let mut request = request;
     request.profile.tags = match runix_runner_agent::tags(&request.profile.tags) {
@@ -2363,6 +2404,7 @@ async fn register(
         online: true,
         stored: false,
         organisations,
+        projects,
         seq,
         paused: false,
         noncompliant: None,
@@ -2517,7 +2559,7 @@ async fn next(
     let agents: Vec<&Agent> = order.iter().map(|&i| &inner.agents[i]).collect();
     let reserved = agents.iter().any(|a| a.restricted());
     // A need already placed in this request is placed once, with the same knowledge (for
-    // each organisation, with a machine reserved to some).
+    // each project, with a machine reserved to some organisations or projects).
     let mut placed: Vec<(Need, runix_scheduler::Known, String, Placement)> = Vec::new();
     // A pipeline whose every job is done, or paused, has nothing to hand out. The
     // pipelines of a higher priority first; between equals, the oldest first.
@@ -2527,10 +2569,10 @@ async fn next(
     by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
     let running = running_by_organisation(&inner.pipelines);
     for p in by_priority {
-        // A machine reserved to some organisations runs their jobs only; the others are
-        // placed among the machines that may run them.
+        // A machine reserved to some organisations or projects runs their jobs only;
+        // the others are placed among the machines that may run them.
         let organisation = if reserved {
-            runix_auth::organisation_of(&inner.pipelines[p].source.repository)
+            runix_auth::project_of(&inner.pipelines[p].source.repository)
         } else {
             String::new()
         };
@@ -4356,6 +4398,7 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
 /// An agent, as the API shows it.
 pub(crate) fn agent_view(a: &Agent, now: Instant) -> AgentView {
     AgentView {
+        projects: a.projects.clone(),
         id: a.id.clone(),
         name: a.name.clone(),
         execution: a.profile.machine.execution.clone(),

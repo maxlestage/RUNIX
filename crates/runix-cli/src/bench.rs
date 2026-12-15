@@ -228,6 +228,7 @@ fn register(
         let mut client = runix_runner::Client::new(url);
         let t = Instant::now();
         let done = client.register(&Register {
+            projects: Vec::new(),
             token: token.to_owned(),
             name: format!("bench-{i:04}"),
             capacity: 4,

@@ -30,6 +30,7 @@ fn an_agent_waits_for_a_server_that_starts_after_it() {
     let work = temp("work");
     let profile = runix_runner_agent::detect(&work);
     let config = runix_runner::Config {
+        projects: Vec::new(),
         server: server.clone(),
         token: TOKEN.into(),
         name: "early-agent".into(),

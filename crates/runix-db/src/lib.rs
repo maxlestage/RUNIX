@@ -34,6 +34,8 @@ pub struct AgentRow {
     pub capacity: usize,
     /// The organisations it is reserved to; none when it is shared.
     pub organisations: Vec<String>,
+    /// The projects it is reserved to (`acme/api`), as it is to its organisations.
+    pub projects: Vec<String>,
     /// It takes no new job.
     pub paused: bool,
     /// When it was revoked (seconds since the epoch): it is refused.
@@ -293,12 +295,12 @@ impl Db {
             "INSERT INTO agents
                  (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
                   revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
-                  certificate_sha256)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                  certificate_sha256, projects)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
                  capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
                  presence = $10, previous_sha256 = $11, renewed_at = $12,
-                 left_by_itself = $13, certificate_sha256 = $14",
+                 left_by_itself = $13, certificate_sha256 = $14, projects = $15",
         )
         .bind(&agent.id)
         .bind(int(agent.seq))
@@ -314,6 +316,7 @@ impl Db {
         .bind(agent.renewed_at.map(int))
         .bind(agent.left)
         .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
+        .bind(Json(&agent.projects))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -324,7 +327,7 @@ impl Db {
         let rows = sqlx::query(
             "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
                     revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
-                    certificate_sha256
+                    certificate_sha256, projects
              FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
@@ -355,6 +358,7 @@ impl Db {
                     profile: decode("profile", row.try_get("profile")?)?,
                     capacity: usize::try_from(row.try_get::<i32, _>("capacity")?).unwrap_or(1),
                     organisations: decode("organisations", row.try_get("organisations")?)?,
+                    projects: decode("projects", row.try_get("projects")?)?,
                     paused: row.try_get("paused")?,
                     revoked_at: row
                         .try_get::<Option<i64>, _>("revoked_at")?

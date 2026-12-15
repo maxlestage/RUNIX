@@ -192,6 +192,7 @@ fn only_artifacts_whose_signature_holds_are_served_and_released() {
     let work = temp("work");
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.clone(),
             token: TOKEN.into(),
             name: "builder".into(),

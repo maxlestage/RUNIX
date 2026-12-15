@@ -167,6 +167,7 @@ fn reports_sent_again_are_received_once() {
             name: "builder".into(),
             capacity: 1,
             organisations: Vec::new(),
+            projects: Vec::new(),
             profile: Profile {
                 tags: Vec::new(),
                 machine: Machine {
@@ -287,6 +288,7 @@ fn a_job_survives_its_server_stopping_and_coming_back() {
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
+            projects: Vec::new(),
         };
         let profile = runix_runner_agent::detect(&work);
         let stop = stop.clone();
@@ -524,6 +526,7 @@ fn an_agent_stopped_while_its_server_is_away_delivers_its_result_when_it_starts_
         poll: Duration::from_millis(50),
         keep: false,
         organisations: Vec::new(),
+        projects: Vec::new(),
     };
     let profile = runix_runner_agent::detect(&work);
     let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

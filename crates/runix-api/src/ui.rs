@@ -1317,10 +1317,16 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             } else {
                 a.profile.pools.join(", ")
             };
-            let reserved = if a.organisations.is_empty() {
+            let reserved: Vec<&str> = a
+                .organisations
+                .iter()
+                .chain(&a.projects)
+                .map(String::as_str)
+                .collect();
+            let reserved = if reserved.is_empty() {
                 String::new()
             } else {
-                format!(" · reserved to {}", a.organisations.join(", "))
+                format!(" · reserved to {}", reserved.join(", "))
             };
             let _ = write!(
                 body,

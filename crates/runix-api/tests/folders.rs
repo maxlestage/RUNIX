@@ -166,6 +166,7 @@ fn run(server: &str, id: u64, name: &str) -> String {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
+            projects: Vec::new(),
             server: server.to_owned(),
             token: TOKEN.into(),
             name: name.into(),
@@ -696,6 +697,7 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
     let mut agent = runix_runner::Client::new(&server);
     agent
         .register(&protocol::Register {
+            projects: Vec::new(),
             token: TOKEN.into(),
             name: "sealed".into(),
             capacity: 1,
