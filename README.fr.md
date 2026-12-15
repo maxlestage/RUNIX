@@ -19,7 +19,7 @@ cycle de vie d'un logiciel : du commit à la compilation, aux tests, à la sécu
 artefacts et au déploiement. Une alternative indépendante à GitHub Actions et GitLab CI,
 avec une architecture distribuée, des runners autonomes et une interface professionnelle.
 
-Le projet est en développement (phase 01 sur 12). Ce dépôt contient **la plateforme**,
+Le projet est en développement : chacune des douze phases de sa feuille de route est en cours. Ce dépôt contient **la plateforme**,
 une crate par composant, et **son site de présentation** : ce qu'est RUNIX, ses vingt-neuf modules, son laboratoire de simulation, son architecture et sa feuille
 de route.
 

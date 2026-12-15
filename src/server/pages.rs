@@ -462,9 +462,9 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                                     p().class("badge")
                                         .child(span().class("badge__dot"))
                                         .child(span().text(ctx.t(L(
-                                            "In development · phase 01 of 12",
-                                            "En développement · phase 01 sur 12",
-                                            "En desarrollo · fase 01 de 12",
+                                            "In development · 12 phases under way",
+                                            "En développement · 12 phases en cours",
+                                            "En desarrollo · 12 fases en curso",
                                         )))),
                                 ),
                         )
@@ -1018,8 +1018,8 @@ pub fn roadmap(ctx: &Ctx<'_>) -> Page {
         "RUNIX no entrega cien funciones de golpe. Cada fase es un bloque verificable antes de empezar el siguiente.",
     ));
     let phases = ROADMAP.iter().enumerate().map(|(i, phase)| {
-        let mut item = li()
-            .class("phase")
+        // Each phase is under way: none is said to be finished.
+        li().class("phase is-current")
             .attr("data-reveal", if i % 2 == 0 { "left" } else { "right" })
             .child(span().class("phase__dot").attr("aria-hidden", "true"))
             .child(
@@ -1028,15 +1028,12 @@ pub fn roadmap(ctx: &Ctx<'_>) -> Page {
                     .child(span().class("phase__num").text(format!("{:02}", i + 1)))
                     .child(h2().text(ctx.t(phase.title)))
                     .child(chips("", phase.items.iter().map(|item| ctx.t(*item)))),
-            );
-        if i == 0 {
-            item = item.class("is-current").child(
+            )
+            .child(
                 p().class("badge phase__now")
                     .child(span().class("badge__dot"))
                     .child(span().text(ctx.t(L("In progress", "En cours", "En curso")))),
-            );
-        }
-        item
+            )
     });
     let content = main()
         .class("page")

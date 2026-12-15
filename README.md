@@ -19,7 +19,7 @@ piece of software: from the commit to the build, the tests, the security checks,
 artifacts and the deployment. An independent alternative to GitHub Actions and GitLab
 CI, with a distributed architecture, autonomous runners and a professional interface.
 
-The project is in development (phase 01 of 12). This repository holds **the platform**,
+The project is in development: each of the twelve phases of its roadmap is under way. This repository holds **the platform**,
 one crate per component, and **its presentation website**: what RUNIX is, its twenty-nine modules, its simulation lab, its architecture and its roadmap.
 
 ## The platform
