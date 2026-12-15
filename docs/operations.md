@@ -433,7 +433,11 @@ Each job gets a fresh clone of its source, with the plugins of the project in it
 (`.runix/plugins`); the plugins of the machine are those of the folders of
 `RUNIX_PLUGIN_PATH` in the environment of the agent (see
 [workflows](workflow.md#plugins)). While the server does not answer, the agent keeps running its jobs and keeps their lines and
-results, then delivers them, once, when the server is back.
+results, then delivers them, once, when the server is back. An agent that keeps its
+identity also keeps each result the server does not have yet in `queue/` of its working
+folder, with its lines and its artifacts: stopped while the server is away, it delivers
+them when it starts again, and forgets them once the server has them, or has given the
+job to another agent after `--offline-after`.
 
 A job with `network: restricted` reaches only the hosts it names, and nothing inside:
 an address of a private network, of the loopback, link-local (the metadata of a cloud,
