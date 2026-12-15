@@ -174,6 +174,7 @@ fn a_mac_agent_runs_xctest_on_a_real_ios_simulator() {
         poll: Duration::from_millis(100),
         keep: false,
         organisations: Vec::new(),
+        projects: Vec::new(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
