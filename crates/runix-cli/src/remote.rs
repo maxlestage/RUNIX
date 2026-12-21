@@ -2505,6 +2505,69 @@ pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
     }
 }
 
+/// `runix artifacts check`: the artifact store reconciled with the database.
+pub fn check_store(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let answer = match calls.get(protocol::ARTIFACTS_CHECK) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let checked: protocol::StoreCheck = match serde_json::from_str(&answer) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!("{answer}");
+    } else {
+        if checked.problems.is_empty() {
+            println!(
+                "{} {} file{} referenced, every one there and as its SHA-256 says",
+                paint.ok("✓"),
+                checked.files,
+                if checked.files == 1 { "" } else { "s" }
+            );
+        } else {
+            eprintln!(
+                "{} {} of the {} files referenced are not as they were received:",
+                paint.err("✗"),
+                checked.problems.len(),
+                checked.files
+            );
+            for problem in &checked.problems {
+                eprintln!(
+                    "  {} {}: {}",
+                    problem.state,
+                    &problem.sha256[..problem.sha256.len().min(12)],
+                    problem.detail
+                );
+                for user in &problem.used_by {
+                    eprintln!("    used by {user}");
+                }
+            }
+        }
+        println!(
+            "{} {} file{} nothing references ({} bytes): the next collection deletes them, after their grace period",
+            paint.dim("·"),
+            checked.unreferenced,
+            if checked.unreferenced == 1 { "" } else { "s" },
+            checked.unreferenced_bytes
+        );
+    }
+    if checked.problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 /// `runix audit --server …`: the last actions on a server.
 /// What `runix audit` asks for.
 pub struct AuditQuery {

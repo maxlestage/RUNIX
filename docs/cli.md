@@ -322,6 +322,7 @@ runix server status
 runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
 runix artifacts collect --server http://127.0.0.1:7878
+runix artifacts check --server http://127.0.0.1:7878
 runix artifacts list --project acme/app --branch main --name dist --per-page 5 --server http://127.0.0.1:7878
 runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
