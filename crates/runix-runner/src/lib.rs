@@ -1246,8 +1246,14 @@ fn serve_agent(
                     .lock()
                     .map(|mut l| std::mem::take(&mut *l))
                     .unwrap_or_default();
+                // The jobs it runs, and those that ended whose result the server does
+                // not have yet: none of them is an orphan.
                 let beat = client.heartbeat_with(
-                    running.keys().copied().collect(),
+                    running
+                        .keys()
+                        .copied()
+                        .chain(ended.iter().map(|e| e.task))
+                        .collect(),
                     Some(machine),
                     log.clone(),
                 );

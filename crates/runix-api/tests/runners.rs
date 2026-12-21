@@ -350,6 +350,107 @@ fn a_runner_reserved_to_a_group_of_projects_takes_theirs_only() {
     assert_eq!(agents[0].projects, ["acme/mobile/*"]);
 }
 
+#[test]
+fn a_job_its_agent_no_longer_runs_is_given_back() {
+    let server = start();
+    let box_ = register(&server, "box", 2, &[]).unwrap();
+    let submit_with = |workflow: &str| -> u64 {
+        let submitted: Submitted = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(Submit {
+                workflow: workflow.into(),
+                source: Source {
+                    repository: "https://github.com/acme/app.git".into(),
+                    revision: "abc123".into(),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            })
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        submitted.pipeline
+    };
+    // One job may run again when its runner is lost, the other not.
+    let again = submit_with(
+        "jobs:\n  build:\n    runner: linux\n    retry: { max: 1, on: [runner_lost] }\n    steps: [{ run: 'true' }]\n",
+    );
+    let once = submit_with("jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n");
+    let first = box_.next().unwrap().expect("a job");
+    let second = box_.next().unwrap().expect("another job");
+    let (kept, lost) = if first.task.pipeline == again {
+        (second.task, first.task)
+    } else {
+        (first.task, second.task)
+    };
+    assert_eq!(lost.pipeline, again);
+    assert_eq!(kept.pipeline, once);
+    let state = |id: u64| -> PipelineView { get(&server, &format!("/api/v1/pipelines/{id}")) };
+
+    // Its heartbeats list one of them only (it restarted while running the other, say).
+    // Twice is not yet enough: a heartbeat may cross the answer that gave a job.
+    for _ in 0..2 {
+        box_.heartbeat(vec![kept], None).unwrap();
+    }
+    assert_eq!(state(again).jobs[0].state, protocol::JobState::Running);
+    box_.heartbeat(vec![kept], None).unwrap();
+    // The third time, an orphan: back in the queue, as its retry allows, and said.
+    let view = state(again);
+    assert_eq!(view.jobs[0].state, protocol::JobState::Queued, "{view:?}");
+    assert_eq!(view.jobs[0].agent, None);
+    let log: String = http()
+        .get(format!("{server}/api/v1/pipelines/{again}/jobs/0/log"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        log.contains(
+            "agent box no longer runs it (it restarted, or lost it): the job goes back to the queue"
+        ),
+        "{log}"
+    );
+    // The one it still runs is still its own.
+    assert_eq!(state(once).jobs[0].state, protocol::JobState::Running);
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(agents[0].running, 1);
+    // Taken again, as a second attempt.
+    let taken = box_.next().unwrap().expect("the orphan, again");
+    assert_eq!(taken.task, lost);
+    assert_eq!(state(again).jobs[0].attempts, 2);
+
+    // Without a retry, an orphan is unavailable, and says why.
+    for _ in 0..3 {
+        box_.heartbeat(vec![lost], None).unwrap();
+    }
+    let view = state(once);
+    assert_eq!(
+        view.jobs[0].state,
+        protocol::JobState::Done(runix_executor::Status::Unavailable(
+            "agent box no longer runs it (it restarted, or lost it)".into()
+        )),
+        "{view:?}"
+    );
+    let log: String = http()
+        .get(format!("{server}/api/v1/agents/box/log"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        log.contains("1 job(s) it no longer runs (it restarted, or lost them): given back"),
+        "{log}"
+    );
+}
+
 /// `POST /api/v1/agents/{agent}/{action}`, or `DELETE /api/v1/agents/{agent}`.
 fn manage(server: &str, token: &str, agent: &str, action: &str) -> (u16, String) {
     let request = if action == "revoke" {

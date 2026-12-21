@@ -45,6 +45,11 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   about in the last hour (an agent may be about to report them).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
+- **Orphan jobs**: each heartbeat lists the jobs the agent runs, and those that ended
+  whose result the server does not have yet. A job given to an agent that three
+  heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
+  orphan: it goes back to the queue as above, or ends unavailable (`agent box no longer
+  runs it (it restarted, or lost it)`), and the log of the agent says so.
 - **The secrets of the agents** are renewed every `--renew-agent-credentials` (24h by
   default; `never`): each agent asks for a new one between two jobs, keeps it, then uses
   it; the server keeps only their SHA-256 and refuses the one before as soon as the new
