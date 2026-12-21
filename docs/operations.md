@@ -451,6 +451,13 @@ folder, with its lines and its artifacts: stopped while the server is away, it d
 them when it starts again, and forgets them once the server has them, or has given the
 job to another agent after `--offline-after`.
 
+A pipeline is never made twice by a request sent again: `runix pipeline submit` sends
+an `Idempotency-Key` of its own and, when the server cannot be reached, sends the same
+request again after 1 s, then 2 s, with that key. The server answers a request it has
+seen with the pipeline it made (`Idempotent-Replayed: true`), refuses the key for
+another request (422), and keeps the keys a day, in PostgreSQL over a restart. Any
+client may do the same (see [the API](api.md)).
+
 A job with `network: restricted` reaches only the hosts it names, and nothing inside:
 an address of a private network, of the loopback, link-local (the metadata of a cloud,
 `169.254.169.254`) is refused, even when a name it allows resolves to it. The agent, not

@@ -47,6 +47,20 @@ pub struct AgentRow {
     pub presence: Vec<(u64, u64)>,
 }
 
+/// The `Idempotency-Key` of a request that created a pipeline, as it is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdempotencyKey {
+    /// Who sent it: the name of its token.
+    pub caller: String,
+    pub key: String,
+    /// SHA-256 of the request.
+    pub request: [u8; 32],
+    pub pipeline: u64,
+    pub jobs: usize,
+    /// Seconds since 1970.
+    pub created_at: u64,
+}
+
 /// A pipeline, as it is kept.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineRow {
@@ -1287,6 +1301,61 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Keeps the key of a request that created a pipeline, and forgets those made
+    /// before `forget_before` (seconds since 1970).
+    pub async fn save_idempotency_key(
+        &self,
+        key: &IdempotencyKey,
+        forget_before: u64,
+    ) -> Result<(), Error> {
+        sqlx::query("DELETE FROM idempotency_keys WHERE created_at < $1")
+            .bind(int(forget_before))
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO idempotency_keys
+                 (caller, key, request_sha256, pipeline, jobs, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (caller, key) DO NOTHING",
+        )
+        .bind(&key.caller)
+        .bind(&key.key)
+        .bind(key.request.as_slice())
+        .bind(int(key.pipeline))
+        .bind(int32(key.jobs))
+        .bind(int(key.created_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The keys of the requests that created a pipeline since `since` (seconds since
+    /// 1970).
+    pub async fn idempotency_keys(&self, since: u64) -> Result<Vec<IdempotencyKey>, Error> {
+        let rows = sqlx::query(
+            "SELECT caller, key, request_sha256, pipeline, jobs, created_at
+             FROM idempotency_keys WHERE created_at >= $1",
+        )
+        .bind(int(since))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let request: Vec<u8> = row.try_get("request_sha256")?;
+                Ok(IdempotencyKey {
+                    caller: row.try_get("caller")?,
+                    key: row.try_get("key")?,
+                    request: request
+                        .try_into()
+                        .map_err(|_| Error::Decode("request_sha256: not 32 bytes".into()))?,
+                    pipeline: u64::try_from(row.try_get::<i64, _>("pipeline")?).unwrap_or(0),
+                    jobs: usize::try_from(row.try_get::<i32, _>("jobs")?).unwrap_or(0),
+                    created_at: u64::try_from(row.try_get::<i64, _>("created_at")?).unwrap_or(0),
+                })
+            })
+            .collect()
     }
 
     /// The quotas changed while the server ran, by organisation: none for no quota.

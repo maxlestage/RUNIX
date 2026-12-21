@@ -817,10 +817,36 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
     if let Some(json) = options.simulate {
         return simulate(&server, &token, &request, json, paint);
     }
-    let response = http()
-        .post(format!("{server}{}", protocol::PIPELINES))
-        .header("Authorization", format!("Bearer {token}"))
-        .send_json(&request);
+    // A key of its own: sent again after a network error, the request gets the pipeline
+    // it made, never a second one.
+    let key = runix_cache::sha256(
+        format!(
+            "{}:{}:{:?}",
+            std::process::id(),
+            serde_json::to_string(&request).unwrap_or_default(),
+            std::time::SystemTime::now()
+        )
+        .as_bytes(),
+    );
+    let mut tries = 0;
+    let response = loop {
+        tries += 1;
+        let response = http()
+            .post(format!("{server}{}", protocol::PIPELINES))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Idempotency-Key", &key)
+            .send_json(&request);
+        match response {
+            Err(e) if tries < SUBMIT_TRIES => {
+                println!(
+                    "{} cannot reach {server} ({e}): sent again, with the same Idempotency-Key",
+                    paint.wrap("33", "!")
+                );
+                std::thread::sleep(Duration::from_secs(1 << (tries - 1)));
+            }
+            response => break response,
+        }
+    };
     let submitted: Submitted = match response {
         Ok(mut r) if r.status() == 200 => match r.body_mut().read_json() {
             Ok(s) => s,
@@ -854,6 +880,10 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
     }
     follow(&server, &token, submitted.pipeline, paint)
 }
+
+/// How many times `runix pipeline submit` sends its request when the server cannot be
+/// reached: after 1 s, then 2 s.
+const SUBMIT_TRIES: u32 = 3;
 
 /// Prints each job as its state changes, until the pipeline ends.
 fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {

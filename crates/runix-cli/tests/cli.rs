@@ -5408,6 +5408,60 @@ fn an_agent_reserved_to_a_project_says_so() {
     drop(server);
 }
 
+#[test]
+fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
+    let dir = folder("submit-again");
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo built\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    // A port nothing listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let started = std::time::Instant::now();
+    let out = bin()
+        .args(["pipeline", "submit", "--server"])
+        .arg(format!("http://127.0.0.1:{port}"))
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", "a-token-0123456789")
+        .output()
+        .unwrap();
+    let (said, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{said}{err}");
+    // Three tries, after 1 s then 2 s, then it gives up.
+    assert_eq!(
+        said.matches("sent again, with the same Idempotency-Key")
+            .count(),
+        2,
+        "{said}"
+    );
+    assert!(
+        err.contains(&format!("cannot reach http://127.0.0.1:{port}")),
+        "{err}"
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_secs(3));
+}
+
 /// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
 struct Authority {
     params: rcgen::CertificateParams,
