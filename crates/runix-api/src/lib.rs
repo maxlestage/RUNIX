@@ -33,6 +33,7 @@ mod forge;
 mod generic;
 mod guard;
 mod hooks;
+mod idempotency;
 mod invitations;
 mod lab;
 mod levels;
@@ -791,6 +792,9 @@ struct Server {
     oidc: std::sync::Mutex<Vec<oidc::Pending>>,
     /// The sign-ins begun at GitHub.
     github: std::sync::Mutex<Vec<github::Pending>>,
+    /// The `Idempotency-Key` of the requests that created a pipeline; held while one
+    /// with a key is answered, so the same request sent twice at once makes one.
+    idempotent: Mutex<idempotency::Keys>,
 }
 
 type Shared = Arc<Server>;
@@ -865,6 +869,7 @@ pub fn router(config: Config) -> Router {
         rules: std::sync::RwLock::new(policies::Rules::of(&config.policy)),
         oidc: Default::default(),
         github: Default::default(),
+        idempotent: Default::default(),
         config,
     })
 }
@@ -987,6 +992,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     }
     let teams = db.teams().await?;
     let projects = db.projects().await?;
+    let idempotent = idempotency::loaded(db.idempotency_keys(idempotency::since()).await?);
     let schedules = cron::loaded(db.schedules().await?);
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
@@ -1137,6 +1143,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         rules: std::sync::RwLock::new(rules),
         oidc: Default::default(),
         github: Default::default(),
+        idempotent: Mutex::new(idempotent),
     }))
 }
 
@@ -3326,6 +3333,26 @@ async fn submit(
         )
         .into_response();
     }
+    // A request sent again with its key gets the pipeline it made; the keys are held
+    // until this one is answered.
+    let key = match idempotency::key(&headers) {
+        Ok(key) => key,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&request).unwrap_or_default()).into();
+    let mut keys = match &key {
+        Some(key) => {
+            let keys = server.idempotent.lock().await;
+            match idempotency::seen(&keys, &who.name, key, &digest) {
+                Some(Ok(answer)) => {
+                    return ([(idempotency::REPLAYED, "true")], Json(answer)).into_response();
+                }
+                Some(Err(refusal)) => return refusal.into_response(),
+                None => Some(keys),
+            }
+        }
+        None => None,
+    };
     let workflow = match runix_workflow::parse(&request.workflow) {
         Ok(w) => w,
         Err(e) => {
@@ -3354,11 +3381,20 @@ async fn submit(
             origin,
         )
         .await;
-    let mut response = Json(Submitted {
+    let answer = Submitted {
         pipeline: id,
         jobs: count,
-    })
-    .into_response();
+    };
+    if let (Some(key), Some(keys)) = (&key, keys.as_mut()) {
+        let row = idempotency::keep(keys, &who.name, key, digest, &answer);
+        if let Some(db) = &server.db
+            && let Err(e) = db.save_idempotency_key(&row, idempotency::since()).await
+        {
+            tracing::warn!("the Idempotency-Key of pipeline #{id} is not kept: {e}");
+        }
+    }
+    drop(keys);
+    let mut response = Json(answer).into_response();
     response
         .extensions_mut()
         .insert(guard::Object(format!("pipeline {id}")));

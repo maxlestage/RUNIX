@@ -619,3 +619,126 @@ fn an_agent_stopped_while_its_server_is_away_delivers_its_result_when_it_starts_
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 }
+
+/// `POST /api/v1/pipelines` with an `Idempotency-Key`: what it answers (status, body,
+/// whether the answer is given again).
+fn submit_with_key(server: &str, key: &str, branch: Option<&str>) -> (u16, String, Option<String>) {
+    let mut answer = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Idempotency-Key", key)
+        .send_json(Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo built\n"
+                .into(),
+            source: Source {
+                repository: "https://github.com/acme/app.git".into(),
+                revision: "main".into(),
+            },
+            branch: branch.map(str::to_owned),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    let replayed = answer
+        .headers()
+        .get("idempotent-replayed")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    (
+        answer.status().as_u16(),
+        answer.body_mut().read_to_string().unwrap(),
+        replayed,
+    )
+}
+
+fn pipelines(server: &str) -> usize {
+    http()
+        .get(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json::<Vec<serde_json::Value>>()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn a_request_sent_again_with_its_key_makes_one_pipeline_even_after_a_restart() {
+    let postgres = runix_db::scratch::Postgres::start().ok();
+    if postgres.is_none() && std::env::var_os("RUNIX_REQUIRE_POSTGRES").is_some() {
+        panic!("no PostgreSQL in Docker here");
+    }
+    let database = postgres.as_ref().map(|p| p.url.as_str());
+    let (address, first) = start_at("127.0.0.1:0", database);
+    let server = format!("http://{address}");
+
+    // Sent, then sent again: the same pipeline, said to be an answer given again.
+    let (status, body, replayed) = submit_with_key(&server, "retry-1", Some("main"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(replayed, None);
+    let made: Submitted = serde_json::from_str(&body).unwrap();
+    let (status, again, replayed) = submit_with_key(&server, "retry-1", Some("main"));
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(replayed.as_deref(), Some("true"));
+    let again: Submitted = serde_json::from_str(&again).unwrap();
+    assert_eq!((again.pipeline, again.jobs), (made.pipeline, made.jobs));
+    assert_eq!(pipelines(&server), 1);
+
+    // The same key for another request is refused; a bad key too.
+    let (status, body, _) = submit_with_key(&server, "retry-1", Some("other"));
+    assert_eq!(status, 422, "{body}");
+    assert!(
+        body.contains(&format!(
+            "the Idempotency-Key `retry-1` was used for another request (pipeline {})",
+            made.pipeline
+        )),
+        "{body}"
+    );
+    let (status, body, _) = submit_with_key(&server, "two words", Some("main"));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("1 to 255 visible ASCII characters"), "{body}");
+    assert_eq!(pipelines(&server), 1);
+
+    // Sent twice at once with a new key: one pipeline.
+    let answers: Vec<Submitted> = std::thread::scope(|scope| {
+        let both: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| submit_with_key(&server, "at-once", Some("main"))))
+            .collect();
+        both.into_iter()
+            .map(|t| {
+                let (status, body, _) = t.join().unwrap();
+                assert_eq!(status, 200, "{body}");
+                serde_json::from_str(&body).unwrap()
+            })
+            .collect()
+    });
+    assert_eq!(answers[0].pipeline, answers[1].pipeline);
+    assert_eq!(pipelines(&server), 2);
+    // Without a key, each request is a pipeline of its own.
+    submit(
+        &server,
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo built\n",
+        &Source {
+            repository: "https://github.com/acme/app.git".into(),
+            revision: "main".into(),
+        },
+    );
+    assert_eq!(pipelines(&server), 3);
+
+    // On PostgreSQL, a server started again still knows the key.
+    let Some(database) = database else {
+        eprintln!("skipped the restart: no PostgreSQL in Docker here");
+        return;
+    };
+    drop(first);
+    let (address, _second) = start_at("127.0.0.1:0", Some(database));
+    let server = format!("http://{address}");
+    let (status, body, replayed) = submit_with_key(&server, "retry-1", Some("main"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(replayed.as_deref(), Some("true"));
+    let after: Submitted = serde_json::from_str(&body).unwrap();
+    assert_eq!(after.pipeline, made.pipeline);
+    assert_eq!(pipelines(&server), 3);
+}
