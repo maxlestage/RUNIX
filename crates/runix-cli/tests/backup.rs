@@ -20,6 +20,35 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
+/// Copies a folder, its files and folders.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The first file under a folder.
+fn first_file(dir: &Path) -> PathBuf {
+    let path = std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap_or_else(|| panic!("no file in {}", dir.display()))
+        .unwrap()
+        .path();
+    if path.is_dir() {
+        first_file(&path)
+    } else {
+        path
+    }
+}
+
 /// A server on the database, with its files in `data`.
 fn start(url: &str, data: &Path) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -249,6 +278,52 @@ fn a_server_moves_to_another_database_and_carries_on() {
     ]);
     assert!(ok, "{out}");
     assert!(out.contains("backup in"), "{out}");
+
+    // Checked without a database: sound as it was written.
+    let (ok, out) = runix(&["restore", "--check", "--input", backup.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert!(out.contains("is sound:"), "{out}");
+    assert!(out.contains("files as their SHA-256 say"), "{out}");
+    assert!(out.contains(" artifact files, "), "{out}");
+    assert!(out.contains("keys: secrets.key, signing.key"), "{out}");
+    // A copy damaged in three ways: a table with a row less, an artifact file changed,
+    // a file added. Each is named, and nothing is restored from it.
+    let damaged = temp("damaged");
+    std::fs::remove_dir_all(&damaged).unwrap();
+    copy(&backup, &damaged);
+    let pipelines = damaged.join("database/pipelines.jsonl");
+    let text = std::fs::read_to_string(&pipelines).unwrap();
+    let fewer: Vec<&str> = text.lines().skip(1).collect();
+    std::fs::write(&pipelines, fewer.join("\n")).unwrap();
+    let blob = first_file(&damaged.join("data/artifacts/blobs"));
+    std::fs::write(&blob, "tampered\n").unwrap();
+    std::fs::write(damaged.join("database/extra.jsonl"), "{}\n").unwrap();
+    let (ok, out) = runix(&["restore", "--check", "--input", damaged.to_str().unwrap()]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("is not sound (5 problems)"), "{out}");
+    assert!(out.contains("database/pipelines.jsonl: damaged"), "{out}");
+    assert!(
+        out.contains("database/pipelines.jsonl: 0 rows, 1 announced"),
+        "{out}"
+    );
+    assert!(out.contains("not what it is named after"), "{out}");
+    assert!(
+        out.contains("database/extra.jsonl: not in SHA256SUMS"),
+        "{out}"
+    );
+    let untouched = temp("untouched");
+    let (ok, out) = runix(&[
+        "restore",
+        "--database",
+        &second.url,
+        "--data",
+        untouched.to_str().unwrap(),
+        "--input",
+        damaged.to_str().unwrap(),
+    ]);
+    assert!(!ok && out.contains("is not sound"), "{out}");
+    assert_eq!(std::fs::read_dir(&untouched).unwrap().count(), 0);
+
     let restored = temp("data-b");
     let (ok, out) = runix(&[
         "restore",

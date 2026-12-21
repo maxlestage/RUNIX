@@ -266,6 +266,7 @@ applying any). Exit code 1 on a problem; `--json` for a tool.
 
 ```sh
 runix backup --database postgres://runix@db/runix --data /var/lib/runix --output /backups/runix-2026-12-02
+runix restore --check --input /backups/runix-2026-12-02
 runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --input /backups/runix-2026-12-02
 ```
 
@@ -277,6 +278,15 @@ schema of this version of RUNIX first (the backup of an older one restores into 
 tables added since stay empty), and into a folder without other keys; the sequences go
 on after the rows restored. Restored, the server carries on: the same pipelines, logs,
 artifacts, secrets, signed releases and audit trail.
+
+A backup carries the SHA-256 of each of its files (`SHA256SUMS`, as `sha256sum -c`
+reads it). `runix restore --check` checks one without a database and restores nothing:
+each file against its SHA-256 (missing, damaged, or added after the backup), each table
+against the rows its manifest announces, each artifact file against the SHA-256 it is
+named after; it says what it holds, or each problem, and fails. A restore checks the
+backup first and writes nothing from one that is not sound. A backup made before
+RUNIX wrote `SHA256SUMS` is still restored: its tables and artifact files are checked,
+and it says its files cannot be.
 
 ## Upgrades
 
