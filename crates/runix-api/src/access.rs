@@ -77,6 +77,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             "/api/v1/organisations/{name}/members" => Admin,
             // The log of the server: its own events, for those who run it.
             "/api/v1/system/log" | "/system" => Admin,
+            // Every file of every project, checked: for those who run the server.
+            protocol::ARTIFACTS_CHECK => Admin,
             _ => Read,
         });
     }

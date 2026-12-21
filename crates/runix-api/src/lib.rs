@@ -1480,6 +1480,7 @@ fn routes(server: Server) -> Router {
             access::check,
         ))
         .route(protocol::COLLECT, post(retention::collect_now))
+        .route(protocol::ARTIFACTS_CHECK, get(retention::check))
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
             guard::audit,

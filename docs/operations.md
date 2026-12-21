@@ -537,6 +537,14 @@ in the bucket is refused, never served. An agent does not send a file the bucket
 has, whichever node received it. The collection of files nothing references deletes them
 from the bucket too, and `GET /api/v1/health` says whether the bucket answers.
 
+`runix artifacts check` (an admin) reconciles the store with the database the other way:
+each file the pipelines, the releases and the kept folders reference is read again and
+checked against its SHA-256 (a copy lost or damaged in the folder is fetched again from
+the bucket, when there is one). Those still missing or damaged are named with what uses
+them (`#12 build/dist: bin/app`, `release 1.0.0: dist/app`), and it fails; it also says
+how many files nothing references, which the next collection deletes. `--json` for a
+tool.
+
 The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
 `registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a
 package missing from `--data/registry`, or that no longer has there the digest recorded

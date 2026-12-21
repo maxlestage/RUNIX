@@ -17,7 +17,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use runix_executor::Stream;
-use runix_runner::protocol::{Collection, Line};
+use runix_runner::protocol::{self, Collection, Line};
 use runix_workflow::Action;
 
 use crate::{Server, Shared};
@@ -255,6 +255,77 @@ pub(crate) fn schedule(server: Weak<Server>) {
             }
         }
     });
+}
+
+/// `GET /api/v1/artifacts/check`: the store reconciled with the database: each file
+/// referenced read again and checked against its SHA-256, what uses those missing or
+/// damaged, and how many files nothing references.
+pub(crate) async fn check(State(server): State<Shared>) -> Response {
+    // What uses each file, from the state as it is.
+    let mut used: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    {
+        let inner = server.inner.lock().await;
+        for pipeline in &inner.pipelines {
+            for (job, planned) in pipeline.jobs.iter().zip(&pipeline.plan.jobs) {
+                for artifact in &job.artifacts {
+                    for file in &artifact.files {
+                        used.entry(file.sha256.clone()).or_default().push(format!(
+                            "#{} {}/{}: {}",
+                            pipeline.id, planned.id, artifact.name, file.path
+                        ));
+                    }
+                }
+            }
+        }
+        for release in &inner.releases {
+            for asset in &release.assets {
+                used.entry(asset.sha256.clone()).or_default().push(format!(
+                    "release {}: {}/{}",
+                    release.version, asset.artifact, asset.path
+                ));
+            }
+        }
+    }
+    if let Ok(kept) = server.folders.lock() {
+        for sha in kept.files() {
+            used.entry(sha)
+                .or_default()
+                .push("a folder kept by the jobs".to_owned());
+        }
+    }
+    let store = server.store.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let mut answer = protocol::StoreCheck {
+            files: used.len(),
+            ..Default::default()
+        };
+        for (sha, users) in &used {
+            match store.checked(sha) {
+                Ok(_) => answer.sound += 1,
+                Err(e) => answer.problems.push(protocol::StoreProblem {
+                    sha256: sha.clone(),
+                    state: if e.kind() == std::io::ErrorKind::InvalidData {
+                        "damaged"
+                    } else {
+                        "missing"
+                    }
+                    .to_owned(),
+                    detail: e.to_string(),
+                    used_by: users.clone(),
+                }),
+            }
+        }
+        for (sha, size, _) in store.blobs().unwrap_or_default() {
+            if !used.contains_key(&sha) {
+                answer.unreferenced += 1;
+                answer.unreferenced_bytes += size;
+            }
+        }
+        answer
+    })
+    .await
+    .unwrap_or_default();
+    Json(answer).into_response()
 }
 
 /// `POST /api/v1/artifacts/collect`: a collection, now.

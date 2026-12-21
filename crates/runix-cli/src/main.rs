@@ -1133,6 +1133,21 @@ pub(crate) enum ArtifactsCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Reconcile the artifact store with the database: each file the pipelines, the
+    /// releases and the kept folders reference, read again and checked against its
+    /// SHA-256; those missing or damaged, with what uses them; the files nothing
+    /// references. Exit code 1 when one is missing or damaged. Needs `admin`.
+    Check {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Collect now (the server does every ten minutes): expire what is due, delete the
     /// files nothing references any more.
     Collect {
@@ -4955,6 +4970,14 @@ fn main() -> ExitCode {
         Command::Artifacts {
             command: ArtifactsCommand::Collect { server, token },
         } => remote::collect(&server, token, &paint),
+        Command::Artifacts {
+            command:
+                ArtifactsCommand::Check {
+                    json,
+                    server,
+                    token,
+                },
+        } => remote::check_store(&server, token, json, &paint),
         Command::Artifacts {
             command:
                 ArtifactsCommand::Download {

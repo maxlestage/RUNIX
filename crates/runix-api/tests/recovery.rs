@@ -615,7 +615,13 @@ fn an_agent_stopped_while_its_server_is_away_delivers_its_result_when_it_starts_
         "{:?}",
         said.lock().unwrap()
     );
-    assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0);
+    // The agent forgets its copy once the server has answered that it has the result,
+    // just after the server took it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(&queue).unwrap().count() > 0 {
+        assert!(Instant::now() < deadline, "the queue was never emptied");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 }

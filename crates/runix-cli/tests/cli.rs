@@ -5462,6 +5462,146 @@ fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
     assert!(started.elapsed() >= std::time::Duration::from_secs(3));
 }
 
+#[test]
+fn the_artifact_store_is_reconciled_with_what_the_database_references() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-store-check-token-0123456789";
+    let dir = folder("store-check");
+    let data = dir.join("server-data");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(&data)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let with_token = |args: &[&str], dir: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // A job keeps an artifact of two files, run by a real agent.
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  build:\n    runner: {os}\n    steps:\n      - run: mkdir out && echo first > out/a.txt && echo second > out/b.txt\n      - artifact: {{ upload: out, name: dist }}\n"
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let (code, out, err) = with_token(&["pipeline", "submit"], &app);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let out = bin()
+        .args([
+            "runner",
+            "run",
+            "--ephemeral",
+            "--name",
+            "box",
+            "--server",
+            &address,
+        ])
+        .arg("--work")
+        .arg(dir.join("work"))
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+
+    // Everything as it was received.
+    let (code, out, err) = with_token(&["artifacts", "check"], &dir);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("2 files referenced, every one there and as its SHA-256 says"),
+        "{out}"
+    );
+    assert!(out.contains("0 files nothing references"), "{out}");
+
+    // One file lost, one damaged, one nothing references: each said.
+    let blobs = data.join("artifacts/blobs");
+    let sha = |text: &str| runix_artifacts::sha256_of_bytes(text.as_bytes());
+    let at = |sha: &str| blobs.join(&sha[..2]).join(sha);
+    let (lost, damaged) = (sha("first\n"), sha("second\n"));
+    std::fs::remove_file(at(&lost)).unwrap();
+    std::fs::write(at(&damaged), "changed on disk\n").unwrap();
+    let stray = sha("stray\n");
+    std::fs::create_dir_all(at(&stray).parent().unwrap()).unwrap();
+    std::fs::write(at(&stray), "stray\n").unwrap();
+    let (code, out, err) = with_token(&["artifacts", "check"], &dir);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        err.contains("2 of the 2 files referenced are not as they were received"),
+        "{err}"
+    );
+    assert!(err.contains(&format!("missing {}", &lost[..12])), "{err}");
+    assert!(
+        err.contains(&format!("damaged {}", &damaged[..12])),
+        "{err}"
+    );
+    assert!(err.contains("used by #1 build/dist: a.txt"), "{err}");
+    assert!(err.contains("used by #1 build/dist: b.txt"), "{err}");
+    assert!(out.contains("1 file nothing references (6 bytes)"), "{out}");
+    let (code, json, err) = with_token(&["artifacts", "check", "--json"], &dir);
+    assert_eq!(code, Some(1), "{err}");
+    let checked: runix_runner::protocol::StoreCheck = serde_json::from_str(&json).unwrap();
+    assert_eq!((checked.files, checked.sound), (2, 0), "{json}");
+    let mut states: Vec<(&str, &str)> = checked
+        .problems
+        .iter()
+        .map(|p| (p.sha256.as_str(), p.state.as_str()))
+        .collect();
+    states.sort();
+    let mut expected = vec![(lost.as_str(), "missing"), (damaged.as_str(), "damaged")];
+    expected.sort();
+    assert_eq!(states, expected);
+    drop(server);
+}
+
 /// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
 struct Authority {
     params: rcgen::CertificateParams,

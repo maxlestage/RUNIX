@@ -1078,6 +1078,38 @@ pub fn deployment(id: u64) -> String {
 /// the faults of RUNIX LAB, on a server started with `--lab` only.
 pub const FAULTS: &str = "/api/v1/lab/faults";
 
+/// `GET`: the files of the artifact store checked against what the database references
+/// (a [`StoreCheck`]): each file the pipelines, the releases and the kept folders use,
+/// read again and checked against its SHA-256.
+pub const ARTIFACTS_CHECK: &str = "/api/v1/artifacts/check";
+
+/// The artifact store reconciled with what the database references.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreCheck {
+    /// The files referenced (each SHA-256 once).
+    pub files: usize,
+    /// Those there, and as their SHA-256 says (fetched again from the bucket when the
+    /// folder lost or damaged one the bucket has).
+    pub sound: usize,
+    /// Those missing or damaged, with what uses them.
+    pub problems: Vec<StoreProblem>,
+    /// The files nothing references: the next collection deletes them, once their grace
+    /// period is over.
+    pub unreferenced: usize,
+    pub unreferenced_bytes: u64,
+}
+
+/// A file referenced that the store cannot give as it was received.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreProblem {
+    pub sha256: String,
+    /// `missing` or `damaged`.
+    pub state: String,
+    pub detail: String,
+    /// What uses it: `#12 build/dist: bin/app`, `release 1.0.0: app.tar.gz`.
+    pub used_by: Vec<String>,
+}
+
 /// `POST`: collect the artifacts now: expire what is due, delete the files nothing
 /// references (a [`Collection`]).
 pub const COLLECT: &str = "/api/v1/artifacts/collect";
