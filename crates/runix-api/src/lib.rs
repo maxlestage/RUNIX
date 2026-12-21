@@ -329,6 +329,9 @@ struct Agent {
     profile: Profile,
     capacity: usize,
     running: Vec<Task>,
+    /// The jobs given to it that its last heartbeats did not list, and how many in a
+    /// row: an orphan at [`ORPHAN_AFTER`].
+    unseen: std::collections::HashMap<Task, u32>,
     last_seen: Instant,
     online: bool,
     /// Written to the database.
@@ -903,6 +906,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             profile: row.profile,
             capacity: row.capacity,
             running: Vec::new(),
+            unseen: Default::default(),
             // Seen now: an agent that does not come back is lost after the usual delay.
             last_seen: now,
             online: true,
@@ -1953,42 +1957,81 @@ impl Inner {
             }
         }
         for (task, name) in lost {
-            let Some(pipeline) = self.pipeline(task.pipeline) else {
-                continue;
-            };
-            let planned = &pipeline.plan.jobs[task.job];
-            let job = &mut pipeline.jobs[task.job];
-            if job.state != JobState::Running {
-                continue;
-            }
-            let again = planned.retry.as_ref().is_some_and(|r| {
-                (r.on.is_empty() || r.on.contains(&RetryReason::RunnerLost))
-                    && job.attempts <= r.max
-            });
-            let text = if again {
-                job.state = JobState::Queued;
-                job.agent = None;
-                job.agent_id = None;
-                job.queued_at = Some(std::time::Instant::now());
-                job.queued = Some(SystemTime::now());
-                job.started = None;
-                format!("agent {name} stopped answering: the job goes back to the queue")
-            } else {
-                job.state = JobState::Done(Status::Unavailable(format!(
-                    "agent {name} stopped answering"
-                )));
-                format!("agent {name} stopped answering")
-            };
-            job.log.push(Line {
-                stream: Stream::Runix,
-                text,
-                at: None,
-            });
-            settle(pipeline);
+            self.give_back(task, &format!("agent {name} stopped answering"));
         }
         // The reasons jobs wait are said where they are read (explain): not here, at
         // every request of every agent, where they would cost the most.
         deploys::progress(self);
+    }
+
+    /// A job its agent lost (`why`): back in the queue when its retry policy allows it
+    /// (`runner_lost`), or unavailable.
+    fn give_back(&mut self, task: Task, why: &str) {
+        let Some(pipeline) = self.pipeline(task.pipeline) else {
+            return;
+        };
+        let planned = &pipeline.plan.jobs[task.job];
+        let job = &mut pipeline.jobs[task.job];
+        if job.state != JobState::Running {
+            return;
+        }
+        let again = planned.retry.as_ref().is_some_and(|r| {
+            (r.on.is_empty() || r.on.contains(&RetryReason::RunnerLost)) && job.attempts <= r.max
+        });
+        let text = if again {
+            job.state = JobState::Queued;
+            job.agent = None;
+            job.agent_id = None;
+            job.queued_at = Some(std::time::Instant::now());
+            job.queued = Some(SystemTime::now());
+            job.started = None;
+            format!("{why}: the job goes back to the queue")
+        } else {
+            job.state = JobState::Done(Status::Unavailable(why.to_owned()));
+            why.to_owned()
+        };
+        job.log.push(Line {
+            stream: Stream::Runix,
+            text,
+            at: None,
+        });
+        settle(pipeline);
+    }
+
+    /// The jobs given to agent `me` that its heartbeat does not list (`running`): after
+    /// [`ORPHAN_AFTER`] heartbeats in a row, orphans, given back.
+    fn orphans(&mut self, me: usize, running: &[Task]) {
+        let agent = &mut self.agents[me];
+        let given = agent.running.clone();
+        agent.unseen.retain(|task, _| given.contains(task));
+        let mut orphans = Vec::new();
+        for task in given {
+            if running.contains(&task) {
+                agent.unseen.remove(&task);
+                continue;
+            }
+            let count = agent.unseen.entry(task).or_insert(0);
+            *count += 1;
+            if *count >= ORPHAN_AFTER {
+                agent.unseen.remove(&task);
+                agent.running.retain(|t| *t != task);
+                orphans.push(task);
+            }
+        }
+        if orphans.is_empty() {
+            return;
+        }
+        let name = agent.name.clone();
+        agent.note(format!(
+            "{} job(s) it no longer runs (it restarted, or lost them): given back",
+            orphans.len()
+        ));
+        for task in orphans {
+            self.give_back(
+                task,
+                &format!("agent {name} no longer runs it (it restarted, or lost it)"),
+            );
+        }
     }
 
     /// Says, for every job ready to run, why no agent has it yet: every compatible
@@ -2404,6 +2447,7 @@ async fn register(
         profile: request.profile,
         capacity: request.capacity.max(1),
         running: Vec::new(),
+        unseen: Default::default(),
         last_seen: Instant::now(),
         online: true,
         stored: false,
@@ -2435,6 +2479,10 @@ async fn register(
     })
     .into_response()
 }
+
+/// How many heartbeats in a row may leave out a job given to an agent before it is an
+/// orphan: one may cross the answer that gave it the job.
+const ORPHAN_AFTER: u32 = 3;
 
 /// Every how many seconds the agents renew their secret: 0 for never.
 fn renew_every(policy: &Policy) -> u64 {
@@ -2492,6 +2540,9 @@ async fn heartbeat(
                 at: line.at.or_else(|| Some(protocol::now_millis())),
                 ..line
             }));
+            // The jobs given to it that it no longer runs: orphans, given back.
+            inner.orphans(me, &beat.running);
+            server.persist(&mut inner).await;
             // The jobs it runs that were cancelled since: it stops them.
             let cancel: Vec<Task> = inner.agents[me]
                 .running
