@@ -312,6 +312,7 @@ runix server --notify notify.yml
 runix server --peers /etc/runix/peers.yml
 runix server --git-credentials /etc/runix/git.yml
 runix backup --database postgres://runix@db/runix --data /var/lib/runix --output /backups/runix-2026-12-02
+runix restore --check --input /backups/runix-2026-12-02
 runix restore --database postgres://runix@new-db/runix --data /var/lib/runix --input /backups/runix-2026-12-02
 runix server upgrade --database postgres://runix@db/runix --check
 runix server install --listen 0.0.0.0:7878 --start -- --artifact-retention 7d

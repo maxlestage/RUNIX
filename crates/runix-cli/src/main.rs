@@ -387,6 +387,11 @@ enum Command {
         /// The folder of the backup.
         #[arg(long)]
         input: PathBuf,
+        /// Only check the backup, restore nothing (no database needed): each file
+        /// against its SHA256SUMS, each table against the rows its manifest announces,
+        /// each artifact file against its SHA-256. A restore checks it first anyway.
+        #[arg(long)]
+        check: bool,
     },
     /// The audit trail of a RUNIX server: every action (what changes something), who
     /// did it (the name of the token, never the token), from where, what and on what,
@@ -5115,9 +5120,13 @@ fn main() -> ExitCode {
             output,
         } => backup::backup(database, &data, &output, &paint),
         Command::Restore {
+            input, check: true, ..
+        } => backup::check_only(&input, &paint),
+        Command::Restore {
             database,
             data,
             input,
+            check: false,
         } => backup::restore(database, &data, &input, &paint),
         Command::Audit {
             server,

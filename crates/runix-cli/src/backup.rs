@@ -43,6 +43,219 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<(u64, u64)> {
     Ok((files, bytes))
 }
 
+/// The checksums of a backup, as `sha256sum -c` reads them.
+const SUMS: &str = "SHA256SUMS";
+
+/// The files under `dir`, by their path from `base` (with `/`), sorted.
+fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            walk(&path, base, out)?;
+        } else if let Ok(relative) = path.strip_prefix(base) {
+            let relative = relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push(relative);
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+/// Writes the SHA-256 of every file of a backup into its `SHA256SUMS`; how many.
+fn write_sums(output: &Path) -> std::io::Result<usize> {
+    let mut paths = Vec::new();
+    walk(output, output, &mut paths)?;
+    paths.retain(|p| p != SUMS);
+    let mut text = String::new();
+    for path in &paths {
+        let sha256 = runix_artifacts::sha256_of(&output.join(path))?;
+        text.push_str(&format!("{sha256}  {path}\n"));
+    }
+    std::fs::write(output.join(SUMS), text)?;
+    Ok(paths.len())
+}
+
+/// What a sound backup holds.
+pub struct Checked {
+    /// It has a `SHA256SUMS`: a backup made by an older RUNIX has none.
+    pub sums: bool,
+    pub files: usize,
+    pub tables: usize,
+    pub rows: u64,
+    /// Artifact files, each checked against the SHA-256 it is named after.
+    pub blobs: usize,
+    /// The keys it holds.
+    pub keys: Vec<&'static str>,
+}
+
+/// Checks a backup without restoring anything: each file against its `SHA256SUMS`
+/// (none missing, none damaged, none added), each table against the rows its manifest
+/// announces, each artifact file against the SHA-256 it is named after. Every problem
+/// found, when there is one.
+pub fn check(input: &Path) -> Result<Checked, Vec<String>> {
+    let mut problems = Vec::new();
+    let mut files = 0;
+    let mut sums = true;
+    match std::fs::read_to_string(input.join(SUMS)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && input.join("database").is_dir() => {
+            sums = false;
+        }
+        Err(e) => problems.push(format!("{SUMS}: {e}")),
+        Ok(text) => {
+            let mut listed = Vec::new();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let Some((sha256, path)) = line.split_once("  ") else {
+                    problems.push(format!("{SUMS}: `{line}` is not a line of checksums"));
+                    continue;
+                };
+                listed.push(path.to_owned());
+                match runix_artifacts::sha256_of(&input.join(path)) {
+                    Ok(found) if found == sha256 => files += 1,
+                    Ok(found) => problems.push(format!(
+                        "{path}: damaged (SHA-256 {found}, {sha256} in {SUMS})"
+                    )),
+                    Err(e) => problems.push(format!("{path}: {e}")),
+                }
+            }
+            let mut present = Vec::new();
+            if let Err(e) = walk(input, input, &mut present) {
+                problems.push(format!("{}: {e}", input.display()));
+            }
+            for path in present.iter().filter(|p| *p != SUMS && !listed.contains(p)) {
+                problems.push(format!("{path}: not in {SUMS}, added after the backup"));
+            }
+        }
+    }
+    // The tables and the rows the manifest announces.
+    let (mut tables, mut rows) = (0, 0u64);
+    let manifest = input.join("database/manifest.json");
+    let announced: Vec<(String, u64)> = match std::fs::read_to_string(&manifest)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()))
+    {
+        Err(e) => {
+            problems.push(format!("database/manifest.json: {e}"));
+            Vec::new()
+        }
+        Ok(m) if m["format"] != 1 => {
+            problems.push(format!(
+                "database/manifest.json: unknown format {}",
+                m["format"]
+            ));
+            Vec::new()
+        }
+        Ok(m) => serde_json::from_value(m["tables"].clone()).unwrap_or_else(|e| {
+            problems.push(format!("database/manifest.json: tables: {e}"));
+            Vec::new()
+        }),
+    };
+    for (table, count) in &announced {
+        let path = format!("database/{table}.jsonl");
+        match std::fs::read_to_string(input.join(&path)) {
+            Err(e) => problems.push(format!("{path}: {e}")),
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                if let Some(n) = lines
+                    .iter()
+                    .position(|l| serde_json::from_str::<serde_json::Value>(l).is_err())
+                {
+                    problems.push(format!("{path}: line {} is not a row", n + 1));
+                } else if lines.len() as u64 != *count {
+                    problems.push(format!("{path}: {} rows, {count} announced", lines.len()));
+                } else {
+                    tables += 1;
+                    rows += count;
+                }
+            }
+        }
+    }
+    // Each artifact file is named after its SHA-256.
+    let mut blobs = 0;
+    let mut stored = Vec::new();
+    let root = input.join("data/artifacts/blobs");
+    if root.exists()
+        && let Err(e) = walk(&root, &root, &mut stored)
+    {
+        problems.push(format!("data/artifacts/blobs: {e}"));
+    }
+    for path in stored {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        match runix_artifacts::sha256_of(&root.join(&path)) {
+            Ok(found) if found == name => blobs += 1,
+            Ok(found) => problems.push(format!(
+                "data/artifacts/blobs/{path}: holds {found}, not what it is named after"
+            )),
+            Err(e) => problems.push(format!("data/artifacts/blobs/{path}: {e}")),
+        }
+    }
+    let keys = KEYS
+        .into_iter()
+        .filter(|k| input.join("data").join(k).exists())
+        .collect();
+    if problems.is_empty() {
+        Ok(Checked {
+            sums,
+            files,
+            tables,
+            rows,
+            blobs,
+            keys,
+        })
+    } else {
+        Err(problems)
+    }
+}
+
+/// Says what a check found.
+fn said(input: &Path, checked: &Result<Checked, Vec<String>>, paint: &Paint) {
+    match checked {
+        Ok(c) => println!(
+            "{} backup {} is sound: {}, {} tables, {} rows, {} artifact files, keys: {}",
+            paint.ok("✓"),
+            input.display(),
+            if c.sums {
+                format!("{} files as their SHA-256 say", c.files)
+            } else {
+                format!("no {SUMS} (made by an older RUNIX): its files are not checked")
+            },
+            c.tables,
+            c.rows,
+            c.blobs,
+            if c.keys.is_empty() {
+                "none".to_owned()
+            } else {
+                c.keys.join(", ")
+            }
+        ),
+        Err(problems) => {
+            eprintln!(
+                "{} backup {} is not sound ({} problems):",
+                paint.err("✗"),
+                input.display(),
+                problems.len()
+            );
+            for problem in problems {
+                eprintln!("  - {problem}");
+            }
+        }
+    }
+}
+
+/// `runix restore --check`: a backup checked, nothing restored.
+pub fn check_only(input: &Path, paint: &Paint) -> ExitCode {
+    let checked = check(input);
+    said(input, &checked, paint);
+    if checked.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -91,7 +304,7 @@ pub fn backup(database_url: Option<String>, data: &Path, output: &Path, paint: &
             return ExitCode::FAILURE;
         }
     };
-    let files = files(data, output);
+    let files = files(data, output).and_then(|counted| write_sums(output).map(|_| counted));
     match files {
         Ok((files, bytes)) => {
             let rows: u64 = manifest.tables.iter().map(|(_, n)| n).sum();
@@ -119,6 +332,12 @@ pub fn restore(database_url: Option<String>, data: &Path, input: &Path, paint: &
     let Some(url) = database(database_url, paint) else {
         return ExitCode::FAILURE;
     };
+    // A damaged backup is not restored: nothing is written.
+    let checked = check(input);
+    said(input, &checked, paint);
+    if checked.is_err() {
+        return ExitCode::FAILURE;
+    }
     // Other keys there would make the restored secrets and signatures unreadable.
     for key in KEYS {
         let (theirs, ours) = (input.join("data").join(key), data.join(key));
@@ -238,7 +457,7 @@ pub fn upgrade(
                     return ExitCode::FAILURE;
                 }
             };
-            match files(data, output) {
+            match files(data, output).and_then(|counted| write_sums(output).map(|_| counted)) {
                 Ok((files, bytes)) => {
                     let rows: u64 = manifest.tables.iter().map(|(_, n)| n).sum();
                     println!(
