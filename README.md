@@ -19,7 +19,7 @@ piece of software: from the commit to the build, the tests, the security checks,
 artifacts and the deployment. An independent alternative to GitHub Actions and GitLab
 CI, with a distributed architecture, autonomous runners and a professional interface.
 
-The project is in development: each of the twelve phases of its roadmap is under way. This repository holds **the platform**,
+The project is in development: each of the twelve phases of its roadmap is under way, and phases 13 to 20 (RUNIX 2.0: server resilience, runner security, a distributed cache, the fleet of machines, reproducible builds and supply chain, observability and high availability, the intelligence of the engine, the ecosystem) are planned next, with the tests it must pass before it is called ready for production. This repository holds **the platform**,
 one crate per component, and **its presentation website**: what RUNIX is, its twenty-nine modules, its simulation lab, its architecture and its roadmap.
 
 ## The platform
@@ -173,7 +173,7 @@ Written in Rust only, with [Paquets](https://github.com/maxlestage/Paquets):
 | `/{lang}/apple/` | the Apple pipeline: three execution engines, what really runs on Linux, and what needs a Mac |
 | `/{lang}/mac/` | the Mac Native Runner: a native agent turns your Mac into a real build machine, with its pools and its security |
 | `/{lang}/architecture/` | services, stack, monorepo, principles |
-| `/{lang}/roadmap/` | the twelve phases |
+| `/{lang}/roadmap/` | the twelve phases, then RUNIX 2.0 (phases 13 to 20) and the tests before production |
 
 ```text
 src/

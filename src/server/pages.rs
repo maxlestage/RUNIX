@@ -1008,14 +1008,14 @@ fn same_static(text: &'static str) -> &'static str {
 
 pub fn roadmap(ctx: &Ctx<'_>) -> Page {
     let title = ctx.t(L(
-        "Twelve phases, built block by block",
-        "Douze phases, bâties bloc par bloc",
-        "Doce fases, construidas bloque a bloque",
+        "Twenty phases, built block by block",
+        "Vingt phases, bâties bloc par bloc",
+        "Veinte fases, construidas bloque a bloque",
     ));
     let lead = ctx.t(L(
-        "RUNIX does not ship a hundred features at once. Each phase is a block that can be verified before the next one starts.",
-        "RUNIX ne livre pas cent fonctionnalités d'un coup. Chaque phase est un bloc vérifiable avant de commencer le suivant.",
-        "RUNIX no entrega cien funciones de golpe. Cada fase es un bloque verificable antes de empezar el siguiente.",
+        "RUNIX does not ship a hundred features at once. Each phase is a block that can be verified before the next one starts: twelve under way, then eight more to make it ready for production.",
+        "RUNIX ne livre pas cent fonctionnalités d'un coup. Chaque phase est un bloc vérifiable avant de commencer le suivant : douze en cours, puis huit de plus pour la rendre prête pour la production.",
+        "RUNIX no entrega cien funciones de golpe. Cada fase es un bloque verificable antes de empezar el siguiente: doce en curso, y ocho más para dejarla lista para producción.",
     ));
     let phases = ROADMAP.iter().enumerate().map(|(i, phase)| {
         // Each phase is under way: none is said to be finished.
@@ -1060,6 +1060,7 @@ pub fn roadmap(ctx: &Ctx<'_>) -> Page {
                     ),
             ),
         )
+        .child(runix_two(ctx))
         .child(zero_budget_plan(ctx))
         .child(mac_priorities(ctx))
         .child(cta(ctx));
@@ -1118,7 +1119,7 @@ fn zero_budget_plan(ctx: &Ctx<'_>) -> Element {
         div()
             .class("wrap")
             .child(head(
-                "02",
+                "03",
                 t(L("Zero-budget plan", "Plan à zéro budget", "Plan de presupuesto cero")),
                 t(L(
                     "Thirty steps, each one testable on one computer",
@@ -1149,6 +1150,81 @@ fn zero_budget_plan(ctx: &Ctx<'_>) -> Element {
     )
 }
 
+/// RUNIX 2.0: phases 13 to 20, from a platform rich in features to one ready for
+/// production, then the tests it passes before it is called so.
+fn runix_two(ctx: &Ctx<'_>) -> Element {
+    use super::content::{PRODUCTION_TESTS, ROADMAP_NEXT};
+    let t = |text: L| ctx.t(text);
+    let phases = ROADMAP_NEXT.iter().enumerate().map(|(i, phase)| {
+        let mut card = div()
+            .class("phase__card spot")
+            .child(span().class("phase__num").text(format!("{:02}", i + 13)))
+            .child(h2().text(t(phase.title)));
+        if let Some(goal) = phase.goal {
+            card = card.child(p().class("phase__goal").text(t(goal)));
+        }
+        card = card.child(chips("", phase.items.iter().map(|item| t(*item))));
+        if let Some(check) = phase.check {
+            card = card.child(p().class("phase__check").text(t(check)));
+        }
+        li().class("phase")
+            .attr("data-reveal", if i % 2 == 0 { "left" } else { "right" })
+            .child(span().class("phase__dot").attr("aria-hidden", "true"))
+            .child(card)
+            .child(p().class("badge phase__now").child(span().text(format!(
+                "{} · {}",
+                t(L("Planned", "Prévue", "Prevista")),
+                phase.priority
+            ))))
+    });
+    section().class("section").id("runix-2").child(
+        div()
+            .class("wrap")
+            .child(head(
+                "02",
+                "RUNIX 2.0",
+                t(L(
+                    "Reliability, security and distributed execution",
+                    "Fiabilité, sécurité et exécution distribuée",
+                    "Fiabilidad, seguridad y ejecución distribuida",
+                )),
+                t(L(
+                    "From a platform rich in features to a CI/CD platform that holds in production. The twelve phases stay its architecture, and nothing built is removed; phases 13 to 20 consolidate it, in this order: 100 % Rust, on one computer and Docker first, then Linux machines and native Macs.",
+                    "D'une plateforme riche en fonctionnalités à une plateforme CI/CD qui tient en production. Les douze phases restent son architecture, et rien de ce qui est construit n'est retiré ; les phases 13 à 20 la consolident, dans cet ordre : 100 % Rust, sur un ordinateur et Docker d'abord, puis des machines Linux et des Mac natifs.",
+                    "De una plataforma rica en funciones a una plataforma CI/CD que aguanta en producción. Las doce fases siguen siendo su arquitectura, y nada de lo construido se retira; las fases 13 a 20 la consolidan, en este orden: 100 % Rust, en un ordenador y Docker primero, luego máquinas Linux y Mac nativos.",
+                )),
+            ))
+            .child(
+                ol().class("timeline")
+                    .attr("data-track", "")
+                    .child(li().class("timeline__line").attr("aria-hidden", "true"))
+                    .children(phases),
+            )
+            .child(
+                h2().class("plan__title")
+                    .attr("data-reveal", "")
+                    .text(t(L(
+                        "Before it is called ready for production",
+                        "Avant de la dire prête pour la production",
+                        "Antes de llamarla lista para producción",
+                    ))),
+            )
+            .child(ol().class("plan plan--tests").children(PRODUCTION_TESTS.iter().enumerate().map(
+                |(i, (domain, test))| {
+                    li().attr("data-reveal", "")
+                        .style(format!("--d:{}ms", (i % 3) * 50))
+                        .child(span().class("plan__num").text(t(*domain)))
+                        .child(strong().text(t(*test)))
+                },
+            )))
+            .child(p().class("plan__note").attr("data-reveal", "").text(t(L(
+                "And a CI of its own that builds and tests RUNIX itself on every environment available.",
+                "Et une CI interne qui compile et teste RUNIX lui-même sur les environnements disponibles.",
+                "Y una CI propia que compila y prueba RUNIX en todos los entornos disponibles.",
+            )))),
+    )
+}
+
 /// The Mac agent is built from the first phases, not added at the end.
 fn mac_priorities(ctx: &Ctx<'_>) -> Element {
     use super::mac_content::PRIORITIES;
@@ -1157,7 +1233,7 @@ fn mac_priorities(ctx: &Ctx<'_>) -> Element {
         div()
             .class("wrap")
             .child(head(
-                "03",
+                "04",
                 "Mac Native Runner",
                 t(L(
                     "The Mac agent, from the first phases",

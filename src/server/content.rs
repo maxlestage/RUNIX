@@ -2510,6 +2510,715 @@ pub const ECOSYSTEM: [(&str, L, &str); 6] = [
     ),
 ];
 
+// ----- RUNIX 2.0: the phases that make it ready for production ------------------------
+
+/// A phase of RUNIX 2.0: what it is for, how urgent, what it brings, and how it is proved.
+pub struct NextPhase {
+    pub title: L,
+    /// P0 (critical) to P3.
+    pub priority: &'static str,
+    pub goal: Option<L>,
+    pub items: &'static [L],
+    /// The test that proves it, or what to know of it.
+    pub check: Option<L>,
+}
+
+pub const ROADMAP_NEXT: [NextPhase; 8] = [
+    NextPhase {
+        title: L(
+            "Server reliability and resilience",
+            "Fiabilité et résilience du serveur",
+            "Fiabilidad y resiliencia del servidor",
+        ),
+        priority: "P0",
+        goal: Some(L(
+            "Lose no data and no job.",
+            "Empêcher toute perte de données ou de jobs.",
+            "No perder ningún dato ni ningún job.",
+        )),
+        items: &[
+            L(
+                "Automatic recovery after a restart",
+                "Reprise automatique après redémarrage",
+                "Recuperación automática tras un reinicio",
+            ),
+            L(
+                "Interrupted pipelines recovered",
+                "Récupération des pipelines interrompus",
+                "Pipelines interrumpidos recuperados",
+            ),
+            L(
+                "Orphan jobs detected",
+                "Détection des jobs orphelins",
+                "Detección de jobs huérfanos",
+            ),
+            L(
+                "Consistent PostgreSQL transactions",
+                "Transactions PostgreSQL cohérentes",
+                "Transacciones PostgreSQL coherentes",
+            ),
+            L(
+                "Persistent queue",
+                "File d'attente persistante",
+                "Cola persistente",
+            ),
+            L(
+                "Jobs locked, never run twice",
+                "Verrouillage des jobs, sans double exécution",
+                "Jobs bloqueados, nunca ejecutados dos veces",
+            ),
+            L(
+                "Idempotent API operations",
+                "Idempotence des opérations API",
+                "Operaciones de la API idempotentes",
+            ),
+            L(
+                "Migrations and rollbacks",
+                "Migrations et retours arrière",
+                "Migraciones y vueltas atrás",
+            ),
+            L(
+                "Automatic backups",
+                "Sauvegardes automatiques",
+                "Copias de seguridad automáticas",
+            ),
+            L(
+                "Backups verified and restored",
+                "Sauvegardes vérifiées et restaurées",
+                "Copias verificadas y restauradas",
+            ),
+            L(
+                "PostgreSQL and artifact files reconciled",
+                "Réconciliation de PostgreSQL et des fichiers d'artefacts",
+                "PostgreSQL y archivos de artefactos conciliados",
+            ),
+        ],
+        check: Some(L(
+            "Kill the server during a pipeline, restart it, and check that every job comes back to a consistent state.",
+            "Tuer le serveur pendant un pipeline, le redémarrer et vérifier que chaque job retrouve un état cohérent.",
+            "Matar el servidor durante un pipeline, reiniciarlo y comprobar que cada job vuelve a un estado coherente.",
+        )),
+    },
+    NextPhase {
+        title: L(
+            "Advanced runner security",
+            "Sécurité avancée des runners",
+            "Seguridad avanzada de los runners",
+        ),
+        priority: "P0",
+        goal: Some(L(
+            "The most important work for a public CI: protect the machines and the jobs from hostile code.",
+            "Le chantier le plus important pour une CI publique : protéger les machines et les jobs du code hostile.",
+            "La obra más importante para una CI pública: proteger las máquinas y los jobs del código hostil.",
+        )),
+        items: &[
+            L(
+                "Stronger process isolation",
+                "Isolation renforcée des processus",
+                "Aislamiento reforzado de los procesos",
+            ),
+            L(
+                "Linux sandboxing",
+                "Sandboxing Linux",
+                "Sandboxing en Linux",
+            ),
+            L(
+                "Namespaces and cgroups",
+                "Namespaces et cgroups",
+                "Namespaces y cgroups",
+            ),
+            L(
+                "Strict CPU, memory, disk and process limits",
+                "Limites strictes de CPU, RAM, disque et processus",
+                "Límites estrictos de CPU, memoria, disco y procesos",
+            ),
+            L(
+                "Filesystem isolation",
+                "Isolation des systèmes de fichiers",
+                "Aislamiento de los sistemas de archivos",
+            ),
+            L(
+                "Protection against Docker escapes",
+                "Protection contre les évasions Docker",
+                "Protección contra las fugas de Docker",
+            ),
+            L(
+                "Outbound network control",
+                "Contrôle du réseau sortant",
+                "Control de la red saliente",
+            ),
+            L(
+                "Jobs of different repositories kept apart",
+                "Séparation des jobs de dépôts différents",
+                "Jobs de repositorios distintos separados",
+            ),
+            L(
+                "Cleanup guaranteed after a run",
+                "Nettoyage garanti après exécution",
+                "Limpieza garantizada tras la ejecución",
+            ),
+            L(
+                "Agent credentials rotated",
+                "Rotation des identifiants des agents",
+                "Rotación de las credenciales de los agentes",
+            ),
+            L(
+                "A compromised runner revoked at once",
+                "Révocation immédiate d'un runner compromis",
+                "Revocación inmediata de un runner comprometido",
+            ),
+            L(
+                "Protection against fork and pull request attacks",
+                "Protection contre les attaques par fork et pull request",
+                "Protección contra los ataques por fork y pull request",
+            ),
+            L(
+                "Every sensitive operation audited",
+                "Audit de toutes les opérations sensibles",
+                "Auditoría de todas las operaciones sensibles",
+            ),
+        ],
+        check: Some(L(
+            "Run hostile workflows in a controlled environment and check that they cannot reach the data of other jobs.",
+            "Exécuter des workflows hostiles dans un environnement contrôlé et vérifier qu'ils ne peuvent pas accéder aux données d'autres jobs.",
+            "Ejecutar workflows hostiles en un entorno controlado y comprobar que no pueden acceder a los datos de otros jobs.",
+        )),
+    },
+    NextPhase {
+        title: L(
+            "Universal cache and distributed storage",
+            "Cache universel et stockage distribué",
+            "Caché universal y almacenamiento distribuido",
+        ),
+        priority: "P1",
+        goal: Some(L(
+            "Turn the cache and the artifacts into a fast distributed system.",
+            "Transformer le cache et les artefacts en système distribué performant.",
+            "Convertir la caché y los artefactos en un sistema distribuido rápido.",
+        )),
+        items: &[
+            L(
+                "Cache shared between runners",
+                "Cache partagé entre runners",
+                "Caché compartida entre runners",
+            ),
+            L(
+                "Content deduplication",
+                "Déduplication par contenu",
+                "Deduplicación por contenido",
+            ),
+            L(
+                "Adaptive compression",
+                "Compression adaptative",
+                "Compresión adaptativa",
+            ),
+            L(
+                "Incremental cache",
+                "Cache incrémental",
+                "Caché incremental",
+            ),
+            L(
+                "Cargo, npm, Python, Maven and Swift caches",
+                "Cache Cargo, npm, Python, Maven et Swift",
+                "Caché de Cargo, npm, Python, Maven y Swift",
+            ),
+            L(
+                "Cryptographic verification",
+                "Vérification cryptographique",
+                "Verificación criptográfica",
+            ),
+            L(
+                "Smart invalidation",
+                "Invalidation intelligente",
+                "Invalidación inteligente",
+            ),
+            L(
+                "Configurable expiry",
+                "Expiration configurable",
+                "Caducidad configurable",
+            ),
+            L("Quotas", "Gestion des quotas", "Gestión de cuotas"),
+            L(
+                "Objects replicated",
+                "Réplication des objets",
+                "Replicación de los objetos",
+            ),
+            L(
+                "Recovery after corruption",
+                "Restauration après corruption",
+                "Restauración tras una corrupción",
+            ),
+            L(
+                "Unused data cleaned up",
+                "Nettoyage automatique des données inutilisées",
+                "Limpieza automática de los datos sin uso",
+            ),
+        ],
+        check: Some(L(
+            "Build a project on Linux, then reuse its cache on another compatible runner.",
+            "Compiler un projet sur Linux, puis réutiliser son cache sur un autre runner compatible.",
+            "Compilar un proyecto en Linux y reutilizar su caché en otro runner compatible.",
+        )),
+    },
+    NextPhase {
+        title: L(
+            "RUNIX FLEET: managing the machines",
+            "RUNIX FLEET : gestion des machines",
+            "RUNIX FLEET: gestión de las máquinas",
+        ),
+        priority: "P1",
+        goal: Some(L(
+            "Where RUNIX becomes a truly distributed platform.",
+            "C'est ici que RUNIX devient réellement une plateforme distribuée.",
+            "Aquí RUNIX se convierte en una plataforma realmente distribuida.",
+        )),
+        items: &[
+            L(
+                "Remote machines registered",
+                "Enregistrement de machines distantes",
+                "Registro de máquinas remotas",
+            ),
+            L(
+                "Agents managed centrally",
+                "Gestion centralisée des agents",
+                "Gestión centralizada de los agentes",
+            ),
+            L("Runner groups", "Groupes de runners", "Grupos de runners"),
+            L(
+                "Linux x86_64 and ARM64 pools",
+                "Pools Linux x86_64 et ARM64",
+                "Pools Linux x86_64 y ARM64",
+            ),
+            L(
+                "macOS Intel and Apple Silicon pools, as available",
+                "Pools macOS Intel et Apple Silicon selon disponibilité",
+                "Pools macOS Intel y Apple Silicon según disponibilidad",
+            ),
+            L(
+                "Secure connection from behind a firewall",
+                "Connexion sécurisée derrière un pare-feu",
+                "Conexión segura detrás de un cortafuegos",
+            ),
+            L(
+                "Heartbeats and monitoring",
+                "Heartbeats et surveillance",
+                "Heartbeats y supervisión",
+            ),
+            L(
+                "Unavailable machines detected",
+                "Détection des machines indisponibles",
+                "Detección de las máquinas no disponibles",
+            ),
+            L(
+                "Machines paused and resumed",
+                "Mise en pause et reprise des machines",
+                "Máquinas pausadas y reanudadas",
+            ),
+            L(
+                "Dynamic resource allocation",
+                "Allocation dynamique des ressources",
+                "Asignación dinámica de recursos",
+            ),
+            L(
+                "Available capacity managed",
+                "Gestion des capacités disponibles",
+                "Gestión de la capacidad disponible",
+            ),
+            L(
+                "Scheduling by real load",
+                "Planification selon la charge réelle",
+                "Planificación según la carga real",
+            ),
+            L(
+                "Several organisations",
+                "Plusieurs organisations",
+                "Varias organizaciones",
+            ),
+        ],
+        check: Some(L(
+            "Your own Mac becomes a real native runner, with no change to the core of RUNIX.",
+            "Ton propre Mac devient un véritable runner natif, sans modification du cœur de RUNIX.",
+            "Tu propio Mac se convierte en un verdadero runner nativo, sin cambiar el núcleo de RUNIX.",
+        )),
+    },
+    NextPhase {
+        title: L(
+            "Reproducible builds and supply chain",
+            "Builds reproductibles et supply chain",
+            "Builds reproducibles y cadena de suministro",
+        ),
+        priority: "P1",
+        goal: Some(L(
+            "Guarantee that the software produced is verifiable and trustworthy.",
+            "Garantir que les logiciels produits sont vérifiables et fiables.",
+            "Garantizar que el software producido es verificable y fiable.",
+        )),
+        items: &[
+            L(
+                "Reproducible builds",
+                "Builds reproductibles",
+                "Builds reproducibles",
+            ),
+            L(
+                "Toolchain versions pinned",
+                "Verrouillage des versions des toolchains",
+                "Versiones de las toolchains fijadas",
+            ),
+            L(
+                "Dependencies verified",
+                "Vérification des dépendances",
+                "Verificación de las dependencias",
+            ),
+            L("SBOM", "Génération SBOM", "Generación de SBOM"),
+            L("SLSA provenance", "Provenance SLSA", "Procedencia SLSA"),
+            L(
+                "Artifacts signed",
+                "Signatures des artefacts",
+                "Firmas de los artefactos",
+            ),
+            L(
+                "Build attestations",
+                "Attestations de compilation",
+                "Atestaciones de compilación",
+            ),
+            L(
+                "Signatures verified",
+                "Vérification des signatures",
+                "Verificación de las firmas",
+            ),
+            L(
+                "Compromised dependencies detected",
+                "Détection des dépendances compromises",
+                "Detección de dependencias comprometidas",
+            ),
+            L(
+                "Vulnerable versions blocked by policy",
+                "Blocage des versions vulnérables par politique",
+                "Bloqueo de versiones vulnerables por política",
+            ),
+            L(
+                "Builds compared across machines",
+                "Comparaison des builds entre machines",
+                "Comparación de builds entre máquinas",
+            ),
+            L(
+                "Every tool used traced",
+                "Traçabilité complète des outils utilisés",
+                "Trazabilidad completa de las herramientas",
+            ),
+        ],
+        check: None,
+    },
+    NextPhase {
+        title: L(
+            "Observability and high availability",
+            "Observabilité et haute disponibilité",
+            "Observabilidad y alta disponibilidad",
+        ),
+        priority: "P2",
+        goal: None,
+        items: &[
+            L(
+                "Prometheus metrics",
+                "Métriques Prometheus",
+                "Métricas Prometheus",
+            ),
+            L(
+                "Distributed traces",
+                "Traces distribuées",
+                "Trazas distribuidas",
+            ),
+            same("OpenTelemetry"),
+            L(
+                "Configurable alerts",
+                "Alertes configurables",
+                "Alertas configurables",
+            ),
+            L(
+                "Incident history",
+                "Historique des incidents",
+                "Historial de incidentes",
+            ),
+            L(
+                "Anomaly detection",
+                "Détection des anomalies",
+                "Detección de anomalías",
+            ),
+            L("Agent health", "Santé des agents", "Salud de los agentes"),
+            L(
+                "Service health",
+                "Santé des services",
+                "Salud de los servicios",
+            ),
+            L(
+                "Queues monitored",
+                "Surveillance des files d'attente",
+                "Supervisión de las colas",
+            ),
+            L(
+                "Storage monitored",
+                "Surveillance des stockages",
+                "Supervisión del almacenamiento",
+            ),
+            L("Log rotation", "Rotation des logs", "Rotación de los logs"),
+            L(
+                "Incident management",
+                "Gestion des incidents",
+                "Gestión de incidentes",
+            ),
+            L(
+                "Server high availability",
+                "Haute disponibilité du serveur",
+                "Alta disponibilidad del servidor",
+            ),
+            L(
+                "Data replicated and recovered",
+                "Réplication et récupération des données",
+                "Replicación y recuperación de los datos",
+            ),
+        ],
+        check: Some(L(
+            "Full high availability needs several real machines: it is tested in part with Docker first.",
+            "La haute disponibilité complète demande plusieurs machines réelles : elle est d'abord testée en partie avec Docker.",
+            "La alta disponibilidad completa requiere varias máquinas reales: primero se prueba en parte con Docker.",
+        )),
+    },
+    NextPhase {
+        title: L(
+            "Intelligence of the CI engine",
+            "Intelligence du moteur CI",
+            "Inteligencia del motor de CI",
+        ),
+        priority: "P2",
+        goal: Some(L(
+            "Make RUNIX smarter than the usual CI platforms.",
+            "Rendre RUNIX plus intelligent que les plateformes CI classiques.",
+            "Hacer RUNIX más inteligente que las plataformas de CI clásicas.",
+        )),
+        items: &[
+            L(
+                "Pipeline time predicted",
+                "Prédiction du temps des pipelines",
+                "Predicción del tiempo de los pipelines",
+            ),
+            L(
+                "Flaky tests detected",
+                "Détection des tests instables",
+                "Detección de tests inestables",
+            ),
+            L(
+                "Regressions detected",
+                "Détection des régressions",
+                "Detección de regresiones",
+            ),
+            L(
+                "Matrices optimised",
+                "Optimisation des matrices",
+                "Optimización de las matrices",
+            ),
+            L(
+                "Parallelism optimised",
+                "Optimisation du parallélisme",
+                "Optimización del paralelismo",
+            ),
+            L(
+                "Priority tests selected",
+                "Sélection des tests prioritaires",
+                "Selección de los tests prioritarios",
+            ),
+            L(
+                "Predictive runner assignment",
+                "Attribution prédictive des runners",
+                "Asignación predictiva de los runners",
+            ),
+            L(
+                "Abnormally long jobs detected",
+                "Détection des jobs anormalement longs",
+                "Detección de jobs anormalmente largos",
+            ),
+            L(
+                "Cache optimised automatically",
+                "Optimisation automatique du cache",
+                "Optimización automática de la caché",
+            ),
+            L(
+                "Optimisation advice",
+                "Recommandations d'optimisation",
+                "Recomendaciones de optimización",
+            ),
+        ],
+        check: Some(L(
+            "The assistant stays optional: the CI engine works entirely without AI.",
+            "L'assistant reste facultatif : le moteur CI fonctionne intégralement sans IA.",
+            "El asistente sigue siendo opcional: el motor de CI funciona por completo sin IA.",
+        )),
+    },
+    NextPhase {
+        title: L(
+            "Ecosystem and developer experience",
+            "Écosystème et expérience développeur",
+            "Ecosistema y experiencia del desarrollador",
+        ),
+        priority: "P3",
+        goal: None,
+        items: &[
+            L("Rust SDK", "SDK Rust", "SDK de Rust"),
+            L(
+                "Stable public API",
+                "API publique stabilisée",
+                "API pública estabilizada",
+            ),
+            L("Improved CLI", "CLI améliorée", "CLI mejorada"),
+            same("Plugins"),
+            L(
+                "Complete technical documentation",
+                "Documentation technique complète",
+                "Documentación técnica completa",
+            ),
+            L(
+                "Workflow templates",
+                "Templates de workflows",
+                "Plantillas de workflows",
+            ),
+            L(
+                "More integrations",
+                "Intégrations supplémentaires",
+                "Más integraciones",
+            ),
+            L(
+                "Custom webhooks",
+                "Webhooks personnalisables",
+                "Webhooks personalizables",
+            ),
+            same("Notifications"),
+            L(
+                "Organisation management interface",
+                "Interface de gestion des organisations",
+                "Interfaz de gestión de las organizaciones",
+            ),
+            L(
+                "Quotas and billing, if sold",
+                "Quotas et facturation en cas de commercialisation",
+                "Cuotas y facturación si se comercializa",
+            ),
+            L(
+                "Simpler agent installation",
+                "Installation simplifiée des agents",
+                "Instalación simplificada de los agentes",
+            ),
+        ],
+        check: None,
+    },
+];
+
+/// The tests RUNIX passes before it is called ready for production: the domain, the test.
+pub const PRODUCTION_TESTS: [(L, L); 13] = [
+    (
+        L("Server", "Serveur", "Servidor"),
+        L(
+            "Hard restart during a pipeline",
+            "Redémarrage brutal pendant un pipeline",
+            "Reinicio brusco durante un pipeline",
+        ),
+    ),
+    (
+        same("PostgreSQL"),
+        L(
+            "Corruption and restore",
+            "Corruption et restauration",
+            "Corrupción y restauración",
+        ),
+    ),
+    (
+        same("Scheduler"),
+        L(
+            "Several hundred concurrent jobs",
+            "Plusieurs centaines de jobs concurrents",
+            "Varios cientos de jobs concurrentes",
+        ),
+    ),
+    (
+        same("Runner"),
+        L(
+            "Connection lost mid-run",
+            "Perte de connexion en cours d'exécution",
+            "Conexión perdida en plena ejecución",
+        ),
+    ),
+    (
+        same("Docker"),
+        L(
+            "An attempt to get out of the sandbox",
+            "Tentative d'accès hors sandbox",
+            "Intento de salir del sandbox",
+        ),
+    ),
+    (
+        L("Secrets", "Secrets", "Secretos"),
+        L(
+            "Every possible leak checked",
+            "Vérification de toutes les fuites possibles",
+            "Comprobación de todas las fugas posibles",
+        ),
+    ),
+    (
+        L("Cache", "Cache", "Caché"),
+        L(
+            "Corruption, invalidation and restore",
+            "Corruption, invalidation et restauration",
+            "Corrupción, invalidación y restauración",
+        ),
+    ),
+    (
+        L("Artifacts", "Artefacts", "Artefactos"),
+        L(
+            "Checksums verified",
+            "Vérification des empreintes",
+            "Verificación de las huellas",
+        ),
+    ),
+    (
+        same("Linux"),
+        L(
+            "x86_64 and ARM64 builds",
+            "Builds x86_64 et ARM64",
+            "Builds x86_64 y ARM64",
+        ),
+    ),
+    (
+        same("macOS"),
+        L(
+            "Xcode builds really run",
+            "Builds Xcode réellement exécutés",
+            "Builds de Xcode ejecutados de verdad",
+        ),
+    ),
+    (
+        L("Network", "Réseau", "Red"),
+        L(
+            "Agents cut off and reconnected",
+            "Coupure et reconnexion des agents",
+            "Corte y reconexión de los agentes",
+        ),
+    ),
+    (
+        L("Load", "Charge", "Carga"),
+        L(
+            "Long runs and saturated resources",
+            "Tests prolongés et saturation des ressources",
+            "Pruebas prolongadas y recursos saturados",
+        ),
+    ),
+    (
+        L("Security", "Sécurité", "Seguridad"),
+        L(
+            "Intrusion tests and fuzzing of the exposed components",
+            "Tests d'intrusion et fuzzing des composants exposés",
+            "Pruebas de intrusión y fuzzing de los componentes expuestos",
+        ),
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2545,6 +3254,14 @@ mod tests {
             texts.push(phase.title);
             texts.extend(phase.items.iter().copied());
         }
+        for phase in &ROADMAP_NEXT {
+            texts.push(phase.title);
+            texts.extend(phase.goal);
+            texts.extend(phase.items.iter().copied());
+            texts.extend(phase.check);
+            assert!(["P0", "P1", "P2", "P3"].contains(&phase.priority));
+        }
+        texts.extend(PRODUCTION_TESTS.iter().flat_map(|t| [t.0, t.1]));
         for text in texts {
             for lang in Lang::ALL {
                 assert!(!text.get(lang).trim().is_empty(), "{text:?}");

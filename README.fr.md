@@ -19,7 +19,7 @@ cycle de vie d'un logiciel : du commit à la compilation, aux tests, à la sécu
 artefacts et au déploiement. Une alternative indépendante à GitHub Actions et GitLab CI,
 avec une architecture distribuée, des runners autonomes et une interface professionnelle.
 
-Le projet est en développement : chacune des douze phases de sa feuille de route est en cours. Ce dépôt contient **la plateforme**,
+Le projet est en développement : chacune des douze phases de sa feuille de route est en cours, et les phases 13 à 20 (RUNIX 2.0 : résilience du serveur, sécurité des runners, cache distribué, flotte de machines, builds reproductibles et supply chain, observabilité et haute disponibilité, intelligence du moteur, écosystème) sont prévues ensuite, avec les tests à réussir avant de la dire prête pour la production. Ce dépôt contient **la plateforme**,
 une crate par composant, et **son site de présentation** : ce qu'est RUNIX, ses vingt-neuf modules, son laboratoire de simulation, son architecture et sa feuille
 de route.
 
@@ -174,7 +174,7 @@ Ce dépôt décrit son propre pipeline au format RUNIX, dans
 | `/{lang}/apple/` | le pipeline Apple : trois moteurs d'exécution, ce qui tourne réellement sous Linux, et ce qui exige un Mac |
 | `/{lang}/mac/` | le Mac Native Runner : un agent natif fait de votre Mac une vraie machine de build, avec ses pools et sa sécurité |
 | `/{lang}/architecture/` | services, stack, monorepo, principes |
-| `/{lang}/roadmap/` | les douze phases |
+| `/{lang}/roadmap/` | les douze phases, puis RUNIX 2.0 (phases 13 à 20) et les tests avant la production |
 
 ## Le lancer
 
