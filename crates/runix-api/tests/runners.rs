@@ -246,7 +246,7 @@ fn a_runner_reserved_to_a_project_takes_its_jobs_only() {
         register.projects = projects.iter().map(|p| (*p).to_owned()).collect();
         client.register(&register).map(|_| client)
     };
-    for bad in ["acme", "acme/", "acme/*", "a b/c", "/api"] {
+    for bad in ["acme", "acme/", "*/api", "acme/*/web", "a b/c", "/api"] {
         match reserved_to("bad", &[], &[bad]) {
             Err(Error::Refused(400, why)) => assert!(why.contains("is not a project"), "{why}"),
             Err(e) => panic!("{bad}: {e}"),
@@ -299,6 +299,55 @@ fn a_runner_reserved_to_a_project_takes_its_jobs_only() {
             ("shared", Vec::new(), Vec::new())
         ]
     );
+}
+
+#[test]
+fn a_runner_reserved_to_a_group_of_projects_takes_theirs_only() {
+    let server = start();
+    let mut client = Client::new(&server);
+    let mut register = registration("mobile-box", 4, &[]);
+    register.projects = vec!["ACME/Mobile/*".into()];
+    client.register(&register).unwrap();
+    let mobile = client;
+
+    // Every project of the group, however deep, goes to it.
+    let ios = submit(&server, "https://github.com/acme/mobile/ios.git");
+    assert_eq!(
+        mobile
+            .next()
+            .unwrap()
+            .expect("acme/mobile/ios")
+            .task
+            .pipeline,
+        ios
+    );
+    let deep = submit(&server, "git@gitlab.com:acme/mobile/shared/kit.git");
+    assert_eq!(
+        mobile
+            .next()
+            .unwrap()
+            .expect("acme/mobile/shared/kit")
+            .task
+            .pipeline,
+        deep
+    );
+    // Neither the group itself as a project, nor a group whose name starts the same,
+    // nor another project of acme.
+    for other in [
+        "https://github.com/acme/mobile.git",
+        "https://github.com/acme/mobile-web/app.git",
+        "https://github.com/acme/api.git",
+    ] {
+        let id = submit(&server, other);
+        assert!(mobile.next().unwrap().is_none(), "{other}");
+        assert_eq!(
+            waiting(&server, id).as_deref(),
+            Some("mobile-box: reserved to acme/mobile/*"),
+            "{other}"
+        );
+    }
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(agents[0].projects, ["acme/mobile/*"]);
 }
 
 /// `POST /api/v1/agents/{agent}/{action}`, or `DELETE /api/v1/agents/{agent}`.

@@ -312,7 +312,9 @@ of the server. The other agents are shared: they take every job, and the jobs of
 organisations are placed among them alone; one no shared machine can take waits and says
 which are reserved (`acme-box: reserved to acme`). `--projects acme/api` reserves it to
 projects (the path of their repository, `acme/api` for
-`https://github.com/acme/api.git`) as well, or instead: with both, it takes the jobs of
+`https://github.com/acme/api.git`), or to groups of projects (`acme/mobile/*`: every
+project under `acme/mobile/`, however deep, not `acme/mobile` itself nor
+`acme/mobile-web/app`), as well, or instead: with both, it takes the jobs of
 the organisations and of the projects named, and those of no other
 (`api-box: reserved to tools, acme/api`); kept over a restart too. `GET /api/v1/agents`
 (`organisations`, `projects`) and the web interface say what each agent is reserved to.

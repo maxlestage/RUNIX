@@ -334,7 +334,8 @@ struct Agent {
     stored: bool,
     /// The organisations it is reserved to: it takes their jobs only. None: shared.
     organisations: Vec<String>,
-    /// The projects it is reserved to (`acme/api`): it takes their jobs too.
+    /// The projects it is reserved to (`acme/api`), or groups of them (`acme/mobile/*`):
+    /// it takes their jobs too.
     projects: Vec<String>,
     /// Its order of registration.
     seq: u64,
@@ -407,7 +408,7 @@ impl Agent {
             Some(format!("{}: paused", self.name))
         } else if self.reserved()
             && !self.organisations.iter().any(|o| o == organisation)
-            && !self.projects.iter().any(|p| p == project)
+            && (self.projects.is_empty() || !runix_auth::covers(&self.projects, project))
         {
             Some(format!(
                 "{}: reserved to {}",
@@ -2352,22 +2353,17 @@ async fn register(
         }
     }
     organisations.sort();
-    // The projects it is reserved to: paths of repositories, `acme/api`, each once.
+    // The projects it is reserved to: paths of repositories, `acme/api`, or groups of
+    // them, `acme/mobile/*`; each once.
     let mut projects = Vec::new();
     for p in &request.projects {
         let p = runix_auth::project_of(p);
-        let parts: Vec<&str> = p.split('/').collect();
-        if parts.len() < 2
-            || parts.iter().any(|part| {
-                part.is_empty()
-                    || !part
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-            })
-        {
+        if !runix_auth::valid_project(&p) {
             return refuse(
                 StatusCode::BAD_REQUEST,
-                format!("`{p}` is not a project: the path of a repository, as acme/api"),
+                format!(
+                    "`{p}` is not a project: the path of a repository, as acme/api, or of a group of them, as acme/mobile/*"
+                ),
             )
             .into_response();
         }

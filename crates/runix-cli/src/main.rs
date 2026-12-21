@@ -2214,8 +2214,9 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
-        /// Reserve it to these projects (`acme/api`, the path of their repository): it
-        /// takes their jobs, and those of the organisations of `--organisations`, only.
+        /// Reserve it to these projects (`acme/api`, the path of their repository) or
+        /// groups of projects (`acme/mobile/*`, every project under it): it takes their
+        /// jobs, and those of the organisations of `--organisations`, only.
         #[arg(long, value_delimiter = ',')]
         projects: Vec<String>,
         /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
@@ -2251,7 +2252,8 @@ pub(crate) enum AgentCommand {
         /// Reserve it to these organisations: it takes their jobs only.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
-        /// Reserve it to these projects (`acme/api`): it takes their jobs only.
+        /// Reserve it to these projects (`acme/api`) or groups of projects
+        /// (`acme/mobile/*`): it takes their jobs only.
         #[arg(long, value_delimiter = ',')]
         projects: Vec<String>,
         /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
@@ -2286,8 +2288,9 @@ pub(crate) enum AgentCommand {
         /// `acme/api`): it takes their jobs only. By default, it is shared.
         #[arg(long, value_delimiter = ',')]
         organisations: Vec<String>,
-        /// Reserve it to these projects (`acme/api`, the path of their repository): it
-        /// takes their jobs, and those of the organisations of `--organisations`, only.
+        /// Reserve it to these projects (`acme/api`, the path of their repository) or
+        /// groups of projects (`acme/mobile/*`, every project under it): it takes their
+        /// jobs, and those of the organisations of `--organisations`, only.
         #[arg(long, value_delimiter = ',')]
         projects: Vec<String>,
         /// Its tags (`gpu,eu-west`): what its owner says of it, for the jobs whose
