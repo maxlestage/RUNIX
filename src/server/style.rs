@@ -493,6 +493,12 @@ const PAGES: &str = r##"
 .phase__num{display:block;font:700 42px/1 var(--display);color:transparent;-webkit-text-stroke:1px rgba(0,255,157,.55)}
 .phase__card h2{margin:8px 0 12px;font:700 21px/1.2 var(--display)}
 .phase__now{position:absolute;top:14px;right:14px}
+.phase__goal{margin:0 0 12px;color:var(--muted);font-size:14.5px;line-height:1.5}
+.phase__check{margin:12px 0 0;padding-top:12px;border-top:1px solid var(--line);color:var(--muted);font-size:13.5px;line-height:1.5}
+.phase:not(.is-current) .phase__now{color:var(--dim)}
+.plan__title{margin:42px 0 14px;font:700 21px/1.25 var(--display)}
+.plan--tests .plan__num{flex:none;min-width:84px}
+.plan__note{margin:14px 0 0;color:var(--muted);font-size:14.5px;line-height:1.5}
 .phase.is-current .phase__card{border-color:rgba(0,255,157,.55)}
 .phase.is-current .phase__num{color:var(--green)}
 .nf{position:relative;display:grid;align-items:center;min-height:100vh;min-height:100svh;padding:120px 0 64px;overflow:hidden;overflow:clip}

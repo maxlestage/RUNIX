@@ -19,7 +19,7 @@ ciclo de vida de un software: del commit a la compilación, los tests, la seguri
 artefactos y el despliegue. Una alternativa independiente a GitHub Actions y GitLab CI,
 con una arquitectura distribuida, runners autónomos y una interfaz profesional.
 
-El proyecto está en desarrollo: cada una de las doce fases de su hoja de ruta está en curso. Este repositorio contiene **la plataforma**,
+El proyecto está en desarrollo: cada una de las doce fases de su hoja de ruta está en curso, y las fases 13 a 20 (RUNIX 2.0: resiliencia del servidor, seguridad de los runners, caché distribuida, flota de máquinas, builds reproducibles y cadena de suministro, observabilidad y alta disponibilidad, inteligencia del motor, ecosistema) están previstas a continuación, con las pruebas que debe superar antes de llamarla lista para producción. Este repositorio contiene **la plataforma**,
 un crate por componente, y **su sitio de presentación**: qué es RUNIX, sus veintinueve módulos, su laboratorio de simulación, su arquitectura y su hoja de ruta.
 
 ## La plataforma
@@ -173,7 +173,7 @@ Escrito únicamente en Rust, con [Paquets](https://github.com/maxlestage/Paquets
 | `/{lang}/apple/` | el pipeline de Apple: tres motores de ejecución, lo que se ejecuta de verdad en Linux, y lo que exige un Mac |
 | `/{lang}/mac/` | el Mac Native Runner: un agente nativo convierte tu Mac en una máquina de build real, con sus pools y su seguridad |
 | `/{lang}/architecture/` | servicios, stack, monorepo, principios |
-| `/{lang}/roadmap/` | las doce fases |
+| `/{lang}/roadmap/` | las doce fases, luego RUNIX 2.0 (fases 13 a 20) y las pruebas antes de producción |
 
 ## Ejecutarlo
 
