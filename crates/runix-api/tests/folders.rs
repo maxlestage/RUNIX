@@ -953,7 +953,7 @@ fn what_one_machine_downloaded_is_not_downloaded_by_another() {
     let os = std::env::consts::OS;
     let workflow = |alone: bool| {
         format!(
-            "pipeline:\n  name: tools\n  jobs:\n    build:\n      runner: {os}\n      cache: {}\n{}      env: {{ HOME: '{}', RUSTUP_HOME: '{rustup}' }}\n      steps:\n        - checkout\n        - run: cd api && cargo run --locked\n{}",
+            "pipeline:\n  name: tools\n  jobs:\n    build:\n      runner: {os}\n      cache: {}\n{}      env: {{ HOME: '{}', RUSTUP_HOME: '{rustup}', CARGO_TERM_COLOR: never }}\n      steps:\n        - checkout\n        - run: cd api && cargo run --locked\n{}",
             if npm { "[cargo, npm]" } else { "cargo" },
             if alone {
                 "      resources: { network: none }\n"

@@ -217,7 +217,12 @@ fn cargo_downloads_and_builds_once() {
         )
         .write(".gitignore", "target\n");
     let (home, rustup) = (project.home(), rustup());
-    let env = [("HOME", home.as_str()), ("RUSTUP_HOME", rustup.as_str())];
+    // Its words are read here without their colours, whatever the machine asks for.
+    let env = [
+        ("HOME", home.as_str()),
+        ("RUSTUP_HOME", rustup.as_str()),
+        ("CARGO_TERM_COLOR", "never"),
+    ];
     let script = "cd app\ncargo serve\ncargo package --list --allow-dirty\ncd ..\ngit init --quiet .\ngit status --porcelain --ignored\necho \"cargo home $CARGO_HOME\"\n";
     let Some((first, second)) = twice(&project, "cargo", "", &env, script) else {
         return;
