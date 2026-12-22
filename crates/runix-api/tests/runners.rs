@@ -1271,3 +1271,43 @@ fn what_is_done_to_a_runner_is_in_the_audit_trail_with_who_did_it() {
         ]
     );
 }
+
+/// Why a job waits names a machine as it registered, not by the name of its host: the one
+/// `runix agent list` shows, over a restart too.
+#[test]
+fn a_reason_names_a_machine_as_it_registered() {
+    let postgres = runix_db::scratch::Postgres::start().ok();
+    let url = postgres.as_ref().map(|p| p.url.as_str());
+    let (address, first) = start_at(url);
+    let mut server = format!("http://{address}");
+    let mut request = registration("mac-mini", 1, &[]);
+    request.profile.machine.name = "MacBook-Pro-7.local".into();
+    request.profile.pools.clear();
+    request.profile.machine.platform = "macos".into();
+    Client::new(&server).register(&request).unwrap();
+    let pipeline = submit(&server, "https://github.com/acme/api.git");
+    let named = |server: &str| {
+        let why = waiting(server, pipeline).expect("it waits");
+        assert!(
+            why.contains("mac-mini: ") && !why.contains("MacBook"),
+            "{why}"
+        );
+    };
+    named(&server);
+    if let Some(postgres) = &postgres {
+        drop(first);
+        // As a server of before kept it.
+        postgres
+            .psql(
+                "UPDATE agents SET profile = jsonb_set(profile, '{machine,name}', '\"MacBook-Pro-7.local\"')",
+            )
+            .unwrap();
+        let (address, second) = start_at(url);
+        std::mem::forget(second);
+        server = format!("http://{address}");
+        submit(&server, "https://github.com/acme/api.git");
+        named(&server);
+    } else {
+        std::mem::forget(first);
+    }
+}

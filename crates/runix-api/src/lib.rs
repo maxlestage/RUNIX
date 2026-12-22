@@ -465,7 +465,9 @@ impl Agent {
 
     /// As it was just written: online, seen now (one that does not come back is lost
     /// after the usual delay), running nothing known yet.
-    fn kept(row: AgentRow) -> Agent {
+    fn kept(mut row: AgentRow) -> Agent {
+        // Its name on this server, not that of its host: what the scheduler says of it.
+        row.profile.machine.name.clone_from(&row.name);
         Agent {
             id: row.id,
             name: row.name,
@@ -2730,6 +2732,7 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
             (format!("agent-{seq}"), seq, false, Vec::new())
         }
     };
+    request.profile.machine.name.clone_from(&request.name);
     let row = AgentRow {
         id: id.clone(),
         seq,
