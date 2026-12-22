@@ -231,6 +231,7 @@ runix server --oidc-issuer https://accounts.google.com --oidc-client-id runix-we
 runix agent run --server http://ci.example.org:7878 --capacity 2
 runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mini
 runix agent install --server https://ci.example.org --capacity 2 --start
+runix agent install --server https://ci.example.org --name mac-mini --start
 runix runner register --server https://ci.example.org --name mac-mini --capacity 2 --work /var/lib/runix-agent
 runix runner run --server https://ci.example.org --name mac-mini --capacity 2 --work /var/lib/runix-agent
 runix runner list --server https://ci.example.org
@@ -363,7 +364,8 @@ Over a server that serves HTTPS with a private authority (`runix server --tls-ce
 takes one job, runs it in a folder of its own, reports it, removes that folder and leaves
 the server, which no longer lists it and refuses its secret from then on; no identity is
 kept. A fresh machine for each job, as from a pool of throwaway VMs or containers, runs
-it and stops.
+it and stops. See also [your own Mac](operations.md#your-own-mac) and [an agent behind a
+firewall](operations.md#behind-a-firewall).
 
 `runix artifacts list` lists the artifacts the jobs kept, the newest pipeline first: the
 pipeline, the job, the artifact, its files and size, the project, the branch, the

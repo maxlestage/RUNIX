@@ -48,7 +48,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   that nothing was written to for an hour (the server was killed as they came).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
-  An agent that stops as asked (its jobs done) says so: from then on no job is kept for it.
+  Stopping an agent (`runix agent stop`, its machine shut down, Ctrl-C) ends it in the
+  middle of its jobs, and it tells the server nothing: they are given back so too. To lose
+  none, `runix agent pause` it first, and stop it once `runix agent list` says it runs none.
 - **Orphan jobs**: each heartbeat lists the jobs the agent runs, and those that ended
   whose result the server does not have yet. A job given to an agent that three
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
@@ -442,7 +444,9 @@ projects (the path of their repository, `acme/api` for
 project under `acme/mobile/`, however deep, not `acme/mobile` itself nor
 `acme/mobile-web/app`), as well, or instead: with both, it takes the jobs of
 the organisations and of the projects named, and those of no other
-(`api-box: reserved to tools, acme/api`); kept over a restart too. `GET /api/v1/agents`
+(`api-box: reserved to tools, acme/api`); kept over a restart too. A project is named by its
+path alone, not by its forge: a machine reserved to `acme` also takes the jobs of
+`https://gitlab.com/acme/…`, on a server that runs those too. `GET /api/v1/agents`
 (`organisations`, `projects`) and the web interface say what each agent is reserved to.
 
 `--tags gpu,eu-west` (on `agent run`, `register` and `install`) gives it tags: what no
@@ -506,7 +510,8 @@ and lets it finish those it runs, the jobs waiting saying so (`mac-mini: paused`
 `runix agent resume mac-mini`; `runix agent revoke agent-3` refuses it from then on (it
 is told `the agent … is revoked`, and stops, instead of registering again), and the jobs
 it ran go back to the queue, whatever their retry. Paused and revoked stay so over a
-restart of the server, and the audit trail keeps each of these actions.
+restart of the server, and the audit trail keeps each of these actions: who did it, and to
+which agent.
 
 ```sh
 runix server --runner-capabilities docker,git --min-agent-version 0.2.0
@@ -753,6 +758,80 @@ enable-linger`. `runix agent start` and `runix agent stop` start and stop the se
 installed (`systemctl start`/`stop`, or `launchctl bootstrap`/`bootout`), which stays
 installed and starts again with its machine; what its manager refuses is said, and the
 command fails. `runix agent uninstall` stops it and removes its files.
+
+### Your own Mac
+
+A Mac of yours becomes a machine of the server in two commands. On any machine, with a token
+that may invite (owner, admin), a code for one machine:
+
+```sh
+runix invite create --role runner --expires 1h --server https://ci.example.org
+```
+
+Then on the Mac, with that code, in a terminal opened from its screen:
+
+```sh
+RUNIX_TOKEN=rnxi_… runix agent install --server https://ci.example.org --name mac-mini --start
+runix agent status
+```
+
+It is listed (`runix agent list`) and takes the jobs whose `runner` is `macos`; with Xcode, the
+pool `mac-native` too. No token is left on it: only its own credential, in `~/.runix/agent`.
+
+- **It stays the same agent**: after a restart, an update of macOS or of Xcode, another
+  name or capacity (installed again), it is the one it was, with its history, paused if it
+  was. Revoked, it stays out.
+- **Its user is logged in**: a LaunchAgent runs in the session of its user, where Xcode, the
+  simulators and the keychain are, and only while that session is open. For a Mac that
+  starts alone, have its user logged in automatically (System Settings, Users & Groups; not
+  offered while FileVault is on). Through SSH, `runix agent install --start` and `runix agent
+  start` work while that user is logged in at the screen; otherwise launchd refuses, and the
+  command says so.
+- **Its sleep**: while its jobs run, the agent holds the Mac awake (`caffeinate -i`, which
+  ends with them). It does not keep a laptop whose lid is closed from sleeping, nor wake up
+  a Mac that sleeps: without a job, it sleeps as its settings say, its agent is offline, and
+  the jobs wait for it. One that serves others is set never to sleep (`sudo pmset -a sleep
+  0`).
+- **Its architecture**: `arm64` on Apple silicon, `x86_64` on Intel (`runix agent list`). A
+  job that needs one says so: `machine: { architecture: arm64 }`.
+- **Its Xcode** is the one selected on it (`xcode-select -p`). Open it once after each
+  update, or run `sudo xcodebuild -runFirstLaunch`: until its licence is accepted, it
+  builds nothing.
+- **Its jobs run as its user**: they read what that user reads. Give the agent a user of its
+  own on a Mac that is also yours, and reserve it (`--projects acme/app`).
+
+### Behind a firewall
+
+An agent only opens connections, to the address of its server (`--server`): it listens on
+no port, and nothing has to be opened towards its machine. Its jobs open those their
+workflow needs: the repository, the registries.
+
+Where the way out is a proxy, the agent takes the first set of `ALL_PROXY`, `HTTPS_PROXY`
+and `HTTP_PROXY` (or in small letters), for `http://` and `https://` addresses alike:
+
+```sh
+export HTTPS_PROXY=http://proxy.example.org:3128
+export NO_PROXY=localhost,127.0.0.1,.internal.example.org
+RUNIX_TOKEN=rnxi_… runix agent install --server https://ci.example.org --start
+```
+
+- `http://` and `https://` proxies (with `USER:PASSWORD@` when they ask for it) and SOCKS
+  ones (`socks4://`, `socks5://`, and `socks4a://` or `socks5h://`, where the proxy resolves
+  the names: for a machine that resolves none of outside). The proxy must let `CONNECT`
+  through to the port of the server.
+- `NO_PROXY` holds what is reached without it: names (`git.example.org`), what is under a
+  name (`.example.org` or `*.example.org`), or `*` for everything; separated by commas,
+  without spaces. A network (`10.0.0.0/8`) is not understood there by the agent: write the
+  addresses.
+- The service keeps these variables as they are in the shell it is installed from:
+  changed, install it again.
+- A proxy that reads what goes through it presents certificates of its own: name its
+  authority with `RUNIX_TLS_CA` (PEM), for the agent and every `runix` command, and with
+  `SSL_CERT_FILE` or `GIT_SSL_CAINFO` for the tools of the jobs. Mutual TLS (`--agent-ca`)
+  does not go through such a proxy, nor through one that ends TLS in front of the server:
+  the certificate of the agent must reach `runix server` itself.
+- An `http://` address that is not of the machine itself is warned about: the credential of
+  the agent, the secrets and the results of its jobs would go in the clear.
 
 ## A cluster of nodes
 
@@ -1472,7 +1551,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   there is one. Of the traffic of the agents, what they did is kept too, by
   `agent:NAME`: `job.start` (the job it took, and which attempt), `job.finish` (its
   result) and `artifact.publish` (each artifact kept: its files and bytes); their
-  heartbeats and the lines of their logs are not. A request answered again by its
+  heartbeats and the lines of their logs are not. A registration (`agent.register`) names
+  the agent it made, or the one that came back, and by which token or code. A request answered again by its
   `Idempotency-Key` is kept as `ACTION.replayed` (`pipeline.create.replayed`): it was not
   done a second time.
 - A change of the workflow of a repository is kept as `workflow.change`, by whoever

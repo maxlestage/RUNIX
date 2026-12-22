@@ -128,7 +128,7 @@ pub const AGENT_ENGINES: [(&str, &str, &[&str]); 4] = [
 ];
 
 pub const AGENT_COMMANDS: [&str; 3] = [
-    "runix agent install --platform macos",
+    "runix agent install --server https://ci.example.org --start",
     "runix agent start",
     "runix agent status",
 ];

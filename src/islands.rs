@@ -2356,7 +2356,9 @@ pub fn agent(props: &str) -> Node {
                         return vec![
                             p().attr("data-kind", "info")
                                 .child(span().text("0.0s"))
-                                .child(span().text("$ runix agent install --platform macos"))
+                                .child(span().text(
+                                    "$ runix agent install --server https://ci.example.org --start",
+                                ))
                                 .into(),
                         ];
                     }
