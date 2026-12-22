@@ -2855,6 +2855,8 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         // What the server changed of it stays.
         agent.set_up(&inner.groups);
         agent.note(format!("registered again, still {id}: {what}"));
+        // The machine that asked for a job before may be gone, its connection left open.
+        server.waits.end(seq);
     } else {
         inner.registered = seq;
         let mut agent = Agent::kept(row);
