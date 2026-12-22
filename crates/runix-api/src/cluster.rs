@@ -8,6 +8,7 @@
 //! the leader). The agents, given every node (`--server URL,URL…`), go to the one that
 //! answers, and deliver there what waited (see the recovery of the agent).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -37,8 +38,9 @@ struct Cluster {
     config: Config,
     url: String,
     db: Db,
-    /// The routes of the server, while this node leads.
-    active: RwLock<Option<Router>>,
+    /// The routes of the server, while this node leads, and what tells it that it no
+    /// longer does.
+    active: RwLock<Option<(Router, Arc<AtomicBool>)>>,
     /// The limits per address, of the routes of this node and of those of the server
     /// while it leads.
     guard: Arc<std::sync::Mutex<crate::guard::Guard>>,
@@ -46,6 +48,9 @@ struct Cluster {
 
 /// How often a node says it is there, checks its lock, or tries to take it.
 const TICK: Duration = Duration::from_millis(500);
+
+/// How long a leader may take to see that its lock is gone.
+const SEES: Duration = Duration::from_secs(2);
 
 /// The routes of a node of a cluster on the database at `url`: it serves once it
 /// leads, and stands by until then.
@@ -78,9 +83,31 @@ fn leads(cluster: &Cluster) -> bool {
     cluster.active.read().is_ok_and(|a| a.is_some())
 }
 
-fn set(cluster: &Cluster, router: Option<Router>) {
-    if let Ok(mut active) = cluster.active.write() {
-        *active = router;
+/// The state served from now on; that of before is told so: its tasks and what it still
+/// has open (events, logs followed) end, and it writes and deletes nothing more.
+fn set(cluster: &Cluster, server: Option<(Router, Arc<AtomicBool>)>) {
+    if let Ok(mut active) = cluster.active.write()
+        && let Some((_, retired)) = std::mem::replace(&mut *active, server)
+    {
+        retired.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Waits until the leader of before stopped: it said so, or it said nothing for longer
+/// than it takes to see that its lock is gone. Were its connection cut and not itself, it
+/// would still write what the state loaded here would not have.
+async fn alone(cluster: &Cluster) {
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < SEES + 2 * TICK {
+        let other = cluster.db.nodes().await.is_ok_and(|nodes| {
+            nodes.iter().any(|n| {
+                n.name != cluster.node.name && n.role == "leader" && n.seen < SEES + 2 * TICK
+            })
+        });
+        if !other {
+            return;
+        }
+        tokio::time::sleep(TICK / 5).await;
     }
 }
 
@@ -89,7 +116,7 @@ async fn elect(cluster: Arc<Cluster>) {
     loop {
         match &mut leadership {
             Some(held) => {
-                let alive = tokio::time::timeout(Duration::from_secs(2), held.held())
+                let alive = tokio::time::timeout(SEES, held.held())
                     .await
                     .unwrap_or(false);
                 if !alive {
@@ -105,15 +132,18 @@ async fn elect(cluster: Arc<Cluster>) {
                         .await
                 {
                     // The state as the previous leader left it.
+                    alone(&cluster).await;
+                    let retired = Arc::new(AtomicBool::new(false));
                     match crate::open_with(
                         cluster.config.clone(),
                         cluster.db.clone(),
                         cluster.guard.clone(),
+                        retired.clone(),
                     )
                     .await
                     {
                         Ok(router) => {
-                            set(&cluster, Some(router));
+                            set(&cluster, Some((router, retired)));
                             leadership = Some(taken);
                             tracing::info!("node {}: leads", cluster.node.name);
                         }
@@ -195,10 +225,16 @@ async fn nodes(State(cluster): State<Arc<Cluster>>, headers: HeaderMap) -> Respo
 /// Everything else: served while this node leads; on standby, 503 and who leads.
 async fn dispatch(State(cluster): State<Arc<Cluster>>, request: Request) -> Response {
     let active = cluster.active.read().ok().and_then(|a| a.clone());
-    if let Some(router) = active {
-        return match router.oneshot(request).await {
+    if let Some((router, retired)) = active {
+        let response = match router.oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},
+        };
+        // Stopped meanwhile: what it answered may not be what the next leader has.
+        return if retired.load(Ordering::Relaxed) && response.status().is_success() {
+            crate::away()
+        } else {
+            response
         };
     }
     let leader = views(&cluster)

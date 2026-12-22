@@ -620,7 +620,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
             }
         };
         let mut due = {
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 return;
             };
             // Before the folder is read: were it never to answer, that is late too.
@@ -635,7 +635,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
         loop {
             let wait = Duration::from_secs(due.saturating_sub(now())).min(LOOK);
             tokio::time::sleep(wait).await;
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 break;
             };
             let at = now();

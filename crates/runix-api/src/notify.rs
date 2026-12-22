@@ -624,7 +624,7 @@ pub(crate) fn schedule(server: std::sync::Weak<Server>) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(every);
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 break;
             };
             let mut inner = server.inner.blocking_lock();

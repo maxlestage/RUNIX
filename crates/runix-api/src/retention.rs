@@ -90,6 +90,7 @@ pub(crate) async fn collect(server: &Server) -> Collection {
     let retention = server.config.retention;
     let at = now();
     let mut expired = Vec::new();
+    let written;
     let mut live: HashSet<String> = {
         let mut guard = server.inner.lock().await;
         let inner = &mut *guard;
@@ -184,6 +185,8 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             }
         }
         server.persist(inner).await;
+        // Not written: the database still says these files are used.
+        written = !inner.unwritten;
         inner
             .pipelines
             .iter()
@@ -205,13 +208,14 @@ pub(crate) async fn collect(server: &Server) -> Collection {
     .await
     .unwrap_or_default();
     // Not known: nothing is deleted this time.
-    let collects = kept.is_some();
+    let collects = kept.is_some() && written;
     live.extend(kept.unwrap_or_default());
     // The files nothing references any more.
     let store = server.store.clone();
+    let retired = server.retired.clone();
     let grace = retention.grace;
     let (deleted_files, freed_bytes) = tokio::task::spawn_blocking(move || {
-        let (mut files, mut bytes) = (0, 0);
+        let (mut files, mut bytes) = store.abandoned(grace);
         let recent = SystemTime::now() - grace;
         let all = if collects {
             store.blobs()
@@ -219,6 +223,10 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             Ok(Vec::new())
         };
         for (sha, size, modified) in all.unwrap_or_default() {
+            // Another node leads: it may use what this one does not know.
+            if retired.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             if !live.contains(&sha) && modified <= recent && store.remove(&sha).is_ok() {
                 files += 1;
                 bytes += size;
@@ -248,7 +256,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
     runtime.spawn(async move {
         loop {
             tokio::time::sleep(every).await;
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 break;
             };
             let done = collect(&server).await;

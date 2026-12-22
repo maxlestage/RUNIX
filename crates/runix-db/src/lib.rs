@@ -286,6 +286,38 @@ fn decode<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|e| Error::Decode(format!("{what}: {e}").into()))
 }
 
+/// What changed in a job since it was last written: its row, the lines of its log from
+/// `first` on.
+pub struct JobChange<'a> {
+    pub index: usize,
+    pub id: &'a str,
+    pub row: Option<JobRow>,
+    pub first: usize,
+    pub lines: &'a [Line],
+}
+
+/// The database cannot write now (no connection, it broke, it stops or starts, its disk is
+/// full), whatever is written: later, it may. Not an answer about what was written.
+pub fn away(error: &Error) -> bool {
+    match error {
+        Error::Io(_)
+        | Error::Tls(_)
+        | Error::Protocol(_)
+        | Error::PoolTimedOut
+        | Error::PoolClosed
+        | Error::WorkerCrashed => true,
+        // The classes of its codes: connection, transaction undone, resources, operator
+        // intervention, system; and a server that only reads.
+        Error::Database(e) => e.code().is_some_and(|code| {
+            code == "25006"
+                || ["08", "40", "53", "57", "58"]
+                    .iter()
+                    .any(|class| code.starts_with(class))
+        }),
+        _ => false,
+    }
+}
+
 impl Db {
     /// Connects, and brings the schema up to date.
     pub async fn connect(url: &str) -> Result<Db, Error> {
@@ -432,6 +464,21 @@ impl Db {
         upsert_job(&self.pool, pipeline, index, id, job).await
     }
 
+    /// What changed in the jobs of a pipeline, all of it or nothing: a server killed
+    /// meanwhile leaves neither a job that ended without its last lines, nor one that
+    /// waits for ever for a job that failed.
+    pub async fn save_jobs(&self, pipeline: u64, changes: &[JobChange<'_>]) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        for change in changes {
+            if let Some(row) = &change.row {
+                upsert_job(&mut *tx, pipeline, change.index, change.id, row).await?;
+            }
+            insert_lines(&mut *tx, pipeline, change.index, change.first, change.lines).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Lines of the log of a job, numbered from `first`.
     pub async fn add_lines(
         &self,
@@ -440,35 +487,7 @@ impl Db {
         first: usize,
         lines: &[Line],
     ) -> Result<(), Error> {
-        if lines.is_empty() {
-            return Ok(());
-        }
-        let numbers: Vec<i32> = (first..first + lines.len()).map(int32).collect();
-        let streams: Vec<String> = lines
-            .iter()
-            .map(|l| {
-                serde_json::to_value(l.stream)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default()
-            })
-            .collect();
-        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-        let times: Vec<Option<i64>> = lines.iter().map(|l| l.at.map(int)).collect();
-        sqlx::query(
-            "INSERT INTO job_lines (pipeline, index, line, stream, text, at)
-             SELECT $1, $2, * FROM UNNEST($3::INTEGER[], $4::TEXT[], $5::TEXT[], $6::BIGINT[])
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(int(pipeline))
-        .bind(int32(index))
-        .bind(&numbers)
-        .bind(&streams)
-        .bind(&texts)
-        .bind(&times)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        insert_lines(&self.pool, pipeline, index, first, lines).await
     }
 
     /// Keeps the log of job `index` compressed: its lines still kept one by one join
@@ -1672,6 +1691,49 @@ fn line_of(row: &sqlx::postgres::PgRow) -> Result<Line, Error> {
 /// Milliseconds since 1970, as kept.
 fn millis(value: Option<i64>) -> Option<u64> {
     value.and_then(|v| u64::try_from(v).ok())
+}
+
+/// Lines of the log of a job, numbered from `first`; those there already stay.
+async fn insert_lines<'e, E: Executor<'e, Database = sqlx::Postgres>>(
+    executor: E,
+    pipeline: u64,
+    index: usize,
+    first: usize,
+    lines: &[Line],
+) -> Result<(), Error> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let numbers: Vec<i32> = (first..first + lines.len()).map(int32).collect();
+    let streams: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            serde_json::to_value(l.stream)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
+        .collect();
+    // PostgreSQL keeps no NUL in a text, which a binary file printed has.
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|l| l.text.replace('\0', "\u{fffd}"))
+        .collect();
+    let times: Vec<Option<i64>> = lines.iter().map(|l| l.at.map(int)).collect();
+    sqlx::query(
+        "INSERT INTO job_lines (pipeline, index, line, stream, text, at)
+         SELECT $1, $2, * FROM UNNEST($3::INTEGER[], $4::TEXT[], $5::TEXT[], $6::BIGINT[])
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(int(pipeline))
+    .bind(int32(index))
+    .bind(&numbers)
+    .bind(&streams)
+    .bind(&texts)
+    .bind(&times)
+    .execute(executor)
+    .await?;
+    Ok(())
 }
 
 async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(

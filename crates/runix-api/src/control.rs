@@ -8,6 +8,8 @@
 //! - A manual job approved: it is queued, and so are the jobs left out because it
 //!   waited (and those left out because of them); the approval is kept with the
 //!   pipeline, so a restart keeps it.
+//! - What cannot be written to the database is refused (503), and undone: nothing runs that
+//!   whoever asked was told did not happen.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -55,14 +57,16 @@ async fn act(
     let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
         return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
     };
+    let before = server.db.as_ref().map(|_| pipeline.clone());
     if let Err(refusal) = what(pipeline) {
         return refusal.into_response();
     }
     settle(pipeline);
     let paused = pipeline.paused;
-    if let Some(db) = &server.db
+    if let (Some(db), Some(before)) = (&server.db, before)
         && let Err(e) = db.set_paused(id, paused).await
     {
+        *pipeline = before;
         return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
     }
     inner.explain();
@@ -275,12 +279,14 @@ pub(crate) async fn approved(
     let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such pipeline"));
     };
+    let before = server.db.as_ref().map(|_| pipeline.clone());
     approve_job(pipeline, job)?;
     settle(pipeline);
     let approve = pipeline.approve.clone();
-    if let Some(db) = &server.db
+    if let (Some(db), Some(before)) = (&server.db, before)
         && let Err(e) = db.set_approve(id, &approve).await
     {
+        *pipeline = before;
         return Err(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("database: {e}"),
@@ -331,6 +337,7 @@ pub(crate) async fn approve_pipeline(
         )
         .into_response();
     }
+    let before = server.db.as_ref().map(|_| pipeline.clone());
     pipeline.held = false;
     pipeline.paused = false;
     for job in &mut pipeline.jobs {
@@ -339,9 +346,10 @@ pub(crate) async fn approve_pipeline(
         }
     }
     settle(pipeline);
-    if let Some(db) = &server.db
+    if let (Some(db), Some(before)) = (&server.db, before)
         && let Err(e) = db.set_held(id, false, false).await
     {
+        *pipeline = before;
         return refuse(StatusCode::SERVICE_UNAVAILABLE, format!("database: {e}")).into_response();
     }
     inner.explain();

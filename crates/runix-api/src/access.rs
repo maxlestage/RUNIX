@@ -226,8 +226,12 @@ impl Holder {
     }
 
     /// Who it is now, with the role and projects its team has now; none once the token
-    /// is revoked or expired.
+    /// is revoked or expired, or this node no longer leads.
     pub(crate) fn now(&mut self, server: &crate::Server) -> Option<&Identity> {
+        // Another node leads: asked again, it is that one that answers.
+        if server.retired() {
+            return None;
+        }
         if self.asked.elapsed() >= Self::ASKED_EVERY {
             self.who = server.identity(&self.token)?;
             self.asked = std::time::Instant::now();

@@ -169,9 +169,16 @@ async fn stream(server: Shared, mut holder: Holder, asked: Asked, mut socket: We
     let mut sent = first(&server, &asked).await;
     loop {
         let Some(who) = holder.now(&server) else {
-            let why = CloseFrame {
-                code: axum::extract::ws::close_code::POLICY,
-                reason: "the token is no longer valid".into(),
+            let why = if server.retired() {
+                CloseFrame {
+                    code: axum::extract::ws::close_code::RESTART,
+                    reason: "this node no longer leads: another one answers".into(),
+                }
+            } else {
+                CloseFrame {
+                    code: axum::extract::ws::close_code::POLICY,
+                    reason: "the token is no longer valid".into(),
+                }
             };
             let _ = socket.send(Message::Close(Some(why))).await;
             return;

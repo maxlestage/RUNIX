@@ -205,8 +205,17 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
             .spawn()
             .unwrap(),
     );
-    let (ok, said) = runix(&app, &["pipeline", "submit", "--server", &server]);
-    assert!(ok, "{said}");
+    // Sent by someone who waits for its end, whatever happens to the server.
+    let waits = Command::new(env!("CARGO_BIN_EXE_runix"))
+        .args(["pipeline", "submit", "--wait", "--server", &server])
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
 
     // Killed while the long job writes, with no warning; started again on the same
     // address, database and folder. Then killed again, later in the same job.
@@ -237,6 +246,20 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
         Some(runix_executor::Outcome::Passed),
         "{view:?}"
     );
+    let waited = waits.wait_with_output().unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&waited.stdout),
+        String::from_utf8_lossy(&waited.stderr)
+    );
+    assert_eq!(waited.status.code(), Some(0), "{said}");
+    for line in [
+        "the server does not answer",
+        "the server answers again",
+        "pipeline #1 passed",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
     // Each job passed at its first attempt, on the agent that had it: none was lost,
     // none given again.
     assert_eq!(view.jobs.len(), 3);

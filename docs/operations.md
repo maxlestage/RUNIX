@@ -74,6 +74,18 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   longer expected of it and stops them (`the server gave it to another agent, or forgot
   it: stopping it here`); given one of them again, it ends its first attempt before it
   starts the next.
+- **A database out of reach**: what cannot be written is not said to be done. The server
+  answers 503 (`the database does not answer`): an agent keeps the lines and the result it
+  reports and sends them again, no job is handed out, and an approval, a cancellation or a
+  pause is undone (ask again). The time the server waited for its database is not counted
+  as a silence of the agents. No file is deleted by a collection that could not write what
+  it expired.
+- **A server killed** as it gave a job, before its agent had it: the job goes back to the
+  queue whatever its `retry` (three times at most), as nobody ran it. What depended on a
+  job that failed just before is decided when the server starts again.
+- **Who waits** (`pipeline submit --wait`, `pipeline replay --wait`, `deploy --wait`) asks
+  a server that does not answer again for 5 minutes, then ends with exit code 4: how the
+  pipeline ends is not known there, which is not a failure (1).
 - **What a job writes**: a line is kept up to 256 kB, and says how long it was beyond; what
   the server refuses of a log is dropped, said by the agent, and stops neither the job nor
   the agent.
@@ -683,7 +695,9 @@ The node that holds an advisory lock of PostgreSQL leads and serves; the others 
 leader dies, its connection closes, PostgreSQL releases the lock, and a standby takes
 it, loads the state from the database and serves: within seconds, and the jobs that were
 running end at their first attempt. A leader whose lock connection stops answering
-stops serving. One node serves at a time (active/passive). Every node, on standby too,
+stops serving: what it still had open (events, logs followed) ends, and it writes, backs
+up and deletes nothing more; the node that takes over waits until the other said it
+stopped, three seconds at most. One node serves at a time (active/passive). Every node, on standby too,
 answers `GET /api/v1/nodes` (who leads, who is there): a `viewer` token is enough to
 watch them. The nodes share their
 `--data` folder (the artifacts, the files of the registries and the keys), or only the

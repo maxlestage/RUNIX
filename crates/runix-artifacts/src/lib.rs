@@ -386,6 +386,26 @@ impl Store {
         Ok(out)
     }
 
+    /// Deletes the files half received that nothing was written to for `grace` (the server
+    /// was killed as they came: their agent sent them again); how many, and their bytes.
+    pub fn abandoned(&self, grace: std::time::Duration) -> (usize, u64) {
+        let (mut files, mut bytes) = (0, 0);
+        let Ok(entries) = fs::read_dir(self.root.join("incoming")) else {
+            return (0, 0);
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let old = meta
+                .modified()
+                .is_ok_and(|at| at.elapsed().is_ok_and(|since| since > grace));
+            if meta.is_file() && old && fs::remove_file(entry.path()).is_ok() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+        (files, bytes)
+    }
+
     /// Deletes a kept file.
     pub fn remove(&self, sha256: &str) -> io::Result<()> {
         if !valid(sha256) {
@@ -550,6 +570,14 @@ mod tests {
         fs::write(store.path(&id), b"bad!").unwrap();
         let e = store.checked(&id).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        // A server killed as a file came: what it received goes once it is old enough.
+        let partial = store.root.join("incoming/half");
+        fs::write(&partial, b"half").unwrap();
+        assert_eq!(store.abandoned(std::time::Duration::from_secs(60)), (0, 0));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(store.abandoned(std::time::Duration::ZERO), (1, 4));
+        assert!(!partial.exists() && store.has(&id));
 
         store.max_size = 3;
         assert!(matches!(

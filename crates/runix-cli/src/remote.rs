@@ -847,16 +847,80 @@ fn http() -> ureq::Agent {
         .into()
 }
 
-fn view(server: &str, token: &str, id: u64) -> Result<PipelineView, String> {
-    let mut response = http()
-        .get(format!("{server}{}", protocol::pipeline(id)))
-        .header("Authorization", format!("Bearer {token}"))
-        .call()
-        .map_err(|e| e.to_string())?;
-    if response.status() != 200 {
-        return Err(response.body_mut().read_to_string().unwrap_or_default());
+/// What a server is asked again and again, by who waits for the end of something.
+struct Waiting<'a> {
+    server: &'a str,
+    auth: String,
+    /// Since when it does not answer: what is waited for goes on without it.
+    away: Option<std::time::Instant>,
+    paint: &'a Paint,
+}
+
+impl<'a> Waiting<'a> {
+    fn on(server: &'a str, auth: String, paint: &'a Paint) -> Self {
+        Waiting {
+            server,
+            auth,
+            away: None,
+            paint,
+        }
     }
-    response.body_mut().read_json().map_err(|e| e.to_string())
+
+    /// What it answers; none when it is to be asked again (it restarts, a node stands by:
+    /// a second was waited), for [`AWAY`]. Then the exit code is 4: how `what` ends is not
+    /// known here.
+    fn ask<T: serde::de::DeserializeOwned>(
+        &mut self,
+        path: &str,
+        what: &str,
+    ) -> Result<Option<T>, ExitCode> {
+        let paint = self.paint;
+        let asked = http()
+            .get(format!("{}{path}", self.server))
+            .header("Authorization", &self.auth)
+            .call();
+        let why = match asked {
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                match r.body_mut().with_config().limit(1 << 30).read_to_string() {
+                    Ok(body) if status == 200 => {
+                        if self.away.take().is_some() {
+                            eprintln!("{} the server answers again", paint.dim("…"));
+                        }
+                        return serde_json::from_str(&body).map(Some).map_err(|e| {
+                            eprintln!("{} an answer that is not read: {e}", paint.err("✗"));
+                            ExitCode::FAILURE
+                        });
+                    }
+                    Ok(body) if !matches!(status, 429 | 502..=504) => {
+                        eprintln!("{} refused ({status}): {body}", paint.err("✗"));
+                        return Err(ExitCode::FAILURE);
+                    }
+                    Ok(body) if body.is_empty() => format!("it answers {status}"),
+                    Ok(body) => body,
+                    Err(e) => e.to_string(),
+                }
+            }
+            Err(e) => e.to_string(),
+        };
+        let since = *self.away.get_or_insert_with(|| {
+            eprintln!(
+                "{} the server does not answer ({why}): asked again, for {} minutes",
+                paint.wrap("33", "!"),
+                AWAY.as_secs() / 60
+            );
+            std::time::Instant::now()
+        });
+        if since.elapsed() < AWAY {
+            std::thread::sleep(Duration::from_secs(1));
+            return Ok(None);
+        }
+        eprintln!(
+            "{} {why}: how {what} ends is not known here (it goes on without this command)",
+            paint.err("✗")
+        );
+        Err(ExitCode::from(4))
+    }
 }
 
 fn remote_log(server: &str, token: &str, task: Task) -> String {
@@ -996,17 +1060,20 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
 /// reached: after 1 s, then 2 s.
 const SUBMIT_TRIES: u32 = 3;
 
+/// How long a server that does not answer is asked again, by who waits for a pipeline.
+const AWAY: Duration = Duration::from_secs(300);
+
 /// Prints each job as its state changes, until the pipeline ends.
 fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
     let mut seen: Vec<Option<(JobState, Option<String>)>> = Vec::new();
+    let mut waiting = Waiting::on(server, format!("Bearer {token}"), paint);
     loop {
-        let view = match view(server, token, id) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{} {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
-        };
+        let view: PipelineView =
+            match waiting.ask(&protocol::pipeline(id), &format!("pipeline #{id}")) {
+                Ok(Some(view)) => view,
+                Ok(None) => continue,
+                Err(code) => return code,
+            };
         seen.resize(view.jobs.len(), None);
         for (i, job) in view.jobs.iter().enumerate() {
             let now = Some((job.state.clone(), job.waiting.clone()));
@@ -1391,24 +1458,17 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
     if !wait {
         return ExitCode::SUCCESS;
     }
-    let comparison = loop {
-        let got = http()
-            .get(format!("{server}{}", protocol::compare(submitted.pipeline)))
-            .header("Authorization", &auth)
-            .call()
-            .map_err(|e| e.to_string())
-            .and_then(|mut r| {
-                r.body_mut()
-                    .read_json::<protocol::Comparison>()
-                    .map_err(|e| e.to_string())
-            });
-        match got {
-            Ok(c) if c.reproducible.is_some() => break c,
-            Ok(_) => std::thread::sleep(Duration::from_millis(500)),
-            Err(e) => {
-                eprintln!("{} {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
+    let mut waiting = Waiting::on(server, auth.clone(), paint);
+    let done = |c: &protocol::Comparison| c.reproducible.is_some();
+    let comparison: protocol::Comparison = loop {
+        match waiting.ask(
+            &protocol::compare(submitted.pipeline),
+            &format!("pipeline #{}", submitted.pipeline),
+        ) {
+            Ok(Some(c)) if done(&c) => break c,
+            Ok(Some(_)) => std::thread::sleep(Duration::from_millis(500)),
+            Ok(None) => {}
+            Err(code) => return code,
         }
     };
     for job in &comparison.jobs {
@@ -5400,17 +5460,16 @@ pub fn deploy(
     }
     use runix_deploy::DeploymentState as S;
     let mut last = view.deployment.state;
+    let mut waiting = Waiting::on(&api.server, api.auth.clone(), paint);
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let now = match api
-            .get(&protocol::deployment(view.deployment.id))
-            .and_then(parse::<runix_deploy::DeploymentView>)
-        {
-            Ok(v) => v.deployment,
-            Err(e) => {
-                eprintln!("{} {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
+        let now = match waiting.ask::<runix_deploy::DeploymentView>(
+            &protocol::deployment(view.deployment.id),
+            &format!("deployment #{}", view.deployment.id),
+        ) {
+            Ok(Some(v)) => v.deployment,
+            Ok(None) => continue,
+            Err(code) => return code,
         };
         if now.state != last {
             println!("{}", deployment_line(&now, paint));

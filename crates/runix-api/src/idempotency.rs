@@ -531,7 +531,7 @@ fn write_later(server: &Shared, name: &Name) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(WRITE_AGAIN).await;
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 return;
             };
             // Not while a request with that key is being done: it writes its own.
