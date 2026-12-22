@@ -32,6 +32,18 @@ that changes something (the tokens, the faults of the lab, collecting artifacts)
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
 changing its dist-tags, uploading a Python distribution, pushing a gem, deploying to the Maven repository, putting a file of a generic package, attaching a file to the draft of a release, and pushing or deleting an image, need `release`. The web interface is held to the role of the token it was signed in with.
 
+Every request of the API that changes something (`POST`, `PUT`, `PATCH`, `DELETE`, with
+a token) takes an `Idempotency-Key` header, 1 to 255 visible ASCII characters: the same
+request sent again by the same token with the same key (after an answer lost to the
+network) gets the answer it got, with `Idempotent-Replayed: true`, and is not done a
+second time, even sent twice at once: a pipeline submitted or replayed, a release
+deployed, an agent revoked happen once. The same key with another request (another
+method, path or body) is refused (422). Only an answer that succeeded is kept: a
+request refused changed nothing, and is tried again. Answers are kept a day, in
+PostgreSQL over a restart, up to 1 MiB (a larger request is refused with its key, 413).
+Where the answer is a secret shown once (a new token, an invitation) or the request
+holds one (a secret set), the server keeps neither and refuses the key (400).
+
 A token limited to projects (`projects`) holds its role only for the pipelines whose
 repository is one of them: `GET /api/v1/pipelines` lists theirs alone, a pipeline of
 another project is refused (403), `POST /api/v1/pipelines` takes a source of its
@@ -69,7 +81,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/agents/{agent}/log` | token (runners) | The log of an agent, the last 500 lines: what it said (`  out | …`: registered, each job it took and how it ended, the server it could not reach) and what the server noted (`runix | …`: registered, offline, back online, paused, resumed); `?timestamps=`, `?level=`, `?format=jsonl` as for the log of a job |
 | `DELETE` | `/api/v1/agents/{agent}` | token (runners) | Revoked: its secret is refused from then on (403, `the agent … is revoked`), and the jobs it ran go back to the queue |
 | `GET` | `/api/v1/agents` | token | The agents: online or not, their profile, their jobs, and the organisations and projects each is reserved to (`organisations`, `projects`; both empty when shared), its tags (`tags`), why it does not comply with the policies of the runners when it does not (`noncompliant`: it is given no job), and the periods it was online over the last 400 days (`presence`, `[from, to]` in milliseconds since 1970, the one going on ending now; kept in the database, an agent not heard from is online until it was last heard from) |
-| `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals (the manual jobs approved in advance: 403 without the `approve` permission). With an `Idempotency-Key` header (1 to 255 visible ASCII characters), the same request sent again by the same token gets the pipeline it made, with `Idempotent-Replayed: true`, never a second one, even sent twice at once; the same key with another request is refused (422). Keys are kept a day, in PostgreSQL over a restart; `runix pipeline submit` sends one of its own |
+| `POST` | `/api/v1/pipelines` | token | Submit a pipeline: the workflow, the source (repository, commit), branch, tag, event, approvals (the manual jobs approved in advance: 403 without the `approve` permission). `runix pipeline submit` sends an `Idempotency-Key` of its own (see above) |
 | `GET` | `/api/v1/pipelines` | token | The pipelines, the oldest first, whether paused (`paused`); each job with its runner and when it was queued, could start, started and ended (milliseconds since 1970). Filtered by `?project=owner/name` (whatever the address of its repository), `branch=`, `name=`, `state=` (`running`, `paused`, `passed`, `failed`, `hybrid`, `waiting`, `cancelled`); cut into pages by `page=` (from 1) and `per_page=` (30 by default, 100 at most), none without them. How many the filters keep in `X-Total-Count`; the `first`, `prev`, `next` and `last` pages in a `Link` header, the filters kept. 400 for a state, a page or a size that is none. A token limited to projects: their pipelines only |
 | `GET` | `/api/v1/artifacts` | token | The artifacts the jobs kept, the newest pipeline first: each with its pipeline (`pipeline`, `pipeline_name`), its job (`job`, where it is in the pipeline, and `job_id`), `repository`, `commit`, `branch`, and the artifact (name, files with their SHA-256 and size, when kept and when it expires, credentials found, signature). Filtered as the pipelines (`?project=`, `branch=`, `name=` of the pipeline, `state=`) and by `artifact=` (its name); cut into pages, counted and linked as the pipelines are. A token limited to projects: their artifacts only |
 | `GET` | `/api/v1/artifacts/latest/{name}` | token | The newest version of an artifact: the one the job that passed most recently kept, of the pipelines the token reaches, narrowed by `?project=`, `branch=` and `job=` (its id); as an entry of `/api/v1/artifacts`. 404 saying where it was looked for |

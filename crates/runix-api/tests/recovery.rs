@@ -696,10 +696,7 @@ fn a_request_sent_again_with_its_key_makes_one_pipeline_even_after_a_restart() {
     let (status, body, _) = submit_with_key(&server, "retry-1", Some("other"));
     assert_eq!(status, 422, "{body}");
     assert!(
-        body.contains(&format!(
-            "the Idempotency-Key `retry-1` was used for another request (pipeline {})",
-            made.pipeline
-        )),
+        body.contains("the Idempotency-Key `retry-1` was used for another request"),
         "{body}"
     );
     let (status, body, _) = submit_with_key(&server, "two words", Some("main"));
@@ -747,4 +744,145 @@ fn a_request_sent_again_with_its_key_makes_one_pipeline_even_after_a_restart() {
     let after: Submitted = serde_json::from_str(&body).unwrap();
     assert_eq!(after.pipeline, made.pipeline);
     assert_eq!(pipelines(&server), 3);
+}
+
+/// A request with a key: its status, its body, whether its answer is given again.
+fn keyed(
+    server: &str,
+    method: &str,
+    path: &str,
+    key: &str,
+    body: serde_json::Value,
+) -> (u16, String, bool) {
+    let url = format!("{server}{path}");
+    let mut answer = match method {
+        "put" => http().put(&url),
+        _ => http().post(&url),
+    }
+    .header("Authorization", format!("Bearer {TOKEN}"))
+    .header("Idempotency-Key", key)
+    .send_json(body)
+    .unwrap();
+    let replayed = answer.headers().get("idempotent-replayed").is_some();
+    (
+        answer.status().as_u16(),
+        answer.body_mut().read_to_string().unwrap(),
+        replayed,
+    )
+}
+
+#[test]
+fn a_key_holds_for_every_request_that_changes_something() {
+    let (address, _server) = start_at("127.0.0.1:0", None);
+    let server = format!("http://{address}");
+    let (status, body, _) = submit_with_key(&server, "first", Some("main"));
+    assert_eq!(status, 200, "{body}");
+    let made: Submitted = serde_json::from_str(&body).unwrap();
+
+    // A replay sent twice is one new pipeline, not two.
+    let replay = format!("/api/v1/pipelines/{}/replay", made.pipeline);
+    let (status, once, replayed) =
+        keyed(&server, "post", &replay, "again-1", serde_json::json!({}));
+    assert_eq!((status, replayed), (201, false), "{once}");
+    let (status, twice, replayed) =
+        keyed(&server, "post", &replay, "again-1", serde_json::json!({}));
+    assert_eq!((status, replayed), (201, true), "{twice}");
+    assert_eq!(once, twice);
+    assert_eq!(pipelines(&server), 2);
+    // The same key is not another route's.
+    let (status, body, _) = keyed(
+        &server,
+        "post",
+        &format!("/api/v1/pipelines/{}/cancel", made.pipeline),
+        "again-1",
+        serde_json::json!({}),
+    );
+    assert_eq!(status, 422, "{body}");
+    assert!(body.contains("was used for another request"), "{body}");
+
+    // A request refused changed nothing: sent again with its key, it is tried again.
+    let quota = "/api/v1/organisations/acme/quota";
+    let (status, body, _) = keyed(
+        &server,
+        "put",
+        quota,
+        "quota-1",
+        serde_json::json!({ "jobs": 0 }),
+    );
+    assert!((400..500).contains(&status), "{status} {body}");
+    let (status, body, replayed) = keyed(
+        &server,
+        "put",
+        quota,
+        "quota-1",
+        serde_json::json!({ "jobs": 0 }),
+    );
+    assert!((400..500).contains(&status) && !replayed, "{status} {body}");
+    // Done, it is given again.
+    let (status, body, replayed) = keyed(
+        &server,
+        "put",
+        quota,
+        "quota-2",
+        serde_json::json!({ "jobs": 3 }),
+    );
+    assert_eq!((status, replayed), (200, false), "{body}");
+    let (status, again, replayed) = keyed(
+        &server,
+        "put",
+        quota,
+        "quota-2",
+        serde_json::json!({ "jobs": 3 }),
+    );
+    assert_eq!((status, replayed), (200, true));
+    assert_eq!(again, body);
+
+    // Where the answer is a secret shown once, or the request holds one, the server
+    // keeps neither: the key is refused, and nothing is made.
+    for (method, path, body) in [
+        (
+            "post",
+            protocol::TOKENS.to_owned(),
+            serde_json::json!({ "name": "bot", "role": "viewer" }),
+        ),
+        (
+            "post",
+            protocol::INVITATIONS.to_owned(),
+            serde_json::json!({ "role": "viewer" }),
+        ),
+        (
+            "put",
+            "/api/v1/secrets/DEPLOY_KEY".to_owned(),
+            serde_json::json!({ "repository": "https://github.com/acme/app.git", "value": "s3cret" }),
+        ),
+    ] {
+        let (status, said, _) = keyed(&server, method, &path, "secret-1", body);
+        assert_eq!(status, 400, "{path}: {said}");
+        assert!(said.contains("which the server does not keep"), "{said}");
+    }
+    let tokens: Vec<serde_json::Value> = http()
+        .get(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert!(tokens.is_empty(), "{tokens:?}");
+
+    // A key gives nothing to who has no token: refused before anything is looked up.
+    let mut refused = http()
+        .post(format!("{server}{replay}"))
+        .header("Idempotency-Key", "again-1")
+        .send_json(serde_json::json!({}))
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 401);
+    assert!(
+        !refused
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+            .contains("pipeline")
+    );
+    assert_eq!(pipelines(&server), 2);
 }
