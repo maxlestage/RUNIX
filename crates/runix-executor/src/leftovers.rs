@@ -9,6 +9,7 @@
 //! first run. What belongs to a process still there (another agent of the machine) is
 //! never touched.
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// What was cleaned.
@@ -30,6 +31,7 @@ impl Swept {
 
 /// The process a thing of this name was made by: `runix-PID-N…`, `runix-apart-runix-
 /// PID-N`, `runix-step-PID-N.sh`. Nothing else is one of ours.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn owner(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("runix-")?;
     let rest = rest
