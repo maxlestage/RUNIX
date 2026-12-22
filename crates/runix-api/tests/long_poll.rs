@@ -162,6 +162,7 @@ fn client(server: &str, name: &str, capacity: usize) -> Client {
                 simulators: Vec::new(),
                 pools: runix_runner_agent::pools("linux", |_| false),
             },
+            secret: None,
         })
         .unwrap();
     client
