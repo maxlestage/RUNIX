@@ -415,7 +415,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 }
                 bare.replace_range(start..end + 2, "x");
             }
-            if image.is_empty() || bare.contains(char::is_whitespace) {
+            if image.is_empty() || image.starts_with('-') || bare.contains(char::is_whitespace) {
                 say(format!("container: `{image}` is not an image name"));
             }
             let os = match (&job.runner, &job.machine) {
@@ -498,7 +498,9 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             let image = service.image.trim();
             if image.is_empty() {
                 say("its image is needed".into());
-            } else if !image.contains("${{") && image.contains(char::is_whitespace) {
+            } else if image.starts_with('-')
+                || !image.contains("${{") && image.contains(char::is_whitespace)
+            {
                 say(format!("`{image}` is not an image name"));
             }
             if service.ports.contains(&0) {
@@ -990,6 +992,11 @@ mod services {
                 "image: redis:8-alpine",
                 "image: redis 8",
                 "`redis 8` is not an image name",
+            ),
+            (
+                "image: redis:8-alpine",
+                "image: --privileged",
+                "`--privileged` is not an image name",
             ),
             ("ports: [6379]", "ports: [0]", "a port from 1 to 65535"),
             ("POSTGRES_PASSWORD:", "'BAD-KEY':", "env `BAD-KEY`"),

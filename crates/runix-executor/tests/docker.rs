@@ -353,3 +353,52 @@ fn the_variables_of_a_job_reach_its_container() {
     assert_eq!(report.jobs[0].usage, None);
     assert_eq!(leftover_containers("vars"), "");
 }
+
+#[test]
+fn a_container_reaches_neither_another_job_nor_what_root_does() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("neighbours");
+    // At the same time: one listens, with a service that does too, while the other tries
+    // every address of the networks near its own, then what the usual root of a
+    // container may do.
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            r#"jobs:
+  listens:
+    runner: linux
+    container: {IMAGE}
+    services:
+      echo:
+        image: redis:7-alpine
+        ports: [6379]
+        ready: redis-cli ping
+    steps:
+      - run: '(while :; do echo hello | nc -l -p 7979; done) & sleep 1; nc -z -w 1 127.0.0.1 7979 && echo "listening"; nc -z -w 1 echo 6379 && echo "its service answers"; sleep 9'
+  looks:
+    runner: linux
+    container: {IMAGE}
+    steps:
+      - run: 'sleep 3; me=$(hostname -i | cut -d. -f1-2); for net in $me.0 172.17.0 172.18.0 172.19.0 172.20.0; do for i in $(seq 1 24); do for p in 7979 6379; do (nc -z -w 2 $net.$i $p 2>/dev/null && echo "reached $net.$i:$p") & done; done; done; wait; echo "looked"'
+      - run: 'mknod disk b 254 0 2>/dev/null && echo "made a device"; grep CapBnd /proc/self/status'
+      - run: 'adduser -D someone && touch f && chown someone f && su someone -c "id -un"'
+"#
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let said = |what: &str| lines.iter().any(|l| l == what);
+    for line in ["listening", "its service answers", "looked", "someone"] {
+        assert!(said(line), "{line}: {lines:#?}");
+    }
+    // CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID, SETPCAP,
+    // NET_BIND_SERVICE, SYS_CHROOT, SETFCAP.
+    assert!(said("CapBnd:\t00000000800405fb"), "{lines:#?}");
+    for not in ["reached", "made a device", "runix: note"] {
+        assert!(
+            !lines.iter().any(|l| l.starts_with(not)),
+            "{not}: {lines:#?}"
+        );
+    }
+}

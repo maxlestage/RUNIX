@@ -121,6 +121,7 @@ impl Services {
         let mut run = docker();
         run.args(["run", "--detach", "--name", &name])
             .args(["--label", "runix=service"])
+            .args(docker::held(docker::SERVICE_PIDS_LIMIT))
             .args(["--network", &self.network])
             .args(["--network-alias", &service.name]);
         // The names only: the values go through the environment of the docker command,

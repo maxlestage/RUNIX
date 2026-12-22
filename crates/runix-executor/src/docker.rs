@@ -6,6 +6,11 @@
 //! Its disk is what the container writes (its writable layer, the workspace included),
 //! measured every [`runix_sandbox::DISK_WATCH`]: beyond the limit, the step that runs
 //! is stopped, and the log says so. Docker is driven through its command line.
+//!
+//! What a job runs in a container, or as a service, is held whatever the daemon gives by
+//! default: only the capabilities that installing and serving something need
+//! ([`CAPABILITIES`]), none to gain. And two jobs never reach each other: their
+//! containers are on a network where none speaks to another ([`NETWORK`]).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,6 +29,91 @@ pub const WORKSPACE: &str = "/workspace";
 
 /// The most processes a job may start, whatever its resources say.
 const PIDS_LIMIT: &str = "1024";
+
+/// The most processes (and threads) a service may start.
+pub(crate) const SERVICE_PIDS_LIMIT: &str = "4096";
+
+/// What the root of a container may do of what root does: own and read any of its files,
+/// become another user, listen on any port, stop its processes. Not the rest of what
+/// Docker gives by default: raw packets (`NET_RAW`: to pass for another container of the
+/// same network), devices (`MKNOD`), the audit log.
+const CAPABILITIES: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "NET_BIND_SERVICE",
+    "SETFCAP",
+    "SETGID",
+    "SETPCAP",
+    "SETUID",
+    "SYS_CHROOT",
+];
+
+/// The network of the containers of jobs, made by the first one that needs it: each
+/// reaches the outside, none reaches another.
+const NETWORK: &str = "runix-jobs";
+const BETWEEN: &str = "com.docker.network.bridge.enable_icc";
+const MTU: &str = "com.docker.network.driver.mtu";
+
+/// The `docker run` options that hold any container of a job, its services included.
+pub(crate) fn held(processes: &str) -> Vec<String> {
+    let mut args = vec![
+        "--pids-limit".to_owned(),
+        processes.to_owned(),
+        "--security-opt".to_owned(),
+        "no-new-privileges".to_owned(),
+        "--ipc".to_owned(),
+        "private".to_owned(),
+        "--cap-drop".to_owned(),
+        "ALL".to_owned(),
+    ];
+    for capability in CAPABILITIES {
+        args.extend(["--cap-add".to_owned(), (*capability).to_owned()]);
+    }
+    args
+}
+
+/// An option of a Docker network; none when there is no such network.
+fn option(network: &str, name: &str) -> Option<String> {
+    let format = format!("{{{{index .Options \"{name}\"}}}}");
+    let out = docker()
+        .args(["network", "inspect", "--format", &format, network])
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    out.status.success().then_some(value)
+}
+
+/// Makes [`NETWORK`] unless it is there; an error when it does not hold.
+fn network() -> Result<(), String> {
+    let there = || match option(NETWORK, BETWEEN).as_deref() {
+        Some("false") => Some(Ok(())),
+        Some(_) => Some(Err(format!(
+            "the network `{NETWORK}` of this Docker lets its containers speak to each other"
+        ))),
+        None => None,
+    };
+    if let Some(known) = there() {
+        return known;
+    }
+    let mut create = docker();
+    create
+        .args(["network", "create", "--label", "runix=jobs"])
+        .args(["--opt", &format!("{BETWEEN}=false")]);
+    // As large a packet as on the usual network of this Docker: its daemon may have been
+    // told that the way out takes no larger one.
+    if let Some(mtu) = option("bridge", MTU).filter(|m| m.parse::<u32>().is_ok()) {
+        create.args(["--opt", &format!("{MTU}={mtu}")]);
+    }
+    let created = create.arg(NETWORK).output().map_err(|e| e.to_string())?;
+    if created.status.success() {
+        return Ok(());
+    }
+    // Another job made it meanwhile.
+    there().unwrap_or_else(|| Err(reason(&created)))
+}
 
 pub(crate) fn docker() -> Command {
     let mut command = Command::new("docker");
@@ -60,12 +150,7 @@ pub fn available() -> Result<(), String> {
 /// The `docker run` options that enforce the resources of a job, and what they cannot
 /// enforce (said in the log of the job).
 pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
-    let mut args = vec![
-        "--pids-limit".to_owned(),
-        PIDS_LIMIT.to_owned(),
-        "--security-opt".to_owned(),
-        "no-new-privileges".to_owned(),
-    ];
+    let mut args = Vec::new();
     let mut notes = Vec::new();
     let Some(resources) = resources else {
         return (args, notes);
@@ -98,6 +183,10 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
 
 /// Pulls the image, unless it is here already.
 pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
+    // Never an option of the docker command (`--privileged`).
+    if !image.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Err(format!("`{image}` is not an image name"));
+    }
     let present = docker()
         .args(["image", "inspect", "--format", "{{.Id}}", image])
         .stdout(Stdio::null())
@@ -270,7 +359,25 @@ impl Container {
             output.line(Stream::Runix, &format!("note: {note}"));
         }
         let mut run = docker();
-        run.args(["run", "--detach", "--name", name, "--label", "runix=job"])
+        // Its own network when it has one: out of the reach of the other jobs.
+        if !args.iter().any(|a| a == "--network") {
+            match network() {
+                Ok(()) => {
+                    run.args(["run", "--network", NETWORK]);
+                }
+                Err(e) => {
+                    output.line(
+                        Stream::Runix,
+                        &format!("note: the other containers of this Docker may reach it: {e}"),
+                    );
+                    run.arg("run");
+                }
+            }
+        } else {
+            run.arg("run");
+        }
+        run.args(["--detach", "--name", name, "--label", "runix=job"])
+            .args(held(PIDS_LIMIT))
             .args(["--workdir", WORKSPACE])
             .args(&args)
             .args(["--entrypoint", "sh", image, "-c"])
@@ -286,10 +393,10 @@ impl Container {
             Stream::Runix,
             &format!(
                 "container {name} started from {image}{}",
-                if args.len() > 4 {
-                    format!(" · {}", args[4..].join(" "))
-                } else {
+                if args.is_empty() {
                     String::new()
+                } else {
+                    format!(" · {}", args.join(" "))
                 }
             ),
         );
@@ -502,7 +609,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("--network none"), "{text}");
+        let text = held(PIDS_LIMIT).join(" ");
         assert!(text.starts_with("--pids-limit 1024 --security-opt no-new-privileges"));
+        assert!(text.contains("--cap-drop ALL --cap-add CHOWN"), "{text}");
+        assert!(!text.contains("NET_RAW"), "{text}");
         // Restricted network is cut, and without hosts said to be no network (the disk
         // is measured once the container runs).
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -517,7 +627,7 @@ mod tests {
         assert!(args.join(" ").contains("--network none"));
         assert!(notes.is_empty(), "{notes:?}");
         let (args, notes) = limits(None);
-        assert_eq!(args.len(), 4);
+        assert!(args.is_empty());
         assert!(notes.is_empty());
     }
 }

@@ -558,7 +558,8 @@ nothing of the command before is left running.
 Its log says `kept apart (namespaces of its own)`. Where the machine cannot (another
 system than Linux, a kernel before 5.12, namespaces forbidden), the agent says why and
 does not start, and a job never runs unprotected on an agent that promised it. A job in
-a container (`container:`) is apart by its container.
+a container (`container:`) is apart by its container, which has few of the privileges of
+root and reaches no other job (see [workflows](workflow.md#what-a-container-may-do)).
 
 What a job kept apart still shares with the machine: what its user may read outside of
 its home (as root: everything root owns outside, `/etc/shadow` included, though it changes

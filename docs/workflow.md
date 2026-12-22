@@ -404,6 +404,25 @@ through it too.
 - On Windows, a job on its machine has no proxy: `restricted` is no network at all,
   in an AppContainer of its own as for `none`, and the log says so.
 
+### What a container may do
+
+A job in a `container:`, and each service of a job, is held by Docker whatever its
+daemon gives by default:
+
+- its root keeps only what installing and serving something need (`CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`,
+  `SETPCAP`, `SETUID`, `SYS_CHROOT`): no raw packets, no devices; and nothing in it
+  gains a privilege (`no-new-privileges`: `sudo` does nothing);
+- it starts 1024 processes at most, a service 4096;
+- two jobs never reach each other: the containers of jobs are on a network, `runix-jobs`
+  (made by the first job that needs it, and left there), where each reaches the outside
+  and none another; the services of a job are on a network of its own. A job on the
+  machine itself, and the machine, do reach them. Where Docker cannot make that
+  network, the log says so.
+
+A container still shares the kernel of the machine, and what the machine listens on for
+its own network is within its reach unless its `network` is `none` or `restricted`.
+
 ### Services
 
 The services of a job start, on a network of their own, before its first step, and
