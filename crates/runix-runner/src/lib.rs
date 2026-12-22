@@ -730,7 +730,7 @@ pub fn serve(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_with(config, profile, stop, say, Arc::new(execute))
+    serve_with(config, profile, stop, say, real(false))
 }
 
 /// How an agent plays a job handed to it: its assignment, its folder, whether to keep
@@ -867,14 +867,7 @@ pub fn serve_kept(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_as(
-        config,
-        profile,
-        Some(identity),
-        stop,
-        say,
-        Arc::new(execute),
-    )
+    serve_as(config, profile, Some(identity), stop, say, real(false))
 }
 
 /// An ephemeral agent: registered with the token of `config`, it takes one job, runs
@@ -886,7 +879,7 @@ pub fn serve_once(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_once_with(config, profile, stop, say, Arc::new(execute))
+    serve_once_with(config, profile, stop, say, real(false))
 }
 
 /// [`serve_once`], each job run by `play`.
@@ -1490,10 +1483,58 @@ fn flush(
 
 /// Runs a job handed by the server: a fresh clone of the source at the revision, then
 /// the executor.
+/// How a real agent plays a job: with the executor. With `isolate`, a job that runs on
+/// the machine itself is kept apart from it ([`private`]), or does not run.
+pub fn real(isolate: bool) -> Play {
+    Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
+        execute(assignment, dir, keep, isolate, lines, cancel, input, client)
+    })
+}
+
+/// What a job kept apart does not see of the machine of its agent: the folder of the
+/// agent (its identity, the results it has not delivered, the sources and the logs of
+/// its other jobs), and where its user keeps credentials (SSH and GPG keys, the tokens
+/// of RUNIX, of clouds, of Docker, of Git, of package registries), and Docker itself,
+/// which is the machine.
+pub fn private(work: &Path) -> Vec<PathBuf> {
+    let mut hide = vec![work.to_path_buf()];
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        for kept in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".azure",
+            ".kube",
+            ".docker",
+            ".config/runix",
+            ".config/gcloud",
+            ".config/gh",
+            ".netrc",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".m2/settings.xml",
+            ".gem/credentials",
+        ] {
+            hide.push(home.join(kept));
+        }
+    }
+    hide.push(PathBuf::from("/var/run/docker.sock"));
+    hide.push(PathBuf::from("/run/docker.sock"));
+    hide
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute(
     assignment: &Assignment,
     dir: &Path,
     keep: bool,
+    isolate: bool,
     lines: Arc<Mutex<Vec<Line>>>,
     cancel: Arc<AtomicBool>,
     input: Option<Arc<runix_executor::Input>>,
@@ -1566,6 +1607,11 @@ fn execute(
         input,
         // What the agent lets its jobs reach inside, from its environment.
         internal: runix_executor::internal_networks(),
+        private: if isolate {
+            private(dir.parent().unwrap_or(dir))
+        } else {
+            Vec::new()
+        },
     };
     // The folders it keeps: from the server, when this machine has not their key.
     let shared = assignment.job.folders.as_ref().map(|folders| {

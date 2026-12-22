@@ -564,6 +564,8 @@ pub struct AgentRun {
     pub projects: Vec<String>,
     /// Its tags, as given.
     pub tags: Vec<String>,
+    /// Its jobs are kept apart from the machine.
+    pub isolate: bool,
     /// One job, then it leaves.
     pub ephemeral: bool,
 }
@@ -605,6 +607,16 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     // The token is the agent's: no job it runs finds it in its environment, nor reads
     // it from the agent. Before any thread starts.
     runix_sandbox::hide(&["RUNIX_TOKEN"]);
+    // Jobs kept apart: said now, not at the first job, when this machine cannot.
+    if options.isolate
+        && let Err(why) = runix_sandbox::can_keep_apart()
+    {
+        eprintln!(
+            "{} --isolate: this machine cannot keep a job apart: {why}",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
     let mut profile = runix_runner_agent::detect(&work);
     profile.tags = match runix_runner_agent::tags(&options.tags) {
         Ok(tags) => tags,
@@ -661,10 +673,11 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
     };
+    let play = runix_runner::real(options.isolate);
     let served = if options.ephemeral {
-        runix_runner::serve_once(&config, &profile, &stop, &say)
+        runix_runner::serve_once_with(&config, &profile, &stop, &say, play)
     } else {
-        runix_runner::serve_kept(&config, &profile, &identity, &stop, &say)
+        runix_runner::serve_as(&config, &profile, Some(&identity), &stop, &say, play)
     };
     // What an ephemeral agent made goes with it.
     if let Some(mine) = mine

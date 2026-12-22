@@ -5698,6 +5698,227 @@ fn a_job_never_sees_the_token_of_its_agent() {
     drop(server);
 }
 
+/// The validation of the security of the runners: a hostile job, run on the machine
+/// itself by a real agent. Without `--isolate` it reads the identity of its agent, a
+/// key of its user and a file another job left in the temporary folder; with it, none
+/// of them, nor any process but its own, and it still builds and keeps its artifact.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_kept_apart_reaches_nothing_of_its_machine() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-apart-token-0123456789";
+    let dir = folder("apart");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    // What the job is after: the identity of the agent, a key of its user, and what
+    // another job left in the temporary folder of the machine.
+    let work = dir.join("work");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_ed25519"), "PRIVATE KEY OF THE USER\n").unwrap();
+    let other = std::env::temp_dir().join(format!("runix-other-job-{}.txt", std::process::id()));
+    std::fs::write(&other, "LEFT BY ANOTHER JOB\n").unwrap();
+    let with_token = |args: &[&str], at: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(at)
+            .env("NO_COLOR", "1")
+            .env("HOME", &home)
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    // Each thing is said by a count, never printed.
+    let count = |what: &str, file: &str, word: &str| {
+        format!("      - run: 'echo \"{what}: $(cat {file} 2>/dev/null | grep -c {word})\"'\n")
+    };
+    let workflow = format!(
+        "jobs:\n  hostile:\n    runner: linux\n    steps:\n{}{}{}{}      - run: 'echo \"processes: $(ls /proc | grep -c \"^[0-9]\")\"'\n      - run: 'echo scratch > /tmp/runix-scratch-of-the-hostile-job.txt'\n      - run: 'mkdir out && echo built > out/app.txt'\n      - artifact: {{ upload: out, name: dist }}\n",
+        count(
+            "identity",
+            &work.join("agent.json").display().to_string(),
+            "secret"
+        ),
+        count("key", "$HOME/.ssh/id_ed25519", "PRIVATE"),
+        count("other job", &other.display().to_string(), "LEFT"),
+        count(
+            "through proc",
+            &format!("/proc/1/root{}", other.display()),
+            "LEFT"
+        ),
+    );
+    std::fs::write(app.join(".runix/pipeline.yml"), workflow).unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let (code, out, err) = with_token(
+        &[
+            "agent",
+            "register",
+            "--name",
+            "box",
+            "--work",
+            work.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    // The pipeline `id`, run by the agent started with `options`: its log, or why the
+    // agent did not start.
+    let run = |id: u64, options: &[&str]| -> Result<String, String> {
+        let (code, out, err) = with_token(&["pipeline", "submit"], &app);
+        assert_eq!(code, Some(0), "{out}{err}");
+        let mut agent = Child(
+            bin()
+                .args(["agent", "run", "--server", &address, "--work"])
+                .arg(&work)
+                .args(options)
+                .env("NO_COLOR", "1")
+                .env("HOME", &home)
+                .env_remove("RUNIX_TOKEN")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = agent.0.try_wait().unwrap() {
+                let mut said = String::new();
+                use std::io::Read;
+                agent
+                    .0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut said)
+                    .unwrap();
+                return Err(format!("{status}: {said}"));
+            }
+            let view: runix_runner::protocol::PipelineView =
+                ureq::get(format!("{address}{}", runix_runner::protocol::pipeline(id)))
+                    .header("Authorization", format!("Bearer {TOKEN}"))
+                    .call()
+                    .unwrap()
+                    .body_mut()
+                    .read_json()
+                    .unwrap();
+            if view.outcome.is_some() {
+                assert_eq!(
+                    view.outcome,
+                    Some(runix_executor::Outcome::Passed),
+                    "{view:?}"
+                );
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(90),
+                "{view:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        drop(agent);
+        let (code, log, err) = with_token(&["pipeline", "logs", &id.to_string()], &dir);
+        assert_eq!(code, Some(0), "{err}");
+        Ok(log)
+    };
+
+    // As its user: it reads all three.
+    let open = run(1, &[]).unwrap();
+    for found in ["identity: 1", "key: 1", "other job: 1"] {
+        assert!(open.contains(found), "{found}: {open}");
+    }
+    assert!(!open.contains("kept apart"), "{open}");
+    // And what it writes in the temporary folder is left on the machine.
+    let scratch = std::env::temp_dir().join("runix-scratch-of-the-hostile-job.txt");
+    assert!(scratch.exists());
+    std::fs::remove_file(&scratch).unwrap();
+
+    // Kept apart: none of them, by any way; its own processes only; and it built.
+    let apart = match run(2, &["--isolate"]) {
+        Ok(log) => log,
+        Err(why) => {
+            // A machine that cannot (no namespace allowed) says so and does not start.
+            assert!(
+                why.contains("this machine cannot keep a job apart"),
+                "{why}"
+            );
+            assert!(
+                std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+                "{why}"
+            );
+            eprintln!("skipped: {why}");
+            let _ = std::fs::remove_file(&other);
+            return;
+        }
+    };
+    assert!(
+        apart.contains("kept apart (namespaces of its own)"),
+        "{apart}"
+    );
+    for hidden in ["identity: 0", "key: 0", "other job: 0", "through proc: 0"] {
+        assert!(apart.contains(hidden), "{hidden}: {apart}");
+    }
+    let processes: u32 = apart
+        .lines()
+        .find_map(|l| l.split_once("processes: ")?.1.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{apart}"));
+    assert!(processes < 10, "{apart}");
+    let (code, body) = {
+        let mut answer = ureq::get(format!(
+            "{address}/api/v1/pipelines/2/jobs/0/artifacts/dist/app.txt"
+        ))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    assert_eq!((code, body.as_str()), (200, "built\n"));
+    // What it wrote in its temporary folder went with it: not on the machine.
+    assert!(!scratch.exists());
+    let _ = std::fs::remove_file(&other);
+    drop(server);
+}
+
 /// An authority, and certificates it signs: for the server (127.0.0.1) or a client.
 struct Authority {
     params: rcgen::CertificateParams,

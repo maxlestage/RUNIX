@@ -503,11 +503,37 @@ from its own environment as it starts, and, on Linux, no other process of its us
 read its memory, its environment or its open files (`/proc/PID/…` refuses), nor trace
 it. What stays within the reach of such a job are the files of that user: the identity
 of the agent (`agent.json` in its working folder), the file of the token of an
-installed service, the workspaces of the other jobs of the machine. So, for code that
-is not trusted: run the agent as a user of its own, registered once (`runix agent
-register`, then `runix agent run` without a token), give the jobs a container
-(`container:`), and keep the pipelines of forks apart (`--isolate-forks`). An agent
-that is root protects nothing from a job it runs as root on its machine.
+installed service, the workspaces of the other jobs of the machine.
+
+`runix agent run --isolate` (and `agent install --isolate`), on Linux, keeps its jobs
+apart from all that. Each command of a job that runs on the machine itself starts in
+namespaces of its own (mounts, processes, and a user namespace when the agent is not
+root), made by the program of the agent run again as its launcher:
+
+- the folder of the agent (its identity, the results it has not delivered, the sources
+  and logs of its other jobs) is empty for it;
+- so is where its user keeps credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`,
+  `~/.kube`, `~/.docker`, `~/.config/runix`, `~/.config/gcloud`, `~/.config/gh`,
+  `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, the credentials of Cargo,
+  Maven and RubyGems; and the socket of Docker, which is the machine;
+- it has a temporary folder of its own (`/tmp`), removed with it: it sees no file
+  another job left there, and leaves none;
+- it sees its own processes only, in a `/proc` of its own: not those of the machine,
+  through which (`/proc/PID/root`) the files hidden could be reached; what it leaves
+  running ends with it;
+- its workspace is there as it is, and its artifacts, caches and logs are handled by
+  the agent, outside.
+
+It cannot undo it: a job of an agent that is not root has no privilege in its
+namespaces; a job of a root agent is held by the seccomp filter (no mount, no
+namespace). Its log says `kept apart (namespaces of its own)`. Where the machine cannot
+(another system than Linux, a kernel before 5.2, namespaces forbidden), the agent says
+why and does not start, and a job never runs unprotected on an agent that promised it. A
+job in a container (`container:`) is apart by its container. What a job kept apart
+still shares with the machine: the rest of the home of its user and what is installed
+there (it can write there), the network (see `network:`), and the kernel. For code that
+is not trusted at all, also run the agent as a user of its own, and keep the pipelines
+of forks apart (`--isolate-forks`).
 
 A job with `network: restricted` reaches only the hosts it names, and nothing inside:
 an address of a private network, of the loopback, link-local (the metadata of a cloud,
