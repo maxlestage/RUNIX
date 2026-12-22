@@ -4,7 +4,8 @@
 //!
 //! A job that asks for much could wait for ever on machines that small jobs keep busy.
 //! Once it has waited [`MAKE_ROOM_AFTER`] for room, it has a [`Claim`] on one machine:
-//! given no job that comes after it, that machine empties itself until the job fits.
+//! given no job that comes after it, that machine empties itself until the job fits. A job
+//! kept out for it waits for room too: it has its turn before those that came later.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -77,8 +78,6 @@ pub(crate) struct Claim {
     agent: u64,
     priority: Priority,
     task: Task,
-    /// `build of pipeline 12`.
-    job: String,
 }
 
 /// The claims there are now, those that go first at the head: the highest priority, then
@@ -104,6 +103,20 @@ pub(crate) fn claims(
         return Vec::new();
     }
     waiting.sort_by_key(|(p, i, since)| (std::cmp::Reverse(p.plan.priority), *since, p.id, *i));
+    let machines = |simulated: bool| -> (Vec<Slot>, Vec<&Agent>) {
+        inner
+            .agents
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| is_simulated(a) == simulated)
+            .map(|(n, a)| (a.slot(sidelined[n], taken[n]), a))
+            .unzip()
+    };
+    let (real, played) = (machines(false), machines(true));
+    // Every agent that asks for a job comes here: the jobs alike are looked at once.
+    let mut projects: Vec<(bool, String)> = Vec::new();
+    let mut serving: Vec<(Vec<Slot>, Vec<&Agent>)> = Vec::new();
+    let mut found: Vec<((usize, Need, Known), Option<u64>)> = Vec::new();
     let mut claims = Vec::new();
     for (p, i, _) in waiting {
         let planned = &p.plan.jobs[i];
@@ -111,32 +124,46 @@ pub(crate) fn claims(
         if !simulated && over_quota(&inner.quotas, running, &p.source.repository).is_some() {
             continue;
         }
-        let (slots, agents): (Vec<Slot>, Vec<&Agent>) = inner
-            .agents
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| is_simulated(a) == simulated)
-            .map(|(n, a)| (a.slot(sidelined[n], taken[n]), a))
-            .unzip();
-        let project = runix_auth::project_of(&p.source.repository);
-        let (slots, agents, _) = among(&slots, &agents, &project);
+        let whose = (simulated, runix_auth::project_of(&p.source.repository));
+        let those = match projects.iter().position(|p| *p == whose) {
+            Some(those) => those,
+            None => {
+                let (slots, agents) = if simulated { &played } else { &real };
+                let (slots, agents, _) = among(slots, agents, &whose.1);
+                serving.push((slots, agents));
+                projects.push(whose);
+                serving.len() - 1
+            }
+        };
+        let (slots, agents) = &serving[those];
         let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
         let need = Need::of(planned);
         let known = inner.history.known(&job_key(p, i), &names);
-        let on = match runix_scheduler::place_known(&need, &slots, &known) {
-            Placement::On(on) => Some(on),
-            Placement::Wait(_) | Placement::NoRoom(_) => runix_scheduler::to_empty(&need, &slots),
-            Placement::Nowhere(_) => None,
+        let alike = (those, need, known);
+        let agent = match found.iter().find(|(a, _)| *a == alike) {
+            Some((_, agent)) => *agent,
+            None => {
+                let (_, need, known) = &alike;
+                let on = match runix_scheduler::place_known(need, slots, known) {
+                    Placement::On(on) => Some(on),
+                    Placement::Wait(_) | Placement::NoRoom(_) => {
+                        runix_scheduler::to_empty(need, slots)
+                    }
+                    Placement::Nowhere(_) => None,
+                };
+                let agent = on.map(|on| agents[on].seq);
+                found.push((alike, agent));
+                agent
+            }
         };
-        if let Some(on) = on {
+        if let Some(agent) = agent {
             claims.push(Claim {
-                agent: agents[on].seq,
+                agent,
                 priority: p.plan.priority,
                 task: Task {
                     pipeline: p.id,
                     job: i,
                 },
-                job: format!("{} of pipeline {}", planned.id, p.id),
             });
         }
     }
@@ -158,7 +185,8 @@ pub(crate) fn ahead(claims: &[Claim], priority: Priority) -> &[Claim] {
 }
 
 /// Places a job among the machines `slots`, those of `agents`, without the ones claimed
-/// by the jobs that go before it; when it waits for that, says so.
+/// by the jobs that go before it. When it waits for that, it waits for room, and says so:
+/// with the number of the pipeline alone, as whoever reads it may not see its project.
 pub(crate) fn place(
     need: &Need,
     slots: &[Slot],
@@ -167,38 +195,32 @@ pub(crate) fn place(
     claims: &[Claim],
 ) -> Placement {
     let placement = runix_scheduler::place_known(need, slots, known);
-    let claim = |i: usize| claims.iter().find(|c| c.agent == agents[i].seq);
-    if !matches!(placement, Placement::On(on) if claim(on).is_some()) {
+    if !matches!(placement, Placement::On(on) if claims.iter().any(|c| c.agent == agents[on].seq)) {
         return placement;
     }
-    let left: Vec<Slot> = slots
-        .iter()
-        .enumerate()
-        .map(|(i, slot)| Slot {
-            // No place for this job there.
-            capacity: match claim(i) {
-                Some(_) => slot.running,
-                None => slot.capacity,
-            },
-            ..slot.clone()
-        })
-        .collect();
-    let kept = || {
-        (0..slots.len())
-            .filter(|&i| slots[i].online && runix_scheduler::fits(need, slots[i].profile).is_ok())
-            .filter_map(|i| {
-                Some(format!(
-                    "{}: left to empty itself for {}, which waited longer for room",
-                    slots[i].profile.machine.name,
-                    claim(i)?.job
-                ))
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
+    // The first claim on each machine.
+    let claimed: HashMap<u64, &Claim> = claims.iter().rev().map(|c| (c.agent, c)).collect();
+    let claim = |i: usize| claimed.get(&agents[i].seq);
+    let left: Vec<usize> = (0..slots.len()).filter(|&i| claim(i).is_none()).collect();
+    let others: Vec<Slot> = left.iter().map(|&i| slots[i].clone()).collect();
+    let of_others = Known {
+        warm: left.iter().map(|&i| known.warm(i)).collect(),
+        took: left.iter().map(|&i| known.took(i)).collect(),
     };
-    match runix_scheduler::place_known(need, &left, known) {
-        Placement::Wait(why) => Placement::Wait(format!("{why}; {}", kept())),
-        Placement::NoRoom(why) => Placement::NoRoom(format!("{why}; {}", kept())),
-        placed => placed,
-    }
+    let mut why = match runix_scheduler::place_known(need, &others, &of_others) {
+        Placement::On(on) => return Placement::On(left[on]),
+        Placement::Wait(why) | Placement::NoRoom(why) => vec![why],
+        Placement::Nowhere(_) => Vec::new(),
+    };
+    why.extend((0..slots.len()).filter_map(|i| {
+        let claim = claim(i)?;
+        let able = slots[i].online && runix_scheduler::fits(need, slots[i].profile).is_ok();
+        able.then(|| {
+            format!(
+                "{}: left to empty itself for pipeline {}, which waited longer for room",
+                slots[i].profile.machine.name, claim.task.pipeline
+            )
+        })
+    }));
+    Placement::NoRoom(why.join("; "))
 }

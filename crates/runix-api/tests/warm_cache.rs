@@ -96,7 +96,10 @@ fn agent(server: &str, name: &str, stop: &Arc<AtomicBool>) -> PathBuf {
         keep: false,
         organisations: Vec::new(),
     };
-    let profile = runix_runner_agent::detect(&work);
+    let mut profile = runix_runner_agent::detect(&work);
+    // Both agents measure the load of this computer, at two moments: between them, it may
+    // cross the limit from which a machine comes last. Here, only the cache decides.
+    profile.machine.cpus = 10_000;
     let stop = stop.clone();
     std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}));
     work

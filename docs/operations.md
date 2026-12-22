@@ -469,9 +469,11 @@ all the machine has. GPUs are counted, not chosen: Docker gives a container as m
 asks for, not always others than those of another job. A job that has waited five minutes
 for room is not left behind smaller ones for ever: the machine that can run it and has the
 fewest jobs takes none that comes after it (of the same priority or a lower one) until it
-has room, those saying why they wait (`linux-01: left to empty itself for build of
-pipeline 12, which waited longer for room`); a server that starts again counts these five
-minutes again. What is held is worked out from the jobs that run, so a restart or another
+has room, those saying why they wait (`linux-01: left to empty itself for pipeline 12,
+which waited longer for room`). They wait for room as well: after five minutes, each goes
+before those that began to wait after it. Every place taken, or the quota of its
+organisation reached for a while, does not start a wait again; a server that starts again
+does. What is held is worked out from the jobs that run, so a restart or another
 node changes nothing of it. `runix agent list` says it (`2/4 running · 4 of 8 CPUs, 8 GB of
 16 GB reserved`), as do the web interface, `GET /api/v1/agents` (`reserved`) and `/metrics`
 (`runix_agent_resource`).
@@ -822,7 +824,7 @@ runix status --server http://127.0.0.1:7878
   deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); with
   `--bucket`, the requests to the bucket by operation and result and the bytes exchanged
   with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`); the
-  jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
+  real jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
   `runix_organisation_quota`); the agents paused; what the server process uses (the
   standard `process_cpu_seconds_total`, `process_resident_memory_bytes`,
   `process_virtual_memory_bytes`, `process_start_time_seconds`, and on Linux

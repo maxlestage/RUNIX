@@ -539,7 +539,7 @@ struct Job {
     /// Since when it waits in the queue (to measure the wait).
     queued_at: Option<std::time::Instant>,
     /// Since when it waits for room: machines that can run it have a place for a job,
-    /// and none has free what this one asks for.
+    /// and none has free what this one asks for, or all are left to empty themselves.
     no_room_since: Option<std::time::Instant>,
     /// Lines received from the agent of the current attempt.
     received: u64,
@@ -565,8 +565,9 @@ impl Job {
         }
     }
 
-    /// Notes since when it waits for room. Every place taken for a while, or a machine
-    /// that has room and did not ask yet, changes nothing of that wait.
+    /// Notes since when it waits for room. Every place taken for a while, the quota of its
+    /// organisation reached, or a machine that has room and did not ask yet, changes
+    /// nothing of that wait.
     fn waits_for_room(&mut self, placement: &Placement) {
         match placement {
             Placement::NoRoom(_) => {
@@ -2325,7 +2326,6 @@ impl Inner {
                             over_quota(&self.quotas, &running, &pipeline.source.repository)
                     {
                         pipeline.jobs[i].waiting = Some(why);
-                        pipeline.jobs[i].no_room_since = None;
                         continue;
                     }
                     let need = Need::of(planned);
@@ -2924,7 +2924,6 @@ async fn next(
                 && let Some(why) = over_quota(&inner.quotas, &running, &pipeline.source.repository)
             {
                 pipeline.jobs[i].waiting = Some(why);
-                pipeline.jobs[i].no_room_since = None;
                 continue;
             }
             // A job this machine cannot run is not for it: no placement among all the

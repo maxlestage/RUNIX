@@ -639,7 +639,7 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
             &mut out,
             "runix_organisation_running_jobs",
             "gauge",
-            "Jobs running now, by organisation (the owner of the projects).",
+            "Real jobs running now, by organisation (the owner of the projects): those its quota counts.",
         );
         metric(
             &mut out,

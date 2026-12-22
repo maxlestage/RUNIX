@@ -1,9 +1,10 @@
 //! Pipeline simulation: a workflow played on the server as it is now, before it runs.
 //! The plan the server would make of it (its jobs, their stages, what its conditions
 //! skip), where each job would go among the machines registered (with the scheduler of
-//! the server, and without those paused, reserved to others or not compliant), how long it usually takes there and how it went lately (from what the
-//! server remembers of its runs), the secrets it would not be given, and how long the
-//! whole would take. Nothing is queued, nothing runs, nothing is kept.
+//! the server, and without those paused, reserved to others or not compliant), how long it
+//! usually takes there and how it went lately (from what the server remembers of its
+//! runs), the secrets it would not be given, and how long the whole would take. Nothing is
+//! queued, nothing runs, nothing is kept.
 
 use axum::Json;
 use axum::extract::State;

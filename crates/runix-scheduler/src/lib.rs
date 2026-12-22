@@ -640,7 +640,7 @@ pub enum Placement {
     /// Compatible machines exist, but none is free now: the job waits in the queue.
     Wait(String),
     /// Compatible machines may run one more job, but none has free what this one asks
-    /// for: it waits, and why, machine by machine.
+    /// for, or is given to it now: it waits, and why, machine by machine.
     NoRoom(String),
     /// No machine can run it, and why, machine by machine.
     Nowhere(Vec<String>),

@@ -522,43 +522,56 @@ fn waiting(server: &str, pipeline: u64) -> String {
     view.jobs[0].waiting.clone().unwrap_or_default()
 }
 
+/// A server where a job that waited `after` for room has a machine left to empty itself.
+fn start_that_makes_room(after: Duration, quotas: Vec<runix_api::Quota>) -> String {
+    start_with(
+        Duration::from_secs(30),
+        runix_api::Policy {
+            make_room_after: after,
+            quotas,
+            ..runix_api::Policy::default()
+        },
+    )
+}
+
+/// A machine of 4 CPUs that runs four jobs at once.
+fn four_at_once(server: &str, name: &str) -> Client {
+    let mut client = Client::new(server);
+    client
+        .register(&Register {
+            token: TOKEN.into(),
+            name: name.into(),
+            capacity: 4,
+            organisations: Vec::new(),
+            projects: Vec::new(),
+            profile: profile(name),
+        })
+        .unwrap();
+    client
+}
+
+/// The machine is given the job of that pipeline, and no other.
+fn give(client: &Client, pipeline: u64) -> protocol::Task {
+    let given = client.next().unwrap().expect("a job");
+    assert_eq!(given.task.pipeline, pipeline);
+    given.task
+}
+
 /// A job that asks for a whole machine, behind small ones that never leave it empty: once
 /// it has waited long enough, one machine is left to empty itself for it, and it starts.
 #[test]
 fn a_large_job_does_not_wait_for_ever_behind_small_ones() {
-    let after = Duration::from_secs(4);
-    let server = start_with(
-        Duration::from_secs(30),
-        runix_api::Policy {
-            // Five minutes on a real server.
-            make_room_after: after,
-            ..runix_api::Policy::default()
-        },
-    );
+    // Five minutes on a real server.
+    let after = Duration::from_secs(8);
+    let server = start_that_makes_room(after, Vec::new());
     assert_eq!(
         runix_api::Policy::default().make_room_after,
         Duration::from_secs(300)
     );
-    let machine = |name: &str| {
-        let mut client = Client::new(&server);
-        client
-            .register(&Register {
-                token: TOKEN.into(),
-                name: name.into(),
-                capacity: 4,
-                organisations: Vec::new(),
-                projects: Vec::new(),
-                profile: profile(name),
-            })
-            .unwrap();
-        client
-    };
-    let give = |client: &Client, pipeline: u64| {
-        let given = client.next().unwrap().expect("a job");
-        assert_eq!(given.task.pipeline, pipeline);
-        given.task
-    };
-    let (box_a, box_b) = (machine("box-a"), machine("box-b"));
+    let (box_a, box_b) = (
+        four_at_once(&server, "box-a"),
+        four_at_once(&server, "box-b"),
+    );
     // One small job on the first machine, two on the second.
     let small = || submit_workflow(&server, &asks(1, "normal"));
     let a1 = give(&box_a, small());
@@ -573,22 +586,24 @@ fn a_large_job_does_not_wait_for_ever_behind_small_ones() {
         waiting(&server, large),
         "box-a: 3 of 4 CPUs free, the job asks for 4; box-b: 0 of 4 CPUs free, the job asks for 4"
     );
+    // The server counts its wait from there at the latest.
+    let known = std::time::Instant::now();
     // Until then, what is free goes to those that fit in it, though they came later.
     let a2 = small();
     let a2 = give(&box_a, a2);
     assert!(since.elapsed() < after, "this machine is too slow to tell");
     box_a.finish(a2, passed()).unwrap();
-    std::thread::sleep(after.saturating_sub(since.elapsed()) + Duration::from_millis(200));
+    std::thread::sleep(after.saturating_sub(known.elapsed()));
 
     // From then on, the machine with the fewest jobs takes none that comes after it.
     let kept = small();
     assert!(box_a.next().unwrap().is_none(), "it was not left to empty");
-    let why = waiting(&server, kept);
-    assert!(
-        why.contains(&format!(
-            "box-a: left to empty itself for cpu-4 of pipeline {large}, which waited longer for room"
-        )),
-        "{why}"
+    // Why, without the name of the job: whoever reads this may not see its project.
+    assert_eq!(
+        waiting(&server, kept),
+        format!(
+            "box-b: 0 of 4 CPUs free, the job asks for 1; box-a: left to empty itself for pipeline {large}, which waited longer for room"
+        )
     );
     // The other machine goes on: one at a time.
     box_b.finish(b3, passed()).unwrap();
@@ -608,4 +623,81 @@ fn a_large_job_does_not_wait_for_ever_behind_small_ones() {
     for (client, task) in [(&box_b, b1), (&box_b, b2), (&box_b, b4), (&box_a, whole)] {
         client.finish(task, passed()).unwrap();
     }
+}
+
+/// The machine left to empty itself for one large job after the other is not kept for
+/// ever from a job that asks for nothing: one it refuses waits for room too, and goes
+/// before the large ones that began to wait after it.
+#[test]
+fn a_small_job_does_not_wait_for_ever_behind_large_ones() {
+    let after = Duration::from_secs(1);
+    let server = start_that_makes_room(after, Vec::new());
+    let only = four_at_once(&server, "only-box");
+    let whole = || submit_workflow(&server, &asks(4, "normal"));
+    let running = whole();
+    let running = give(&only, running);
+    let second = whole();
+    assert!(only.next().unwrap().is_none());
+    std::thread::sleep(after);
+
+    // There is a place for it, kept for the second one.
+    let small = submit_workflow(&server, WORKFLOW);
+    assert!(only.next().unwrap().is_none(), "it was not left to empty");
+    assert_eq!(
+        waiting(&server, small),
+        format!(
+            "only-box: left to empty itself for pipeline {second}, which waited longer for room"
+        )
+    );
+    let third = whole();
+    assert!(only.next().unwrap().is_none());
+    std::thread::sleep(after);
+
+    only.finish(running, passed()).unwrap();
+    let second = give(&only, second);
+    // The third waited long enough to have the machine kept for it; the small one waited
+    // longer.
+    let small = give(&only, small);
+    for task in [second, small] {
+        only.finish(task, passed()).unwrap();
+    }
+    give(&only, third);
+}
+
+/// The quota of an organisation reached now and then does not start again the wait for
+/// room of its large job: its own small jobs would keep it waiting for ever.
+#[test]
+fn a_quota_reached_for_a_while_does_not_forget_how_long_a_job_waited() {
+    let after = Duration::from_secs(2);
+    let quota = runix_api::Quota::parse("*=2").unwrap();
+    let server = start_that_makes_room(after, vec![quota]);
+    let only = four_at_once(&server, "only-box");
+    let small = || submit_workflow(&server, &asks(1, "normal"));
+    let mut runs = give(&only, small());
+    let large = submit_workflow(&server, &asks(4, "normal"));
+    assert!(only.next().unwrap().is_none());
+    assert!(waiting(&server, large).contains("3 of 4 CPUs free"));
+    let since = std::time::Instant::now();
+    // Always one small job running, and two for a moment: the quota.
+    loop {
+        let waited = since.elapsed() >= after;
+        let next = small();
+        let given = only.next().unwrap();
+        if waited {
+            assert!(given.is_none(), "another small job, before the large one");
+            break;
+        }
+        let given = match given {
+            Some(given) => given.task,
+            // The wait ended in between.
+            None => break,
+        };
+        assert_eq!(given.pipeline, next);
+        assert!(waiting(&server, large).starts_with("the quota of the organisation"));
+        only.finish(runs, passed()).unwrap();
+        runs = given;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    only.finish(runs, passed()).unwrap();
+    give(&only, large);
 }
