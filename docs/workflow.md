@@ -241,7 +241,9 @@ Only what changed is kept: an archive is cut in pieces by its content, around 1 
 and a piece is kept once on a machine for all the jobs and branches of a repository,
 compressed unless that gains nothing. A change makes the pieces around it new, and no
 other, even when all that follows moves. A piece damaged on the disk is told before
-anything is restored, and fetched again from the server.
+anything is restored, and fetched again from the server. One the server lost, or holds
+damaged with no sound copy in its bucket, makes it forget the archive: the job does its
+work without it, and sends what it kept again.
 
 What Cargo, Make or Gradle built is not built again for having moved, nor for a new
 checkout:

@@ -90,8 +90,11 @@ pub struct ServerOptions {
     pub oidc: Option<runix_api::Oidc>,
     /// `--github-client-id` and the rest.
     pub github: Option<runix_api::GitHubLogin>,
-    /// `--bucket`: where the artifacts are also kept.
-    pub bucket: Option<runix_artifacts::Bucket>,
+    /// `--bucket` and `--bucket-replica`: where the artifacts are also kept.
+    pub copies: runix_artifacts::Copies,
+    /// `--store-check-every` and `--store-check-rate`.
+    pub store_check_every: String,
+    pub store_check_rate: String,
     pub assistant: Option<runix_api::Assistant>,
     /// The file of the peers (`--peers`).
     pub peers: Option<std::path::PathBuf>,
@@ -188,7 +191,9 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         notify,
         oidc,
         github,
-        bucket,
+        copies,
+        store_check_every,
+        store_check_rate,
         assistant,
         peers,
         git_credentials,
@@ -405,6 +410,27 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let store_check = match store_check_every.as_str() {
+        "0" | "never" => None,
+        every => match runix_workflow::units::parse_duration(every) {
+            Ok(seconds) => Some(Duration::from_secs(seconds)).filter(|d| !d.is_zero()),
+            Err(e) => {
+                eprintln!("{} --store-check-every: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let store_check_rate = match runix_workflow::units::parse_size(&store_check_rate) {
+        Ok(bytes) if bytes > 0 => bytes,
+        Ok(_) => {
+            eprintln!("{} --store-check-rate: nothing at all", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{} --store-check-rate: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let audit = if audit_retention == "never" {
         None
     } else {
@@ -431,6 +457,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         audit_addresses,
         cache_keep,
         cache_quota,
+        store_check,
+        store_check_rate,
         ..runix_api::Retention::default()
     };
     let listen = listen.as_str();
@@ -472,13 +500,21 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         notify,
         oidc,
         github,
-        bucket,
+        bucket: Some(copies.clone()),
     };
-    if let Some(bucket) = &config.bucket
-        && let Err(e) = bucket.check()
-    {
-        eprintln!("{} --bucket {}: {e}", paint.err("✗"), bucket.url());
-        return ExitCode::FAILURE;
+    match copies.ready() {
+        Ok(away) => {
+            for place in away {
+                eprintln!(
+                    "{} {place}: it does not answer; it is sent what it lacks once it does",
+                    paint.err("!")
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
     }
     // Written without failing: nobody may be reading the output of a server.
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -2800,12 +2836,23 @@ pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
     }
 }
 
-/// `runix artifacts check`: the artifact store reconciled with the database.
-pub fn check_store(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
+/// `runix artifacts check`: the files kept reconciled with the database; with `repair`,
+/// their copies missing or damaged put back.
+pub fn check_store(
+    server: &str,
+    token: Option<String>,
+    repair: bool,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
     };
-    let answer = match calls.get_patiently(protocol::ARTIFACTS_CHECK) {
+    let answer = match repair {
+        true => calls.post_patiently(protocol::ARTIFACTS_REPAIR),
+        false => calls.get_patiently(protocol::ARTIFACTS_CHECK),
+    };
+    let answer = match answer {
         Ok(text) => text,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -2822,45 +2869,81 @@ pub fn check_store(server: &str, token: Option<String>, json: bool, paint: &Pain
     if json {
         println!("{answer}");
     } else {
-        if checked.problems.is_empty() {
-            println!(
-                "{} {} file{} referenced, every one there and as its SHA-256 says",
-                paint.ok("✓"),
-                checked.files,
-                if checked.files == 1 { "" } else { "s" }
-            );
-        } else {
-            eprintln!(
-                "{} {} of the {} files referenced are not as they were received:",
-                paint.err("✗"),
-                checked.problems.len(),
-                checked.files
-            );
-            for problem in &checked.problems {
-                eprintln!(
-                    "  {} {}: {}",
-                    problem.state,
-                    &problem.sha256[..problem.sha256.len().min(12)],
-                    problem.detail
-                );
-                for user in &problem.used_by {
-                    eprintln!("    used by {user}");
-                }
-            }
-        }
-        println!(
-            "{} {} file{} nothing references ({} bytes): the next collection deletes them, after their grace period",
-            paint.dim("·"),
-            checked.unreferenced,
-            if checked.unreferenced == 1 { "" } else { "s" },
-            checked.unreferenced_bytes
-        );
+        say_store(&checked, paint);
     }
-    if checked.problems.is_empty() {
+    let sound = checked.problems.is_empty()
+        && checked.silent.is_empty()
+        && checked.copies.iter().all(|c| c.repaired);
+    if sound {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn say_store(checked: &protocol::StoreCheck, paint: &Paint) {
+    use crate::plural;
+    let copies = |n: usize| match n {
+        1 => "1 copy".to_owned(),
+        n => format!("{n} copies"),
+    };
+    if checked.problems.is_empty() {
+        println!(
+            "{} {} referenced, every one there and as its SHA-256 says",
+            paint.ok("✓"),
+            plural(checked.files, "file")
+        );
+    } else {
+        eprintln!(
+            "{} {} of the {} files referenced are not as they were received:",
+            paint.err("✗"),
+            checked.problems.len(),
+            checked.files
+        );
+        for problem in &checked.problems {
+            let name: String = problem.sha256.chars().take(12).collect();
+            eprintln!("  {} {name}: {}", problem.state, problem.detail);
+            for user in &problem.used_by {
+                eprintln!("    used by {user}");
+            }
+        }
+    }
+    let (repaired, left): (Vec<_>, Vec<_>) = checked.copies.iter().partition(|c| c.repaired);
+    if !repaired.is_empty() {
+        println!(
+            "{} {} put back from a sound one:",
+            paint.ok("✓"),
+            copies(repaired.len())
+        );
+        for copy in repaired {
+            println!("  {} in the {}: {}", copy.state, copy.place, copy.key);
+        }
+    }
+    if !left.is_empty() {
+        eprintln!(
+            "{} {} to put back from a sound one (`runix artifacts check --repair`):",
+            paint.err("✗"),
+            copies(left.len())
+        );
+        for copy in left {
+            eprintln!("  {} in the {}: {}", copy.state, copy.place, copy.key);
+        }
+    }
+    for place in &checked.silent {
+        eprintln!("{} not every copy could be read: {place}", paint.err("✗"));
+    }
+    for archive in &checked.forgotten {
+        println!(
+            "{} forgotten, as no copy of one of its files is sound: {archive}; the next job makes it again",
+            paint.dim("·")
+        );
+    }
+    println!(
+        "{} {} nothing references ({} bytes): the next collection deletes them, after their grace period",
+        paint.dim("·"),
+        plural(checked.unreferenced, "file"),
+        checked.unreferenced_bytes
+    );
 }
 
 /// `runix audit --server …`: the last actions on a server.
@@ -3793,6 +3876,20 @@ impl Calls {
                 .build()
                 .header("Authorization", &self.auth)
                 .call(),
+        )
+    }
+
+    /// [`Calls::get_patiently`], of what changes something.
+    fn post_patiently(&self, path: &str) -> Result<String, String> {
+        self.answer(
+            http()
+                .post(format!("{}{path}", self.server))
+                .config()
+                .timeout_global(None)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .build()
+                .header("Authorization", &self.auth)
+                .send_empty(),
         )
     }
 

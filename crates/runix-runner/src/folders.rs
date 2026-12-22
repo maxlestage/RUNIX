@@ -252,7 +252,14 @@ pub(crate) fn before(
                 String::new()
             }
         )),
-        Err(e) => say(format!("shared cache: the folders were not fetched: {e}")),
+        Err(e) => {
+            // The server has them no longer (one of their files was lost): sent again,
+            // once made here.
+            if matches!(e, Error::Refused(404, _)) {
+                shared.same = false;
+            }
+            say(format!("shared cache: the folders were not fetched: {e}"));
+        }
     }
     Some(shared)
 }

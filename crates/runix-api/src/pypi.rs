@@ -59,7 +59,7 @@ fn now() -> u64 {
 }
 
 /// Where a file is kept, under `data/registry` (and in the bucket).
-fn file_path(filename: &str) -> String {
+pub(crate) fn file_path(filename: &str) -> String {
     format!("pypi/{filename}")
 }
 

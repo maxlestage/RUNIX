@@ -392,8 +392,15 @@ folder.
 
 Each one is a full copy, keys included: the folder is made readable by its owner only,
 and a backup that would fill its disk is not begun. Put it on another disk, or copy it
-elsewhere: on the disk of the server, it goes with it. The files kept in a bucket
-(`--bucket`) and no longer in `--data` are not in it. When a backup fails, the log of the
+elsewhere: on the disk of the server, it goes with it. With `--bucket`, `--data` is only
+the cache of the buckets: a file it lacks, or has damaged, is taken for the backup from
+the bucket or from a replica of it, so a backup may hold much more than `--data`, and its
+disk needs the room. A file listed there that no copy can give is left out, and the log
+of the server names it. A package of the registries is taken as the bucket has it: what
+it must be is in the database, and it is checked when it is served. `runix backup` and
+`runix server upgrade` do the same when they are given the `--bucket` and the
+`--bucket-replica` of the server, with their keys in the same variables; without them,
+only what `--data` holds is in the backup. When a backup fails, the log of the
 server says why, `GET /api/v1/alerts` (and `runix status`) raises `backup-failed`, and
 it is tried again within 15 minutes; the alert goes with the next one that succeeds.
 Whatever the reason, `backup-late` is raised when the newest backup is older than
@@ -855,7 +862,8 @@ stopped, three seconds at most. One node serves at a time (active/passive). Ever
 answers `GET /api/v1/nodes` (who leads, who is there): a `viewer` token is enough to
 watch them. The nodes share their
 `--data` folder (the artifacts, the files of the registries and the keys), or only the
-keys when those files are kept in a bucket.
+keys when those files are kept in a bucket; every node is given the same `--bucket` and
+the same `--bucket-replica`, in the same order, with their keys.
 
 ## Object storage
 
@@ -873,26 +881,93 @@ keys may use it, and does not start otherwise. A file is in the bucket before th
 says it received it; when it cannot be sent there, it is not kept at all, and the agent
 sends it again. `--data/artifacts` is then a cache: a file missing there, or damaged, is
 fetched again from the bucket and checked against its SHA-256 on the way; a copy damaged
-in the bucket is refused, never served. An agent does not send a file the bucket already
+in the bucket is never served, and a sound one takes its place when there is one (below). An agent does not send a file the bucket already
 has, whichever node received it. The collection of files nothing references deletes them
 from the bucket too, and `GET /api/v1/health` says whether the bucket answers.
 
-`runix artifacts check` (an admin) reconciles the store with the database the other way:
-each file the pipelines, the releases and the kept folders reference is read again and
-checked against its SHA-256 (a copy lost or damaged in the folder is fetched again from
-the bucket, when there is one). Those still missing or damaged are named with what uses
-them (`#12 build/dist: bin/app`, `release 1.0.0: dist/app`), and it fails; it also says
-how many files nothing references, which the next collection deletes. `--json` for a
-tool. It reads the whole store, so it takes as long as that takes: the command waits for
-the answer, and the server does it once at a time (a second one is refused with 409
-meanwhile; it goes on when who asked for it is gone).
+### Replicas
+
+```sh
+export RUNIX_BUCKET_ACCESS_KEY=… RUNIX_BUCKET_SECRET_KEY=…
+export RUNIX_BUCKET_REPLICA_1_ACCESS_KEY=… RUNIX_BUCKET_REPLICA_1_SECRET_KEY=…
+runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucket-region eu-west-3 --bucket-replica https://s3.example.org/runix-artifacts --bucket-replica-region us-east-1
+```
+
+One bucket is one place to lose. `--bucket-replica` (repeatable) names another one, best
+in another store, that gets a copy of every file: the artifacts, the deliverables, the
+files of the registries, the pieces of the folders the jobs keep and their lists. Each
+has its own keys, numbered in the order of the options
+(`RUNIX_BUCKET_REPLICA_1_ACCESS_KEY` and `RUNIX_BUCKET_REPLICA_1_SECRET_KEY`, then
+`RUNIX_BUCKET_REPLICA_2_…`), and its region: `--bucket-replica-region`, once for all of
+them or once for each, `us-east-1` by default. The server, its metrics and its commands
+call the places `folder`, `bucket`, `replica-1`, `replica-2`…
+
+- **Receiving.** A file is received once the bucket has it; the replicas are sent it
+  right after. While the bucket does not answer, a file is received once a replica has
+  it. When no place takes it, it is refused, as without a replica. A file received an
+  instant before the bucket is lost for good may be in no replica yet: it is still in
+  `--data`.
+- **Reading.** From `--data`, else from the bucket, else from a replica: whichever has a
+  copy whose digest is right. A place that did not answer the last time is asked last,
+  until it answers again.
+- **Catching up.** A place that did not answer is tried again after a second, then less
+  often, every thirty seconds at least. Once it answers, the server lists what each place
+  holds, compares it with what it uses, and sends each one what it lacks: from `--data`,
+  or from another place. It does the same when it starts, and every ten minutes. Nothing
+  depends on what was noted before: a server killed while a replica is behind, or another
+  node that takes the lead, sends it the same files. This holds for the bucket as for the
+  replicas, and for a new replica, empty, given to a server that has files already.
+- **Deleting.** From every place. Only what the server uses is ever sent, so a file
+  deleted while a replica was down does not come back from it: the next collection deletes
+  it there once the replica answers. The collection waits for the bucket (what it holds is
+  not known otherwise), not for the replicas.
+- **Starting.** The server does not start when one of the places says it has no such
+  bucket or refuses the keys, nor when none answers. When only some do not answer, it
+  says so and starts.
+
+A copy damaged or missing in any place is put back from a sound one, checked against its
+digest as it is sent: a damaged copy never replaces another. This happens when the file
+is read and the copies asked before are not sound, with `runix artifacts check --repair`,
+and in the background (below).
+
+### Checking and repairing
+
+`runix artifacts check` (an admin) reconciles the store with the database: each file the
+pipelines, the releases, the registries and the kept folders reference is read again in
+every place and checked against its digest. Those that have no sound copy left are named
+with what uses them (`#12 build/dist: bin/app`, `release 1.0.0: dist/app`, `generic
+tools@1.0.0/tool.bin`); a copy missing or damaged of a file that has a sound one is named
+with its place, as is a place that does not answer; and it fails. A file `--data` merely
+lacks, when there is a bucket, is no problem: it is a cache. It also says how many files
+nothing references, which the next collection deletes. `--json` for a tool. It reads the
+whole store, so it takes as long as that takes: the command waits for the answer, and the
+server does it once at a time (a second one is refused with 409 meanwhile; it goes on when
+who asked for it is gone).
+
+`runix artifacts check --repair` puts back each of those copies from a sound one, says
+which, and fails only for what is left: the files no copy can give back, a place that does
+not answer. The folders the jobs keep can be made again: when no copy of one of their
+files is sound, the archives that need it are forgotten, its damaged copies deleted, and
+the next job sends it again (the job that finds out does its work and sends it itself).
+
+The server does the same by itself, slowly, so that a damaged copy is found while a sound
+one is left: every `--store-check-every` (30 days by default, `0` for never), it reads
+every copy of every file, `--store-check-rate` bytes a second at most (`10MB` by default;
+a small file counts for 64 kB), and repairs what it can. Its log says each copy it put
+back. It goes on where it was after a restart (`store-check.json` in `--data`). At 10 MB a
+second, 30 days are enough for 25 TB, copies counted: raise the rate beyond. Reading a
+bucket may be billed by its provider.
+
+A file in use that has no sound copy left raises the alert `files-lost`, which names it
+and what uses it, until a sound copy is found again (put back by hand in `--data`, or in a
+replica that comes back: it is looked for every ten minutes) or nothing uses it any more.
 
 The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
 `registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a
 package missing from `--data/registry`, or that no longer has there the digest recorded
 when it was published (the checksum of the Cargo index, the npm integrity, the SHA-256 of
-a Python file or a gem), is fetched again from the bucket, and refused when the copy of
-the bucket does not have it either. The files of the Maven and generic registries
+a Python file or a gem), is fetched again from the bucket or a replica of it, and refused
+when no copy there has it either. The files of the Maven and generic registries
 (`registry/maven/PATH`, `registry/generic/PACKAGE/VERSION/FILE`), served as a stream,
 are checked against their SHA-256 the first time they are served and whenever their size
 or time of change differ, fetched from the bucket when `--data/registry` lacks them or
@@ -905,6 +980,19 @@ uploads under way stay on the node that receives them.
 `head`, `get`, `put`, `delete`, `list`) and result (`ok`, `missing` when the object is not
 there, `error`), in `runix_object_storage_requests_total`, and the bytes sent to it and
 received from it in `runix_object_storage_bytes_total{direction="sent"|"received"}`.
+`runix_object_storage_up` says whether it answered the last time, and
+`runix_object_storage_files_behind` how many files it is known to lack. With a replica,
+each of these series says its place (`place="bucket"`, `place="replica-1"`).
+`runix_store_copies_checked_total` and `runix_store_copies_repaired_total` count, by
+place, the copies read and those put back since the server started; `runix_store_files_lost`
+the files in use that have no sound copy left; `runix_store_check_files`,
+`runix_store_check_running` and `runix_store_check_completed_timestamp_seconds` say where
+the background check is, and when it last read everything.
+
+`GET /api/v1/health` has a check for each: `object storage`, `object storage replica 1`…,
+with how many files it is behind; a replica down makes the health `degraded` (503) and
+raises the alert `object-storage-replica-1-unhealthy`, a `warning`, as the server goes on
+without it; for the bucket, `object-storage-unhealthy` is `critical`.
 
 ## Observability
 
@@ -931,7 +1019,9 @@ runix status --server http://127.0.0.1:7878
   (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, generic); the
   deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); with
   `--bucket`, the requests to the bucket by operation and result and the bytes exchanged
-  with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`); the
+  with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`), by
+  place with its replicas; the copies of the files checked, repaired and lost (see
+  [Object storage](#object-storage)); the
   real jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
   `runix_organisation_quota`); the agents paused; what the server process uses (the
   standard `process_cpu_seconds_total`, `process_resident_memory_bytes`,
@@ -950,7 +1040,7 @@ runix status --server http://127.0.0.1:7878
   the cache (what it reused and missed, the results shared), the registries (what each
   holds), the webhooks (enabled or not, the last delivery and its answer; down when the
   server could not handle it); 503 when a service is down.
-- `GET /api/v1/alerts`: a service down, the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
+- `GET /api/v1/alerts`: a service down, a file in use with no sound copy left (`files-lost`), the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
   online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
   below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is

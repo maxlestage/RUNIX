@@ -71,6 +71,7 @@ mod telemetry;
 mod tests;
 pub mod tls;
 mod ui;
+mod upkeep;
 
 pub use cluster::{Node, node};
 pub use forge::Forge;
@@ -131,9 +132,10 @@ pub struct Config {
     pub oidc: Option<Oidc>,
     /// Signing in to the web interface with GitHub (OAuth2).
     pub github: Option<GitHubLogin>,
-    /// A bucket of an S3-compatible object store where the artifacts and the packages are also kept:
-    /// the `data` folder is then their cache, refilled from the bucket.
-    pub bucket: Option<runix_artifacts::Bucket>,
+    /// A bucket of an S3-compatible object store where the artifacts and the packages are
+    /// also kept, and its replicas: the `data` folder is then their cache, refilled from
+    /// one of them.
+    pub bucket: Option<runix_artifacts::Copies>,
 }
 
 /// The security policies of the releases.
@@ -841,6 +843,9 @@ struct Server {
     store: runix_artifacts::Store,
     /// Held while the store is reconciled (`artifacts check`).
     checking: Arc<Mutex<()>>,
+    /// What is known of the upkeep of the files kept.
+    upkeep: std::sync::Mutex<upkeep::Known>,
+    layers: upkeep::Layers,
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
@@ -912,13 +917,16 @@ pub(crate) async fn read_registry_file(
         .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
-/// The artifact store of a server: its `data` folder, and its bucket if it has one.
-fn store(config: &Config) -> runix_artifacts::Store {
-    let store = runix_artifacts::Store::new(config.data.join("artifacts"));
-    match &config.bucket {
-        Some(bucket) => store.with_bucket(bucket.clone()),
-        None => store,
-    }
+/// The files of a server: its artifact store and those of its registries, in its `data`
+/// folder, and in its bucket and the replicas of it if it has some. What is known of
+/// their copies is known once.
+fn files(config: &Config) -> (runix_artifacts::Store, runix_artifacts::Mirror) {
+    let copies = config.bucket.clone().unwrap_or_default();
+    let registry = config.data.join("registry");
+    (
+        runix_artifacts::Store::new(config.data.join("artifacts")).with_bucket(copies.clone()),
+        runix_artifacts::Mirror::new(registry, "registry", Some(copies)),
+    )
 }
 
 /// The routes of the API, with the state in memory only.
@@ -929,21 +937,20 @@ pub fn router(config: Config) -> Router {
         offline_jobs: config.policy.offline_jobs.clone(),
         ..Inner::default()
     };
+    let (store, registry_files) = files(&config);
     routes(Server {
-        store: store(&config),
         checking: Arc::default(),
-        registry_files: runix_artifacts::Mirror::new(
-            config.data.join("registry"),
-            "registry",
-            config.bucket.clone(),
-        ),
+        upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
+        layers: Default::default(),
+        registry_files,
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         external: external::Vault::from_env(),
         schedules: Default::default(),
         folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
             config.data.join("folders.json"),
-            store(&config),
+            store.clone(),
         ))),
+        store,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
@@ -1197,21 +1204,20 @@ async fn open_with(
     for pipeline in inner.pipelines.iter_mut().filter(|p| !p.done) {
         settle(pipeline);
     }
+    let (store, registry_files) = files(&config);
     Ok(routes(Server {
-        store: store(&config),
         checking: Arc::default(),
-        registry_files: runix_artifacts::Mirror::new(
-            config.data.join("registry"),
-            "registry",
-            config.bucket.clone(),
-        ),
+        upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
+        layers: Default::default(),
+        registry_files,
         vault,
         external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),
         folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
             config.data.join("folders.json"),
-            store(&config),
+            store.clone(),
         ))),
+        store,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notified),
@@ -1263,6 +1269,7 @@ pub(crate) fn there(server: &std::sync::Weak<Server>) -> Option<Shared> {
 fn routes(server: Server) -> Router {
     let server = Arc::new(server);
     retention::schedule(Arc::downgrade(&server));
+    upkeep::schedule(&server);
     backups::schedule(Arc::downgrade(&server));
     notify::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
@@ -1600,7 +1607,8 @@ fn routes(server: Server) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(protocol::COLLECT, post(retention::collect_now))
-        .route(protocol::ARTIFACTS_CHECK, get(retention::check))
+        .route(protocol::ARTIFACTS_CHECK, get(upkeep::check))
+        .route(protocol::ARTIFACTS_REPAIR, post(upkeep::repair))
         // Innermost: a key gives an answer again only to who may ask.
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),

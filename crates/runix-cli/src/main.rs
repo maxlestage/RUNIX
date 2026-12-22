@@ -363,7 +363,9 @@ enum Command {
     },
     /// Back up a RUNIX server: its database (every table, row by row) and its files
     /// (the artifacts, the key of the secrets, the key of the releases), into a folder.
-    /// The server may keep running: the database is read as one snapshot.
+    /// The server may keep running: the database is read as one snapshot. With the
+    /// --bucket and the --bucket-replica of the server, what --data lacks is taken from
+    /// them.
     Backup {
         /// The database (postgres://…, or RUNIX_DATABASE_URL).
         #[arg(long)]
@@ -374,6 +376,8 @@ enum Command {
         /// The folder of the backup (new, or empty).
         #[arg(long)]
         output: PathBuf,
+        #[command(flatten)]
+        buckets: Buckets,
     },
     /// Restore a backup into a new server: an empty database (brought to the schema of
     /// this version first) and a folder of files without other keys.
@@ -936,16 +940,16 @@ enum Command {
         /// The API of GitHub, when it is not where it usually is.
         #[arg(long, requires = "github_client_id")]
         github_api_url: Option<String>,
-        /// Keep the artifacts and the files of the registries in a bucket of an
-        /// S3-compatible object store too
-        /// (`https://HOST[:PORT]/BUCKET`): --data is then their cache, and the nodes of a
-        /// cluster need not share their artifacts. Its keys: RUNIX_BUCKET_ACCESS_KEY and
-        /// RUNIX_BUCKET_SECRET_KEY.
-        #[arg(long)]
-        bucket: Option<String>,
-        /// The region of the bucket.
-        #[arg(long, default_value = "us-east-1", requires = "bucket")]
-        bucket_region: String,
+        #[command(flatten)]
+        buckets: Buckets,
+        /// How often every copy of the files kept (in --data, the bucket and its
+        /// replicas) is read again and checked, slowly, while the server runs; those
+        /// damaged or missing are put back from a sound one. 30d, 7d…, or 0 for never.
+        #[arg(long, default_value = "30d")]
+        store_check_every: String,
+        /// The most that check reads in a second (e.g. 50MB).
+        #[arg(long, default_value = "10MB")]
+        store_check_rate: String,
         /// An assistant that explains failed jobs (optional): the base of a chat
         /// completions API, such as a local model server
         /// (`http://127.0.0.1:11434/v1`). Its key, if it needs one: RUNIX_ASSISTANT_KEY.
@@ -1044,7 +1048,8 @@ enum ServerCommand {
         token: Option<String>,
     },
     /// Upgrade the database of a server to this version of RUNIX: say which migrations
-    /// are missing, back the server up, apply them. Refused on a database a later RUNIX
+    /// are missing, back the server up (with its --bucket and --bucket-replica, what
+    /// --data lacks is taken from them), apply them. Refused on a database a later RUNIX
     /// wrote, and while a server is connected to it.
     Upgrade {
         /// The database (postgres://…, or RUNIX_DATABASE_URL).
@@ -1062,6 +1067,8 @@ enum ServerCommand {
         /// Only say what would be done.
         #[arg(long)]
         check: bool,
+        #[command(flatten)]
+        buckets: Buckets,
     },
     /// Install the server as a service of this machine, started with it and again when
     /// it stops: a unit of systemd on Linux (of the user; of the system with --system),
@@ -1147,10 +1154,16 @@ pub(crate) enum ArtifactsCommand {
         token: Option<String>,
     },
     /// Reconcile the artifact store with the database: each file the pipelines, the
-    /// releases and the kept folders reference, read again and checked against its
-    /// SHA-256; those missing or damaged, with what uses them; the files nothing
+    /// releases, the registries and the kept folders reference, every copy of it (in the
+    /// folder of the server, its bucket, the replicas) read again and checked against its
+    /// digest; those missing or damaged, with what uses them; the files nothing
     /// references. Exit code 1 when one is missing or damaged. Needs `admin`.
     Check {
+        /// Put back each copy missing or damaged from a sound one. The archives of
+        /// folders no copy can give back are forgotten: the next jobs make them again.
+        /// Exit code 1 when something cannot be put back.
+        #[arg(long)]
+        repair: bool,
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
@@ -1412,6 +1425,88 @@ pub(crate) enum ReleaseCommand {
 }
 
 /// What makes an environment a template of previews.
+/// Where the files of a server are kept beside its folder.
+#[derive(clap::Args, Clone, Debug, Default)]
+struct Buckets {
+    /// The bucket of an S3-compatible object store (`https://HOST[:PORT]/BUCKET`) where
+    /// the artifacts and the files of the registries are kept too: --data is then their
+    /// cache, and the nodes of a cluster need not share their artifacts. Its keys:
+    /// RUNIX_BUCKET_ACCESS_KEY and RUNIX_BUCKET_SECRET_KEY.
+    #[arg(long)]
+    bucket: Option<String>,
+    /// The region of the bucket.
+    #[arg(long, default_value = "us-east-1", requires = "bucket")]
+    bucket_region: String,
+    /// Another bucket, of another store, that is a replica of the first (repeatable):
+    /// files go on being received and read when one of them does not answer, and it is
+    /// sent what it missed once it does. The keys of the first replica:
+    /// RUNIX_BUCKET_REPLICA_1_ACCESS_KEY and RUNIX_BUCKET_REPLICA_1_SECRET_KEY; of the
+    /// second: RUNIX_BUCKET_REPLICA_2_…
+    #[arg(long, value_name = "URL", requires = "bucket")]
+    bucket_replica: Vec<String>,
+    /// The region of the replicas: one for all, or one for each, in their order
+    /// (us-east-1 by default).
+    #[arg(long, value_name = "REGION", requires = "bucket_replica")]
+    bucket_replica_region: Vec<String>,
+}
+
+impl Buckets {
+    /// The variables of the keys of the replica `n`, from 1; of the bucket itself, 0.
+    fn variables(n: usize) -> [String; 2] {
+        let of = match n {
+            0 => "RUNIX_BUCKET".to_owned(),
+            n => format!("RUNIX_BUCKET_REPLICA_{n}"),
+        };
+        [format!("{of}_ACCESS_KEY"), format!("{of}_SECRET_KEY")]
+    }
+
+    /// The variables of all their keys.
+    fn keys(&self) -> Vec<String> {
+        let places = self.bucket.iter().chain(&self.bucket_replica).enumerate();
+        places.flat_map(|(n, _)| Self::variables(n)).collect()
+    }
+
+    /// The bucket and its replicas, with their keys; none without `--bucket`.
+    fn open(&self) -> Result<runix_artifacts::Copies, String> {
+        let Some(first) = &self.bucket else {
+            return Ok(runix_artifacts::Copies::default());
+        };
+        let open = |n: usize, option: &str, url: &str, region: &str| {
+            let names = Self::variables(n);
+            let [access, secret] = names
+                .each_ref()
+                .map(|v| std::env::var(v).unwrap_or_default());
+            runix_artifacts::Bucket::new(url, region, &access, &secret)
+                .map_err(|e| format!("{option}: {e} (its keys: {}, {})", names[0], names[1]))
+        };
+        let regions = &self.bucket_replica_region;
+        if regions.len() > 1 && regions.len() != self.bucket_replica.len() {
+            return Err(format!(
+                "--bucket-replica-region: {} regions for {} replicas: one for all, or one for each",
+                regions.len(),
+                self.bucket_replica.len()
+            ));
+        }
+        let bucket = open(0, "--bucket", first, &self.bucket_region)?;
+        let mut urls = vec![bucket.url()];
+        let mut replicas = Vec::new();
+        for (i, url) in self.bucket_replica.iter().enumerate() {
+            let region = regions.get(i).or(regions.first());
+            let region = region.map_or("us-east-1", String::as_str);
+            let replica = open(i + 1, &format!("--bucket-replica {url}"), url, region)?;
+            if urls.contains(&replica.url()) {
+                return Err(format!(
+                    "--bucket-replica {}: given twice: a replica is another bucket",
+                    replica.url()
+                ));
+            }
+            urls.push(replica.url());
+            replicas.push(replica);
+        }
+        Ok(runix_artifacts::Copies::new(bucket, replicas))
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct PreviewArgs {
     /// Makes it a template of previews, one per pull request whose pipeline
@@ -5080,11 +5175,12 @@ fn main() -> ExitCode {
         Command::Artifacts {
             command:
                 ArtifactsCommand::Check {
+                    repair,
                     json,
                     server,
                     token,
                 },
-        } => remote::check_store(&server, token, json, &paint),
+        } => remote::check_store(&server, token, repair, json, &paint),
         Command::Artifacts {
             command:
                 ArtifactsCommand::Download {
@@ -5248,7 +5344,14 @@ fn main() -> ExitCode {
             database,
             data,
             output,
-        } => backup::backup(database, &data, &output, &paint),
+            buckets,
+        } => match buckets.open() {
+            Ok(copies) => backup::backup(database, &data, &output, &copies, &paint),
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        },
         Command::Restore {
             input, check: true, ..
         } => backup::check_only(&input, &paint),
@@ -5507,7 +5610,17 @@ fn main() -> ExitCode {
                 backup,
                 no_backup: _,
                 check,
-            } => backup::upgrade(database, &data, backup.as_deref(), check, &paint),
+                buckets,
+            } => match buckets.open() {
+                Ok(copies) => {
+                    let backup = backup.as_deref().map(|output| (output, &copies));
+                    backup::upgrade(database, &data, backup, check, &paint)
+                }
+                Err(e) => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    ExitCode::FAILURE
+                }
+            },
             ServerCommand::Install {
                 listen,
                 data,
@@ -5598,8 +5711,9 @@ fn main() -> ExitCode {
             github_role,
             github_url,
             github_api_url,
-            bucket,
-            bucket_region,
+            buckets,
+            store_check_every,
+            store_check_rate,
             assistant_url,
             assistant_model,
             assistant_lines,
@@ -5727,27 +5841,15 @@ fn main() -> ExitCode {
                     }
                     None => None,
                 },
-                bucket: match bucket {
-                    Some(url) => {
-                        let key = |name: &str| std::env::var(name).unwrap_or_default();
-                        match runix_artifacts::Bucket::new(
-                            &url,
-                            &bucket_region,
-                            &key("RUNIX_BUCKET_ACCESS_KEY"),
-                            &key("RUNIX_BUCKET_SECRET_KEY"),
-                        ) {
-                            Ok(b) => Some(b),
-                            Err(e) => {
-                                eprintln!(
-                                    "{} --bucket: {e} (its keys: RUNIX_BUCKET_ACCESS_KEY, RUNIX_BUCKET_SECRET_KEY)",
-                                    paint.err("✗")
-                                );
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                copies: match buckets.open() {
+                    Ok(copies) => copies,
+                    Err(e) => {
+                        eprintln!("{} {e}", paint.err("✗"));
+                        return ExitCode::FAILURE;
                     }
-                    None => None,
                 },
+                store_check_every,
+                store_check_rate,
                 public_url,
                 notify,
                 assistant: assistant_url.zip(assistant_model).map(|(url, model)| {
@@ -6504,6 +6606,7 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
                     peers,
                     git_credentials,
                     backup_dir,
+                    buckets,
                     ..
                 },
         }) => {
@@ -6513,7 +6616,7 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
                     dir.display()
                 ));
             }
-            let mut names = Vec::new();
+            let mut names = buckets.keys();
             for (option, path) in [("--peers", peers), ("--git-credentials", git_credentials)] {
                 let Some(path) = path else {
                     continue;

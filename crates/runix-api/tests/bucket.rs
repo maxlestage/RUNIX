@@ -96,7 +96,7 @@ fn start_on(cpus: usize, data: PathBuf, bucket: Bucket) -> String {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
-        bucket: Some(bucket),
+        bucket: Some(bucket.into()),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()

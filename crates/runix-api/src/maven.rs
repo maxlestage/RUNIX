@@ -44,7 +44,7 @@ fn now() -> u64 {
 }
 
 /// Where a file is kept, under `data/registry` (and in the bucket).
-fn file_path(path: &str) -> String {
+pub(crate) fn file_path(path: &str) -> String {
     format!("maven/{path}")
 }
 
@@ -127,7 +127,8 @@ async fn fetch(server: &Shared, path: &str, kind: &Kind, head: bool) -> Response
     let Some(file) = found(&inner, path) else {
         return error(StatusCode::NOT_FOUND, format!("{path} is not here"));
     };
-    drop(inner);
+    // Its metadata may be replaced: not while it is read.
+    let _unchanged = matches!(kind, Kind::Metadata).then_some(inner);
     let content_type = if path.ends_with(".pom") || path.ends_with(".xml") {
         "text/xml"
     } else {
@@ -247,7 +248,8 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
     }
     let files = server.registry_files.clone();
     let (relative, received) = (kept.clone(), part.clone());
-    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received))
+    let sha256 = checksums.sha256.clone();
+    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received, &sha256))
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))
         .and_then(|r| r);

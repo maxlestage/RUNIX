@@ -59,11 +59,11 @@ fn root(server: &Shared) -> PathBuf {
 }
 
 /// Where a blob (or a manifest) is kept, under `data/registry` (and in the bucket).
-fn blob_path(digest: &str) -> String {
+pub(crate) fn blob_path(digest: &str) -> String {
     format!("oci/blobs/sha256/{}", hex_of(digest))
 }
 
-fn hex_of(digest: &str) -> &str {
+pub(crate) fn hex_of(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
@@ -657,7 +657,8 @@ async fn finish_upload(
     }
     let files = server.registry_files.clone();
     let (kept, received) = (blob_path(digest), path.clone());
-    let placed = tokio::task::spawn_blocking(move || files.place(&kept, &received))
+    let sha256 = hex_of(digest).to_owned();
+    let placed = tokio::task::spawn_blocking(move || files.place(&kept, &received, &sha256))
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))
         .and_then(|r| r);

@@ -55,7 +55,7 @@ fn base(headers: &HeaderMap) -> String {
 }
 
 /// Where the file of a crate is kept, under `data/registry` (and in the bucket).
-fn file(name: &str, version: &str) -> String {
+pub(crate) fn file(name: &str, version: &str) -> String {
     format!("cargo/{}/{version}.crate", name.to_ascii_lowercase())
 }
 

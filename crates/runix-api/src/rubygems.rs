@@ -46,7 +46,7 @@ fn now() -> u64 {
 }
 
 /// Where a gem is kept, under `data/registry` (and in the bucket).
-fn file_path(file: &str) -> String {
+pub(crate) fn file_path(file: &str) -> String {
     format!("rubygems/{file}")
 }
 

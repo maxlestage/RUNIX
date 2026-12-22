@@ -1126,3 +1126,98 @@ fn only_the_pieces_that_changed_travel_and_a_damaged_one_comes_back() {
         let _ = std::fs::remove_dir_all(folder);
     }
 }
+
+#[test]
+fn a_file_of_the_folders_that_no_copy_can_give_back_is_sent_again() {
+    let data = temp("lost-data");
+    let server = start(data.clone());
+    let repo = temp("lost-repo");
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    std::fs::write(repo.join("deps.lock"), "v1\n").unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        repo.join(".runix/pipeline.yml"),
+        format!(
+            r#"pipeline:
+  name: build
+  jobs:
+    build:
+      runner: {os}
+      cache:
+        directories: [deps]
+        key: [deps.lock]
+      steps:
+        - checkout
+        - run: if [ -f deps/fetched ]; then echo "deps from the cache"; else mkdir -p deps && cp deps.lock deps/fetched && echo "deps fetched"; fi
+"#
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "one"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let first = run_on(&server, &repo, &commit, "lost-one");
+    assert!(first.contains("sent to the server"), "{first}");
+
+    // Every file of the archive in turn: its list, then its piece.
+    let held = || -> Vec<protocol::CacheView> {
+        http()
+            .get(format!("{server}{}", protocol::CACHES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    let place = |sha: &str| data.join("artifacts/blobs").join(&sha[..2]).join(sha);
+    for what in ["list", "piece"] {
+        let list = held()[0].sha256.clone();
+        let pieces: Vec<protocol::SealedPiece> =
+            serde_json::from_slice(&std::fs::read(place(&list)).unwrap()).unwrap();
+        let lost = if what == "list" {
+            &list
+        } else {
+            &pieces[0].sha256
+        };
+        let damaged = vec![b'x'; std::fs::metadata(place(lost)).unwrap().len() as usize];
+        std::fs::write(place(lost), &damaged).unwrap();
+        // A machine that never ran the job: it does the work, and sends what is lost.
+        let log = run_on(&server, &repo, &commit, &format!("lost-{what}"));
+        assert!(
+            log.contains("the folders were not fetched"),
+            "{what}: {log}"
+        );
+        assert!(log.contains("deps fetched"), "{what}: {log}");
+        assert!(log.contains("sent to the server"), "{what}: {log}");
+        assert_ne!(std::fs::read(place(lost)).ok(), Some(damaged), "{what}");
+        assert_eq!(held().len(), 1);
+        // The next one gets it.
+        let log = run_on(&server, &repo, &commit, &format!("after-{what}"));
+        assert!(log.contains("fetched and decrypted"), "{what}: {log}");
+        assert!(log.contains("deps from the cache"), "{what}: {log}");
+    }
+    let alerts = http()
+        .get(format!("{server}/api/v1/alerts"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(!alerts.contains("files-lost"), "{alerts}");
+    for dir in [data, repo] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

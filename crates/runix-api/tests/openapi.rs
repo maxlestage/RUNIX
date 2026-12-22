@@ -309,6 +309,7 @@ fn nothing_that_needs_a_credential_answers_without_one() {
     for (method, path) in [
         ("post", protocol::COLLECT.to_owned()),
         ("get", protocol::ARTIFACTS_CHECK.to_owned()),
+        ("post", protocol::ARTIFACTS_REPAIR.to_owned()),
         ("get", "/api/v1/system/log".to_owned()),
         ("get", "/api/v1/agents/box/log".to_owned()),
         ("post", "/api/v1/agents/box/pause".to_owned()),

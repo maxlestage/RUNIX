@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Weak;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use runix_artifacts::{Copies, Mirror, Recorded, Store};
+
 use crate::Server;
 
 /// The files of a server worth keeping: its artifacts and its keys.
@@ -279,26 +281,105 @@ fn files(data: &Path, output: &Path) -> std::io::Result<(u64, u64)> {
     Ok((files, bytes))
 }
 
+/// Where a file of the buckets goes, in the folder of a server.
+fn in_folder(data: &Path, key: &str) -> Option<PathBuf> {
+    let plain = !key
+        .split('/')
+        .any(|part| part.is_empty() || part.starts_with('.'));
+    match key.split_once('/') {
+        Some(("blobs", _)) if plain => Some(data.join("artifacts").join(key)),
+        Some(("registry", _)) if plain => Some(data.join(key)),
+        _ => None,
+    }
+}
+
+/// Adds to a backup what the folder of the server lacks or has damaged, from the bucket
+/// or a replica of it: the folder is only their cache. How many files, their bytes, and
+/// what could not be had.
+fn complete(output: &Path, copies: &Copies) -> std::io::Result<(u64, u64, Vec<String>)> {
+    let (mut files, mut bytes, mut lacking) = (0, 0, Vec::new());
+    if copies.is_empty() {
+        return Ok((files, bytes, lacking));
+    }
+    let data = output.join("data");
+    let store = Store::new(data.join("artifacts")).with_bucket(copies.clone());
+    let registry = Mirror::new(data.join("registry"), "registry", Some(copies.clone()));
+    let listed = copies
+        .listed("blobs/")
+        .and_then(|blobs| Ok((blobs, copies.listed("registry/")?)));
+    let (blobs, packages) = match listed {
+        Ok(listed) => listed,
+        Err(e) => {
+            lacking.push(format!(
+                "the files the folder lacks, if any: no bucket answers ({e})"
+            ));
+            return Ok((files, bytes, lacking));
+        }
+    };
+    for (key, size) in blobs.into_iter().chain(packages) {
+        let Some(path) = in_folder(&data, &key) else {
+            continue;
+        };
+        let name = key.rsplit('/').next().unwrap_or_default();
+        let named = runix_artifacts::valid(name).then(|| Recorded::Sha256(name.to_owned()));
+        let there = path.exists();
+        let fetched = match (key.strip_prefix("registry/"), named) {
+            // What a package must be is in the database: checked when it is served.
+            (Some(_), None) if there => continue,
+            (Some(relative), digest) => registry
+                .object(relative, digest.unwrap_or(Recorded::Unknown), None)
+                .and_then(|object| copies.checked(&object)),
+            (None, Some(_)) => store.checked(name),
+            (None, None) => continue,
+        };
+        match fetched {
+            Ok(_) if !there => {
+                files += 1;
+                bytes += size;
+            }
+            Ok(_) => {}
+            // Deleted since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !there => {}
+            Err(e) => {
+                // Never a damaged file in a backup.
+                let _ = std::fs::remove_file(&path);
+                lacking.push(format!("{key}: {e}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(data.join("artifacts/incoming"));
+    Ok((files, bytes, lacking))
+}
+
 /// What a backup holds, once made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Made {
     pub tables: usize,
     pub rows: u64,
     pub files: u64,
     pub bytes: u64,
+    /// The files the buckets list that no copy could give, and why.
+    pub lacking: Vec<String>,
 }
 
 /// Makes a backup of the database and of the files in `data` into `output` (new, or
-/// empty). The server may keep running.
-pub async fn make(db: &runix_db::Db, data: &Path, output: &Path) -> Result<Made, String> {
+/// empty), with those `data` lacks that the bucket or a replica of it has. The server may
+/// keep running.
+pub async fn make(
+    db: &runix_db::Db,
+    data: &Path,
+    output: &Path,
+    copies: &Copies,
+) -> Result<Made, String> {
     // The database first: a file it references is there already, and one received since
     // is only one more.
     let manifest = db.backup(&output.join("database")).await?;
-    let (from, to) = (data.to_owned(), output.to_owned());
-    let (files, bytes) = tokio::task::spawn_blocking(move || {
-        let counted = files(&from, &to)?;
+    let (from, to, copies) = (data.to_owned(), output.to_owned(), copies.clone());
+    let (files, bytes, lacking) = tokio::task::spawn_blocking(move || {
+        let (here, size) = files(&from, &to)?;
+        let (more, their_size, lacking) = complete(&to, &copies)?;
         write_sums(&to)?;
-        Ok(counted)
+        Ok((here + more, size + their_size, lacking))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -308,6 +389,7 @@ pub async fn make(db: &runix_db::Db, data: &Path, output: &Path) -> Result<Made,
         rows: manifest.tables.iter().map(|(_, n)| n).sum(),
         files,
         bytes,
+        lacking,
     })
 }
 
@@ -453,13 +535,20 @@ fn weight(dir: &Path) -> u64 {
 
 /// Readies the folder of the backups, readable by its owner only when it is made here
 /// (they hold the keys), and refuses to fill its disk.
-fn ready(dir: &Path, data: &Path, now: u64) -> Result<(), String> {
+fn ready(dir: &Path, data: &Path, copies: &Copies, now: u64) -> Result<(), String> {
     if !dir.exists() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         owner_only(dir)?;
     }
     sweep(dir, now);
-    let needed = weight(&data.join("artifacts/blobs")) + weight(&data.join("registry"));
+    let away: u64 = ["blobs/", "registry/"]
+        .into_iter()
+        .filter_map(|prefix| copies.listed(prefix).ok())
+        .flatten()
+        .filter(|(key, _)| in_folder(data, key).is_some_and(|path| !path.exists()))
+        .map(|(_, size)| size)
+        .sum();
+    let needed = weight(&data.join("artifacts/blobs")) + weight(&data.join("registry")) + away;
     let free = runix_runner::protocol::MachineLoad::measure(dir).disk_available;
     // 0: not measured.
     if free > 0 && free < needed.saturating_add(ROOM) {
@@ -487,11 +576,12 @@ fn owner_only(_dir: &Path) -> Result<(), String> {
 async fn once(
     db: &runix_db::Db,
     data: &Path,
+    copies: &Copies,
     backups: &Backups,
     now: u64,
 ) -> Result<String, String> {
-    let (dir, from) = (backups.dir.clone(), data.to_owned());
-    tokio::task::spawn_blocking(move || ready(&dir, &from, now))
+    let (dir, from, places) = (backups.dir.clone(), data.to_owned(), copies.clone());
+    tokio::task::spawn_blocking(move || ready(&dir, &from, &places, now))
         .await
         .map_err(|e| e.to_string())??;
     let name = name(now);
@@ -500,7 +590,7 @@ async fn once(
     std::fs::create_dir(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
     let made = async {
         owner_only(&partial)?;
-        let made = make(db, data, &partial).await?;
+        let made = make(db, data, &partial, copies).await?;
         let path = partial.clone();
         tokio::task::spawn_blocking(move || check(&path))
             .await
@@ -518,6 +608,9 @@ async fn once(
             return Err(e);
         }
     };
+    for file in &made.lacking {
+        tracing::warn!("backup {name} lacks {file}");
+    }
     let (dir, keep) = (backups.dir.clone(), backups.keep);
     let gone = tokio::task::spawn_blocking(move || prune(&dir, keep, now))
         .await
@@ -646,22 +739,23 @@ pub(crate) fn schedule(server: Weak<Server>) {
                 continue;
             }
             let Some(db) = &server.db else { break };
-            let failed = match once(db, &server.config.data, &backups, at).await {
-                Ok(_) => {
-                    due = at + every;
-                    look(&server.backups, newest()).await;
-                    None
-                }
-                Err(e) => {
-                    due = at + every.min(AGAIN.as_secs());
-                    tracing::error!("backup failed: {e}");
-                    let last = look(&server.backups, newest()).await.map_or_else(
-                        || "none yet".to_owned(),
-                        |at| format!("the last is {}", name(at)),
-                    );
-                    Some(format!("the last backup failed ({last}): {e}"))
-                }
-            };
+            let failed =
+                match once(db, &server.config.data, server.store.copies(), &backups, at).await {
+                    Ok(_) => {
+                        due = at + every;
+                        look(&server.backups, newest()).await;
+                        None
+                    }
+                    Err(e) => {
+                        due = at + every.min(AGAIN.as_secs());
+                        tracing::error!("backup failed: {e}");
+                        let last = look(&server.backups, newest()).await.map_or_else(
+                            || "none yet".to_owned(),
+                            |at| format!("the last is {}", name(at)),
+                        );
+                        Some(format!("the last backup failed ({last}): {e}"))
+                    }
+                };
             if let Ok(mut known) = server.backups.lock() {
                 known.failed = failed;
             }

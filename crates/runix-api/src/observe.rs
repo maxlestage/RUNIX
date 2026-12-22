@@ -738,38 +738,7 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
             );
         }
     }
-    // The bucket where the artifacts and the files of the registries are also kept.
-    if let Some(bucket) = server.store.bucket() {
-        let usage = bucket.usage();
-        metric(
-            &mut out,
-            "runix_object_storage_requests_total",
-            "counter",
-            "Requests to the bucket of object storage, by operation and result (ok, missing, error).",
-        );
-        for (operation, result, n) in &usage.requests {
-            let _ = writeln!(
-                out,
-                "runix_object_storage_requests_total{{operation=\"{operation}\",result=\"{result}\"}} {n}"
-            );
-        }
-        metric(
-            &mut out,
-            "runix_object_storage_bytes_total",
-            "counter",
-            "Bytes sent to the bucket and received from it.",
-        );
-        let _ = writeln!(
-            out,
-            "runix_object_storage_bytes_total{{direction=\"sent\"}} {}",
-            usage.sent
-        );
-        let _ = writeln!(
-            out,
-            "runix_object_storage_bytes_total{{direction=\"received\"}} {}",
-            usage.received
-        );
-    }
+    storage_metrics(&mut out, &server);
     (
         [(
             header::CONTENT_TYPE,
@@ -778,6 +747,138 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
         out,
     )
         .into_response()
+}
+
+/// The bucket where the artifacts and the files of the registries are also kept, and its
+/// replicas (each series then says its `place`); and what is known of the copies.
+fn storage_metrics(out: &mut String, server: &crate::Server) {
+    let copies = server.store.copies();
+    let places = copies.places();
+    let replicated = places.len() > 1;
+    // Alone, the bucket needs no name.
+    let with = |place: &str, labels: &str| match (replicated, labels) {
+        (false, "") => String::new(),
+        (false, labels) => format!("{{{labels}}}"),
+        (true, "") => format!("{{place=\"{place}\"}}"),
+        (true, labels) => format!("{{place=\"{place}\",{labels}}}"),
+    };
+    if !places.is_empty() {
+        metric(
+            out,
+            "runix_object_storage_requests_total",
+            "counter",
+            "Requests to the bucket of object storage, by operation and result (ok, missing, error).",
+        );
+        for p in &places {
+            for (operation, result, n) in &p.usage.requests {
+                let labels = format!("operation=\"{operation}\",result=\"{result}\"");
+                let labels = with(&p.name, &labels);
+                let _ = writeln!(out, "runix_object_storage_requests_total{labels} {n}");
+            }
+        }
+        metric(
+            out,
+            "runix_object_storage_bytes_total",
+            "counter",
+            "Bytes sent to the bucket and received from it.",
+        );
+        for p in &places {
+            for (direction, n) in [("sent", p.usage.sent), ("received", p.usage.received)] {
+                let labels = with(&p.name, &format!("direction=\"{direction}\""));
+                let _ = writeln!(out, "runix_object_storage_bytes_total{labels} {n}");
+            }
+        }
+        metric(
+            out,
+            "runix_object_storage_up",
+            "gauge",
+            "Whether the bucket answered the last time it was asked something.",
+        );
+        for p in &places {
+            let labels = with(&p.name, "");
+            let up = u8::from(p.down.is_none());
+            let _ = writeln!(out, "runix_object_storage_up{labels} {up}");
+        }
+        metric(
+            out,
+            "runix_object_storage_files_behind",
+            "gauge",
+            "Files the bucket is known to lack and is to be sent.",
+        );
+        for p in &places {
+            let labels = with(&p.name, "");
+            let _ = writeln!(
+                out,
+                "runix_object_storage_files_behind{labels} {}",
+                p.behind
+            );
+        }
+    }
+    let [checked, repaired] = copies.tallies();
+    for (name, help, counts) in [
+        (
+            "runix_store_copies_checked_total",
+            "Copies of files read and checked against their digest, by place (folder, bucket, replica-1...).",
+            checked,
+        ),
+        (
+            "runix_store_copies_repaired_total",
+            "Copies missing or damaged put back from a sound one, by place.",
+            repaired,
+        ),
+    ] {
+        if !counts.is_empty() {
+            metric(out, name, "counter", help);
+        }
+        for (place, n) in counts {
+            let _ = writeln!(out, "{name}{{place=\"{place}\"}} {n}");
+        }
+    }
+    metric(
+        out,
+        "runix_store_files_lost",
+        "gauge",
+        "Files the server uses of which no sound copy is left.",
+    );
+    let lost = crate::upkeep::lost(server).len();
+    let _ = writeln!(out, "runix_store_files_lost {lost}");
+    if server.config.retention.store_check.is_none() {
+        return;
+    }
+    let Ok(known) = server.upkeep.lock().map(|k| k.clone()) else {
+        return;
+    };
+    metric(
+        out,
+        "runix_store_check_files",
+        "gauge",
+        "Files the background check looked at since it last began.",
+    );
+    let _ = writeln!(out, "runix_store_check_files {}", known.files);
+    metric(
+        out,
+        "runix_store_check_running",
+        "gauge",
+        "Whether the background check is under way.",
+    );
+    let _ = writeln!(
+        out,
+        "runix_store_check_running {}",
+        u8::from(known.at.is_some())
+    );
+    if known.ended > 0 {
+        metric(
+            out,
+            "runix_store_check_completed_timestamp_seconds",
+            "gauge",
+            "When the background check last looked at every file.",
+        );
+        let _ = writeln!(
+            out,
+            "runix_store_check_completed_timestamp_seconds {}",
+            known.ended
+        );
+    }
 }
 
 /// The machine the server runs on and what the server itself uses: the standard
@@ -905,6 +1006,45 @@ fn size(bytes: u64) -> String {
     }
 }
 
+/// The bucket where the artifacts are also kept, and each of its replicas: it exists, the
+/// keys may use it (the file just written goes there too), and it takes what it lacks.
+async fn storage(server: &crate::Server) -> Vec<Check> {
+    let copies = server.store.copies().clone();
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    let asked = copies.clone();
+    let answers = tokio::task::spawn_blocking(move || asked.check()).await;
+    let mut answers = answers.unwrap_or_default().into_iter();
+    let places = copies.places().into_iter().enumerate();
+    places
+        .map(|(at, place)| {
+            let (service, what) = match at {
+                0 => ("object storage".to_owned(), "bucket"),
+                n => (format!("object storage replica {n}"), "replica"),
+            };
+            let url = &place.url;
+            let (ok, mut detail) = match (answers.next(), &place.refused) {
+                (Some(Ok(())), None) => (true, format!("{what} {url} answers")),
+                (Some(Ok(())), Some(why)) => {
+                    (false, format!("{what} {url} does not take a file: {why}"))
+                }
+                (Some(Err(e)), _) => (false, format!("{what} {url}: {e}")),
+                (None, _) => (false, format!("{what} {url}: not asked")),
+            };
+            if place.behind > 0 {
+                let files = if place.behind == 1 { "file" } else { "files" };
+                detail.push_str(&format!(", {} {files} behind", place.behind));
+            }
+            Check {
+                service,
+                ok,
+                detail,
+            }
+        })
+        .collect()
+}
+
 async fn checks(server: &crate::Server) -> Vec<Check> {
     let mut checks = vec![Check {
         service: "api".into(),
@@ -963,21 +1103,7 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
             detail: e.to_string(),
         },
     });
-    // The bucket where the artifacts are also kept: it exists and the keys may use it
-    // (the file just written went there too).
-    if let Some(bucket) = server.store.bucket().cloned() {
-        let url = bucket.url();
-        let answered = tokio::task::spawn_blocking(move || bucket.check()).await;
-        checks.push(Check {
-            service: "object storage".into(),
-            ok: matches!(answered, Ok(Ok(()))),
-            detail: match answered {
-                Ok(Ok(())) => format!("bucket {url} answers"),
-                Ok(Err(e)) => format!("bucket {url}: {e}"),
-                Err(e) => e.to_string(),
-            },
-        });
-    }
+    checks.extend(storage(server).await);
     // The disk of the data of the server: room left to write.
     let data = server.config.data.clone();
     let disk = tokio::task::spawn_blocking(move || runix_runner_agent::system::disk(&data))
@@ -1149,10 +1275,19 @@ pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> 
 pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
     let mut alerts = Vec::new();
     for check in checks(server).await.into_iter().filter(|c| !c.ok) {
+        // The server goes on without a replica: the bucket has every file.
+        let replica = check.service.starts_with("object storage replica");
         alerts.push(Alert {
             name: format!("{}-unhealthy", check.service.replace(' ', "-")),
-            severity: "critical".into(),
+            severity: if replica { "warning" } else { "critical" }.into(),
             summary: format!("{}: {}", check.service, check.detail),
+        });
+    }
+    if let Some(why) = crate::upkeep::alert(server) {
+        alerts.push(Alert {
+            name: "files-lost".into(),
+            severity: "critical".into(),
+            summary: why,
         });
     }
     if let Some((name, why)) = crate::backups::alert(server) {

@@ -1105,32 +1105,58 @@ pub fn deployment(id: u64) -> String {
 /// the faults of RUNIX LAB, on a server started with `--lab` only.
 pub const FAULTS: &str = "/api/v1/lab/faults";
 
-/// `GET`: the files of the artifact store checked against what the database references
-/// (a [`StoreCheck`]): each file the pipelines, the releases and the kept folders use,
-/// read again and checked against its SHA-256.
+/// `GET`: the files kept checked against what the database references (a
+/// [`StoreCheck`]): each file the pipelines, the releases, the registries and the kept
+/// folders use, every copy of it read again and checked against its digest.
 pub const ARTIFACTS_CHECK: &str = "/api/v1/artifacts/check";
 
-/// The artifact store reconciled with what the database references.
+/// `POST`: the same, and each copy missing or damaged put back from a sound one.
+pub const ARTIFACTS_REPAIR: &str = "/api/v1/artifacts/repair";
+
+/// The files kept reconciled with what the database references.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreCheck {
-    /// The files referenced (each SHA-256 once).
+    /// The files referenced (each once).
     pub files: usize,
-    /// Those there, and as their SHA-256 says (fetched again from the bucket when the
-    /// folder lost or damaged one the bucket has).
+    /// Those of which a copy at least is as its digest says.
     pub sound: usize,
-    /// Those missing or damaged, with what uses them.
+    /// Those of which no copy is, with what uses them.
     pub problems: Vec<StoreProblem>,
+    /// The copies missing or damaged of the files that have a sound one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<StoreCopy>,
+    /// The places that did not answer, and why: `replica-1: …`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent: Vec<String>,
+    /// The archives of folders forgotten, as no copy of one of their files is sound:
+    /// the next jobs make them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forgotten: Vec<String>,
     /// The files nothing references: the next collection deletes them, once their grace
     /// period is over.
     pub unreferenced: usize,
     pub unreferenced_bytes: u64,
 }
 
+/// A copy that is not as it was received, of a file that has a sound one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreCopy {
+    /// The name of the file in the buckets: `blobs/ab/abcdef…`.
+    pub key: String,
+    /// `folder`, `bucket`, `replica-1`…
+    pub place: String,
+    /// `missing` or `damaged`; with why, when it could not be put back.
+    pub state: String,
+    /// It was put back from a sound one.
+    pub repaired: bool,
+}
+
 /// A file referenced that the store cannot give as it was received.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreProblem {
     pub sha256: String,
-    /// `missing` or `damaged`.
+    /// `missing` or `damaged`, or `unknown` when a place that may have it does not
+    /// answer.
     pub state: String,
     pub detail: String,
     /// What uses it: `#12 build/dist: bin/app`, `release 1.0.0: app.tar.gz`.

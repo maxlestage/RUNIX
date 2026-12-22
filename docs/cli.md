@@ -330,6 +330,7 @@ runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
 runix artifacts collect --server http://127.0.0.1:7878
 runix artifacts check --server http://127.0.0.1:7878
+runix artifacts check --repair --server http://127.0.0.1:7878
 runix artifacts list --project acme/app --branch main --name dist --per-page 5 --server http://127.0.0.1:7878
 runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
@@ -403,7 +404,13 @@ With `--bucket https://HOST[:PORT]/BUCKET` (and its keys in `RUNIX_BUCKET_ACCESS
 and `RUNIX_BUCKET_SECRET_KEY`; `--bucket-region`, `us-east-1` by default), the artifacts
 are also kept in a bucket of an S3-compatible object store, and `--data` is their cache:
 see [Object storage](operations.md#object-storage). The server does not start when the
-bucket does not answer.
+bucket does not answer. `--bucket-replica URL` (repeatable; its keys in
+`RUNIX_BUCKET_REPLICA_1_ACCESS_KEY` and `RUNIX_BUCKET_REPLICA_1_SECRET_KEY`, its region in
+`--bucket-replica-region`) keeps every file in another bucket too: files are received and
+read while one of them does not answer, and it is sent what it missed once it does.
+`--store-check-every` (`30d`; `0` for never) reads every copy again in the background, at
+`--store-check-rate` (`10MB` a second), and `runix artifacts check --repair` does it now:
+both put back a copy damaged or missing from a sound one.
 
 With `--github-client-id`, people sign in with GitHub too (OAuth2): the client ID of an
 OAuth App whose callback is `PUBLIC_URL/login/github/callback`, its secret in

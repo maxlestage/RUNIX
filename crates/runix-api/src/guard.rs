@@ -202,6 +202,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("POST", protocol::FAULTS) => ("lab.fault.inject".to_owned(), None),
         ("DELETE", protocol::FAULTS) => ("lab.fault.clear".to_owned(), None),
         ("POST", protocol::COLLECT) => ("artifacts.collect".to_owned(), None),
+        ("POST", protocol::ARTIFACTS_REPAIR) => ("artifacts.repair".to_owned(), None),
         ("PUT", "/registry/cargo/api/v1/crates/new") => ("package.publish".to_owned(), None),
         (
             "DELETE" | "PUT",

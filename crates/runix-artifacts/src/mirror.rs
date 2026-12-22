@@ -1,22 +1,23 @@
 //! Files kept by their path in a folder (the packages of a registry), and in a bucket
-//! when there is one: written there before they are said kept, fetched back from it
-//! when the folder lacks them (another node, a new disk) or holds them damaged.
+//! and its replicas when there are some: written there before they are said kept, fetched
+//! back from one of them when the folder lacks them (another node, a new disk) or holds
+//! them damaged ([`Copies`]).
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::{Bucket, sha256_of, sha256_of_bytes};
+use crate::{Copies, Object, Recorded, sha256_of_bytes};
 
-/// A folder of files, mirrored in a bucket under a prefix.
+/// A folder of files, mirrored in a bucket and its replicas under a prefix.
 #[derive(Clone, Debug)]
 pub struct Mirror {
     root: PathBuf,
     prefix: String,
-    bucket: Option<Bucket>,
+    copies: Copies,
     /// The files of the folder whose SHA-256 was checked, with the size and time of
     /// change they had then: read again only once one of them changes.
     checked: Arc<Mutex<HashMap<PathBuf, (u64, SystemTime)>>>,
@@ -24,11 +25,11 @@ pub struct Mirror {
 
 impl Mirror {
     /// The files of `root`, kept in `bucket` (if any) as `PREFIX/PATH`.
-    pub fn new(root: impl Into<PathBuf>, prefix: &str, bucket: Option<Bucket>) -> Mirror {
+    pub fn new(root: impl Into<PathBuf>, prefix: &str, bucket: Option<Copies>) -> Mirror {
         Mirror {
             root: root.into(),
             prefix: prefix.trim_matches('/').to_owned(),
-            bucket,
+            copies: bucket.unwrap_or_default(),
             checked: Arc::default(),
         }
     }
@@ -52,18 +53,38 @@ impl Mirror {
         format!("{}/{relative}", self.prefix)
     }
 
+    /// The file at that path, wherever its copies are.
+    pub fn object(
+        &self,
+        relative: &str,
+        digest: Recorded,
+        size: Option<u64>,
+    ) -> io::Result<Object> {
+        let path = self.path(relative)?;
+        Ok(Object {
+            key: self.key(relative),
+            incoming: path.parent().unwrap_or(&self.root).to_owned(),
+            path,
+            digest,
+            size,
+        })
+    }
+
     /// Keeps a file: whole in the folder (written beside, then moved into place), then
     /// in the bucket. When the bucket cannot take it, it is not kept at all.
     pub fn keep(&self, relative: &str, bytes: &[u8]) -> io::Result<PathBuf> {
         let path = self.path(relative)?;
         self.write(&path, bytes)?;
-        if let Some(bucket) = &self.bucket
-            && let Err(e) = bucket.put_object(&self.key(relative), &path)
-        {
-            let _ = fs::remove_file(&path);
-            return Err(io::Error::other(format!("bucket {}: {e}", bucket.url())));
-        }
+        self.send(relative, sha256_of_bytes(bytes))?;
         Ok(path)
+    }
+
+    /// The bucket has the file just written in the folder, or it is not kept.
+    fn send(&self, relative: &str, sha256: String) -> io::Result<()> {
+        let object = self.object(relative, Recorded::Sha256(sha256), None)?;
+        self.copies.send(&object, true).inspect_err(|_| {
+            let _ = fs::remove_file(&object.path);
+        })
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -77,194 +98,97 @@ impl Mirror {
     }
 
     /// The content of a kept file. With its SHA-256 (`sha256`), it is checked: a copy
-    /// in the folder that differs is fetched again from the bucket, and a copy from the
-    /// bucket that differs is refused.
+    /// in the folder that differs is fetched again from the bucket or a replica of it,
+    /// and refused when none is right.
     pub fn read(&self, relative: &str, sha256: Option<&str>) -> io::Result<Vec<u8>> {
-        self.read_checked(relative, &|bytes| {
-            sha256.is_none_or(|s| sha256_of_bytes(bytes) == s)
-        })
+        let digest = sha256.map_or(Recorded::Unknown, |s| Recorded::Sha256(s.to_owned()));
+        self.read_checked(relative, digest)
     }
 
-    /// The content of a kept file, checked by `good` (the digest a registry recorded
-    /// of it): a copy in the folder it refuses is fetched again from the bucket, and a
-    /// copy from the bucket it refuses is refused.
-    pub fn read_checked(
-        &self,
-        relative: &str,
-        good: &dyn Fn(&[u8]) -> bool,
-    ) -> io::Result<Vec<u8>> {
-        let path = self.path(relative)?;
-        let wrong = |bytes: &[u8]| !good(bytes);
-        match fs::read(&path) {
-            Ok(bytes) if !wrong(&bytes) => return Ok(bytes),
-            Ok(_) if self.bucket.is_none() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{relative} is damaged: its digest is not the one recorded"),
-                ));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound || self.bucket.is_none() => {
-                return Err(e);
-            }
+    /// The content of a kept file, checked against the digest a registry recorded of it.
+    pub fn read_checked(&self, relative: &str, digest: Recorded) -> io::Result<Vec<u8>> {
+        let object = self.object(relative, digest, None)?;
+        match fs::read(&object.path) {
+            Ok(bytes) if object.digest.holds(&bytes) => return Ok(bytes),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let Some(bucket) = &self.bucket else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, relative.to_owned()));
-        };
-        let Some(mut content) = bucket.get_object(&self.key(relative))? else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{relative}: neither here nor in the bucket"),
-            ));
-        };
-        let mut bytes = Vec::new();
-        content.read_to_end(&mut bytes)?;
-        if wrong(&bytes) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{relative} is damaged in the bucket: its digest is not the one recorded"),
-            ));
-        }
-        self.write(&path, &bytes)?;
-        Ok(bytes)
+        fs::read(self.sound(relative, &object)?)
+    }
+
+    /// The path of the file in the folder, once its content there is the one recorded.
+    fn sound(&self, relative: &str, object: &Object) -> io::Result<PathBuf> {
+        self.copies
+            .checked(object)
+            .map_err(|e| io::Error::new(e.kind(), format!("{relative}: {e}")))
     }
 
     /// Keeps a file already written on the same disk (`part`, the file received as it
-    /// came): moved into place, then sent to the bucket. When the bucket cannot take it,
-    /// it is not kept at all.
-    pub fn place(&self, relative: &str, part: &Path) -> io::Result<PathBuf> {
+    /// came, whose SHA-256 is `sha256`): moved into place, then sent to the bucket. When
+    /// the bucket cannot take it, it is not kept at all.
+    pub fn place(&self, relative: &str, part: &Path, sha256: &str) -> io::Result<PathBuf> {
         let path = self.path(relative)?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         fs::rename(part, &path)?;
-        if let Some(bucket) = &self.bucket
-            && let Err(e) = bucket.put_object(&self.key(relative), &path)
-        {
-            let _ = fs::remove_file(&path);
-            return Err(io::Error::other(format!("bucket {}: {e}", bucket.url())));
-        }
+        self.send(relative, sha256.to_owned())?;
         Ok(path)
     }
 
     /// The path of a kept file in the folder, to be read as a stream, once its SHA-256
     /// is `sha256`: a copy in the folder is checked the first time and again whenever
     /// its size or time of change differ; when the folder lacks it or holds it damaged,
-    /// it is fetched from the bucket first, and kept only if its SHA-256 is `sha256`.
-    /// Without a bucket, a damaged copy is refused, never served.
+    /// it is fetched from the bucket or a replica of it first, and kept only if its
+    /// SHA-256 is `sha256`. Without a bucket, a damaged copy is refused, never served.
     pub fn fetched(&self, relative: &str, sha256: &str) -> io::Result<PathBuf> {
-        let path = self.path(relative)?;
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.is_file()
+        let object = self.object(relative, Recorded::Sha256(sha256.to_owned()), None)?;
+        let stamp = || {
+            let meta = fs::metadata(&object.path)?;
+            io::Result::Ok((meta.len(), meta.modified()?))
+        };
+        if let Ok(stamp) = stamp()
+            && lock(&self.checked).get(&object.path) == Some(&stamp)
         {
-            let stamp = (meta.len(), meta.modified()?);
-            let known = self
-                .checked
-                .lock()
-                .map(|c| c.get(&path) == Some(&stamp))
-                .unwrap_or(false);
-            if known {
-                return Ok(path);
-            }
-            if sha256_of(&path)? == sha256 {
-                self.remember(&path, stamp);
-                return Ok(path);
-            }
-            if self.bucket.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{relative} is damaged: its digest is not the one recorded"),
-                ));
-            }
-            fs::remove_file(&path)?;
+            return Ok(object.path);
         }
-        let Some(bucket) = &self.bucket else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, relative.to_owned()));
-        };
-        let Some(mut content) = bucket.get_object(&self.key(relative))? else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{relative}: neither here nor in the bucket"),
-            ));
-        };
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+        // Taken before it is read: a change made meanwhile is seen the next time.
+        let before = stamp().ok();
+        let path = self.sound(relative, &object)?;
+        if let Ok(after) = stamp()
+            && (before.is_none() || before == Some(after))
+        {
+            lock(&self.checked).insert(path.clone(), after);
         }
-        let mut part = path.as_os_str().to_owned();
-        part.push(format!(".{}.fetch", std::process::id()));
-        let part = PathBuf::from(part);
-        let written = (|| -> io::Result<String> {
-            use sha2::Digest;
-            let mut file = fs::File::create(&part)?;
-            let mut hasher = sha2::Sha256::new();
-            let mut buffer = vec![0u8; 64 * 1024];
-            loop {
-                let n = content.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..n]);
-                io::Write::write_all(&mut file, &buffer[..n])?;
-            }
-            file.sync_all()?;
-            Ok(crate::hex(&hasher.finalize()))
-        })();
-        match written {
-            Ok(actual) if actual == sha256 => {
-                fs::rename(&part, &path)?;
-                let meta = fs::metadata(&path)?;
-                self.remember(&path, (meta.len(), meta.modified()?));
-                Ok(path)
-            }
-            Ok(_) => {
-                let _ = fs::remove_file(&part);
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{relative} is damaged in the bucket: its digest is not the one recorded"
-                    ),
-                ))
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&part);
-                Err(e)
-            }
-        }
+        Ok(path)
     }
 
-    fn remember(&self, path: &Path, stamp: (u64, SystemTime)) {
-        if let Ok(mut checked) = self.checked.lock() {
-            checked.insert(path.to_owned(), stamp);
-        }
-    }
-
-    /// The file is kept, in the folder or in the bucket.
+    /// The file is kept, in the folder or in the bucket, and not every copy of it was
+    /// found damaged.
     pub fn has(&self, relative: &str) -> bool {
         let Ok(path) = self.path(relative) else {
             return false;
         };
-        path.is_file()
-            || self
-                .bucket
-                .as_ref()
-                .is_some_and(|b| matches!(b.object_size(&self.key(relative)), Ok(Some(_))))
+        let key = self.key(relative);
+        !self.copies.is_lost(&key) && (path.is_file() || self.copies.has(&key))
     }
 
-    /// Removes a kept file, from the folder and the bucket.
+    /// Removes a kept file, from the folder, the bucket and its replicas.
     pub fn remove(&self, relative: &str) -> io::Result<()> {
         let path = self.path(relative)?;
-        if let Ok(mut checked) = self.checked.lock() {
-            checked.remove(&path);
-        }
+        lock(&self.checked).remove(&path);
         match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        match &self.bucket {
-            Some(bucket) => bucket.delete_object(&self.key(relative)),
-            None => Ok(()),
-        }
+        self.copies.remove(&self.key(relative))
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

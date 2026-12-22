@@ -191,6 +191,37 @@ impl Kept {
         Some(files)
     }
 
+    /// The files of the archives kept, with their size when it is known; the pieces of
+    /// one whose list cannot be read now are left out.
+    pub(crate) fn each(&mut self) -> Vec<(String, Option<u64>)> {
+        self.read();
+        let mut files = Vec::new();
+        for entry in &self.entries {
+            files.push((entry.archive.sha256.clone(), None));
+            files.extend(
+                entry
+                    .each()
+                    .map(|(sha256, size)| (sha256.to_owned(), Some(size))),
+            );
+        }
+        files
+    }
+
+    /// Forgets the archives that need one of these files, which are lost; said.
+    pub(crate) fn without(&mut self, lost: &HashSet<String>) -> Vec<String> {
+        let (gone, stay): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|e| {
+                lost.contains(&e.archive.sha256)
+                    || e.each().any(|(sha256, _)| lost.contains(sha256))
+            });
+        self.entries = stay;
+        if !gone.is_empty() {
+            self.save();
+        }
+        gone.iter().map(Entry::to_string).collect()
+    }
+
     fn of<'a>(
         &'a self,
         repository: &'a str,
@@ -413,7 +444,20 @@ pub(crate) async fn file(
     let checked = tokio::task::spawn_blocking(move || store.checked(&sha256)).await;
     let local = match checked {
         Ok(Ok(local)) => local,
-        Ok(Err(e)) => return refuse(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Ok(Err(e)) => {
+            let status = match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => {
+                    // No copy can give it: the archives that need it are forgotten, and
+                    // the job that asked, which now does the work, sends it again.
+                    let _ =
+                        tokio::task::spawn_blocking(move || crate::upkeep::mourn(&server)).await;
+                    StatusCode::NOT_FOUND
+                }
+                // A place that may have it does not answer.
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            return refuse(status, e.to_string()).into_response();
+        }
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let opened = match tokio::fs::File::open(&local).await {

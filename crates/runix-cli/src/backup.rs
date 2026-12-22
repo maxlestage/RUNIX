@@ -74,7 +74,13 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// `runix backup`.
-pub fn backup(database_url: Option<String>, data: &Path, output: &Path, paint: &Paint) -> ExitCode {
+pub fn backup(
+    database_url: Option<String>,
+    data: &Path,
+    output: &Path,
+    copies: &runix_artifacts::Copies,
+    paint: &Paint,
+) -> ExitCode {
     let Some(url) = database(database_url, paint) else {
         return ExitCode::FAILURE;
     };
@@ -82,7 +88,7 @@ pub fn backup(database_url: Option<String>, data: &Path, output: &Path, paint: &
         let db = runix_db::Db::connect(&url)
             .await
             .map_err(|e| format!("database: {e}"))?;
-        runix_api::backups::make(&db, data, output).await
+        runix_api::backups::make(&db, data, output, copies).await
     });
     match made {
         Ok(made) => {
@@ -111,6 +117,9 @@ fn backed_up(output: &Path, made: &runix_api::backups::Made, paint: &Paint) {
         made.files,
         made.bytes
     );
+    for file in &made.lacking {
+        eprintln!("{} it lacks {file}", paint.err("!"));
+    }
 }
 
 /// `runix restore`.
@@ -176,7 +185,7 @@ pub fn restore(database_url: Option<String>, data: &Path, input: &Path, paint: &
 pub fn upgrade(
     database_url: Option<String>,
     data: &Path,
-    backup: Option<&Path>,
+    backup: Option<(&Path, &runix_artifacts::Copies)>,
     check: bool,
     paint: &Paint,
 ) -> ExitCode {
@@ -226,7 +235,7 @@ pub fn upgrade(
         );
         return ExitCode::FAILURE;
     }
-    if let Some(output) = backup {
+    if let Some((output, copies)) = backup {
         if plan.applied.is_empty() {
             println!("a new database: nothing to back up");
         } else {
@@ -234,7 +243,7 @@ pub fn upgrade(
                 let db = runix_db::Db::connect_as_is(&url)
                     .await
                     .map_err(|e| format!("database: {e}"))?;
-                runix_api::backups::make(&db, data, output).await
+                runix_api::backups::make(&db, data, output, copies).await
             });
             match made {
                 Ok(made) => backed_up(output, &made, paint),
@@ -257,7 +266,7 @@ pub fn upgrade(
         }
         Err(e) => {
             eprintln!("{} upgrade: {e}", paint.err("✗"));
-            if let Some(output) = backup {
+            if let Some((output, _)) = backup {
                 eprintln!(
                     "{}",
                     paint.dim(&format!(
