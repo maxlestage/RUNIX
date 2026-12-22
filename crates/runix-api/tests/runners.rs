@@ -451,6 +451,142 @@ fn a_job_its_agent_no_longer_runs_is_given_back() {
     );
 }
 
+/// An agent acts only on the jobs it runs: another one, registered with the same server,
+/// can neither write in the log of its job, nor end it, nor read or keep its folders,
+/// nor take what is typed in its shell. Nor can an agent once its job is over.
+#[test]
+fn an_agent_acts_only_on_the_jobs_it_runs() {
+    use runix_executor::{JobResult, Status, Stream};
+    let server = start();
+    let mine = register(&server, "mine", 1, &[]).unwrap();
+    let other = register(&server, "other", 1, &[]).unwrap();
+    let pipeline = submit(&server, "https://github.com/acme/app.git");
+    let job = mine.next().unwrap().expect("the job");
+    assert_eq!(job.task.pipeline, pipeline);
+    let line = |text: &str| protocol::Line {
+        stream: Stream::Stdout,
+        text: text.into(),
+        at: None,
+    };
+    let result = |status: Status| JobResult {
+        id: "build".into(),
+        status,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: None,
+        usage: None,
+        toolchains: Vec::new(),
+    };
+    let not_its_job = |refused: Result<(), Error>, what: &str| match refused {
+        Err(Error::Refused(409, why)) => {
+            assert!(why.contains("not running on this agent"), "{what}: {why}")
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    // The other agent, with its own secret, on the job of the first.
+    not_its_job(other.lines(job.task, &[line("forged")]), "lines");
+    not_its_job(
+        other.lines_from(job.task, 1, 0, &[line("forged")]),
+        "lines of an attempt",
+    );
+    not_its_job(
+        other.finish(
+            job.task,
+            result(Status::Failed {
+                step: 0,
+                code: Some(1),
+            }),
+        ),
+        "finish",
+    );
+    not_its_job(
+        other.report(job.task, 1, result(Status::Passed), Vec::new()),
+        "report",
+    );
+    // Its folders and its shell, asked as the other agent.
+    let secret = {
+        let mut third = Client::new(&server);
+        third
+            .register(&registration("third", 1, &[]))
+            .unwrap()
+            .secret
+    };
+    let base = format!(
+        "{server}/api/v1/agents/jobs/{}/{}",
+        job.task.pipeline, job.task.job
+    );
+    for (method, path, body) in [
+        ("get", "/folders?key=cargo", serde_json::Value::Null),
+        (
+            "post",
+            "/folders",
+            serde_json::json!({ "key": "cargo", "sha256": "a".repeat(64), "size": 1 }),
+        ),
+        ("post", "/input", serde_json::json!({})),
+    ] {
+        let url = format!("{base}{path}");
+        let mut answer = match method {
+            "get" => http()
+                .get(&url)
+                .header("Authorization", format!("Bearer {secret}"))
+                .call(),
+            _ => http()
+                .post(&url)
+                .header("Authorization", format!("Bearer {secret}"))
+                .send_json(body),
+        }
+        .unwrap();
+        let status = answer.status().as_u16();
+        let said = answer.body_mut().read_to_string().unwrap();
+        assert!(
+            status == 409 && said.contains("not running on this agent")
+                // What the request is malformed for is said before whose job it is.
+                || status == 422
+                || status == 400,
+            "{method} {path}: {status} {said}"
+        );
+        assert_ne!(status, 200, "{method} {path}");
+    }
+    // Nothing of it reached the job: still running on its agent, its log its own.
+    let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{pipeline}"));
+    assert_eq!(view.jobs[0].state, protocol::JobState::Running);
+    assert_eq!(view.jobs[0].agent.as_deref(), Some("mine"));
+    mine.lines(job.task, &[line("built by mine")]).unwrap();
+    let log: String = http()
+        .get(format!("{server}/api/v1/pipelines/{pipeline}/jobs/0/log"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        log.contains("built by mine") && !log.contains("forged"),
+        "{log}"
+    );
+
+    // Its own agent ends it; then the job is no one's to write in.
+    mine.finish(job.task, result(Status::Passed)).unwrap();
+    not_its_job(
+        mine.lines(job.task, &[line("after the end")]),
+        "lines once over",
+    );
+    not_its_job(
+        other.lines(job.task, &[line("forged")]),
+        "lines once over, other",
+    );
+    let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{pipeline}"));
+    assert_eq!(
+        view.jobs[0].state,
+        protocol::JobState::Done(Status::Passed),
+        "{view:?}"
+    );
+}
+
 /// `POST /api/v1/agents/{agent}/{action}`, or `DELETE /api/v1/agents/{agent}`.
 fn manage(server: &str, token: &str, agent: &str, action: &str) -> (u16, String) {
     let request = if action == "revoke" {

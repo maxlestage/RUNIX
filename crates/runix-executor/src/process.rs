@@ -167,7 +167,7 @@ fn prepare(
             .allow(&script.0)
             .map_err(|e| End::Error(format!("its script: {e}")))?;
     }
-    let cmd = match sandbox {
+    let mut cmd = match sandbox {
         Some(sandbox) => sandbox.command(&args[0], &rest),
         _ => {
             let mut c = Command::new(&args[0]);
@@ -175,7 +175,23 @@ fn prepare(
             c
         }
     };
+    own_variables(&mut cmd);
     Ok((cmd, script))
+}
+
+/// The variables of RUNIX of whoever runs the job (`RUNIX_TOKEN`, the token of its
+/// server, first of all) are its own: a command of a job does not inherit them. It has
+/// those the executor gives it (`RUNIX_JOB`, `RUNIX_WORKSPACE`…), set after this.
+fn own_variables(cmd: &mut Command) {
+    let inherited: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| name.to_string_lossy().starts_with("RUNIX_"))
+        // What the sandbox itself set on the command stays.
+        .filter(|name| !cmd.get_envs().any(|(set, _)| set == name.as_os_str()))
+        .collect();
+    for name in inherited {
+        cmd.env_remove(name);
+    }
 }
 
 /// Sends every line of `reader` to the output.

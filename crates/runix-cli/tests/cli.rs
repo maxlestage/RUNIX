@@ -152,7 +152,7 @@ fn lists_the_runs_retries_the_failed_one_and_prints_logs() {
     std::fs::create_dir_all(dir.join(".runix")).unwrap();
     std::fs::write(
         dir.join(".runix/pipeline.yml"),
-        "jobs:\n  build:\n    runner: linux\n    steps: [{ run: echo built }]\n  test:\n    runner: linux\n    needs: [build]\n    steps: [{ run: test -f ../../fixed || test -f \"$RUNIX_FIXED\" }]\n",
+        "jobs:\n  build:\n    runner: linux\n    steps: [{ run: echo built }]\n  test:\n    runner: linux\n    needs: [build]\n    steps: [{ run: test -f ../../fixed || test -f \"$FIXED_MARKER\" }]\n",
     )
     .unwrap();
     let fixed = dir.join("fixed-marker");
@@ -161,7 +161,7 @@ fn lists_the_runs_retries_the_failed_one_and_prints_logs() {
             .args(args)
             .current_dir(&dir)
             .env("NO_COLOR", "1")
-            .env("RUNIX_FIXED", &fixed)
+            .env("FIXED_MARKER", &fixed)
             .output()
             .unwrap()
     };
@@ -5599,6 +5599,102 @@ fn the_artifact_store_is_reconciled_with_what_the_database_references() {
     let mut expected = vec![(lost.as_str(), "missing"), (damaged.as_str(), "damaged")];
     expected.sort();
     assert_eq!(states, expected);
+    drop(server);
+}
+
+/// A hostile job, run by a real agent started with its token in `RUNIX_TOKEN`: it
+/// finds the token neither in its own environment, nor in that of the agent, and has
+/// only the variables of RUNIX the executor gives a job.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_never_sees_the_token_of_its_agent() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    const TOKEN: &str = "cli-hidden-token-0123456789";
+    let dir = folder("hidden-token");
+    let mut server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.join("server-data"))
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    // What it looks for is said by a count or a word, never by the token itself: a
+    // token printed would be found in the log, redacted or not.
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        "jobs:\n  hostile:\n    runner: linux\n    steps:\n      - run: 'echo \"mine: ${RUNIX_TOKEN:-absent}\"'\n      - run: 'echo \"inherited: $(env | grep -c \"^RUNIX_\\(TOKEN\\|PLUGIN_PATH\\|AGENT_ONLY\\)=\")\"'\n      - run: 'echo \"given: ${RUNIX_JOB:-absent} ${RUNIX:-absent}\"'\n      - run: 'echo \"of the agent: $(tr \"\\0\" \"\\n\" < /proc/$PPID/environ 2>/dev/null | grep \"^RUNIX_TOKEN=\" | cut -d= -f2- | tr -d \"x\\n\" | wc -c)\"'\n      - run: 'echo \"agent is: $(tr \"\\0\" \" \" < /proc/$PPID/cmdline | grep -c \"run --ephemeral\")\"'\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let with_token = |args: &[&str], dir: &Path| {
+        let out = bin()
+            .args(args)
+            .args(["--server", &address])
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            // Variables of its own the agent has, which are not the job's.
+            .env("RUNIX_PLUGIN_PATH", dir.join("plugins"))
+            .env("RUNIX_AGENT_ONLY", "kept from the jobs")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let (code, out, err) = with_token(&["pipeline", "submit"], &app);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, out, err) = with_token(
+        &[
+            "runner",
+            "run",
+            "--ephemeral",
+            "--name",
+            "box",
+            "--work",
+            dir.join("work").to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (code, log, err) = with_token(&["pipeline", "logs", "1"], &dir);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(log.contains("mine: absent"), "{log}");
+    assert!(log.contains("inherited: 0"), "{log}");
+    assert!(log.contains("given: hostile true"), "{log}");
+    // It did read the environment of the agent (as the same user it may, on this
+    // system, or not at all): what is there of the token is not the token.
+    assert!(log.contains("agent is: 1"), "{log}");
+    assert!(log.contains("of the agent: 0"), "{log}");
+    assert!(!log.contains(TOKEN), "{log}");
     drop(server);
 }
 
