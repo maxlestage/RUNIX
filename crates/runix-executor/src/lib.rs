@@ -1524,7 +1524,7 @@ fn run_attempt(
         None => None,
     };
     if let Some(container) = &container {
-        kept = restore(folders::Workspace::Container(container, output));
+        kept = restore(folders::Workspace::Container(container, deadline, output));
     }
     // Kept apart, on the machine itself: its workspace, in what it sees of it.
     let view = context
@@ -2127,7 +2127,7 @@ fn run_attempt(
         && let Some(kept) = &kept
     {
         let workspace = match &container {
-            Some(container) => folders::Workspace::Container(container, output),
+            Some(container) => folders::Workspace::Container(container, deadline, output),
             None => folders::Workspace::Machine {
                 workdir: &workdir,
                 held,

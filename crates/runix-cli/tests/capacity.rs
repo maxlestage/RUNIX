@@ -321,6 +321,7 @@ fn a_loaded_machine_that_holds_the_cache_comes_after_an_idle_one() {
     profile.machine.cpus = 4;
     let mut busy = runix_runner::Client::new(&url);
     busy.register(&protocol::Register {
+        secret: None,
         token: TOKEN.into(),
         name: "busy".into(),
         capacity: 1,

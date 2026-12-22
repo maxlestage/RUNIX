@@ -540,6 +540,7 @@ fn four_at_once(server: &str, name: &str) -> Client {
     let mut client = Client::new(server);
     client
         .register(&Register {
+            secret: None,
             token: TOKEN.into(),
             name: name.into(),
             capacity: 4,

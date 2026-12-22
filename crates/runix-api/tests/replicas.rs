@@ -394,6 +394,7 @@ fn a_replica_back_gets_the_files_and_the_deletions_it_missed() {
     let mut agent = runix_runner::Client::new(&server.0);
     agent
         .register(&protocol::Register {
+            secret: None,
             token: TOKEN.into(),
             name: "builder".into(),
             capacity: 1,

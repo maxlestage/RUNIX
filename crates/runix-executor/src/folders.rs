@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use runix_workflow::PlannedJob;
 use sha2::{Digest, Sha256};
@@ -52,7 +53,8 @@ pub(crate) enum Workspace<'a> {
         /// The job is held to it: no link is followed out of it.
         held: bool,
     },
-    Container(&'a docker::Container, &'a Output),
+    /// The container, the deadline of the job, and its output.
+    Container(&'a docker::Container, Option<Instant>, &'a Output),
 }
 
 impl Workspace<'_> {
@@ -313,7 +315,9 @@ fn unpack(
             let moved = moved(kit, &archive.meta, workspace);
             to_machine(from, workdir, moved.as_ref())
         }
-        Workspace::Container(container, output) => to_container(from, container, output),
+        Workspace::Container(container, deadline, output) => {
+            to_container(from, container, deadline, output)
+        }
     })?;
     Ok((pieces::size(&archive.pieces), sources))
 }
@@ -381,6 +385,7 @@ fn to_machine(
 fn to_container(
     from: &mut dyn Read,
     container: &docker::Container,
+    deadline: Option<Instant>,
     output: &Output,
 ) -> Result<Sources, String> {
     let mut sources = head(from)?;
@@ -410,6 +415,7 @@ fn to_container(
             }
             Ok(())
         },
+        deadline,
         output,
     )?;
     Ok(sources)
@@ -809,7 +815,7 @@ pub(crate) fn keep(restored: &Restored, workspace: Workspace) -> String {
                 let sources = restored.checked.unchanged(workdir);
                 pack(&kit.directories, &sources, workdir, held, to)
             }
-            Workspace::Container(container, _) => {
+            Workspace::Container(container, ..) => {
                 container.quiet();
                 pack_out(&kit.directories, &restored.checked, container, to)
             }

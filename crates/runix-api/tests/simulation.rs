@@ -304,6 +304,7 @@ fn a_simulation_leaves_out_the_machines_the_server_would() {
         let mut client = runix_runner::Client::new(&server);
         client
             .register(&protocol::Register {
+                secret: None,
                 token: TOKEN.into(),
                 name: name.into(),
                 capacity: 1,

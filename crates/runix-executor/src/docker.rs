@@ -928,6 +928,7 @@ impl Container {
     pub(crate) fn put(
         &self,
         make: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+        deadline: Option<Instant>,
         output: &Output,
     ) -> Result<(), String> {
         let mut cp = docker();
@@ -942,7 +943,7 @@ impl Container {
         };
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         both(made, &out)?;
-        give_workspace(&self.name, self.user.as_deref(), output);
+        give_workspace(&self.name, self.user.as_deref(), deadline, output);
         Ok(())
     }
 
