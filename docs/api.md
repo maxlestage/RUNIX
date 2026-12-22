@@ -239,7 +239,8 @@ everything but `/api/v1/nodes`.
 | `POST` | `/logout` | web session | Sign out |
 | `GET` | `/system` | web session (admin) | The server's own log, its last 1000 events, each line dated and of its level, errors and warnings counted |
 | `GET` | `/agents/{agent}` | web session (runners) | An agent and its log, each line dated and of its level |
-| `POST` | `/agents/{agent}/pause`, `/agents/{agent}/resume` | web session (runners) | Pause or resume it, then show it |
+| `POST` | `/agents/{agent}/pause` | web session (runners) | Pause it, then show it |
+| `POST` | `/agents/{agent}/resume` | web session (runners) | Resume it, then show it |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?level=error`, `warning` or `info` keeps its lines of that level or worse (each error and warning marked, how many of each counted; a line that is a JSON object shown as its message and its fields), `?page=` (500 lines each, the last by default); for a job that did not pass, its diagnosis (each line linked to its place in the log); what its steps consumed (CPU time, CPUs busy on average, peak memory, workspace); its variables and the names of its secrets; its history, when it ran before; on a server with a database, how much its log weighs and how small it is kept once the job ended |
 | `GET` | `/pipelines/{pipeline}/log.txt` | web session | The log of a pipeline, all its jobs together as they wrote, as a file to save; `?timestamps=`, `?level=`, `?format=jsonl` |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save; `?timestamps=true` with when each line was written, `?level=` only the lines of that level or worse, `?format=jsonl` as JSON Lines |

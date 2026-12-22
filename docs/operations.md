@@ -532,12 +532,12 @@ which agent.
 #### Machines set from the server
 
 ```sh
-runix agent set mac-mini --tags gpu,eu-west --capacity 1
-runix agent group set macs --organisations acme
-runix agent set mac-mini --group macs
-runix agent group pause macs
-runix agent group list
-runix agent set mac-mini --reset tags,group
+runix agent set mac-mini --tags gpu,eu-west --capacity 1 --server http://127.0.0.1:7878
+runix agent group set macs --organisations acme --server http://127.0.0.1:7878
+runix agent set mac-mini --group macs --server http://127.0.0.1:7878
+runix agent group pause macs --server http://127.0.0.1:7878
+runix agent group list --server http://127.0.0.1:7878
+runix agent set mac-mini --reset tags,group --server http://127.0.0.1:7878
 ```
 
 The same tokens change, from the server and without a shell on the machine, the tags of
