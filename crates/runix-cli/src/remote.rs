@@ -37,6 +37,9 @@ pub struct ServerOptions {
     pub listen: String,
     pub offline_after: u64,
     pub renew_agent_credentials: String,
+    pub backup_dir: Option<PathBuf>,
+    pub backup_every: String,
+    pub backup_keep: u32,
     pub tls: Option<runix_api::tls::Tls>,
     pub token: Option<String>,
     pub database: Option<String>,
@@ -142,6 +145,9 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         listen,
         offline_after,
         renew_agent_credentials,
+        backup_dir,
+        backup_every,
+        backup_keep,
         tls,
         token: given,
         database,
@@ -322,6 +328,24 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
                 }
             }
         },
+        backups: match backup_dir {
+            None => None,
+            Some(dir) => match runix_workflow::units::parse_duration(&backup_every) {
+                Ok(seconds) if seconds > 0 => Some(runix_api::backups::Backups {
+                    dir,
+                    every: Duration::from_secs(seconds),
+                    keep: backup_keep as usize,
+                }),
+                Ok(_) => {
+                    eprintln!("{} --backup-every: no time at all", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("{} --backup-every: {e}", paint.err("✗"));
+                    return ExitCode::FAILURE;
+                }
+            },
+        },
     };
     // As the OpenTelemetry SDKs read it: the traces endpoint, or the base endpoint.
     let otlp = otlp_endpoint
@@ -483,6 +507,13 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
     if node.is_some() && database.is_none() {
         eprintln!(
             "{} a node of a cluster needs a database (--database or RUNIX_DATABASE_URL)",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    if config.policy.backups.is_some() && database.is_none() {
+        eprintln!(
+            "{} --backup-dir backs up a database (--database or RUNIX_DATABASE_URL): there is none",
             paint.err("✗")
         );
         return ExitCode::FAILURE;

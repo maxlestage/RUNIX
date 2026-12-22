@@ -1915,10 +1915,13 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         .nth(1)
         .and_then(|rest| rest.split("</tr>").next())
         .unwrap_or_else(|| panic!("{html}"));
-    assert!(
-        row.starts_with("<td>linux x86_64</td><td>1</td><td>0s · 0%</td>"),
-        "{row}"
-    );
+    // Online for as long as this test ran, seconds: how many depends on the machine.
+    let online: u64 = row
+        .strip_prefix("<td>linux x86_64</td><td>1</td><td>")
+        .and_then(|rest| rest.split_once("s · 0%</td>"))
+        .and_then(|(seconds, _)| seconds.parse().ok())
+        .unwrap_or_else(|| panic!("{row}"));
+    assert!(online < 60, "{row}");
     assert!(row.ends_with("<td>2</td><td>online</td>"), "{row}");
     // Today, a share of its capacity online used, with what it is made of.
     let used = html.split(&format!("<title>{today}: ")).any(|rest| {

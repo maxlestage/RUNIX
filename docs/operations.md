@@ -293,6 +293,27 @@ backup first and writes nothing from one that is not sound. A backup made before
 RUNIX wrote `SHA256SUMS` is still restored: its tables and artifact files are checked,
 and it says its files cannot be.
 
+```sh
+runix server --backup-dir /mnt/backups --backup-every 24h --backup-keep 7
+```
+
+With `--backup-dir`, a server on a database backs itself up while it runs: every
+`--backup-every` (24h by default), into a folder named after its time
+(`runix-20261222T030000Z`). A backup is written aside, checked as `runix restore
+--check` does, then given its name: a folder of that name is always whole, even when
+the server is killed during a backup (what it left half written goes a day later). The
+`--backup-keep` newest are kept (7 by default); the older ones go only once a new one is
+there, and a folder of any other name is never touched. A server started again counts
+from its last backup. In a cluster, the leader makes them: give every node the same
+folder.
+
+Each one is a full copy, keys included: the folder is made readable by its owner only,
+and a backup that would fill its disk is not begun. Put it on another disk, or copy it
+elsewhere: on the disk of the server, it goes with it. The files kept in a bucket
+(`--bucket`) and no longer in `--data` are not in it. When a backup fails, the log of the
+server says why, `GET /api/v1/alerts` (and `runix status`) raises `backup-failed`, and
+it is tried again within 15 minutes; the alert goes with the next one that succeeds.
+
 ## Upgrades
 
 ```sh
@@ -610,7 +631,7 @@ runix status --server http://127.0.0.1:7878
   the cache (what it reused and missed, the results shared), the registries (what each
   holds), the webhooks (enabled or not, the last delivery and its answer; down when the
   server could not handle it); 503 when a service is down.
-- `GET /api/v1/alerts`: a service down, jobs waiting with no agent online, jobs no
+- `GET /api/v1/alerts`: a service down, the last automatic backup failed, jobs waiting with no agent online, jobs no
   online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
   below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
