@@ -1621,6 +1621,7 @@ pub(crate) async fn pipeline(
         badge(
             &mut body,
             match c.reproducible {
+                None if c.done() => ("off", "nothing to compare"),
                 None => ("run", "comparing"),
                 Some(true) => ("ok", "reproducible"),
                 Some(false) => ("bad", "not reproducible"),
@@ -1631,10 +1632,15 @@ pub(crate) async fn pipeline(
             let (class, word) = match job.verdict {
                 runix_runner::protocol::Verdict::Identical => ("ok", "identical"),
                 runix_runner::protocol::Verdict::Different => ("bad", "different"),
+                runix_runner::protocol::Verdict::NothingToCompare => ("off", "no file to compare"),
+                runix_runner::protocol::Verdict::NotComparable => ("off", "not comparable"),
                 runix_runner::protocol::Verdict::Pending => ("off", "pending"),
             };
             let _ = write!(body, "<li><span class=\"name\">{}</span> ", esc(&job.id));
             badge(&mut body, (class, word));
+            if let Some(on) = job.on() {
+                let _ = write!(body, "<p class=\"meta\">{}</p>", esc(&on));
+            }
             for difference in &job.differences {
                 let _ = write!(body, "<p class=\"why\">{}</p>", esc(difference));
             }

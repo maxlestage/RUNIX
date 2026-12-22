@@ -1629,6 +1629,11 @@ pub enum Verdict {
     Identical,
     /// Not the same: see the differences.
     Different,
+    /// The same result, but neither kept a file: that says nothing of what they built.
+    NothingToCompare,
+    /// Their files are not of the same build: another architecture, or a job answered from
+    /// the cache instead of run.
+    NotComparable,
     /// Not done yet, in one of the two.
     Pending,
 }
@@ -1639,15 +1644,39 @@ pub struct JobComparison {
     pub verdict: Verdict,
     /// What differs: the result, the artifacts (by SHA-256), the tools and system.
     pub differences: Vec<String>,
+    /// The machine of the original, then that of the replay, when both are known. The same
+    /// machine giving the same bytes twice says less than another one doing so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
+}
+
+impl JobComparison {
+    /// `on builder, the same machine`; `on a, then on b`; nothing when it is not known.
+    pub fn on(&self) -> Option<String> {
+        match self.machines.as_slice() {
+            [a, b] if a == b => Some(format!("on {a}, the same machine")),
+            [a, b] => Some(format!("on {a}, then on {b}")),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comparison {
     pub pipeline: u64,
     pub original: u64,
-    /// Once every job is done in both: whether every job is identical.
+    /// Whether the files it kept are the same: false as soon as one job differs, true
+    /// when at least one was compared and none differs. Null while a job is pending, and
+    /// when nothing could be compared.
     pub reproducible: Option<bool>,
     pub jobs: Vec<JobComparison>,
+}
+
+impl Comparison {
+    /// Every job is done in both.
+    pub fn done(&self) -> bool {
+        self.jobs.iter().all(|j| j.verdict != Verdict::Pending)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

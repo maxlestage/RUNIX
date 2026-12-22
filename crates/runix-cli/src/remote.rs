@@ -1610,13 +1610,12 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
         return ExitCode::SUCCESS;
     }
     let mut waiting = Waiting::on(server, auth.clone(), paint);
-    let done = |c: &protocol::Comparison| c.reproducible.is_some();
     let comparison: protocol::Comparison = loop {
-        match waiting.ask(
+        match waiting.ask::<protocol::Comparison>(
             &protocol::compare(submitted.pipeline),
             &format!("pipeline #{}", submitted.pipeline),
         ) {
-            Ok(Some(c)) if done(&c) => break c,
+            Ok(Some(c)) if c.done() => break c,
             Ok(Some(_)) => std::thread::sleep(Duration::from_millis(500)),
             Ok(None) => {}
             Err(code) => return code,
@@ -1626,27 +1625,46 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
         let mark = match job.verdict {
             protocol::Verdict::Identical => paint.ok("="),
             protocol::Verdict::Different => paint.err("≠"),
+            protocol::Verdict::NothingToCompare | protocol::Verdict::NotComparable => {
+                paint.wrap("33", "?")
+            }
             protocol::Verdict::Pending => paint.dim("…"),
         };
-        println!("{mark} {}", job.id);
+        let beside = [
+            match job.verdict {
+                protocol::Verdict::NothingToCompare => Some("no file to compare".to_owned()),
+                protocol::Verdict::NotComparable => Some("not comparable".to_owned()),
+                _ => None,
+            },
+            job.on(),
+        ];
+        let beside: String = beside
+            .into_iter()
+            .flatten()
+            .map(|said| format!(" · {said}"))
+            .collect();
+        println!("{mark} {}{}", job.id, paint.dim(&beside));
         for difference in &job.differences {
             println!("    {}", paint.dim(difference));
         }
     }
-    if comparison.reproducible == Some(true) {
-        println!(
-            "{} #{} reproduces #{id}",
-            paint.ok("✓"),
-            comparison.pipeline
-        );
-        ExitCode::SUCCESS
-    } else {
-        println!(
-            "{} #{} does not reproduce #{id}",
-            paint.err("✗"),
-            comparison.pipeline
-        );
-        ExitCode::FAILURE
+    let replay = comparison.pipeline;
+    match comparison.reproducible {
+        Some(true) => {
+            println!("{} #{replay} reproduces #{id}", paint.ok("✓"));
+            ExitCode::SUCCESS
+        }
+        Some(false) => {
+            println!("{} #{replay} does not reproduce #{id}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+        None => {
+            println!(
+                "{} #{replay} says nothing of what #{id} built: no file of the two could be compared",
+                paint.wrap("33", "?")
+            );
+            ExitCode::from(5)
+        }
     }
 }
 

@@ -5,7 +5,8 @@
 //! of its jobs are installed at the versions the original was given, not at what
 //! `lts` or `22` means by then. An artifact that differs says where, from the files the
 //! server keeps: its first line that differs, the entries of an archive that changed
-//! (or only their date), or its first byte that differs.
+//! (or only their date), or its first byte that differs. A job that kept no file is not
+//! called reproducible: nothing of what it built was compared.
 
 use std::collections::BTreeMap;
 
@@ -73,18 +74,32 @@ pub(crate) fn compare_job(
     replay: &JobView,
     explain: &dyn Fn(&str, &str) -> Option<String>,
 ) -> JobComparison {
+    let machines: Vec<String> = [&original.agent, &replay.agent]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let machines = if machines.len() == 2 {
+        machines
+    } else {
+        Vec::new()
+    };
     let (JobState::Done(before), JobState::Done(after)) = (&original.state, &replay.state) else {
         return JobComparison {
             id: replay.id.clone(),
             verdict: Verdict::Pending,
             differences: Vec::new(),
+            machines,
         };
     };
     let mut differences = Vec::new();
-    let mut same = true;
+    // Answered from the cache, it passed as when it ran, but gives no file.
+    let reused = |status: &Status| matches!(status, Status::Reused(_));
+    let cached = reused(before) || reused(after);
     // The same kind of result (a failure at another step is another result).
-    if before != after {
-        same = false;
+    let passed = |status: &Status| matches!(status, Status::Passed | Status::Reused(_));
+    let same_result = before == after || passed(before) && passed(after);
+    if !same_result {
         differences.push(format!(
             "result: {} → {}",
             describe(before),
@@ -92,7 +107,16 @@ pub(crate) fn compare_job(
         ));
     }
     let (a, b) = (files(original), files(replay));
-    for (path, sha) in &a {
+    let compared = !a.is_empty() || !b.is_empty();
+    let mut same = true;
+    if cached && compared {
+        differences.push(format!(
+            "result: {} → {}: a job answered from the cache gives no file to compare",
+            describe(before),
+            describe(after)
+        ));
+    }
+    for (path, sha) in a.iter().filter(|_| !cached) {
         match b.get(path) {
             Some(other) if other != sha => {
                 same = false;
@@ -110,7 +134,7 @@ pub(crate) fn compare_job(
             _ => {}
         }
     }
-    for path in b.keys().filter(|p| !a.contains_key(*p)) {
+    for path in b.keys().filter(|p| !cached && !a.contains_key(*p)) {
         same = false;
         differences.push(format!("artifact {path}: new in the replay"));
     }
@@ -151,14 +175,28 @@ pub(crate) fn compare_job(
             ));
         }
     }
+    // `Ubuntu 24.04 x86_64`: a program built for another architecture has other bytes.
+    let architecture = |tools: &BTreeMap<String, String>| {
+        let system = tools.get("system")?;
+        system.rsplit(' ').next().map(str::to_owned)
+    };
+    let elsewhere = matches!((architecture(&ta), architecture(&tb)), (Some(x), Some(y)) if x != y);
+    let verdict = if !same_result {
+        Verdict::Different
+    } else if !compared {
+        Verdict::NothingToCompare
+    } else if cached || !same && elsewhere {
+        Verdict::NotComparable
+    } else if same {
+        Verdict::Identical
+    } else {
+        Verdict::Different
+    };
     JobComparison {
         id: replay.id.clone(),
-        verdict: if same {
-            Verdict::Identical
-        } else {
-            Verdict::Different
-        },
+        verdict,
         differences,
+        machines,
     }
 }
 
@@ -175,10 +213,15 @@ pub(crate) fn comparison(
         .zip(&b.jobs)
         .map(|(x, y)| compare_job(x, y, &|a, b| explained(store, a, b)))
         .collect();
-    let reproducible = if jobs.iter().any(|j| j.verdict == Verdict::Pending) {
+    let any = |verdict: Verdict| jobs.iter().any(|j| j.verdict == verdict);
+    let reproducible = if any(Verdict::Pending) {
+        None
+    } else if any(Verdict::Different) {
+        Some(false)
+    } else if any(Verdict::NotComparable) {
         None
     } else {
-        Some(jobs.iter().all(|j| j.verdict == Verdict::Identical))
+        any(Verdict::Identical).then_some(true)
     };
     Comparison {
         pipeline: replay.id,
@@ -382,6 +425,75 @@ mod tests {
         );
         let running = job(JobState::Running, &[], &[]);
         assert_eq!(compare_job(&a, &running, &none).verdict, Verdict::Pending);
+    }
+
+    #[test]
+    fn a_job_that_kept_no_file_is_not_called_reproducible() {
+        let mut ran = job(JobState::Done(Status::Passed), &[("app", "a")], &[]);
+        let mut bare = ran.clone();
+        bare.artifacts.clear();
+        let c = compare_job(&bare, &bare, &none);
+        assert_eq!(c.verdict, Verdict::NothingToCompare);
+        assert!(c.machines.is_empty() && c.on().is_none());
+        // Failed the same way, it kept nothing either; failed otherwise, it differs.
+        let failed = |step| {
+            let code = Some(1);
+            let mut j = bare.clone();
+            j.state = JobState::Done(Status::Failed { step, code });
+            j
+        };
+        let c = compare_job(&failed(1), &failed(1), &none);
+        assert_eq!(c.verdict, Verdict::NothingToCompare);
+        assert_eq!(
+            compare_job(&failed(1), &failed(2), &none).verdict,
+            Verdict::Different
+        );
+        // Answered from the cache: as good as passed, and without a file.
+        let mut reused = bare.clone();
+        reused.state = JobState::Done(Status::Reused(7));
+        assert_eq!(
+            compare_job(&bare, &reused, &none).verdict,
+            Verdict::NothingToCompare
+        );
+        let c = compare_job(&ran, &reused, &none);
+        assert_eq!(c.verdict, Verdict::NotComparable);
+        assert_eq!(
+            c.differences,
+            [
+                "result: passed → reused from #7: a job answered from the cache gives no file to compare"
+            ]
+        );
+        // The machines are said once both are known.
+        ran.agent = Some("a".into());
+        let mut other = ran.clone();
+        assert_eq!(
+            compare_job(&ran, &other, &none).on().unwrap(),
+            "on a, the same machine"
+        );
+        other.agent = Some("b".into());
+        assert_eq!(
+            compare_job(&ran, &other, &none).on().unwrap(),
+            "on a, then on b"
+        );
+    }
+
+    #[test]
+    fn other_bytes_on_another_architecture_are_not_a_difference() {
+        let on = |machine: &str, bytes: &str| {
+            let passed = JobState::Done(Status::Passed);
+            job(passed, &[("app", bytes)], &[("system", machine)])
+        };
+        let (intel, arm) = ("Ubuntu 24.04 x86_64", "Ubuntu 24.04 aarch64");
+        let verdict = |a, b| compare_job(&a, &b, &none).verdict;
+        assert_eq!(
+            verdict(on(intel, "a"), on(arm, "b")),
+            Verdict::NotComparable
+        );
+        assert_eq!(verdict(on(intel, "a"), on(arm, "a")), Verdict::Identical);
+        assert_eq!(
+            verdict(on(intel, "a"), on("Ubuntu 26.04 x86_64", "b")),
+            Verdict::Different
+        );
     }
 
     #[test]

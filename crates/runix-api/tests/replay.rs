@@ -212,6 +212,7 @@ fn a_replay_runs_the_same_commit_and_says_what_differs() {
     let steady = c.jobs.iter().find(|j| j.id == "steady").unwrap();
     // Same commit, same bytes: version.txt is still 1.0.0.
     assert_eq!(steady.verdict, Verdict::Identical, "{steady:?}");
+    assert_eq!(steady.on().unwrap(), "on builder, the same machine");
     let clock = c.jobs.iter().find(|j| j.id == "clock").unwrap();
     assert_eq!(clock.verdict, Verdict::Different);
     // Where they differ, from the files the server keeps: the line of a text, the entry
