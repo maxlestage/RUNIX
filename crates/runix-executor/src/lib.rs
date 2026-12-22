@@ -928,20 +928,21 @@ impl Output {
     }
 
     fn line(&self, stream: Stream, text: &str) {
-        let masked = runix_secrets::mask(text, &self.masks);
-        let text = masked.as_str();
+        let text = runix_secrets::mask(text, &self.masks);
+        let mark = match stream {
+            Stream::Runix => "runix",
+            Stream::Stdout => "out",
+            Stream::Stderr => "err",
+        };
+        // Whole, in one write: `writeln!` to a file makes one of each of its parts.
+        let line = format!("{mark:>5} | {text}\n");
         if let Ok(mut log) = self.log.lock() {
-            let mark = match stream {
-                Stream::Runix => "runix",
-                Stream::Stdout => "out",
-                Stream::Stderr => "err",
-            };
-            let _ = writeln!(log, "{mark:>5} | {text}");
+            let _ = log.write_all(line.as_bytes());
         }
         (self.emit)(&Event::Line {
             job: self.job.clone(),
             stream,
-            text: text.to_owned(),
+            text,
         });
     }
 }
@@ -2550,5 +2551,33 @@ mod tests {
         assert_eq!(slug("test (linux, stable)"), "test-linux-stable");
         assert_eq!(slug("ios_build"), "ios_build");
         assert_eq!(variable("dry-run"), "DRY_RUN");
+    }
+
+    /// Several writes a line cost as many system calls, for a log of thousands of them.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_goes_to_the_log_in_one_write() {
+        // One datagram for each write.
+        let (log, read) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let output = Output {
+            job: "a".into(),
+            log: Mutex::new(File::from(std::os::fd::OwnedFd::from(log))),
+            emit: Arc::new(|_| {}),
+            masks: vec!["hunter22".into()],
+            tests: Mutex::default(),
+            coverage: Mutex::default(),
+            cancel: Arc::default(),
+            usage: Mutex::default(),
+            toolchains: Mutex::default(),
+        };
+        output.line(Stream::Stdout, "one");
+        output.line(Stream::Runix, "with hunter22");
+        let mut bytes = [0; 256];
+        let mut write = || {
+            let n = read.recv(&mut bytes).unwrap();
+            String::from_utf8(bytes[..n].to_vec()).unwrap()
+        };
+        assert_eq!(write(), "  out | one\n");
+        assert_eq!(write(), "runix | with ***\n");
     }
 }

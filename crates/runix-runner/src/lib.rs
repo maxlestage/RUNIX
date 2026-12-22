@@ -2207,10 +2207,20 @@ fn batch(lines: &[Line]) -> usize {
     let mut bytes = 0;
     let fits = lines.iter().take(BATCH).take_while(|line| {
         // In JSON, with its date and its stream.
-        bytes += 80 + serde_json::to_string(&line.text).map_or(0, |text| text.len());
+        bytes += 80 + written(&line.text);
         bytes <= BATCH_BYTES
     });
     fits.count().max(1).min(lines.len())
+}
+
+/// The bytes of a text once written in JSON, without writing it.
+fn written(text: &str) -> usize {
+    let escaped = |byte: u8| match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 1,
+        ..0x20 => 5,
+        _ => 0,
+    };
+    text.len() + 2 + text.bytes().map(escaped).sum::<usize>()
 }
 
 /// Sends the lines printed since the last time. They are dropped only once the server
@@ -2224,28 +2234,43 @@ fn flush(
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
     loop {
-        let batch: Vec<Line> = {
-            let lines = lines.lock().expect("lines");
-            lines[..batch(&lines)].to_vec()
-        };
-        if batch.is_empty() {
+        // Taken whole: what the job prints meanwhile waits for nothing, and those left
+        // are not moved after each batch.
+        let printed = std::mem::take(&mut *lines.lock().expect("lines"));
+        if printed.is_empty() {
             return Ok(());
         }
-        match client.lines_from(task, attempt, *sent, &batch) {
-            // Refused as they are, they always would be: the job goes on without them. (403:
-            // this agent is refused; the next heartbeat says so.)
-            Err(Error::Refused(code, why)) if !matches!(code, 403 | 409) => {
-                say(&format!(
-                    "{} line(s) of pipeline #{} job {} are refused by the server ({code}: {why}): dropped",
-                    batch.len(),
-                    task.pipeline,
-                    task.job
-                ));
+        let mut done = 0;
+        let mut failed = None;
+        while done < printed.len() {
+            let left = &printed[done..];
+            let batch = &left[..batch(left)];
+            match client.lines_from(task, attempt, *sent, batch) {
+                // Refused as they are, they always would be: the job goes on without them.
+                // (403: this agent is refused; the next heartbeat says so.)
+                Err(Error::Refused(code, why)) if !matches!(code, 403 | 409) => {
+                    say(&format!(
+                        "{} line(s) of pipeline #{} job {} are refused by the server ({code}: {why}): dropped",
+                        batch.len(),
+                        task.pipeline,
+                        task.job
+                    ));
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+                Ok(()) => {}
             }
-            sent => sent?,
+            done += batch.len();
+            *sent += batch.len() as u64;
         }
-        lines.lock().expect("lines").drain(..batch.len());
-        *sent += batch.len() as u64;
+        if let Some(e) = failed {
+            // Back where they were, before those printed since.
+            let mut lines = lines.lock().expect("lines");
+            lines.splice(..0, printed.into_iter().skip(done));
+            return Err(e);
+        }
     }
 }
 
@@ -2601,6 +2626,20 @@ fn clone(
         &["checkout", "--quiet", "--detach", &source.revision],
         Some(into),
     )
+}
+
+#[cfg(test)]
+mod lines_tests {
+    use super::*;
+
+    #[test]
+    fn a_text_is_as_long_as_it_is_written_in_json() {
+        let every: String = (0..=0x2ff).filter_map(char::from_u32).collect();
+        for text in ["", "a line", "\"C:\\\\app\"\t\u{1b}[1m", "é…🚀", &every] {
+            let json = serde_json::to_string(text).unwrap();
+            assert_eq!(written(text), json.len(), "{json}");
+        }
+    }
 }
 
 #[cfg(test)]

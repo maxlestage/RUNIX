@@ -208,6 +208,16 @@ fn work(
     work: &Path,
     done: impl Fn(&[String]) -> bool,
 ) -> (Result<(), Error>, Vec<String>) {
+    work_with(server, work, play(), done)
+}
+
+/// [`work`], with another way to play its jobs.
+fn work_with(
+    server: &Server,
+    work: &Path,
+    play: Play,
+    done: impl Fn(&[String]) -> bool,
+) -> (Result<(), Error>, Vec<String>) {
     let stop = Arc::new(AtomicBool::new(false));
     let said: Arc<Mutex<Vec<String>>> = Arc::default();
     let agent = {
@@ -219,7 +229,7 @@ fn work(
                 Some(&config.work.join(runix_runner::IDENTITY)),
                 &stop,
                 &|text| said.lock().unwrap().push(text.to_owned()),
-                play(),
+                play,
             )
         })
     };
@@ -455,5 +465,65 @@ fn a_request_a_proxy_cuts_waits_less_the_next_time() {
         "{said:?}"
     );
     assert!(!said.iter().any(|l| l.contains("unreachable")), "{said:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Batches of lines the server could not take are sent again, with what the job printed
+/// since: each line has its number, whatever failed in between.
+#[test]
+fn lines_sent_again_keep_their_place_before_those_printed_since() {
+    const PRINTED: usize = 6_000;
+    let dir = folder("lines");
+    let jobs = Mutex::new(vec!["chatty"]);
+    let task = Task {
+        pipeline: 6,
+        job: 0,
+    };
+    let kept: Arc<Mutex<Vec<String>>> = Arc::default();
+    let server = {
+        let kept = kept.clone();
+        let batches = Mutex::new(0);
+        serve(Arc::new(move |path: &str, body: &[u8]| {
+            let Some(from) = path
+                .strip_prefix(&protocol::lines(task))
+                .and_then(|rest| rest.split_once("from="))
+            else {
+                return usual(path, &jobs);
+            };
+            let mut batches = batches.lock().unwrap();
+            *batches += 1;
+            if *batches % 2 == 0 {
+                return (503, String::new());
+            }
+            let from: usize = from.1.parse().unwrap();
+            let lines: Vec<protocol::Line> = serde_json::from_slice(body).unwrap();
+            let mut kept = kept.lock().unwrap();
+            assert_eq!(from, kept.len(), "the number of its first line");
+            kept.extend(lines.into_iter().map(|l| l.text));
+            (204, String::new())
+        }))
+    };
+    let prints: Play = {
+        let usual = play();
+        Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
+            for n in 0..PRINTED {
+                let line = protocol::Line::now(runix_executor::Stream::Stdout, format!("line {n}"));
+                lines.lock().unwrap().push(line);
+                if n % 100 == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            usual(assignment, dir, keep, lines, cancel, input, client)
+        })
+    };
+    let (ended, said) = work_with(&server, &dir, prints, |_| {
+        !server.when(&finished("chatty")).is_empty()
+    });
+    ended.unwrap();
+    let kept = kept.lock().unwrap();
+    assert_eq!(kept.len(), PRINTED, "{said:?}");
+    for (n, line) in kept.iter().enumerate() {
+        assert_eq!(*line, format!("line {n}"));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
