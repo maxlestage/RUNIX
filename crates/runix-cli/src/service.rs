@@ -348,6 +348,44 @@ fn current_exe() -> Result<PathBuf, String> {
         .map_err(|e| format!("where this runix is: {e}"))
 }
 
+/// How this shell gets out of its network: the service has the same way.
+const PROXIES: &[&str] = &[
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+/// What this shell has of the network, for a service that starts without it: its proxies,
+/// the authorities it trusts and the certificate it presents, their files found from
+/// anywhere.
+fn network() -> Vec<(&'static str, String)> {
+    let tls = [
+        runix_runner::tls::CA,
+        runix_runner::tls::CERT,
+        runix_runner::tls::KEY,
+    ];
+    let set = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let proxies = PROXIES.iter().filter_map(|n| Some((*n, set(n)?)));
+    let files = tls
+        .iter()
+        .chain(runix_sandbox::AUTHORITIES)
+        .filter_map(|n| {
+            let value = set(n)?;
+            // A list of folders (SSL_CERT_DIR) is no path of its own: as it is.
+            let found = std::path::absolute(&value)
+                .ok()
+                .filter(|path| path.exists())
+                .map(|path| path.display().to_string());
+            Some((*n, found.unwrap_or(value)))
+        });
+    proxies.chain(files).collect()
+}
+
 /// Writes the service `kind` that runs `arguments` with `environment`, and starts it
 /// when asked.
 fn write(
@@ -376,6 +414,7 @@ fn write(
     if let Ok(internal) = std::env::var(runix_executor::INTERNAL_NETWORKS) {
         environment.push((runix_executor::INTERNAL_NETWORKS, internal));
     }
+    environment.extend(network());
     if let Some((name, _)) = environment.iter().find(|(_, v)| v.contains('\n')) {
         return fail(format!("{name} has a line break: it cannot be kept"));
     }
@@ -585,6 +624,11 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
             install.server
         ));
     }
+    // The service would only say it in its log, again and again.
+    if let Err(e) = runix_runner::tls::config() {
+        return fail(e);
+    }
+    crate::remote::warn_in_the_clear(&install.server, paint);
     // Not where no service can be: before anything is made.
     if let Err(e) = files(Kind::Agent, install.system) {
         return fail(e);

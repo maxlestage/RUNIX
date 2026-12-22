@@ -574,6 +574,37 @@ pub struct AgentRun {
     pub ephemeral: bool,
 }
 
+/// The servers of the list reached without TLS, elsewhere than on this machine.
+fn in_the_clear(servers: &str) -> Vec<&str> {
+    servers
+        .split(',')
+        .map(str::trim)
+        .filter(|server| {
+            server.parse::<ureq::http::Uri>().is_ok_and(|uri| {
+                let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+                uri.scheme_str() == Some("http")
+                    && !host.eq_ignore_ascii_case("localhost")
+                    && !host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+        })
+        .collect()
+}
+
+/// Says that what an agent sends its server, and gets from it, can be read on the way.
+/// Not refused: the network between them may be trusted.
+pub fn warn_in_the_clear(servers: &str, paint: &Paint) {
+    for server in in_the_clear(servers) {
+        let _ = writeln_err(
+            paint,
+            &format!(
+                "{server}: not encrypted. The credentials of this agent, and the secrets and the results of its jobs, can be read on the way: use an https:// address (runix server --tls-cert --tls-key, or a proxy that serves HTTPS in front of it)"
+            ),
+        );
+    }
+}
+
 /// Where an agent works when it is not told: gone when the machine empties its temporary
 /// folder, so `runix agent install` has another one.
 pub fn default_work() -> PathBuf {
@@ -581,6 +612,7 @@ pub fn default_work() -> PathBuf {
 }
 
 pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
+    warn_in_the_clear(&options.server, paint);
     let work = options.work.clone().unwrap_or_else(default_work);
     if let Err(e) = std::fs::create_dir_all(&work) {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
@@ -813,6 +845,7 @@ pub fn agent_register(mut options: AgentRun, paint: &Paint) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let server = options.server.clone();
+    warn_in_the_clear(&server, paint);
     match enrol(options, token) {
         Ok(new) => {
             println!(
@@ -1913,6 +1946,7 @@ pub fn follow_log(
     };
     // No overall time limit: a job runs as long as it runs.
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(runix_runner::tls::config().unwrap_or_default())
         .timeout_connect(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()
@@ -5682,6 +5716,7 @@ pub fn lab_fault(
 /// An agent for files: no limit on how long a transfer takes, only on connecting.
 fn transfers() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(runix_runner::tls::config().unwrap_or_default())
         .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
@@ -7149,6 +7184,7 @@ pub fn download_artifacts(
         }
         // Read the body without a limit of time: an artifact can be large.
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(runix_runner::tls::config().unwrap_or_default())
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .http_status_as_error(false)
@@ -7317,6 +7353,7 @@ pub fn archive_artifacts(
         }
         // Read the body without a limit of time: an archive can be large.
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(runix_runner::tls::config().unwrap_or_default())
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(300)))
             .http_status_as_error(false)
@@ -7416,6 +7453,22 @@ mod download_tests {
         assert_eq!(bundle_format(Path::new("b.tgz")), Ok("tar.gz"));
         assert_eq!(bundle_format(Path::new("b.tar")), Ok("tar"));
         assert!(bundle_format(Path::new("b.rar")).is_err());
+    }
+
+    #[test]
+    fn a_server_without_tls_elsewhere_is_said() {
+        for safe in [
+            "https://ci.example.org",
+            "http://127.0.0.1:7878",
+            "http://localhost:7878",
+            "http://[::1]:7878",
+        ] {
+            assert!(in_the_clear(safe).is_empty(), "{safe}");
+        }
+        assert_eq!(
+            in_the_clear("https://a.example.org, http://10.0.0.2:7878,http://b.example.org"),
+            ["http://10.0.0.2:7878", "http://b.example.org"]
+        );
     }
 
     #[test]

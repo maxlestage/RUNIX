@@ -157,6 +157,7 @@ pub fn workflow(file: &Path, out: &mut Vec<Check>) {
 pub fn server(url: &str, token: Option<&str>, out: &mut Vec<Check>) {
     let url = url.trim_end_matches('/');
     let http: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(runix_runner::tls::config().unwrap_or_default())
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .build()

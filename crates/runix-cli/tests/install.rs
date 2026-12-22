@@ -1260,3 +1260,328 @@ fn an_installed_agent_is_started_and_stopped_by_its_manager() {
     assert!(ok, "{said}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The name of the server behind a firewall: it resolves nowhere, only its proxy knows it.
+const BEHIND: &str = "ci.runix.invalid";
+
+/// The proxy of a firewall, on this machine: it speaks CONNECT and SOCKS 5, reaches `to`
+/// under the name [`BEHIND`] and nothing else, and says what it was asked for.
+fn firewall(to: &str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (to, said) = (to.to_owned(), asked.clone());
+    let one = move |mut near: TcpStream| -> std::io::Result<()> {
+        let mut first = [0; 1];
+        near.read_exact(&mut first)?;
+        let (target, accepted): (String, &[u8]) = if first == [5] {
+            // SOCKS 5: how to sign in (nobody asked to), then a host by its name.
+            let mut byte = [0; 1];
+            near.read_exact(&mut byte)?;
+            near.read_exact(&mut vec![0; byte[0] as usize])?;
+            near.write_all(&[5, 0])?;
+            let mut request = [0; 5];
+            near.read_exact(&mut request)?;
+            // By an address, it was resolved before the proxy: never here.
+            assert_eq!(request[..4], [5, 1, 0, 3], "not a host by its name");
+            let mut name = vec![0; request[4] as usize + 2];
+            near.read_exact(&mut name)?;
+            let at = name.split_off(request[4] as usize);
+            let port = u16::from_be_bytes([at[0], at[1]]);
+            (
+                format!("socks {}:{port}", String::from_utf8_lossy(&name)),
+                &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            )
+        } else {
+            let mut head = first.to_vec();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0; 1];
+                near.read_exact(&mut byte)?;
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let mut words = head.split_whitespace();
+            (
+                format!(
+                    "{} {}",
+                    words.next().unwrap_or_default(),
+                    words.next().unwrap_or_default()
+                ),
+                b"HTTP/1.1 200 Connected\r\n\r\n",
+            )
+        };
+        said.lock().unwrap().push(target.clone());
+        let wanted = format!("{BEHIND}:443");
+        if !["CONNECT", "socks"]
+            .iter()
+            .any(|how| target == format!("{how} {wanted}"))
+        {
+            return Ok(());
+        }
+        let far = TcpStream::connect(&to)?;
+        near.write_all(accepted)?;
+        for (mut from, mut into) in [
+            (near.try_clone()?, far.try_clone()?),
+            (far.try_clone()?, near.try_clone()?),
+        ] {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut into);
+                let _ = into.shutdown(Shutdown::Write);
+            });
+        }
+        Ok(())
+    };
+    let one = Arc::new(one);
+    std::thread::spawn(move || {
+        for near in listener.incoming().flatten() {
+            let one = one.clone();
+            std::thread::spawn(move || one(near));
+        }
+    });
+    (port, asked)
+}
+
+/// An authority, and the certificates it signs, as files of `dir`: for the server, and for
+/// an agent.
+fn certificates(dir: &Path) {
+    let write = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
+    let authority = rcgen::KeyPair::generate().unwrap();
+    let mut root = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    root.distinguished_name
+        .push(rcgen::DnType::CommonName, "RUNIX firewall authority");
+    write("ca.pem", root.self_signed(&authority).unwrap().pem());
+    let issuer = rcgen::Issuer::from_params(&root, &authority);
+    for (file, names, usage) in [
+        (
+            "server",
+            vec!["127.0.0.1".to_owned(), BEHIND.to_owned()],
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        ),
+        (
+            "agent",
+            Vec::new(),
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ),
+    ] {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, file);
+        params.extended_key_usages = vec![usage];
+        let signed = params.signed_by(&key, &issuer).unwrap();
+        write(&format!("{file}.pem"), signed.pem());
+        write(&format!("{file}.key"), key.serialize_pem());
+    }
+}
+
+/// The TCP ports the process `pid` listens on.
+#[cfg(target_os = "linux")]
+fn listening(pid: u32) -> Vec<String> {
+    let mine: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|to| {
+            let to = to.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+            Some(to.to_owned())
+        })
+        .collect();
+    ["tcp", "tcp6"]
+        .iter()
+        .flat_map(|table| {
+            std::fs::read_to_string(format!("/proc/{pid}/net/{table}"))
+                .unwrap_or_default()
+                .lines()
+                .skip(1)
+                .map(|l| l.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+                // In LISTEN, and its own.
+                .filter(|l| l.len() > 9 && l[3] == "0A" && mine.contains(&l[9]))
+                .map(|l| l[1].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Behind a firewall that lets machines out by a proxy only, to a server that asks for
+/// the certificates of its agents: installed from a shell that knows the way, the service
+/// knows it too, by nothing but its own files, and nothing listens on the machine.
+#[test]
+fn an_agent_behind_a_firewall_reaches_its_server_by_the_proxy_alone() {
+    let data = folder("firewall-data");
+    certificates(&data);
+    let mut server = Command::new(env!("CARGO_BIN_EXE_runix"));
+    let mut server = Child(
+        server
+            .args(["server", "--listen", "127.0.0.1:0"])
+            .args(["--tls-cert", "server.pem", "--tls-key", "server.key"])
+            .args(["--agent-ca", "ca.pem", "--data", "kept"])
+            .current_dir(&data)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .env_remove("RUNIX_DATABASE_URL")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    let mut first = String::new();
+    output.read_line(&mut first).unwrap();
+    std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("https://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let (port, asked) = firewall(address.trim_start_matches("https://"));
+
+    let ways = [
+        ("HTTPS_PROXY", format!("http://127.0.0.1:{port}"), "CONNECT"),
+        ("ALL_PROXY", format!("socks5h://127.0.0.1:{port}"), "socks"),
+    ];
+    for (i, (variable, proxy, how)) in ways.into_iter().enumerate() {
+        let mut machine = Machine::new(&format!("firewall-{i}"), &format!("https://{BEHIND}"));
+        // Not the proxies nor the authorities of who runs the tests.
+        let ours = |command: &mut Command| {
+            for name in [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "all_proxy",
+                "no_proxy",
+            ]
+            .iter()
+            .chain(runix_sandbox::AUTHORITIES)
+            {
+                command.env_remove(name);
+            }
+            command.current_dir(&data).env("RUNIX_TLS_CA", "ca.pem");
+        };
+        // A code: it registers as it is installed, by the proxy already.
+        let mut invite = Command::new(env!("CARGO_BIN_EXE_runix"));
+        ours(&mut invite);
+        let made = invite
+            .args(["invite", "create", "--role", "runner", "--server", &address])
+            .env("HOME", &machine.home)
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let code = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+        let name = format!("inside-{i}");
+        let mut install = machine.command(Some(&code), &["agent", "install", "--name", &name]);
+        ours(&mut install);
+        let out = install
+            .env(variable, &proxy)
+            .env("RUNIX_TLS_CERT", "agent.pem")
+            .env("RUNIX_TLS_KEY", "agent.key")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        // Its names, never what they hold: the address of a proxy may have a password.
+        assert!(
+            said.contains(&format!(
+                "{variable}, RUNIX_TLS_CA, RUNIX_TLS_CERT, RUNIX_TLS_KEY in "
+            )) && !said.contains(&proxy),
+            "{said}"
+        );
+        let (_, env) = service(&machine.home, "agent");
+        for (kept, value) in [
+            (variable, proxy.clone()),
+            ("RUNIX_TLS_CA", data.join("ca.pem").display().to_string()),
+            (
+                "RUNIX_TLS_KEY",
+                data.join("agent.key").display().to_string(),
+            ),
+        ] {
+            assert!(
+                env.iter().any(|(k, v)| k == kept && *v == value),
+                "{kept}={value}: {env:?}"
+            );
+        }
+
+        let running = Child(machine.service().spawn().unwrap());
+        let app = repository(
+            &machine.home,
+            &format!(
+                "jobs:\n  build:\n    runner: {}\n    steps:\n      - run: echo made by {name} > made.txt\n      - artifact: {{ upload: made.txt, name: made }}\n",
+                std::env::consts::OS
+            ),
+        );
+        // From outside of the firewall.
+        machine.server = address.clone();
+        let outside = |args: &[&str], dir: &Path| {
+            let mut command = machine.command(Some(TOKEN), args);
+            ours(&mut command);
+            let out = command
+                .env("RUNIX_TLS_CA", data.join("ca.pem"))
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        outside(&["pipeline", "submit", "--wait"], &app);
+        #[cfg(target_os = "linux")]
+        assert_eq!(listening(running.0.id()), Vec::<String>::new());
+        let pipeline = (i + 1).to_string();
+        let got = machine.home.join("got");
+        std::fs::create_dir_all(&got).unwrap();
+        outside(
+            &[
+                "artifacts",
+                "download",
+                "--pipeline",
+                &pipeline,
+                "--job",
+                "build",
+            ],
+            &got,
+        );
+        let made = std::fs::read_dir(got.join("made")).unwrap().next();
+        let made = std::fs::read_to_string(made.unwrap().unwrap().path()).unwrap();
+        assert_eq!(made, format!("made by {name}\n"));
+        drop(running);
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        assert!(!asked.is_empty());
+        assert!(
+            asked.iter().all(|a| *a == format!("{how} {BEHIND}:443")),
+            "{asked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&machine.home);
+    }
+
+    // A wrong file is said as it is installed, not in the log of its service.
+    let machine = Machine::new("firewall-wrong", &format!("https://{BEHIND}"));
+    let out = machine
+        .command(Some(TOKEN), &["agent", "install"])
+        .env("RUNIX_TLS_CA", "nowhere.pem")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && said.contains("RUNIX_TLS_CA nowhere.pem"),
+        "{said}"
+    );
+    // Without TLS, elsewhere than on this machine: installed, and told what it means.
+    let machine = Machine::new("firewall-clear", "http://ci.runix.invalid:7878");
+    let said = machine.passes(Some(TOKEN), &["agent", "install"]);
+    assert!(
+        said.contains("http://ci.runix.invalid:7878: not encrypted"),
+        "{said}"
+    );
+    for name in ["firewall-wrong", "firewall-clear", "firewall-data"] {
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("runix-install-{name}-{}", std::process::id())),
+        );
+    }
+}

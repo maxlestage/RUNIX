@@ -269,7 +269,8 @@ secrets are never on its command line: `RUNIX_TOKEN` and, when they are set wher
 installed, `RUNIX_DATABASE_URL`, `RUNIX_WEBHOOK_SECRET`, `RUNIX_FORGE_TOKEN`,
 `RUNIX_SECRETS_KEY`, `RUNIX_SIGNING_KEY`, `RUNIX_ASSISTANT_KEY`, `VAULT_ADDR` and
 `VAULT_TOKEN` (a HashiCorp Vault the secrets set with `--from-vault` are read from, and those set with `--dynamic-from-vault` issued by; its token may read those paths and revoke leases, `sys/leases/revoke`) go in `~/.config/runix/server.env` (Linux)
-or in the property list (macOS), readable by its owner only; `--database`, `--token`
+or in the property list (macOS), readable by its owner only, with the proxies and
+the authorities of the shell, as for an agent; `--database`, `--token`
 and the like are refused after `--`. `runix server start` starts the service installed
 (`systemctl start`, or `launchctl bootstrap`), `runix server stop` stops it, still
 installed (`systemctl stop`, or `launchctl bootout`). `runix server status` says it is
@@ -725,7 +726,12 @@ system in `/etc/systemd/system`), on a Mac a LaunchAgent of launchd
 `~/Library/Logs/runix-agent.log`), in the session of the user, where Xcode and the
 simulators are. The service runs this `runix` with the options given, and the `PATH` of
 the shell it was installed from (and its `RUNIX_PLUGIN_PATH` and
-`RUNIX_INTERNAL_NETWORKS`), so it finds the same tools and plugins. Its working folder,
+`RUNIX_INTERNAL_NETWORKS`), so it finds the same tools and plugins. What that shell has of
+the network goes with it too: its proxies (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
+`NO_PROXY`, in capitals or not), `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` and `RUNIX_TLS_KEY`, and
+the authorities its tools trust (`SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `CURL_CA_BUNDLE`…);
+installed again, it has those of the shell then. The command says which it kept, never
+what they hold, and refuses a TLS file it cannot read. Its working folder,
 where its identity is, is `--work`, or one that lasts: `~/.local/state/runix/agent` on
 Linux (`$XDG_STATE_HOME/runix/agent` when that is set), `/var/lib/runix-agent` with
 `--system`, `~/.runix/agent` on a Mac, readable by its owner only; an identity left by this
