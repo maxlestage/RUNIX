@@ -1542,25 +1542,46 @@ fn certificates(dir: &Path) {
 /// The TCP ports the process `pid` listens on.
 #[cfg(target_os = "linux")]
 fn listening(pid: u32) -> Vec<String> {
-    let mine: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .unwrap()
-        .flatten()
-        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-        .filter_map(|to| {
-            let to = to.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
-            Some(to.to_owned())
-        })
+    let open = format!("/proc/{pid}/fd");
+    // An agent closes itself to the other programs of its user: only root reads what it
+    // has open.
+    let open: Vec<String> = match std::fs::read_dir(&open) {
+        Ok(all) => all
+            .flatten()
+            .filter_map(|fd| {
+                std::fs::read_link(fd.path())
+                    .ok()?
+                    .to_str()
+                    .map(str::to_owned)
+            })
+            .collect(),
+        Err(e) => {
+            let out = Command::new("sudo")
+                .args(["-n", "find", &open, "-type", "l", "-printf", "%l\\n"])
+                .output()
+                .unwrap_or_else(|sudo| panic!("{open}: {e}; sudo: {sudo}"));
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{open}: {e}; {said}");
+            let links = String::from_utf8_lossy(&out.stdout);
+            links.lines().map(str::to_owned).collect()
+        }
+    };
+    assert!(!open.is_empty(), "nothing open in {pid}");
+    let mine: Vec<&str> = open
+        .iter()
+        .filter_map(|to| to.strip_prefix("socket:[")?.strip_suffix(']'))
         .collect();
-    ["tcp", "tcp6"]
+    // It is in the network of this test.
+    ["/proc/self/net/tcp", "/proc/self/net/tcp6"]
         .iter()
         .flat_map(|table| {
-            std::fs::read_to_string(format!("/proc/{pid}/net/{table}"))
+            std::fs::read_to_string(table)
                 .unwrap_or_default()
                 .lines()
                 .skip(1)
                 .map(|l| l.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
                 // In LISTEN, and its own.
-                .filter(|l| l.len() > 9 && l[3] == "0A" && mine.contains(&l[9]))
+                .filter(|l| l.len() > 9 && l[3] == "0A" && mine.contains(&&*l[9]))
                 .map(|l| l[1].clone())
                 .collect::<Vec<_>>()
         })
@@ -1692,7 +1713,11 @@ fn an_agent_behind_a_firewall_reaches_its_server_by_the_proxy_alone() {
         };
         outside(&["pipeline", "submit", "--wait"], &app);
         #[cfg(target_os = "linux")]
-        assert_eq!(listening(running.0.id()), Vec::<String>::new());
+        {
+            // The server does, which shows that it would be seen.
+            assert_eq!(listening(server.0.id()).len(), 1);
+            assert_eq!(listening(running.0.id()), Vec::<String>::new());
+        }
         let pipeline = (i + 1).to_string();
         let got = machine.home.join("got");
         std::fs::create_dir_all(&got).unwrap();
