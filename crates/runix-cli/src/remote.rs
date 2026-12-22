@@ -6546,7 +6546,7 @@ pub fn caches(
     } else if caches.is_empty() {
         println!(
             "{}",
-            paint.dim("no folders kept (`cache: { directories }` in a workflow)")
+            paint.dim("no folders kept (`cache: cargo`, or `directories`, in a workflow)")
         );
         return ExitCode::SUCCESS;
     } else {

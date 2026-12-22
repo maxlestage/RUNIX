@@ -27,6 +27,7 @@ pub use process::{Input, Shell};
 pub use runix_sandbox::remove;
 mod services;
 mod sources;
+pub mod tools;
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
@@ -1433,16 +1434,24 @@ fn run_attempt(
         output.line(Stream::Runix, &format!("policy: {note}"));
     }
     // The folders it keeps from one run to the next, back in its workspace.
-    let mut kept = job
-        .folders
-        .as_ref()
-        .filter(|_| job.container.is_none())
-        .map(|f| {
-            let (restored, line) =
-                folders::restore(f, &job.id, &context.cache, &context.project, &workdir);
-            output.line(Stream::Runix, &line);
-            (f, restored)
-        });
+    let restore = |workspace| {
+        let kit = tools::kit(job, &context.project)?;
+        for note in &kit.notes {
+            output.line(Stream::Runix, note);
+        }
+        let (restored, line) =
+            folders::restore(kit, job, &context.cache, &context.project, workspace);
+        output.line(Stream::Runix, &line);
+        Some(restored)
+    };
+    let mut kept = if job.container.is_none() {
+        restore(folders::Workspace::Machine {
+            workdir: &workdir,
+            held: context.private.is_some(),
+        })
+    } else {
+        None
+    };
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
     // Cut from the network, by a policy of its server (a workflow that asks for it is
     // refused): a container cannot join its services, and a job on the machine finds
@@ -1514,6 +1523,9 @@ fn run_attempt(
         }
         None => None,
     };
+    if let Some(container) = &container {
+        kept = restore(folders::Workspace::Container(container, output));
+    }
     // Kept apart, on the machine itself: its workspace, in what it sees of it.
     let view = context
         .private
@@ -1583,6 +1595,18 @@ fn run_attempt(
     ];
     // The variables of its workflow.
     env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // Those that put the downloads of its tools in the folders it keeps: none of the
+    // workflow's is among them, but options they are added to.
+    if let Some(kept) = &kept {
+        let (variables, notes) = match &container {
+            Some(container) => kept.kit().in_container(container),
+            None => kept.kit().on_machine(&workdir, view.is_some()),
+        };
+        for note in notes {
+            output.line(Stream::Runix, &note);
+        }
+        env.extend(variables);
+    }
     // Its way out to the hosts it may reach (`network: restricted`).
     if let Some(sandbox) = &sandbox {
         env.extend(sandbox.env());
@@ -1705,16 +1729,20 @@ fn run_attempt(
                 output.line(Stream::Runix, "$ checkout");
                 let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
-                    .and_then(|files| match &container {
-                        Some(c) => c.copy_in(&workdir, deadline, output).map(|()| files),
-                        None => Ok(files),
+                    .and_then(|files| {
+                        let dated = kept
+                            .as_mut()
+                            .and_then(|kept| kept.checked_out(&files, &workdir, held));
+                        // With their dates.
+                        if let Some(c) = &container {
+                            c.copy_in(&workdir, deadline, output)?;
+                        }
+                        Ok((files, dated))
                     });
                 match copied {
-                    Ok(files) => {
+                    Ok((files, dated)) => {
                         output.line(Stream::Runix, &format!("{} files copied", files.len()));
-                        if let Some((_, restored)) = &mut kept
-                            && let Some(line) = restored.checked_out(&files, &workdir, held)
-                        {
+                        if let Some(line) = dated {
                             output.line(Stream::Runix, &line);
                         }
                     }
@@ -2096,9 +2124,16 @@ fn run_attempt(
     // Its folders, once it passed, for the next run.
     if result.is_none()
         && !job.debug
-        && let Some((f, restored)) = &kept
+        && let Some(kept) = &kept
     {
-        output.line(Stream::Runix, &folders::keep(restored, f, &workdir, held));
+        let workspace = match &container {
+            Some(container) => folders::Workspace::Container(container, output),
+            None => folders::Workspace::Machine {
+                workdir: &workdir,
+                held,
+            },
+        };
+        output.line(Stream::Runix, &folders::keep(kept, workspace));
     }
     // What the job left running is stopped with it.
     if let Some(sandbox) = sandbox.take() {

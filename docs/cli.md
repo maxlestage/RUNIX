@@ -219,7 +219,8 @@ least as serious as `--fail-on` (`high` by default).
 `pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
 simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.
 `pipeline inspect --here` says, job by job, whether this machine can run it and why
-not.
+not. `pipeline inspect` also prints what each job with a `cache:` keeps from one run to
+the next, and the lockfiles its key is made of.
 
 ## A server and its agents
 
@@ -480,9 +481,10 @@ it says what keeps it from being reused: the file that changes the most, steps t
 not the same from one run to the next, machines that never ran it. Each job keeps the
 decision of its cache in the database: the report survives a restart.
 
-`runix cache list` shows the folders jobs keep (`cache: { directories }`) that the server
-holds, by repository, branch and job: their key, size, the machine that kept them and
-when a job last used them (`--repository`, `--branch`, `--job` narrow it; `--json`).
+`runix cache list` shows the folders jobs keep (`cache: cargo`, or `directories`) that
+the server holds, by repository, branch and job: their key, size, the machine that kept
+them and when a job last used them (`--repository`, `--branch`, `--job` narrow it;
+`--json`).
 `runix cache delete --repository URL` forgets those of a repository, of a branch with
 `--branch`, of a job with `--job`, as `travis cache --delete`: the next run of their jobs
 starts without them. It needs the `run` permission; a token limited to projects sees and

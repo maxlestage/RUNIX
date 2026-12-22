@@ -191,27 +191,60 @@ pub struct Service {
     pub timeout: Option<String>,
 }
 
+/// The tools whose downloads a job can keep by their name alone (`cache: cargo`): the
+/// executor knows which folders, which variables and which lockfiles are theirs.
+pub const CACHED_TOOLS: [&str; 8] = [
+    "cargo", "npm", "pnpm", "yarn", "python", "maven", "gradle", "swift",
+];
+
 /// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job
-/// reads (all the files of the project when none are given).
+/// reads (all the files of the project when none are given). Or the tools whose
+/// downloads it keeps: `cache: cargo`, `cache: [cargo, npm]`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum Cache {
     On(bool),
+    Tool(String),
+    Tools(Vec<String>),
     Spec(CacheSpec),
+}
+
+impl Cache {
+    /// The tools it names, each once, in their order.
+    pub fn tools(&self) -> Vec<String> {
+        let named = match self {
+            Cache::On(_) => &[][..],
+            Cache::Tool(tool) => std::slice::from_ref(tool),
+            Cache::Tools(tools) => tools,
+            Cache::Spec(spec) => &spec.tools,
+        };
+        let mut tools: Vec<String> = Vec::new();
+        for tool in named.iter().map(|t| t.trim()) {
+            if !tools.iter().any(|t| t == tool) {
+                tools.push(tool.to_owned());
+            }
+        }
+        tools
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CacheSpec {
     /// Its result is reused when its steps and these files are unchanged (all of them
-    /// when empty); not reused when absent beside `directories`.
+    /// when empty); not reused when absent beside `directories` or `tools`.
     #[serde(default)]
     pub inputs: Option<Vec<String>>,
+    /// The tools whose downloads, and build output for some, are kept from one run to
+    /// the next ([`CACHED_TOOLS`]).
+    #[serde(default)]
+    pub tools: Vec<String>,
     /// Folders of its workspace kept from one run to the next on its machine
     /// (dependencies, build output), as Travis CI's `cache: directories:`.
     #[serde(default)]
     pub directories: Vec<String>,
-    /// The files whose content names what those folders hold (`Cargo.lock`).
+    /// The files whose content names what those folders hold (`Cargo.lock`); those of
+    /// its `tools` are found without being named.
     #[serde(default)]
     pub key: Vec<String>,
 }

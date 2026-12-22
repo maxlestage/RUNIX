@@ -737,6 +737,8 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
                 key: "0123456789abcdef".into(),
                 files: Default::default(),
                 directories: vec!["deps".into()],
+                image: None,
+                at: None,
             },
             sha256: runix_artifacts::sha256_of_bytes(&list),
             // What the agent says is not what counts.
@@ -900,6 +902,149 @@ fn what_cargo_built_on_one_machine_is_not_built_again_on_another() {
     assert!(fourth.contains("Compiling dep"), "{fourth}");
     assert!(fourth.contains("now the answer is 43"), "{fourth}");
     let _ = std::fs::remove_dir_all(repo);
+}
+
+/// `cache: [cargo, npm]` and a job in a container: what one machine downloaded, another
+/// one that has nothing finds, its network cut.
+#[test]
+fn what_one_machine_downloaded_is_not_downloaded_by_another() {
+    let server = start(temp("tools-data"));
+    let repo = temp("tools-repo");
+    let home = temp("tools-home");
+    let write = |file: &str, text: &str| {
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "api/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nitoa = \"1\"\n",
+    );
+    write(
+        "api/Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"itoa\",\n]\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.19\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4\"\n",
+    );
+    write(
+        "api/src/main.rs",
+        "fn main() { println!(\"{} apples\", itoa::Buffer::new().format(3)); }\n",
+    );
+    write(
+        "web/package.json",
+        r#"{ "name": "app", "version": "1.0.0", "private": true, "license": "MIT", "dependencies": { "is-number": "6.0.0" } }"#,
+    );
+    write(
+        "web/package-lock.json",
+        r#"{ "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {
+  "": { "name": "app", "version": "1.0.0", "license": "MIT", "dependencies": { "is-number": "6.0.0" } },
+  "node_modules/is-number": { "version": "6.0.0", "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz", "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==" }
+} }"#,
+    );
+    let npm = Command::new("npm").arg("--version").output();
+    let npm = npm.is_ok_and(|o| o.status.success());
+    if !npm {
+        eprintln!("skipped the npm part: no npm here");
+    }
+    let rustup = std::env::var("RUSTUP_HOME").unwrap_or_else(|_| {
+        let home = std::env::home_dir().unwrap();
+        home.join(".rustup").display().to_string()
+    });
+    let os = std::env::consts::OS;
+    let workflow = |alone: bool| {
+        format!(
+            "pipeline:\n  name: tools\n  jobs:\n    build:\n      runner: {os}\n      cache: {}\n{}      env: {{ HOME: '{}', RUSTUP_HOME: '{rustup}' }}\n      steps:\n        - checkout\n        - run: cd api && cargo run --locked\n{}",
+            if npm { "[cargo, npm]" } else { "cargo" },
+            if alone {
+                "      resources: { network: none }\n"
+            } else {
+                ""
+            },
+            home.display(),
+            if npm {
+                "        - run: cd web && npm ci && ls node_modules\n"
+            } else {
+                ""
+            },
+        )
+    };
+    write(".runix/pipeline.yml", &workflow(false));
+    git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "--quiet", "-m", "app"]);
+    let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let first = run_on(&server, &repo, &commit, "t-alpha");
+    assert!(first.contains("Compiling itoa v1.0.19"), "{first}");
+    assert!(first.contains("3 apples"), "{first}");
+    assert!(first.contains("sent to the server"), "{first}");
+
+    let id = submit_text(&server, &repo, &commit, "main", workflow(true));
+    let second = run(&server, id, "t-beta");
+    if second.contains("not enforced: no network") {
+        eprintln!("the network is not cut on this machine: only the logs are read");
+    }
+    assert!(second.contains("): fetched and decrypted"), "{second}");
+    assert!(second.contains("3 apples"), "{second}");
+    for never in ["Downloading", "Updating", "Compiling"] {
+        assert!(!second.contains(never), "{never}\n{second}");
+    }
+    assert!(!npm || second.contains("is-number"), "{second}");
+    for folder in [repo, home] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// The folders of a job in a container go from one machine to another too; those of
+/// another image stay on the server.
+#[test]
+fn a_job_in_a_container_finds_the_folders_of_another_machine() {
+    if let Err(e) = runix_executor::docker::available() {
+        eprintln!("skipped: Docker: {e}");
+        return;
+    }
+    let server = start(temp("boxed-data"));
+    let repo = temp("boxed-repo");
+    let workflow = |image: &str| {
+        format!(
+            "pipeline:\n  name: boxed\n  jobs:\n    build:\n      runner: linux\n      container: {image}\n      cache: {{ directories: [deps], key: [deps.lock] }}\n      steps:\n        - run: if [ -f deps/one ]; then echo \"found $(cat deps/one)\"; else mkdir deps && echo made > deps/one; fi\n"
+        )
+    };
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    std::fs::write(repo.join("deps.lock"), "v1\n").unwrap();
+    std::fs::write(repo.join(".runix/pipeline.yml"), workflow("alpine:3")).unwrap();
+    git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "--quiet", "-m", "app"]);
+    let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let first = run_on(&server, &repo, &commit, "x-alpha");
+    assert!(
+        first.contains("cache directories: deps kept (key "),
+        "{first}"
+    );
+    assert!(first.contains("sent to the server"), "{first}");
+    let second = run_on(&server, &repo, &commit, "x-beta");
+    assert!(second.contains("): fetched and decrypted"), "{second}");
+    assert!(second.contains("found made"), "{second}");
+    assert!(!second.contains("sent to the server"), "{second}");
+
+    let other = submit_text(&server, &repo, &commit, "main", workflow("alpine:3.19.0"));
+    let other = run(&server, other, "x-gamma");
+    assert!(!other.contains("fetched and decrypted"), "{other}");
+    assert!(!other.contains("found made"), "{other}");
+    assert!(other.contains("sent to the server"), "{other}");
+    let _ = std::fs::remove_dir_all(repo);
+}
+
+/// Git in `repo`; what it wrote.
+fn git_in(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 /// Only what changed travels, both ways; a piece damaged on a machine comes again.

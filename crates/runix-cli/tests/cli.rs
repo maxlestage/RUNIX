@@ -85,6 +85,60 @@ fn init_then_validate_then_inspect() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What each job keeps of its tools, as they are in the project, before anything runs.
+#[test]
+fn the_plan_says_what_is_kept_for_the_tools_of_a_job() {
+    let dir = folder("tools");
+    for folder in [".runix", "api", "web"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    std::fs::write(dir.join("api/Cargo.toml"), "").unwrap();
+    std::fs::write(dir.join("api/Cargo.lock"), "").unwrap();
+    std::fs::write(dir.join("web/package-lock.json"), "{}").unwrap();
+    let file = dir.join(".runix/pipeline.yml");
+    let workflow = |cache: &str| {
+        format!(
+            "jobs:\n  build:\n    runner: linux\n    container: rust:1\n    cache: {cache}\n    steps: [checkout, {{ run: cargo build }}]\n  lint:\n    runner: linux\n    steps: [{{ run: 'true' }}]\n"
+        )
+    };
+    let all = "{ tools: [cargo, npm], directories: [dist], key: [rust-toolchain.toml] }";
+    std::fs::write(&file, workflow(all)).unwrap();
+    assert!(runix(&dir, &["validate"]).status.success());
+    let out = runix(&dir, &["pipeline", "inspect"]);
+    let stdout = text(&out.stdout);
+    let kept: Vec<_> = stdout.lines().filter(|l| l.contains("cache")).collect();
+    assert_eq!(
+        kept,
+        [
+            "      cache cargo: CARGO_HOME in .runix-cache/cargo, api/target; key: api/Cargo.lock",
+            "      cache npm: npm_config_cache in .runix-cache/npm; key: web/package-lock.json",
+            "      cache directories: dist",
+        ],
+        "{stdout}"
+    );
+    let out = runix(&dir, &["pipeline", "inspect", "--json"]);
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        plan["jobs"][0]["folders"],
+        serde_json::json!({
+            "tools": ["cargo", "npm"],
+            "directories": ["dist"],
+            "key": ["rust-toolchain.toml"],
+        })
+    );
+
+    std::fs::write(&file, workflow("[cargo, bazel]")).unwrap();
+    let out = runix(&dir, &["validate"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains(
+            "job `build`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift"
+        ),
+        "{out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn runs_a_pipeline_on_this_machine() {

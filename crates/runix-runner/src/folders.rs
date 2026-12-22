@@ -13,13 +13,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::protocol::{Assignment, FolderArchive, SealedPiece, Task};
+use crate::{Client, Error};
 use runix_executor::folders::{self, Archive, Meta};
 use runix_executor::pieces::{Piece, Pieces};
 use runix_secrets::pieces::Sealer;
-use runix_workflow::Folders;
-
-use crate::protocol::{Assignment, FolderArchive, SealedPiece, Task};
-use crate::{Client, Error};
 
 /// Pieces that travel at once.
 const TOGETHER: usize = 8;
@@ -36,7 +34,9 @@ pub(crate) struct Shared {
     /// What the server keeps for the job, and whether it is of this very key and branch.
     on_server: Vec<SealedPiece>,
     same: bool,
-    folders: Folders,
+    /// The files of the key say all there is in the folders: kept once.
+    pinned: bool,
+    read_only: bool,
     /// With the key of the folders of its repository on the server.
     sealer: Option<Sealer>,
 }
@@ -181,18 +181,20 @@ fn fetch(
 pub(crate) fn before(
     client: &Client,
     assignment: &Assignment,
-    folders: &Folders,
     project: &Path,
     cache: &Path,
     say: &dyn Fn(String),
-) -> Shared {
+) -> Option<Shared> {
     let (job, task) = (&assignment.job.id, assignment.task);
+    let folders = assignment.job.folders.as_ref()?;
+    let (meta, pinned) = folders::key(&assignment.job, project)?;
     let mut shared = Shared {
         place: folders::place(cache, job, folders.branch.as_deref()),
-        meta: folders::key(folders, job, project),
+        meta,
         on_server: Vec::new(),
         same: false,
-        folders: folders.clone(),
+        pinned,
+        read_only: folders.read_only,
         sealer: assignment
             .folders_key
             .as_ref()
@@ -200,16 +202,20 @@ pub(crate) fn before(
     };
     let Some(sealer) = &shared.sealer else {
         say("shared cache: the server gave no key for the folders of this repository: they are not shared".into());
-        return shared;
+        return Some(shared);
     };
     let found = match client.folders(task, &shared.meta.key) {
         Ok(Some(found)) => found,
-        Ok(None) => return shared,
+        Ok(None) => return Some(shared),
         Err(e) => {
             say(format!("shared cache: the folders were not asked for: {e}"));
-            return shared;
+            return Some(shared);
         }
     };
+    // What was made in another image is of no use here.
+    if found.meta.image != shared.meta.image {
+        return Some(shared);
+    }
     // Of another branch (the fallback), it is kept again for this one.
     let own = found.branch == folders.branch;
     let into = folders::place(cache, job, found.branch.as_deref());
@@ -248,7 +254,7 @@ pub(crate) fn before(
         )),
         Err(e) => say(format!("shared cache: the folders were not fetched: {e}")),
     }
-    shared
+    Some(shared)
 }
 
 /// Once the job passed: the archive it kept, sent to the server.
@@ -260,8 +266,7 @@ pub(crate) fn after(
     say: &dyn Fn(String),
 ) {
     let Some(sealer) = &shared.sealer else { return };
-    // The files of a key say all there is in the folders: kept once.
-    if shared.folders.read_only || (shared.same && !shared.folders.key.is_empty()) {
+    if shared.read_only || (shared.same && shared.pinned) {
         return;
     }
     let Some(archive) = folders::archive(&shared.place, &shared.meta.key) else {
@@ -356,7 +361,7 @@ fn send(
         let kept = client.keep_folders(
             task,
             &FolderArchive {
-                meta: shared.meta.clone(),
+                meta: archive.meta.clone(),
                 sha256: sha256.clone(),
                 size,
                 machine: None,

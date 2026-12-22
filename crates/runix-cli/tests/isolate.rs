@@ -81,11 +81,13 @@ fn a_job_kept_apart_finds_no_way_out() {
         home.join(".local/share/keyrings"),
         // A tool under the name of its version, and the link that says which is used.
         home.join(".sdk/java/21/bin"),
+        home.join(".cargo"),
     ] {
         std::fs::create_dir_all(folder).unwrap();
     }
     std::fs::write(home.join(".ssh/id"), KEY).unwrap();
     std::fs::write(home.join(".config/gh/hosts.yml"), KEY).unwrap();
+    std::fs::write(home.join(".cargo/credentials.toml"), KEY).unwrap();
     std::fs::write(app.join("keys/authorized_keys"), "FROM THE PROJECT").unwrap();
     std::fs::write(home.join(".local/share/keyrings/login"), KEY).unwrap();
     std::os::unix::fs::symlink("21", home.join(".sdk/java/current")).unwrap();
@@ -181,6 +183,11 @@ __attribute__((constructor)) static void out(void) {{
       - run: 'its-java'
       - run: 'echo x > a; tar -cf a.tar --owner=1234 --group=1234 a; mkdir in; tar -C in -xf a.tar && echo more >> in/a && echo "extracted"'
       - run: 'for f in /proc/scsi/scsi /proc/acpi/wakeup /proc/mtrr /proc/cgroups /proc/interrupts; do [ -w $f ] && echo "written in: $f"; done; echo "looked"'
+  cached:
+    runner: linux
+    cache: cargo
+    steps:
+      - run: 'cd / && echo x > "$CARGO_HOME/one" && echo "of cargo: $(ls -A "$CARGO_HOME")"'
   usual:
     runner: linux
     env: {{ GREETING: "good day" }}
@@ -295,6 +302,8 @@ __attribute__((constructor)) static void out(void) {{
         "neighbours: 0",
         "java 21",
         "out | extracted",
+        // The folder of a tool, without the settings of the user.
+        "of cargo: one",
     ] {
         assert!(log.contains(line), "{line}: {log}");
     }

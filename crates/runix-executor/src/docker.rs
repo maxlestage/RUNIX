@@ -13,6 +13,7 @@
 //! ([`CAPABILITIES`]), none to gain. And two jobs never reach each other: their
 //! containers are on a network where none speaks to another ([`NETWORK`]).
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -907,6 +908,70 @@ impl Container {
         Ok(())
     }
 
+    /// What a command of RUNIX itself writes, run in the workspace as the user of the
+    /// image.
+    pub(crate) fn ask(&self, script: &str) -> Result<String, String> {
+        let out = docker()
+            .args(["exec", "--workdir", WORKSPACE, &self.name, "sh", "-c"])
+            .arg(script)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(reason(&out))
+        }
+    }
+
+    /// Puts in the workspace what `make` writes, a tar archive, given to the user of the
+    /// image. Nothing of it is written on this machine.
+    pub(crate) fn put(
+        &self,
+        make: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+        output: &Output,
+    ) -> Result<(), String> {
+        let mut cp = docker();
+        cp.args(["cp", "-", &format!("{}:{WORKSPACE}", self.name)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cp.spawn().map_err(|e| e.to_string())?;
+        let made = match child.stdin.take() {
+            Some(mut to) => make(&mut to),
+            None => Err("nothing to write to".into()),
+        };
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        both(made, &out)?;
+        give_workspace(&self.name, self.user.as_deref(), output);
+        Ok(())
+    }
+
+    /// Gives `take` `relative` (a path of the workspace, `.` for all of it) as a tar
+    /// archive, as it is read: nothing of it is written on this machine.
+    pub(crate) fn get<T>(
+        &self,
+        relative: &str,
+        take: impl FnOnce(&mut dyn Read) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut cp = docker();
+        cp.args(["cp", &format!("{}:{WORKSPACE}/{relative}", self.name), "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cp.spawn().map_err(|e| e.to_string())?;
+        let taken = match child.stdout.take() {
+            Some(mut from) => take(&mut from),
+            None => Err("nothing to read from".into()),
+        };
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        both(taken, &out)
+    }
+
+    /// Stops what the steps left running in it (a daemon of Gradle…), that would write
+    /// in the folders as they are read.
+    pub(crate) fn quiet(&self) {
+        kill_inside(&self.name);
+    }
+
     /// Copies `relative` (a path of the workspace) to `target`.
     pub(crate) fn copy_out(&self, relative: &str, target: &Path) -> Result<(), String> {
         let output = docker()
@@ -920,6 +985,19 @@ impl Container {
         } else {
             Err(reason(&output))
         }
+    }
+}
+
+/// How a copy ended, this side of its pipe and that of Docker: when both failed, the one
+/// that failed first says why, the other says that its pipe was closed.
+fn both<T>(here: Result<T, String>, there: &std::process::Output) -> Result<T, String> {
+    if there.status.success() {
+        return here;
+    }
+    let why = reason(there);
+    match here {
+        Err(e) if why.contains("pipe") || why.contains("EOF") => Err(e),
+        _ => Err(why),
     }
 }
 

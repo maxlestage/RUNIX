@@ -2207,15 +2207,8 @@ fn execute(
         most,
     };
     // The folders it keeps: from the server, when this machine has not their key.
-    let shared = assignment.job.folders.as_ref().map(|folders| {
-        folders::before(
-            client,
-            assignment,
-            folders,
-            &single.project,
-            &cache,
-            &|text| say(Stream::Runix, text),
-        )
+    let shared = folders::before(client, assignment, &single.project, &cache, &|text| {
+        say(Stream::Runix, text)
     });
     // The folder is removed by the agent, once the artifacts are sent; the cache stays.
     let result = runix_executor::run_one(&assignment.job, &single);

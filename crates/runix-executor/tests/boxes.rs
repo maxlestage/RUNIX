@@ -442,6 +442,160 @@ fn the_user_of_an_image_writes_in_the_workspace() {
     );
 }
 
+/// The folders a job in a container keeps: as they were in the next one, given to the
+/// user of its image, with their dates, links and rights; never from one image to
+/// another, and never written by the pull request of a fork.
+#[test]
+fn a_job_in_a_container_keeps_its_folders() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("kept");
+    std::fs::create_dir(dir.0.join("src")).unwrap();
+    std::fs::write(dir.0.join("src/main"), "one\n").unwrap();
+    std::fs::write(dir.0.join("src/other"), "other\n").unwrap();
+    let image = Image::build(
+        "kept",
+        &format!("FROM {IMAGE}\nRUN adduser -D -u 1234 dev\nUSER dev\n"),
+    );
+    let workflow = |image: &str| {
+        planned(&format!(
+            r#"jobs:
+  kept:
+    runner: linux
+    container: {image}
+    cache: {{ directories: [deps, out/bin, never] }}
+    steps:
+      - run: |
+          if [ -d deps ]; then
+            echo "found $(stat -c '%a %u %Y' deps/tool) $(cat deps/long/*) $(readlink deps/link)"
+            [ deps/tool -ef deps/same ] && echo "one file, two names"
+            [ -d aaa ] || echo "shared: $(cat deps/shared)"
+            echo mine >> deps/tool && echo "written to"
+          else
+            mkdir -p deps/long aaa out/bin
+            echo tool > deps/tool && chmod 750 deps/tool && touch -d '2020-01-02 03:04:05' deps/tool
+            ln deps/tool deps/same
+            echo elsewhere > aaa/file && ln aaa/file deps/shared
+            ln -s /etc/passwd deps/link
+            echo long > deps/long/$(printf '%0180d' 1)
+            mkfifo deps/pipe
+          fi
+      - checkout
+      - run: |
+          echo "dated $(stat -c %Y src/main) $(stat -c %Y src/other)"
+          echo changed >> src/other
+          (while :; do echo line >> out/bin/log; done) > /dev/null 2>&1 &
+"#
+        ))
+    };
+    let dated = |lines: &[String]| {
+        let line = lines.iter().find_map(|l| l.strip_prefix("dated "));
+        let (main, other) = line.unwrap().split_once(' ').unwrap();
+        (main.parse::<u64>().unwrap(), other.parse::<u64>().unwrap())
+    };
+    let (result, first) = alone(&dir.0, &workflow(&image.0));
+    assert_eq!(result.status, Status::Passed, "{first:#?}");
+    assert!(
+        first.iter().any(|l| l
+            .starts_with("runix: cache directories: deps, out/bin, never kept (key ")
+            && l.ends_with("; not there: never")),
+        "{first:#?}"
+    );
+
+    // The dates of the project are of a second at most: the next checkout is of another.
+    std::thread::sleep(Duration::from_millis(1100));
+    let (result, second) = alone(&dir.0, &workflow(&image.0));
+    assert_eq!(result.status, Status::Passed, "{second:#?}");
+    for line in [
+        "found 750 1234 1577934245 long /etc/passwd",
+        "one file, two names",
+        "shared: elsewhere",
+        "written to",
+        "runix: cache directories: 1 of 2 files of the project as when they were kept: their dates too",
+    ] {
+        assert!(said(&second, line), "{line}: {second:#?}");
+    }
+    // A file a step changed before the folders were kept is new.
+    let (one, two) = (dated(&first), dated(&second));
+    assert!(one.0 == two.0 && one.1 < two.1, "{one:?} {two:?}");
+
+    // Another image: what was made in the first one is not for it.
+    let (result, other) = alone(&dir.0, &workflow(IMAGE));
+    assert_eq!(result.status, Status::Passed, "{other:#?}");
+    assert!(
+        begins(
+            &other,
+            &format!("runix: cache directories: none kept yet for this job in {IMAGE} (key ")
+        ),
+        "{other:#?}"
+    );
+    assert!(!begins(&other, "found "), "{other:#?}");
+
+    // The pull request of a fork reads them, and never writes them.
+    let mut fork = workflow(&image.0);
+    fork.jobs[0].folders.as_mut().unwrap().read_only = true;
+    let (result, read) = alone(&dir.0, &fork);
+    assert_eq!(result.status, Status::Passed, "{read:#?}");
+    assert!(begins(&read, "found 750 1234 "), "{read:#?}");
+    assert!(
+        said(
+            &read,
+            "runix: cache directories: not kept: a pull request from a fork reads them, never writes them"
+        ),
+        "{read:#?}"
+    );
+}
+
+/// What a step wrote among the settings of a tool (`cargo login`) is not kept, even when
+/// the workflow keeps all of the folder of its tools.
+#[test]
+fn the_credentials_of_a_tool_are_not_kept() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("credentials");
+    for container in [format!("    container: {IMAGE}\n"), String::new()] {
+        let plan = planned(&format!(
+            "jobs:\n  login{}:\n    runner: linux\n{container}    cache: {{ tools: [cargo], directories: [.runix-cache] }}\n    steps:\n      - run: ls .runix-cache/cargo; rm -f $CARGO_HOME/credentials.toml; echo token > $CARGO_HOME/credentials.toml; echo crate > $CARGO_HOME/crate\n",
+            container.len()
+        ));
+        let (result, first) = alone(&dir.0, &plan);
+        assert_eq!(result.status, Status::Passed, "{first:#?}");
+        let (result, second) = alone(&dir.0, &plan);
+        assert_eq!(result.status, Status::Passed, "{second:#?}");
+        assert!(said(&second, "crate"), "{second:#?}");
+        assert_eq!(
+            said(&second, "credentials.toml"),
+            said(&first, "credentials.toml"),
+            "{second:#?}"
+        );
+    }
+}
+
+/// A folder that a step made a link is not what the link leads to.
+#[test]
+fn a_link_in_a_container_is_not_kept_as_a_folder() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("link");
+    let (result, lines) = alone(
+        &dir.0,
+        &planned(&format!(
+            "jobs:\n  link:\n    runner: linux\n    container: {IMAGE}\n    cache: {{ directories: [deps] }}\n    steps:\n      - run: ln -s /etc deps\n"
+        )),
+    );
+    assert_eq!(result.status, Status::Passed, "{lines:#?}");
+    assert!(
+        said(
+            &lines,
+            "runix: cache directories: not kept: `deps` is a link"
+        ),
+        "{lines:#?}"
+    );
+}
+
 #[test]
 fn more_cpus_than_docker_has_are_all_it_has() {
     if !docker_runs() {

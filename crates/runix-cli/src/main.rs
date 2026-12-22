@@ -775,7 +775,7 @@ enum Command {
         /// The files of the releases are always kept.
         #[arg(long)]
         artifact_quota: Option<String>,
-        /// How long an archive of folders a job keeps (`cache: { directories }`) stays on
+        /// How long an archive of folders a job keeps (`cache: cargo`, or `directories`) stays on
         /// the server once no job used it: 30d, 12h…, or `never`.
         #[arg(long, default_value = "30d")]
         cache_retention: String,
@@ -2642,7 +2642,7 @@ enum CacheCommand {
         #[arg(long)]
         json: bool,
     },
-    /// The folders jobs keep (`cache: { directories }`) that a server holds: by
+    /// The folders jobs keep (`cache: cargo`, or `directories`) that a server holds: by
     /// repository, branch and job, with their key, size, the machine that kept them,
     /// and when a job last used them.
     List {
@@ -2711,7 +2711,8 @@ enum ProfileCommand {
 #[derive(Subcommand)]
 enum PipelineCommand {
     /// Show the plan of a pipeline before it runs: its jobs, in stages, where they run,
-    /// and the ones its conditions skip.
+    /// the folders they keep from one run to the next (`cache: cargo`, or
+    /// `directories`), and the ones its conditions skip.
     Inspect {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
@@ -4087,6 +4088,14 @@ fn print_plan(plan: &Plan, here: Option<&runix_runner_agent::Profile>, paint: &P
                 None => {}
             }
             println!("{line}");
+            // The folders it keeps, those of its tools as they are in this project.
+            if job.skip.is_none()
+                && let Some(kit) = runix_executor::tools::kit(job, &project())
+            {
+                for line in kit.lines() {
+                    println!("{}", paint.dim(&format!("      {line}")));
+                }
+            }
         }
     }
     let simulated = plan
@@ -4239,7 +4248,7 @@ fn inspect_cache(plan: &runix_workflow::Plan, json: bool, paint: &Paint) -> Exit
     }
     if jobs.is_empty() {
         println!(
-            "no job of {} keeps a cache: add `cache: true` (or `cache: {{ inputs: [...] }}`) to a job",
+            "no job of {} keeps its result: add `cache: true` (or `cache: {{ inputs: [...] }}`) to a job",
             plan.name
         );
     }

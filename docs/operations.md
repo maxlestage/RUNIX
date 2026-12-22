@@ -25,10 +25,10 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   them). And the key the releases are signed with,
   `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
   makes new signatures, and the old releases then check only with the old public key.
-  And `folders.json`: the archives of the folders jobs keep (`cache: { directories }`),
-  shared between the machines, the three newest of each job and branch; their pieces,
-  and the list of them for each, are in the store with the artifacts, and are not
-  collected while an archive has them.
+  And `folders.json`: the archives of the folders jobs keep (`cache: cargo`, or
+  `cache: { directories }`), shared between the machines, the three newest of each job
+  and branch; their pieces, and the list of them for each, are in the store with the
+  artifacts, and are not collected while an archive has them.
 - **Retention of the folders kept**: an archive of folders no job asked for or kept for
   `--cache-retention` (30 days by default; `never` keeps them) is forgotten. With
   `--cache-quota 5GB`, the archives of a repository take at most that much (a piece

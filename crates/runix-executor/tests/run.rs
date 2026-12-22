@@ -1027,10 +1027,11 @@ fn folders_outside_the_workspace_are_refused_when_the_workflow_is_read() {
         "cache: directories: `~/.cargo` is not a folder of the workspace",
         "cache: key: `../Cargo.lock` is not a file of the project",
         "job `b`: cache: key: names the content of `directories`, which are missing",
-        "job `c`: cache: directories: kept on the machine, not in a container",
     ] {
         assert!(error.contains(said), "{said}\n{error}");
     }
+    // In a container too, they are kept.
+    assert!(!error.contains("job `c`"), "{error}");
     assert!(!error.contains("`target`"), "{error}");
 }
 

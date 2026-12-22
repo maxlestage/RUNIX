@@ -337,6 +337,17 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 say(format!("`{name}` is both a variable and a secret"));
             }
         }
+        if matches!(&job.cache, Some(model::Cache::Tools(tools)) if tools.is_empty()) {
+            say("cache: the list names no tool".into());
+        }
+        for tool in job.cache.iter().flat_map(model::Cache::tools) {
+            if !model::CACHED_TOOLS.contains(&tool.as_str()) {
+                say(format!(
+                    "cache: no tool `{tool}`: those known are {}",
+                    model::CACHED_TOOLS.join(", ")
+                ));
+            }
+        }
         if let Some(model::Cache::Spec(spec)) = &job.cache {
             for pattern in spec.inputs.iter().flatten() {
                 if let Err(e) = trigger::glob(pattern) {
@@ -371,11 +382,8 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     ));
                 }
             }
-            if spec.directories.is_empty() && !spec.key.is_empty() {
+            if spec.directories.is_empty() && spec.tools.is_empty() && !spec.key.is_empty() {
                 say("cache: key: names the content of `directories`, which are missing".into());
-            }
-            if !spec.directories.is_empty() && job.container.is_some() {
-                say("cache: directories: kept on the machine, not in a container".into());
             }
         }
         if id.is_empty()

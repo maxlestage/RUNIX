@@ -115,6 +115,18 @@ pub(crate) fn settle(
 }
 
 impl Checked {
+    /// Whether `path` is one of them.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        path.to_str().is_some_and(|p| self.sources.contains_key(p))
+    }
+
+    /// `path`, when it still has the content and the date (in seconds) of its checkout:
+    /// out of a container, what is on the disk of this machine says nothing.
+    pub(crate) fn same(&self, path: &Path, at: u64, sha256: &str) -> Option<(String, Source)> {
+        let (name, source) = self.sources.get_key_value(path.to_str()?)?;
+        (source.at == at && source.sha256 == sha256).then(|| (name.clone(), source.clone()))
+    }
+
     /// The files no step changed since: what the folders were made from.
     pub(crate) fn unchanged(&self, workdir: &Path) -> Sources {
         self.sources

@@ -108,7 +108,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`), and only while its running jobs leave that much free (`linux-01: 2 of 8 CPUs free, the job asks for 4`): what a job asks for is held until it ends (see [operations](operations.md#agents)); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d`, counted from its first step; the clone of its source may take as long again, and no longer. A step ends with its command: a program it leaves running (`npm start &`) goes on for the next steps, and what it writes is shown for 5 s more (with `resources` or `--isolate`, it is stopped with the step or the job) |
-| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `{ directories: [...], key: [...] }`: folders of its workspace kept from one run to the next on its machine (below) |
+| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `cargo`, or `[cargo, npm]`: what these tools download, and build, is kept from one run to the next. `{ tools: [...], directories: [...], key: [...], inputs: [...] }`: the same tools, other folders of its workspace, and the files their key is made of (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
@@ -234,8 +234,8 @@ its log says which key file changed since; the new key is kept once the job pass
 `key:`, an archive is kept once for each key: name the files that say all there is in the
 folders. Without it, the folders are kept again after each run that changed them (build
 output). The three newest archives of a job stay. A path is relative to the workspace,
-without `..`; a job in a `container:` cannot keep folders. Its steps still run: with
-`directories` alone, its result is not reused (add `inputs` for that).
+without `..`. Its steps still run: with `directories` or `tools` alone, its result is not
+reused (add `inputs` for that).
 
 Only what changed is kept: an archive is cut in pieces by its content, around 1 MB each,
 and a piece is kept once on a machine for all the jobs and branches of a repository,
@@ -298,6 +298,91 @@ The log of each run says what happened: `none kept yet for this job`, `restored 
 3f2a…)`, `no archive of key 9c01…; restored from the newest, of key 3f2a… (changed since:
 Cargo.lock)`, `kept (key 9c01…, 41.2 MB, 1.3 MB of it new)`; and on a server `fetched and
 decrypted, 1.3 MB of it: the rest was here`.
+
+A job in a `container:` keeps its folders too. Its workspace is in the container, not on
+the machine: the folders are put in it before the first step and read from it after the
+last one, once what the steps left running is stopped, and nothing of them is written
+elsewhere on the machine than in the archives. They belong to the user of the image, with
+their dates, their rights and their links. The image is part of the key, and an archive
+is only given to a job in the same image: what was built in one may not run in another.
+With `resources: { disk: ... }`, the folders put back count, as they are written in the
+container.
+
+### Ready-made caches
+
+`cache: cargo` keeps what Cargo downloads and builds, with nothing else to write; a list
+names several tools. A tool that is not known is refused when the workflow is read, with
+the list of those that are.
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    cache: cargo
+    steps:
+      - checkout
+      - run: cargo test --locked
+  site:
+    runner: linux
+    container: node:22
+    cache:
+      tools: [pnpm]
+      directories: [.next/cache]
+      key: [next.config.js]
+    steps:
+      - checkout
+      - run: corepack enable && pnpm install --frozen-lockfile && pnpm build
+```
+
+| Tool | What is kept | Its key | Variables |
+|------|--------------|---------|-----------|
+| `cargo` | the registry and the Git dependencies, and `target` next to each `Cargo.lock` (or next to a `Cargo.toml` that is under none) | `Cargo.lock` | `CARGO_HOME`, `CARGO_INSTALL_ROOT` |
+| `npm` | its cache | `package-lock.json`, `npm-shrinkwrap.json` | `npm_config_cache` |
+| `pnpm` | its store and its cache; the pnpm that Corepack downloads | `pnpm-lock.yaml` | `npm_config_store_dir`, `npm_config_cache_dir`, the same two as `pnpm_config_…` (pnpm 11 and later), `COREPACK_HOME` |
+| `yarn` | its cache; the Yarn that Corepack downloads | `yarn.lock` | `YARN_CACHE_FOLDER` (Yarn 1) or `YARN_GLOBAL_FOLDER` (later ones), `COREPACK_HOME` |
+| `python` | the caches of pip, uv (and of the Pythons it downloads) and Poetry | `requirements*.txt`, `requirements/*.txt`, `uv.lock`, `poetry.lock` | `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_CACHE_DIR`, `POETRY_CACHE_DIR` |
+| `maven` | the local repository, and the Maven that `mvnw` downloads | `pom.xml`, `.mvn/extensions.xml`, `maven-wrapper.properties` | `MAVEN_OPTS` (`-Dmaven.repo.local=…`), `MAVEN_USER_HOME` |
+| `gradle` | its caches, and the Gradle that `gradlew` downloads | `*.gradle`, `*.gradle.kts`, `gradle.lockfile`, `gradle/*.versions.toml`, `gradle-wrapper.properties` | `GRADLE_USER_HOME`, `GRADLE_OPTS` (`-Dorg.gradle.daemon=false`) |
+| `swift` | the `.build` of SwiftPM next to each `Package.resolved` (or `Package.swift`): the dependencies it cloned, and what it built | `Package.resolved` | none |
+
+- **Key.** It is made of all these files in the project, those of its sub-folders too (a
+  monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
+  added to them. They are read, as those of `key:`, in the commit the job runs for,
+  before its first step: a lockfile that a step writes does not count. The lockfiles of
+  npm, pnpm and Yarn say all there is in what is kept: it is kept once for each key. What
+  the other tools keep changes without them (`target`, a plugin of Maven) and is kept
+  again after each run that changed it, only the pieces that changed being added.
+- **Where.** The downloads are in `.runix-cache`, at the root of the workspace, which
+  neither `git status` nor `cargo package` sees. The variables hold absolute paths, given
+  when the job starts: a step may change folder. A step that needs an empty folder (`git
+  clone … .`) finds this one: use `checkout`, or clone in a sub-folder.
+- **Variables of the workflow.** One that the workflow sets in `env:` is not changed: the
+  folder it names is kept instead when it is in the workspace, and the log says so when it
+  is not (``CARGO_HOME is `/root/.cargo`, not a folder of the workspace: not kept``).
+  `MAVEN_OPTS` is kept, and `-Dmaven.repo.local` added to it unless it has one.
+  `CARGO_TARGET_DIR` and `SWIFTPM_BUILD_DIR` say where the build output is.
+- **Settings.** The files of the project (`.cargo/config.toml`, `.npmrc`, `.mvn`,
+  `pip.conf`…) are read as ever; when one of them names a folder too, the tool decides
+  between it and the variable. The settings of the user of the machine that the variables
+  would hide (`config.toml` and `credentials.toml` of Cargo, `gradle.properties` and the
+  init scripts of Gradle) are linked where the tool now looks for them, except for a job
+  kept apart (`runix agent run --isolate`); they are never kept. `cargo install` still
+  installs where it did.
+- **Swift.** SwiftPM refuses what it built in another place. When the workspace is not
+  where the folders were kept (another machine with another temporary folder), its
+  dependencies alone are put back, and the project is built again, without a download.
+- **Gradle.** It is asked to leave no daemon running once its command ends: one would go
+  on writing in the workspace as it is read, then removed. A job with many Gradle commands
+  gets it back with `GRADLE_OPTS: -Dorg.gradle.daemon=true`, and its last step ends it
+  with `gradle --stop`.
+- **pnpm.** npm 11 and later warn that they do not know the variables of pnpm; they still
+  run.
+- `target` holds what each version of the dependencies made, and grows with them: Cargo
+  removes nothing there. `runix cache delete` forgets what a server holds of it.
+
+The log names what is kept and its key: `cache cargo: CARGO_HOME in .runix-cache/cargo,
+target; key: Cargo.lock`. `runix pipeline inspect` prints the same line before anything
+runs.
 
 ### Variables
 
