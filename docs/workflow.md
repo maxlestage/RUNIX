@@ -333,6 +333,15 @@ jobs:
     steps:
       - checkout
       - run: corepack enable && pnpm install --frozen-lockfile && pnpm build
+  script:
+    runner: linux
+    toolchains: { rythme: latest }
+    cache: rythme
+    steps:
+      - checkout
+      - run: rythme install
+      - run: rythme test --format json > tests.json
+      - tests: tests.json
 ```
 
 | Tool | What is kept | Its key | Variables |
