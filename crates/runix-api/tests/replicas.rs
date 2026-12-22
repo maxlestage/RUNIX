@@ -382,6 +382,38 @@ fn a_bucket_stopped_while_jobs_upload_and_download_stops_none() {
 }
 
 #[test]
+fn a_bucket_that_hangs_holds_up_who_needs_it_and_not_the_server() {
+    let Some(two) = two("hangs") else { return };
+    let dir = Folder::new("hangs");
+    let data = dir.0.join("data");
+    let server = two.server(&data, Retention::default());
+    let path = "/registry/maven/g/a/maven-metadata.xml";
+    let key = "registry/maven/g/a/maven-metadata.xml";
+    let metadata = b"<metadata><groupId>g</groupId><artifactId>a</artifactId></metadata>";
+    assert!(matches!(server.put(path, metadata), 200..300));
+    eventually("the replica has it", || {
+        two.replica.object_size(key).unwrap().is_some()
+    });
+    // Read where the folder lacks it, once the bucket no longer answers.
+    std::fs::remove_file(data.join(key)).unwrap();
+    two.first.hang();
+    let (read, longest) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| server.get(path));
+        let mut longest = Duration::ZERO;
+        while !reader.is_finished() {
+            let asked = std::time::Instant::now();
+            assert_eq!(server.get(protocol::PIPELINES).0, 200);
+            longest = longest.max(asked.elapsed());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        (reader.join().unwrap(), longest)
+    });
+    two.first.go_on();
+    assert_eq!(read, (200, metadata.to_vec()));
+    assert!(longest < Duration::from_secs(10), "{longest:?}");
+}
+
+#[test]
 fn a_replica_back_gets_the_files_and_the_deletions_it_missed() {
     let Some(two) = two("missed") else { return };
     let dir = Folder::new("missed");

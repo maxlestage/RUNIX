@@ -849,6 +849,10 @@ struct Server {
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
+    /// Held while a package is published, and while a file that may be replaced is read
+    /// or repaired: a bucket that hangs makes the registries wait, never the state of the
+    /// server. Taken before `inner`.
+    publishing: Mutex<()>,
     /// The schedules of `trigger: cron:`, by repository and branch.
     schedules: std::sync::Mutex<cron::Schedules>,
     /// The folders jobs keep, shared between the machines.
@@ -943,6 +947,7 @@ pub fn router(config: Config) -> Router {
         upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
         layers: Default::default(),
         registry_files,
+        publishing: Mutex::default(),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         external: external::Vault::from_env(),
         schedules: Default::default(),
@@ -1210,6 +1215,7 @@ async fn open_with(
         upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
         layers: Default::default(),
         registry_files,
+        publishing: Mutex::default(),
         vault,
         external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),

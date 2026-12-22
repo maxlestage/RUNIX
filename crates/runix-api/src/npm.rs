@@ -169,8 +169,11 @@ async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response
         Ok(a) => a,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let mut inner = server.inner.lock().await;
-    if inner
+    let _alone = server.publishing.lock().await;
+    if server
+        .inner
+        .lock()
+        .await
         .npm
         .iter()
         .any(|p| p.name == accepted.name && p.versions.contains_key(&accepted.version))
@@ -190,6 +193,7 @@ async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response
             format!("the tarball cannot be kept: {e}"),
         );
     }
+    let mut inner = server.inner.lock().await;
     let at = match inner.npm.iter().position(|p| p.name == accepted.name) {
         Some(at) => at,
         None => {

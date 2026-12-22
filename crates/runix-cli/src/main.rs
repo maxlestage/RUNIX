@@ -1424,7 +1424,6 @@ pub(crate) enum ReleaseCommand {
     },
 }
 
-/// What makes an environment a template of previews.
 /// Where the files of a server are kept beside its folder.
 #[derive(clap::Args, Clone, Debug, Default)]
 struct Buckets {
@@ -1507,6 +1506,7 @@ impl Buckets {
     }
 }
 
+/// What makes an environment a template of previews.
 #[derive(clap::Args)]
 pub(crate) struct PreviewArgs {
     /// Makes it a template of previews, one per pull request whose pipeline

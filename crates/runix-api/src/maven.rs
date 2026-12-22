@@ -113,6 +113,11 @@ pub(crate) async fn any(
 
 async fn fetch(server: &Shared, path: &str, kind: &Kind, head: bool) -> Response {
     let found = |inner: &crate::Inner, p: &str| inner.maven.get(p).cloned();
+    // Its metadata may be replaced: not while it is read.
+    let _unchanged = match kind {
+        Kind::Metadata if !head => Some(server.publishing.lock().await),
+        _ => None,
+    };
     let inner = server.inner.lock().await;
     if let Kind::Checksum { of, algorithm } = kind {
         return match found(&inner, of) {
@@ -127,8 +132,7 @@ async fn fetch(server: &Shared, path: &str, kind: &Kind, head: bool) -> Response
     let Some(file) = found(&inner, path) else {
         return error(StatusCode::NOT_FOUND, format!("{path} is not here"));
     };
-    // Its metadata may be replaced: not while it is read.
-    let _unchanged = matches!(kind, Kind::Metadata).then_some(inner);
+    drop(inner);
     let content_type = if path.ends_with(".pom") || path.ends_with(".xml") {
         "text/xml"
     } else {
@@ -233,8 +237,9 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
             return error(status, why);
         }
     };
-    let mut inner = server.inner.lock().await;
-    if let (Kind::File { .. }, Some(known)) = (kind, inner.maven.get(path)) {
+    let _alone = server.publishing.lock().await;
+    let known = server.inner.lock().await.maven.get(path).cloned();
+    if let (Kind::File { .. }, Some(known)) = (kind, known) {
         let _ = tokio::fs::remove_file(&part).await;
         // A deploy retried sends the same bytes: taken, nothing changes.
         return if known.checksums.sha256 == checksums.sha256 {
@@ -260,6 +265,7 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
             format!("the file cannot be kept: {e}"),
         );
     }
+    let mut inner = server.inner.lock().await;
     let stored = Stored {
         path: path.to_owned(),
         size,

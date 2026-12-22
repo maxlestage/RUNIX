@@ -116,6 +116,9 @@ pub(crate) struct Kept {
     entries: Vec<Entry>,
 }
 
+/// The pieces looked at together when an archive is kept.
+const TOGETHER: usize = 16;
+
 /// The most bytes of a list of pieces.
 const LIST: u64 = 64 << 20;
 
@@ -498,31 +501,63 @@ fn pieces_sent(
                 "the folders are kept in pieces: this file is not the list of them (an agent of an older version?)",
             )
         })?;
-    let mut seen = HashSet::new();
-    for piece in pieces.iter().filter(|p| seen.insert(p.sha256.as_str())) {
+    let look = |piece: &SealedPiece| {
         if store.size(&piece.sha256) != Some(piece.size) {
             return Err(not_sent(format!("a piece, {},", piece.sha256)));
         }
         if known.contains(&piece.sha256) {
-            continue;
+            return Ok(());
         }
-        let mut head = [0; MAGIC.len()];
-        let encrypted = store
+        let mut file = store
             .checked(&piece.sha256)
             .and_then(std::fs::File::open)
-            .and_then(|mut file| file.read_exact(&mut head))
-            .is_ok_and(|()| head == MAGIC);
-        if !encrypted {
-            return Err(refuse(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "the folders are kept encrypted with the key of their repository: the piece {} is not",
-                    piece.sha256
-                ),
-            ));
+            .map_err(|e| match e.kind() {
+                // Its copies, which it was not asked for, are all damaged.
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => {
+                    not_sent(format!("a piece, {},", piece.sha256))
+                }
+                _ => refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            })?;
+        let mut head = [0; MAGIC.len()];
+        if file.read_exact(&mut head).is_ok() && head == MAGIC {
+            return Ok(());
         }
+        Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "the folders are kept encrypted with the key of their repository: the piece {} is not",
+                piece.sha256
+            ),
+        ))
+    };
+    let mut seen = HashSet::new();
+    let each: Vec<&SealedPiece> = pieces
+        .iter()
+        .filter(|p| seen.insert(p.sha256.as_str()))
+        .collect();
+    // Every one looked at, whatever the first says: the agent is asked for all those that
+    // are damaged at once.
+    let refused = std::thread::scope(|scope| {
+        let look = &look;
+        let looks: Vec<_> = each
+            .chunks(each.len().div_ceil(TOGETHER).max(1))
+            .map(|some| {
+                scope.spawn(move || {
+                    let refused = some.iter().filter_map(|piece| look(piece).err());
+                    refused.collect::<Vec<Refusal>>().into_iter().next()
+                })
+            })
+            .collect();
+        let stopped = || refuse(StatusCode::INTERNAL_SERVER_ERROR, "the look stopped");
+        let refused = looks
+            .into_iter()
+            .filter_map(|l| l.join().unwrap_or_else(|_| Some(stopped())));
+        refused.collect::<Vec<Refusal>>().into_iter().next()
+    });
+    match refused {
+        Some(refusal) => Err(refusal),
+        None => Ok(pieces),
     }
-    Ok(pieces)
 }
 
 /// `POST /api/v1/agents/jobs/{pipeline}/{job}/folders`.

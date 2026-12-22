@@ -108,10 +108,10 @@ impl Mirror {
     /// The content of a kept file, checked against the digest a registry recorded of it.
     pub fn read_checked(&self, relative: &str, digest: Recorded) -> io::Result<Vec<u8>> {
         let object = self.object(relative, digest, None)?;
-        match fs::read(&object.path) {
-            Ok(bytes) if object.digest.holds(&bytes) => return Ok(bytes),
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+        if let Ok(bytes) = fs::read(&object.path)
+            && object.digest.holds(&bytes)
+        {
+            return Ok(bytes);
         }
         fs::read(self.sound(relative, &object)?)
     }

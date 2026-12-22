@@ -1007,8 +1007,9 @@ fn size(bytes: u64) -> String {
 }
 
 /// The bucket where the artifacts are also kept, and each of its replicas: it exists, the
-/// keys may use it (the file just written goes there too), and it takes what it lacks.
-async fn storage(server: &crate::Server) -> Vec<Check> {
+/// keys may use it (the file just written goes there too), and it takes what it lacks:
+/// how many files each was `behind`.
+async fn storage(server: &crate::Server, behind: &[usize]) -> Vec<Check> {
     let copies = server.store.copies().clone();
     if copies.is_empty() {
         return Vec::new();
@@ -1032,9 +1033,9 @@ async fn storage(server: &crate::Server) -> Vec<Check> {
                 (Some(Err(e)), _) => (false, format!("{what} {url}: {e}")),
                 (None, _) => (false, format!("{what} {url}: not asked")),
             };
-            if place.behind > 0 {
-                let files = if place.behind == 1 { "file" } else { "files" };
-                detail.push_str(&format!(", {} {files} behind", place.behind));
+            if let Some(&behind) = behind.get(at).filter(|n| **n > 0) {
+                let files = if behind == 1 { "file" } else { "files" };
+                detail.push_str(&format!(", {behind} {files} behind"));
             }
             Check {
                 service,
@@ -1075,6 +1076,14 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
             },
         },
     });
+    // Before the file below, which the replicas are not sent yet.
+    let behind: Vec<usize> = server
+        .store
+        .copies()
+        .places()
+        .iter()
+        .map(|p| p.behind)
+        .collect();
     // The artifact store: a small file written, then read back and checked.
     let store = server.store.clone();
     let written = tokio::task::spawn_blocking(move || {
@@ -1103,7 +1112,7 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
             detail: e.to_string(),
         },
     });
-    checks.extend(storage(server).await);
+    checks.extend(storage(server, &behind).await);
     // The disk of the data of the server: room left to write.
     let data = server.config.data.clone();
     let disk = tokio::task::spawn_blocking(move || runix_runner_agent::system::disk(&data))

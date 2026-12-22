@@ -308,7 +308,13 @@ fn complete(output: &Path, copies: &Copies) -> std::io::Result<(u64, u64, Vec<St
         .listed("blobs/")
         .and_then(|blobs| Ok((blobs, copies.listed("registry/")?)));
     let (blobs, packages) = match listed {
-        Ok(listed) => listed,
+        Ok(((blobs, silent), (packages, _))) => {
+            // It may have files the others do not have yet.
+            for place in silent {
+                lacking.push(format!("the files only this place has, if any: {place}"));
+            }
+            (blobs, packages)
+        }
         Err(e) => {
             lacking.push(format!(
                 "the files the folder lacks, if any: no bucket answers ({e})"
@@ -544,7 +550,7 @@ fn ready(dir: &Path, data: &Path, copies: &Copies, now: u64) -> Result<(), Strin
     let away: u64 = ["blobs/", "registry/"]
         .into_iter()
         .filter_map(|prefix| copies.listed(prefix).ok())
-        .flatten()
+        .flat_map(|(listed, _)| listed)
         .filter(|(key, _)| in_folder(data, key).is_some_and(|path| !path.exists()))
         .map(|(_, size)| size)
         .sum();

@@ -282,9 +282,9 @@ async fn upload(
             format!("the file is {sha256}, not the {claimed} it was sent with"),
         );
     }
-    let mut inner = server.inner.lock().await;
+    let _alone = server.publishing.lock().await;
     // Another upload of the same file may have finished meanwhile.
-    if exists(&inner.generic) {
+    if exists(&server.inner.lock().await.generic) {
         let _ = tokio::fs::remove_file(&part).await;
         return taken(&package, &version, &file);
     }
@@ -302,6 +302,7 @@ async fn upload(
             format!("the file cannot be kept: {e}"),
         );
     }
+    let mut inner = server.inner.lock().await;
     let stored = Stored {
         package,
         version,

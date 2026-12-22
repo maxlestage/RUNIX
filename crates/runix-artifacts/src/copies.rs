@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest as _, Sha256, Sha512};
 
-use crate::bucket::{Bucket, Content, Listed, Usage, silent};
+use crate::bucket::{Bucket, Content, Listed, Usage, failed, silent};
 
 /// What a file must be, whoever gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,10 +130,12 @@ pub struct Pace<'a> {
 pub enum State {
     Sound,
     Missing,
-    /// What its content is instead.
+    /// What is wrong with it: its content, or that its place, which answers, never gives it.
     Damaged(String),
     /// Its place did not say: why.
     Silent(String),
+    /// Its place answered, but did not give it whole this time: why.
+    Unread(String),
 }
 
 /// What became of a file once each of its copies was read.
@@ -176,8 +179,11 @@ struct Place {
 struct Waiting {
     /// Why it did not answer the last time it was asked something, if it did not.
     down: Option<String>,
-    /// Why it did not take the last file it was sent, if it did not.
-    refused: Option<String>,
+    /// Why it did not take files it was sent and is still to be sent, by key.
+    refused: BTreeMap<String, String>,
+    /// The last key of its list it was sent: the next ones come first, so that those it
+    /// refuses hold no other back.
+    last: String,
     /// The files to send it, by key, and whether it is sent them even if it has one of
     /// that size.
     files: BTreeMap<String, (Object, bool)>,
@@ -197,7 +203,7 @@ pub struct PlaceView {
     pub behind: usize,
     /// Why it did not answer the last time, if it did not.
     pub down: Option<String>,
-    /// Why it did not take the last file it was sent, if it did not.
+    /// Why it did not take a file it was sent and still lacks, if there is one.
     pub refused: Option<String>,
 }
 
@@ -232,6 +238,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// The waits before a place that did not answer, or did not take a file, is tried again.
 const FIRST: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(30);
+/// The waits before a file is asked again of a place that answers but did not give it: a
+/// place under load gives it then, one whose disk damaged it never does.
+const AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -343,6 +352,12 @@ fn read_through(
     }
 }
 
+/// Whether the disk cannot give back what was written there (`EIO`; a bad checksum, on
+/// Windows): the file is damaged, whatever its content was.
+fn unreadable(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(if cfg!(windows) { 23 } else { 5 })
+}
+
 /// Which side of a copy failed.
 enum Through {
     Read(io::Error),
@@ -389,7 +404,9 @@ impl Copies {
     /// used since it was noted: what each lacks is to be found again.
     pub fn afresh(&self) {
         for place in &self.0.places {
-            lock(&place.state).files.clear();
+            let mut state = lock(&place.state);
+            state.files.clear();
+            state.refused.clear();
         }
         self.0.uneven.store(true, Ordering::Relaxed);
     }
@@ -414,7 +431,7 @@ impl Copies {
                 usage: place.bucket.usage(),
                 behind: state.files.len() + state.sending.len(),
                 down: state.down.clone(),
-                refused: state.refused.clone(),
+                refused: state.refused.values().next().cloned(),
             }
         };
         self.0.places.iter().map(view).collect()
@@ -465,6 +482,9 @@ impl Copies {
     }
 
     /// Asks a place something, and remembers whether it answered.
+    ///
+    /// A store says it failed (HTTP 5xx) of one object its disk damaged as it does of
+    /// everything when it cannot work: it is down only if it does not say it is there.
     fn ask<T>(&self, at: usize, what: impl FnOnce(&Bucket) -> io::Result<T>) -> io::Result<T> {
         let place = &self.0.places[at];
         let answer = what(&place.bucket);
@@ -473,9 +493,13 @@ impl Copies {
     }
 
     fn answered(&self, at: usize, failed: Option<&io::Error>) {
-        let mut state = lock(&self.0.places[at].state);
+        let place = &self.0.places[at];
+        let away = failed.is_some_and(|e| {
+            silent(e) && !(crate::bucket::failed(e) && place.bucket.check().is_ok())
+        });
+        let mut state = lock(&place.state);
         match failed {
-            Some(e) if silent(e) => state.down = Some(e.to_string()),
+            Some(e) if away => state.down = Some(e.to_string()),
             _ if state.down.take().is_some() => {
                 // What it missed meanwhile may not be in its list.
                 self.0.uneven.store(true, Ordering::Relaxed);
@@ -523,8 +547,7 @@ impl Copies {
         let size = fs::metadata(&object.path)?.len();
         let mut refused: Vec<(usize, io::Error)> = Vec::new();
         for at in self.order() {
-            let has = |b: &Bucket| Ok(!anew && b.object_size(&object.key)? == Some(size));
-            let taken = self.ask(at, has).and_then(|has| {
+            let taken = self.holds(at, object, size, anew).and_then(|has| {
                 if !has {
                     self.ask(at, |b| b.put_object(&object.key, &object.path))?;
                 }
@@ -550,6 +573,19 @@ impl Copies {
             })
             .collect();
         Err(io::Error::other(said.join("; ")))
+    }
+
+    /// Whether a place has a copy of that size, which need not be sent; never `anew`. One
+    /// it has but cannot tell of is sent again.
+    fn holds(&self, at: usize, object: &Object, size: u64, anew: bool) -> io::Result<bool> {
+        if anew {
+            return Ok(false);
+        }
+        match self.ask(at, |b| b.object_size(&object.key)) {
+            Ok(there) => Ok(there == Some(size)),
+            Err(e) if failed(&e) && !self.down(at) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the first place that answers has that object: what a replica has and the
@@ -592,10 +628,11 @@ impl Copies {
     }
 
     /// The objects whose key starts with `prefix`, in every place that answers, with their
-    /// size. An error when none does.
-    pub fn listed(&self, prefix: &str) -> io::Result<BTreeMap<String, u64>> {
+    /// size; and the places that do not, with why. An error when none does.
+    pub fn listed(&self, prefix: &str) -> io::Result<(BTreeMap<String, u64>, Vec<String>)> {
         let mut out = BTreeMap::new();
         let mut failed = None;
+        let mut away = Vec::new();
         let mut answered = self.is_empty();
         for at in self.order() {
             match self.ask(at, |b| b.objects(prefix)) {
@@ -604,13 +641,15 @@ impl Copies {
                     out.extend(listed.into_iter().map(|o| (o.key, o.size)));
                 }
                 Err(e) => {
+                    let place = &self.0.places[at];
+                    away.push(format!("{} {}: {e}", place.name, place.bucket.url()));
                     failed.get_or_insert(e);
                 }
             }
         }
         match failed {
             Some(e) if !answered => Err(e),
-            _ => Ok(out),
+            _ => Ok((out, away)),
         }
     }
 
@@ -622,6 +661,7 @@ impl Copies {
         for (at, place) in self.0.places.iter().enumerate() {
             let mut state = lock(&place.state);
             state.files.remove(key);
+            state.refused.remove(key);
             if state.sending.contains(key) {
                 state.removed.insert(key.to_owned());
             }
@@ -657,6 +697,16 @@ impl Copies {
         lock(&self.0.lost).insert(object.key.clone(), lost);
     }
 
+    /// Whether a file said lost has a sound copy in the folder after all, received since;
+    /// it is then lost no more.
+    pub fn found(&self, object: &Object) -> bool {
+        let sound = matches!(self.here(object, &FREELY), Ok(State::Sound));
+        if sound {
+            self.forget(&object.key);
+        }
+        sound
+    }
+
     pub fn forget(&self, key: &str) {
         lock(&self.0.lost).remove(key);
     }
@@ -685,7 +735,13 @@ impl Copies {
         self.reads(FOLDER);
         match read_through(&mut file, &object.digest, pace, &mut io::sink()) {
             Ok(actual) if object.digest.is(&actual) => Ok(State::Sound),
-            Ok(actual) => Ok(State::Damaged(actual)),
+            Ok(actual) => Ok(State::Damaged(format!(
+                "its content now has the {} {actual}",
+                object.digest.name()
+            ))),
+            Err(Through::Read(e)) if unreadable(&e) => {
+                Ok(State::Damaged(format!("it cannot be read: {e}")))
+            }
             Err(Through::Read(e) | Through::Write(e)) => Err(e),
         }
     }
@@ -694,11 +750,47 @@ impl Copies {
         *lock(&self.0.checked).entry(place.to_owned()).or_default() += 1;
     }
 
-    /// The copy in a place.
-    fn there(&self, at: usize, object: &Object, pace: &Pace) -> io::Result<State> {
+    /// The copy in a place. One its place does not give though it answers is asked again
+    /// after each of these waits, then taken for damaged: a store checks what its disk
+    /// holds, and says it failed, or stops in the middle, rather than give another content.
+    fn there(
+        &self,
+        at: usize,
+        object: &Object,
+        pace: &Pace,
+        waits: &[Duration],
+    ) -> io::Result<State> {
+        let mut state = self.once(at, object, pace)?;
+        for wait in waits {
+            if !matches!(state, State::Unread(_)) {
+                return Ok(state);
+            }
+            let until = Instant::now() + *wait;
+            while Instant::now() < until {
+                if (pace.stop)() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                std::thread::sleep(TICK);
+            }
+            state = self.once(at, object, pace)?;
+        }
+        Ok(match state {
+            State::Unread(why) if self.ask(at, Bucket::check).is_ok() => State::Damaged(why),
+            State::Unread(why) => State::Silent(why),
+            state => state,
+        })
+    }
+
+    /// The copy in a place, as it gives it this time. One that is down is not asked: a
+    /// store is not read file after file through one that lets each wait.
+    fn once(&self, at: usize, object: &Object, pace: &Pace) -> io::Result<State> {
+        if let Some(why) = &lock(&self.0.places[at].state).down {
+            return Ok(State::Silent(why.clone()));
+        }
         let content = match self.ask(at, |b| b.content(&object.key)) {
             Ok(Some((_, content))) => content,
             Ok(None) => return Ok(State::Missing),
+            Err(e) if failed(&e) && !self.down(at) => return Ok(State::Unread(e.to_string())),
             Err(e) => return Ok(State::Silent(e.to_string())),
         };
         self.reads(&self.0.places[at].name);
@@ -707,16 +799,18 @@ impl Copies {
             Ok(actual) if object.digest.is(&actual) => Ok(State::Sound),
             Ok(actual) => Ok(State::Damaged(actual)),
             Err(Through::Read(e) | Through::Write(e)) if (pace.stop)() => Err(e),
-            Err(Through::Read(e) | Through::Write(e)) => Ok(State::Silent(e.to_string())),
+            Err(Through::Read(e) | Through::Write(e)) => Ok(State::Unread(e.to_string())),
         }
     }
 
     /// Fetches a file into the folder, from the first place that gives a sound copy of
     /// it: checked before it takes its place there. The places asked before, which lack
-    /// it or hold it damaged, are sent it.
+    /// it, hold it damaged or did not give it, are sent it.
     pub(crate) fn fetch(&self, object: &Object) -> io::Result<()> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         let (mut lacking, mut damaged) = (Vec::new(), None);
+        // Those that did not give it though they answer; whether others did not answer.
+        let (mut unread, mut silent) = (Vec::new(), false);
         let mut away = None;
         for at in self.order() {
             let place = &self.0.places[at];
@@ -729,6 +823,10 @@ impl Copies {
                     continue;
                 }
                 Err(e) => {
+                    match failed(&e) && !self.down(at) {
+                        true => unread.push(at),
+                        false => silent = true,
+                    }
                     away.get_or_insert(said(&e));
                     continue;
                 }
@@ -757,7 +855,7 @@ impl Copies {
                         return Err(e);
                     }
                     lock(&self.0.lost).remove(&object.key);
-                    for at in lacking {
+                    for at in lacking.into_iter().chain(unread) {
                         self.owes(at, object, true);
                     }
                     return Ok(());
@@ -771,6 +869,7 @@ impl Copies {
                     ));
                 }
                 Err(Through::Read(e)) => {
+                    unread.push(at);
                     away.get_or_insert(said(&e));
                 }
                 Err(Through::Write(e)) => {
@@ -779,6 +878,18 @@ impl Copies {
                 }
             }
             let _ = fs::remove_file(&part);
+        }
+        // Those that never give it hold it damaged.
+        let never = |at: &usize| {
+            let state = self.there(*at, object, &FREELY, &AGAIN);
+            matches!(state, Ok(State::Damaged(_) | State::Missing))
+        };
+        if let Some(why) = &away
+            && !silent
+            && unread.iter().all(never)
+        {
+            damaged.get_or_insert(format!("damaged: {why}"));
+            away = None;
         }
         Err(match (away, damaged) {
             // It may have a sound one.
@@ -794,7 +905,7 @@ impl Copies {
     /// error when a place that may have it does not answer.
     pub fn checked(&self, object: &Object) -> io::Result<PathBuf> {
         let damaged = match self.here(object, &FREELY)? {
-            State::Damaged(actual) => Some(actual),
+            State::Damaged(why) => Some(why),
             State::Missing => None,
             _ => {
                 lock(&self.0.lost).remove(&object.key);
@@ -811,13 +922,9 @@ impl Copies {
             Err(e) => e,
         };
         let e = match (e.kind(), damaged) {
-            (io::ErrorKind::NotFound, Some(actual)) => io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "damaged: its content now has the {} {actual}",
-                    object.digest.name()
-                ),
-            ),
+            (io::ErrorKind::NotFound, Some(why)) => {
+                io::Error::new(io::ErrorKind::InvalidData, format!("damaged: {why}"))
+            }
             _ => e,
         };
         if matches!(
@@ -831,12 +938,12 @@ impl Copies {
 
     /// Copies a file to a place, unless it has one of that size and is not sent it `anew`.
     fn even(&self, object: &Object, anew: bool, to: usize) -> Result<(), NotCopied> {
-        if !anew && let Ok(here) = fs::metadata(&object.path) {
-            match self.ask(to, |b| b.object_size(&object.key)) {
-                Ok(there) if there == Some(here.len()) => return Ok(()),
-                Ok(_) => {}
-                Err(e) => return Err(NotCopied::There(e)),
-            }
+        if let Ok(here) = fs::metadata(&object.path)
+            && self
+                .holds(to, object, here.len(), anew)
+                .map_err(NotCopied::There)?
+        {
+            return Ok(());
         }
         self.copy(object, to)
     }
@@ -937,7 +1044,17 @@ impl Copies {
         };
         let mut states = vec![(None, here)];
         for at in 0..self.len() {
-            states.push((Some(at), self.there(at, object, pace)?));
+            states.push((Some(at), self.once(at, object, pace)?));
+        }
+        // With a sound copy, one taken for damaged too soon is only sent again.
+        let waits = match states.iter().any(|(_, s)| *s == State::Sound) {
+            true => &[Duration::ZERO][..],
+            false => &AGAIN,
+        };
+        for (at, state) in &mut states {
+            if let (Some(at), State::Unread(_)) = (at, &state) {
+                *state = self.there(*at, object, pace, waits)?;
+            }
         }
         let word = |state: &State| match state {
             State::Damaged(_) => "damaged",
@@ -957,7 +1074,9 @@ impl Copies {
             match state {
                 State::Sound => {}
                 State::Missing if at.is_none() && !self.is_empty() => {}
-                State::Silent(why) => out.unrepaired.push((name(at), why.clone())),
+                State::Silent(why) | State::Unread(why) => {
+                    out.unrepaired.push((name(at), why.clone()));
+                }
                 _ if !some_sound || !repair => {
                     out.unrepaired.push((name(at), word(state).to_owned()));
                 }
@@ -1002,8 +1121,8 @@ impl Copies {
     }
 
     /// Sends a place the files it lacks as they come to its list, until told to stop.
-    /// One that does not answer, or does not take a file, is tried again a second later,
-    /// then less and less often, thirty seconds apart at most.
+    /// One that does not answer, or takes none of some files, is tried again a second
+    /// later, then less and less often, thirty seconds apart at most.
     pub fn serve(&self, to: usize, stop: &dyn Fn() -> bool) {
         let (mut wait, mut next) = (FIRST, Instant::now());
         while !stop() {
@@ -1011,35 +1130,41 @@ impl Copies {
             if Instant::now() < next {
                 continue;
             }
-            let failed = if self.down(to) {
-                self.ask(to, Bucket::check).is_err()
+            // One that answers but refuses what it is sent waits as long.
+            let (failed, sent) = if self.down(to) {
+                (self.ask(to, Bucket::check).is_err(), false)
             } else {
                 match self.send_some(to) {
                     None => continue,
-                    Some(all) => !all,
+                    Some(some) => (!some, some),
                 }
             };
             if failed {
                 next = Instant::now() + wait;
                 wait = (wait * 2).min(LONGEST);
-            } else if !self.down(to) && lock(&self.0.places[to].state).refused.is_none() {
+            } else if sent {
                 wait = FIRST;
             }
         }
     }
 
-    /// Sends a place the first files of its list, several at once; whether it took them
-    /// all, none when it has them all.
+    /// Sends a place the next files of its list, several at once; whether it took one at
+    /// least (or none was to be sent after all), none when its list is empty.
     fn send_some(&self, to: usize) -> Option<bool> {
         let place = &self.0.places[to];
         let some: Vec<(Object, bool)> = {
             let mut state = lock(&place.state);
+            let after = (Bound::Excluded(state.last.clone()), Bound::Unbounded);
+            let next = state.files.range::<String, _>(after).map(|(key, _)| key);
+            let mut keys: Vec<String> = next.take(TOGETHER).cloned().collect();
+            if keys.is_empty() {
+                keys = state.files.keys().take(TOGETHER).cloned().collect();
+            }
+            state.last = keys.last().cloned().unwrap_or_default();
             let mut some = Vec::new();
-            while some.len() < TOGETHER
-                && let Some((key, file)) = state.files.pop_first()
-            {
+            for key in keys {
+                some.extend(state.files.remove(&key));
                 state.sending.insert(key);
-                some.push(file);
             }
             some
         };
@@ -1059,18 +1184,20 @@ impl Copies {
                 })
                 .collect()
         });
-        let mut all = true;
+        let mut taken = false;
         for ((object, anew), copied) in some.into_iter().zip(copied) {
             let mut state = lock(&place.state);
             state.sending.remove(&object.key);
             let removed = state.removed.remove(&object.key);
             match copied {
-                Ok(()) => state.refused = None,
+                Ok(()) => {
+                    taken = true;
+                    state.refused.remove(&object.key);
+                }
                 Err(NotCopied::There(e)) => {
-                    all = false;
-                    state.refused = Some(e.to_string());
                     // Unless it was removed, or received again, meanwhile.
                     if !removed {
+                        state.refused.insert(object.key.clone(), e.to_string());
                         state
                             .files
                             .entry(object.key.clone())
@@ -1080,6 +1207,8 @@ impl Copies {
                 }
                 // Found again when the places are compared, as long as it is used.
                 Err(NotCopied::NoSource { certain, why }) => {
+                    taken = true;
+                    state.refused.remove(&object.key);
                     if certain && !removed {
                         drop(state);
                         self.lose(&object, &why);
@@ -1092,7 +1221,7 @@ impl Copies {
                 let _ = self.ask(to, |b| b.delete_object(&object.key));
             }
         }
-        Some(all)
+        Some(taken)
     }
 
     /// Whether a place may lack files that nothing says it lacks (asked once: the answer
@@ -1163,7 +1292,7 @@ impl Copies {
                     Some(copy) if differ => {
                         let seen = (at, copy.key.clone(), copy.etag.clone());
                         !known.contains(&seen)
-                            && match self.there(at, object, &FREELY) {
+                            && match self.there(at, object, &FREELY, &AGAIN) {
                                 Ok(State::Sound) => {
                                     known.insert(seen);
                                     false

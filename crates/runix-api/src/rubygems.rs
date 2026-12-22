@@ -181,8 +181,10 @@ pub(crate) async fn push(
     };
     let file = gem.file_name();
     let object = crate::guard::Object(format!("gem {}", gem.full_name()));
-    let mut inner = server.inner.lock().await;
-    let mut response = if inner.gems.iter().any(|g| g.file_name() == file) {
+    let _alone = server.publishing.lock().await;
+    let known = |inner: &crate::Inner| inner.gems.iter().any(|g| g.file_name() == file);
+    let known = known(&*server.inner.lock().await);
+    let mut response = if known {
         // As rubygems.org says it.
         error(
             StatusCode::CONFLICT,
@@ -209,7 +211,7 @@ pub(crate) async fn push(
                 "Successfully registered gem: {} ({})\n",
                 gem.name, gem.version
             );
-            inner.gems.push(gem);
+            server.inner.lock().await.gems.push(gem);
             (StatusCode::OK, message).into_response()
         }
     };

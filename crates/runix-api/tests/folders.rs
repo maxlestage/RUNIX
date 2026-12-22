@@ -697,7 +697,8 @@ fn folders_unused_for_longer_than_the_retention_are_forgotten() {
 
 #[test]
 fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
-    let server = start(temp("sealed-data"));
+    let data = temp("sealed-data");
+    let server = start(data.clone());
     let (repo, commit) = quota_repo("sealed-repo");
     let id = submit_text(&server, &repo, &commit, "main", workflow(&[("a", 1_000)]));
     let work = temp("sealed-work");
@@ -772,12 +773,48 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
             assignment.task,
             &protocol::FolderArchive {
                 sha256: clear.clone(),
-                ..archive
+                ..archive.clone()
             },
         )
         .unwrap_err()
         .to_string();
     assert!(refused.contains("not the list of them"), "{refused}");
+    // Pieces the server still had, each damaged since: asked for again, all at once, as
+    // if they had not been sent.
+    let pieces: Vec<Vec<u8>> = (0..20u8).map(|i| sealer.seal(&[i; 9]).unwrap()).collect();
+    let sha256s: Vec<String> = pieces
+        .iter()
+        .map(|p| runix_artifacts::sha256_of_bytes(p))
+        .collect();
+    let list: Vec<protocol::SealedPiece> = (pieces.iter().zip(&sha256s).enumerate())
+        .map(|(i, (piece, sha256))| protocol::SealedPiece {
+            name: sealer.name(&i.to_string()),
+            sha256: sha256.clone(),
+            size: piece.len() as u64,
+        })
+        .collect();
+    let list = serde_json::to_vec(&list).unwrap();
+    let several = protocol::FolderArchive {
+        sha256: runix_artifacts::sha256_of_bytes(&list),
+        ..archive.clone()
+    };
+    agent.upload_bytes(&several.sha256, list).unwrap();
+    let send = || {
+        for (piece, sha256) in pieces.iter().zip(&sha256s) {
+            agent.upload_bytes(sha256, piece.clone()).unwrap();
+        }
+    };
+    send();
+    for (piece, sha256) in pieces.iter().zip(&sha256s) {
+        let file = data.join("artifacts/blobs").join(&sha256[..2]).join(sha256);
+        std::fs::write(file, vec![b'x'; piece.len()]).unwrap();
+    }
+    assert!(agent.missing(&sha256s).unwrap().is_empty());
+    let refused = agent.keep_folders(assignment.task, &several).unwrap_err();
+    assert!(refused.to_string().contains("refused (409)"), "{refused}");
+    assert_eq!(agent.missing(&sha256s).unwrap().len(), sha256s.len());
+    send();
+    agent.keep_folders(assignment.task, &several).unwrap();
     // Encrypted with the key of its repository: kept, and found again.
     let sealed = sealer.seal(b"the content").unwrap();
     let (sha256, archive, kept) = keep(&sealed, true);
@@ -801,6 +838,7 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("refused (404)"), "{refused}");
+    let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(work);
     let _ = std::fs::remove_dir_all(repo);
 }

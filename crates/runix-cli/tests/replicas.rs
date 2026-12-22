@@ -266,6 +266,12 @@ fn a_server_killed_while_a_replica_is_behind_forgets_no_file() {
     command.arg("--output").arg(&backup);
     let (ok, text) = said(places.of(&mut command));
     assert!(ok && text.contains("3 files"), "{text}");
+    // The bucket may have had some the replica has not: said.
+    assert!(
+        text.contains("it lacks the files only this place has, if any: bucket http"),
+        "{text}"
+    );
+    places.silent_on_keys(&text);
     assert_eq!(
         std::fs::read(backup.join("data").join(key("c"))).unwrap(),
         large

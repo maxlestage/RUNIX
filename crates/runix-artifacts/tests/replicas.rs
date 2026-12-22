@@ -322,3 +322,135 @@ fn the_files_of_the_registries_have_their_copies_too() {
         bucket.object_size(&layer_key).unwrap().is_some()
     });
 }
+
+#[test]
+fn an_object_a_store_can_no_longer_read_is_damaged_and_the_store_not_down() {
+    let Some([first, second]) = two("rot") else {
+        return;
+    };
+    let (bucket, replica) = (first.bucket(BUCKET), second.bucket(BUCKET));
+    let folder = Folder::new("rot");
+    let copies = Copies::new(bucket.clone(), vec![replica.clone()]);
+    let store = Store::new(&folder.0).with_bucket(copies.clone());
+    let _serving = Serving::of(&copies);
+    // One a store keeps beside what it knows of it, one in a file of its own.
+    for body in [b"a small one".to_vec(), b"a larger one ".repeat(100_000)] {
+        let sha = sha256_of_bytes(&body);
+        let object = store.object(&sha, None);
+        store.put(&sha, &body).unwrap();
+        eventually("the replica has it", || has(&replica, &sha));
+        let examine = |repair| copies.examine(&object, repair, &FREELY).unwrap();
+        let sound = || examine(false).unrepaired.is_empty();
+        assert!(sound());
+        // A store may give it from its memory for a moment.
+        let rot = |places: &[(&Rustfs, &str)]| {
+            for (place, _) in places {
+                place.rot(BUCKET, &blob(&sha));
+            }
+            let said: Vec<(String, String)> = places
+                .iter()
+                .map(|(_, name)| ((*name).to_owned(), "damaged".to_owned()))
+                .collect();
+            eventually("it is seen", || examine(false).unrepaired == said);
+        };
+
+        // Found, then put back.
+        rot(&[(&first, "bucket")]);
+        assert!(copies.places().iter().all(|p| p.down.is_none()));
+        assert_eq!(examine(true).repaired, [("bucket".to_owned(), "damaged")]);
+        assert!(sound());
+
+        // Read: the replica gives it, and the bucket is sent it.
+        rot(&[(&first, "bucket")]);
+        fs::remove_file(folder.cached(&sha)).unwrap();
+        assert_eq!(fs::read(store.checked(&sha).unwrap()).unwrap(), body);
+        eventually("the bucket is repaired", sound);
+
+        // No place can read it: lost, rather than looked for for ever, and taken again.
+        rot(&[(&first, "bucket"), (&second, "replica-1")]);
+        fs::remove_file(folder.cached(&sha)).unwrap();
+        let e = store.checked(&sha).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(store.missing([&sha]), std::slice::from_ref(&sha));
+        store.put(&sha, &body).unwrap();
+        eventually("every copy is sound again", sound);
+    }
+}
+
+/// A file the disk of the folder can no longer read is damaged there too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_the_disk_of_the_folder_cannot_read_comes_from_the_bucket() {
+    let Some([first, _second]) = two("unreadable") else {
+        return;
+    };
+    let folder = Folder::new("unreadable");
+    let copies = Copies::from(first.bucket(BUCKET));
+    let store = Store::new(folder.0.join("store")).with_bucket(copies.clone());
+    let registry = Mirror::new(folder.0.join("registry"), "registry", Some(copies));
+    let body = b"kept on a disk";
+    let sha = sha256_of_bytes(body);
+    store.put(&sha, body).unwrap();
+    let package = registry.keep("generic/a/1.0.0/a", body).unwrap();
+    // Reading its first byte is an error of the disk (EIO).
+    let broken = |path: &std::path::Path| {
+        fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink("/proc/self/mem", path).unwrap();
+        assert_eq!(fs::read(path).unwrap_err().raw_os_error(), Some(5));
+    };
+    broken(&store.checked(&sha).unwrap());
+    assert_eq!(fs::read(store.checked(&sha).unwrap()).unwrap(), body);
+    broken(&package);
+    assert_eq!(
+        registry.read("generic/a/1.0.0/a", Some(&sha)).unwrap(),
+        body
+    );
+    broken(&package);
+    let fetched = registry.fetched("generic/a/1.0.0/a", &sha).unwrap();
+    assert_eq!(fs::read(fetched).unwrap(), body);
+}
+
+#[test]
+fn files_a_replica_refuses_hold_no_other_back() {
+    let Some([first, second]) = two("refused") else {
+        return;
+    };
+    let (_bucket, replica) = (first.bucket(BUCKET), second.bucket(BUCKET));
+    let folder = Folder::new("refused");
+    let copies = Copies::new(first.handle(BUCKET), vec![replica.clone()]);
+    let files = Mirror::new(&folder.0, "registry", Some(copies.clone()));
+    // More than are sent at once, and the first of the list.
+    let refused: Vec<String> = (0..12).map(|i| format!("generic/a{i:02}")).collect();
+    for package in &refused {
+        second.refuse(BUCKET, &format!("registry/{package}"));
+        files
+            .keep(&format!("{package}/1.0.0/f"), b"refused")
+            .unwrap();
+    }
+    for i in 0..20 {
+        files
+            .keep(&format!("generic/b/1.0.0/{i}"), b"taken")
+            .unwrap();
+    }
+    let _serving = Serving::of(&copies);
+    eventually("the others are sent", || copies.places()[1].behind == 12);
+    let there = |name: &str| {
+        let key = format!("registry/{name}");
+        matches!(replica.object_size(&key), Ok(Some(_)))
+    };
+    assert!((0..20).all(|i| there(&format!("generic/b/1.0.0/{i}"))));
+    // Said, though the place answers.
+    let place = &copies.places()[1];
+    assert!(place.down.is_none(), "{place:?}");
+    eventually("it is said refused", || {
+        copies.places()[1].refused.is_some()
+    });
+    for package in &refused {
+        second.accept(BUCKET, &format!("registry/{package}"));
+    }
+    eventually("the replica has them all", || {
+        let place = &copies.places()[1];
+        place.behind == 0 && place.refused.is_none()
+    });
+    assert!(refused.iter().all(|p| there(&format!("{p}/1.0.0/f"))));
+}

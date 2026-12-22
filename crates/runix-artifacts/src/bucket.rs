@@ -23,6 +23,9 @@ const SIGNED_FOR: Duration = Duration::from_secs(600);
 /// The longest a request goes without a byte passing: a bucket that stopped answering
 /// holds nobody for ever.
 const STALLED: Duration = Duration::from_secs(60);
+/// The longest wait for the answer to what sends and handles nothing: shorter than an
+/// agent waits for the server, which then asks a replica.
+const ANSWERED: Duration = Duration::from_secs(15);
 /// The longest wait for the answer of [`Bucket::check`], and to reach a bucket.
 const CHECKED: Duration = Duration::from_secs(5);
 const REACHED: Duration = Duration::from_secs(10);
@@ -32,9 +35,18 @@ const HANDLED: u64 = 20_000_000;
 /// What an error of a bucket that did not answer is: nothing is known of what it holds.
 const SILENT: io::ErrorKind = io::ErrorKind::NotConnected;
 
+/// What an error a bucket says is its own is (HTTP 5xx): the whole of it cannot answer
+/// now, or it cannot give that object, which its disk damaged.
+const FAILED: io::ErrorKind = io::ErrorKind::ResourceBusy;
+
 /// Whether a bucket did not answer (or said it cannot now), rather than refused.
 pub(crate) fn silent(e: &io::Error) -> bool {
-    e.kind() == SILENT
+    e.kind() == SILENT || failed(e)
+}
+
+/// Whether a bucket answered that it failed.
+pub(crate) fn failed(e: &io::Error) -> bool {
+    e.kind() == FAILED
 }
 
 /// An object of a bucket, as it lists it.
@@ -107,6 +119,16 @@ fn unanswered(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(SILENT, e.to_string())
 }
 
+/// A request whose answer begins soon, or never.
+fn soon(
+    request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    request
+        .config()
+        .timeout_recv_response(Some(ANSWERED))
+        .build()
+}
+
 /// What a request answered: its status, and its body when it failed.
 fn status(response: &mut ureq::http::Response<ureq::Body>, doing: &str) -> io::Result<u16> {
     let code = response.status().as_u16();
@@ -127,7 +149,8 @@ fn status(response: &mut ureq::http::Response<ureq::Body>, doing: &str) -> io::R
         let kind = match code {
             401 | 403 => io::ErrorKind::PermissionDenied,
             // It cannot now: later, perhaps.
-            429 | 500.. => SILENT,
+            429 => SILENT,
+            500.. => FAILED,
             _ => io::ErrorKind::Other,
         };
         let said = format!("{doing}: HTTP {code} {reason}");
@@ -288,7 +311,9 @@ impl Bucket {
             .bucket
             .head_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
-        let mut response = self.agent.head(url.as_str()).call().map_err(unanswered)?;
+        let mut response = soon(self.agent.head(url.as_str()))
+            .call()
+            .map_err(unanswered)?;
         if status(&mut response, key)? == 404 {
             return Ok(None);
         }
@@ -366,7 +391,9 @@ impl Bucket {
             .bucket
             .get_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
-        let mut response = self.agent.get(url.as_str()).call().map_err(unanswered)?;
+        let mut response = soon(self.agent.get(url.as_str()))
+            .call()
+            .map_err(unanswered)?;
         if status(&mut response, key)? == 404 {
             return Ok(None);
         }
@@ -389,7 +416,9 @@ impl Bucket {
             .bucket
             .delete_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
-        let mut response = self.agent.delete(url.as_str()).call().map_err(unanswered)?;
+        let mut response = soon(self.agent.delete(url.as_str()))
+            .call()
+            .map_err(unanswered)?;
         status(&mut response, key).map(|_| ())
     }
 

@@ -125,6 +125,40 @@ impl Rustfs {
         self.handle(bucket).put_object(key, &file).unwrap();
         std::fs::remove_file(file).unwrap();
     }
+
+    /// Changes the last byte its disk holds of an object, as a disk that wears out: it
+    /// then says it failed rather than give the object.
+    pub fn rot(&self, bucket: &str, key: &str) {
+        let script = format!(
+            "cd /data/{bucket}/{key} && f=$(find . -name 'part.*' | head -n 1); \
+             f=${{f:-xl.meta}}; n=$(wc -c < $f); \
+             printf '\\377' | dd of=$f bs=1 seek=$((n - 1)) conv=notrunc 2>&1"
+        );
+        docker(&["exec", &self.container, "sh", "-c", &script]).unwrap();
+    }
+
+    /// Refuses every object under `prefix` from now on: a file is where its disk needs a
+    /// folder.
+    pub fn refuse(&self, bucket: &str, prefix: &str) {
+        let path = format!("/data/{bucket}/{prefix}");
+        let script = format!("mkdir -p $(dirname {path}) && touch {path}");
+        docker(&["exec", &self.container, "sh", "-c", &script]).unwrap();
+    }
+
+    /// Takes them again.
+    pub fn accept(&self, bucket: &str, prefix: &str) {
+        let path = format!("/data/{bucket}/{prefix}");
+        docker(&["exec", &self.container, "rm", &path]).unwrap();
+    }
+
+    /// Stops answering, its connections left open: a machine that hangs.
+    pub fn hang(&self) {
+        docker(&["pause", &self.container]).unwrap();
+    }
+
+    pub fn go_on(&self) {
+        docker(&["unpause", &self.container]).unwrap();
+    }
 }
 
 impl Drop for Rustfs {

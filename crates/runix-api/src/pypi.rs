@@ -211,9 +211,10 @@ pub(crate) async fn upload(
 }
 
 async fn publish(server: &Shared, stored: Stored, bytes: &[u8]) -> Response {
-    let mut inner = server.inner.lock().await;
+    let _alone = server.publishing.lock().await;
+    let known = |inner: &crate::Inner| inner.pypi.iter().any(|f| f.filename == stored.filename);
     // As on PyPI: twine's --skip-existing knows these words.
-    if inner.pypi.iter().any(|f| f.filename == stored.filename) {
+    if known(&*server.inner.lock().await) {
         return error(
             StatusCode::BAD_REQUEST,
             format!("File already exists: {} is never replaced", stored.filename),
@@ -226,6 +227,7 @@ async fn publish(server: &Shared, stored: Stored, bytes: &[u8]) -> Response {
             format!("the file cannot be kept: {e}"),
         );
     }
+    let mut inner = server.inner.lock().await;
     if let Some(db) = &server.db
         && let Err(e) = db.save_pypi_file(&stored).await
     {

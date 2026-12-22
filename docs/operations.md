@@ -396,7 +396,8 @@ elsewhere: on the disk of the server, it goes with it. With `--bucket`, `--data`
 the cache of the buckets: a file it lacks, or has damaged, is taken for the backup from
 the bucket or from a replica of it, so a backup may hold much more than `--data`, and its
 disk needs the room. A file listed there that no copy can give is left out, and the log
-of the server names it. A package of the registries is taken as the bucket has it: what
+of the server names it, as it names a bucket that did not answer: what only that one has
+is not in the backup. A package of the registries is taken as the bucket has it: what
 it must be is in the database, and it is checked when it is served. `runix backup` and
 `runix server upgrade` do the same when they are given the `--bucket` and the
 `--bucket-replica` of the server, with their keys in the same variables; without them,
@@ -881,8 +882,8 @@ keys may use it, and does not start otherwise. A file is in the bucket before th
 says it received it; when it cannot be sent there, it is not kept at all, and the agent
 sends it again. `--data/artifacts` is then a cache: a file missing there, or damaged, is
 fetched again from the bucket and checked against its SHA-256 on the way; a copy damaged
-in the bucket is never served, and a sound one takes its place when there is one (below). An agent does not send a file the bucket already
-has, whichever node received it. The collection of files nothing references deletes them
+in the bucket is never served, and a sound one takes its place when there is one (below).
+An agent does not send a file the bucket already has, whichever node received it. The collection of files nothing references deletes them
 from the bucket too, and `GET /api/v1/health` says whether the bucket answers.
 
 ### Replicas
@@ -909,11 +910,15 @@ call the places `folder`, `bucket`, `replica-1`, `replica-2`…
   `--data`.
 - **Reading.** From `--data`, else from the bucket, else from a replica: whichever has a
   copy whose digest is right. A place that did not answer the last time is asked last,
-  until it answers again.
+  until it answers again. One that hangs is given fifteen seconds to begin its answer
+  (a minute or more to take a file): whoever needs it waits that long, once, and nobody
+  else; the packages are published one at a time, so those wait together.
 - **Catching up.** A place that did not answer is tried again after a second, then less
   often, every thirty seconds at least. Once it answers, the server lists what each place
   holds, compares it with what it uses, and sends each one what it lacks: from `--data`,
-  or from another place. It does the same when it starts, and every ten minutes. Nothing
+  or from another place. The files a place refuses are tried again and hold no other
+  back; `GET /api/v1/health` says why. It does the same when it starts, and every ten
+  minutes. Nothing
   depends on what was noted before: a server killed while a replica is behind, or another
   node that takes the lead, sends it the same files. This holds for the bucket as for the
   replicas, and for a new replica, empty, given to a server that has files already.
@@ -928,7 +933,10 @@ call the places `folder`, `bucket`, `replica-1`, `replica-2`…
 A copy damaged or missing in any place is put back from a sound one, checked against its
 digest as it is sent: a damaged copy never replaces another. This happens when the file
 is read and the copies asked before are not sound, with `runix artifacts check --repair`,
-and in the background (below).
+and in the background (below). A copy its place can no longer read is damaged too: a
+store whose disk damaged an object answers that it failed, or stops in the middle, rather
+than give another content (RustFS says 503). While no other copy is sound, it is asked
+twice more, over five seconds, before it is taken for lost.
 
 ### Checking and repairing
 
@@ -954,7 +962,8 @@ The server does the same by itself, slowly, so that a damaged copy is found whil
 one is left: every `--store-check-every` (30 days by default, `0` for never), it reads
 every copy of every file, `--store-check-rate` bytes a second at most (`10MB` by default;
 a small file counts for 64 kB), and repairs what it can. Its log says each copy it put
-back. It goes on where it was after a restart (`store-check.json` in `--data`). At 10 MB a
+back. The copies in a place that does not answer then are left for the next time. It goes
+on where it was after a restart (`store-check.json` in `--data`). At 10 MB a
 second, 30 days are enough for 25 TB, copies counted: raise the rate beyond. Reading a
 bucket may be billed by its provider.
 

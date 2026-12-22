@@ -301,17 +301,18 @@ fn examine(
     if !used.replaced || examined.unrepaired.is_empty() || silent {
         return Ok(Some(examined));
     }
-    let inner = server.inner.blocking_lock();
-    let now = inner
+    let _unchanged = server.publishing.blocking_lock();
+    let now = server
+        .inner
+        .blocking_lock()
         .maven
         .values()
-        .find(|f| used.object.key == format!("registry/{}", crate::maven::file_path(&f.path)));
-    match now {
-        Some(f) if used.object.digest == Recorded::Sha256(f.checksums.sha256.clone()) => {
-            copies.examine(&used.object, repair, pace).map(Some)
-        }
-        _ => Ok(None),
+        .find(|f| used.object.key == format!("registry/{}", crate::maven::file_path(&f.path)))
+        .map(|f| Recorded::Sha256(f.checksums.sha256.clone()));
+    if now.as_ref() != Some(&used.object.digest) {
+        return Ok(None);
     }
+    copies.examine(&used.object, repair, pace).map(Some)
 }
 
 /// Whether that is said of a copy that is not sound, rather than of a place that did not
@@ -344,6 +345,8 @@ pub(crate) fn mourn(server: &Server) -> Vec<String> {
                 said.insert(key, LostFile { why: lost.why, by });
             }
             _ => match key.strip_prefix("blobs/").and_then(|k| k.get(3..)) {
+                // An agent sent it again while it was still being looked for.
+                Some(sha256) if copies.found(&server.store.object(sha256, None)) => {}
                 Some(sha256) => {
                     gone.insert(sha256.to_owned());
                 }
@@ -519,6 +522,7 @@ fn patrol(weak: &Weak<Server>, every: Duration, rate: u64) {
         rate: Some(rate),
         stop: &stop,
     };
+    let mut silent = HashSet::new();
     loop {
         let Some(server) = crate::there(weak) else {
             return;
@@ -571,7 +575,7 @@ fn patrol(weak: &Weak<Server>, every: Duration, rate: u64) {
                 return;
             }
             if let Ok(Some(examined)) = &examined {
-                said(&used, examined);
+                said(&used, examined, &mut silent);
             }
             let Some(server) = crate::there(weak) else {
                 return;
@@ -598,8 +602,10 @@ fn patrol(weak: &Weak<Server>, every: Duration, rate: u64) {
     }
 }
 
-/// What the background check did, in the log of the server.
-fn said(used: &Used, examined: &Examined) {
+/// What the background check did, in the log of the server. A place that does not answer
+/// is said once until it does, not for each file it may hold.
+fn said(used: &Used, examined: &Examined, silent: &mut HashSet<String>) {
+    silent.retain(|known| examined.unrepaired.iter().any(|(place, _)| place == known));
     for (place, was) in &examined.repaired {
         tracing::warn!(
             "{}: its copy in the {place} was {was}, put back from a sound one",
@@ -607,6 +613,9 @@ fn said(used: &Used, examined: &Examined) {
         );
     }
     for (place, why) in &examined.unrepaired {
+        if !unsound(why) && !silent.insert(place.clone()) {
+            continue;
+        }
         tracing::warn!("{}: its copy in the {place}: {why}", used.object.key);
     }
 }
@@ -654,6 +663,8 @@ fn all(server: &Server, repair: bool) -> protocol::StoreCheck {
         rate: None,
         stop: &|| server.retired(),
     };
+    // Whether each place answers now, rather than the last time.
+    server.store.copies().check();
     let mut silent = BTreeSet::new();
     for u in used.values() {
         let sha256 = match &u.object.digest {
