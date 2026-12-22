@@ -50,6 +50,16 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
   orphan: it goes back to the queue as above, or ends unavailable (`agent box no longer
   runs it (it restarted, or lost it)`), and the log of the agent says so.
+- **What a killed agent leaves**: an agent stopped without warning (killed, its machine
+  cut) leaves the processes its jobs started, their containers and their folders. The
+  next agent that starts on the machine cleans them before it runs anything, and says
+  so (`cleaned what an agent stopped here left: 2 process(es) of jobs, 1 container(s),
+  2 folder(s)`): everything a job has there is named after the process of its agent,
+  and what is named after a process no longer there is removed (never what belongs to
+  an agent still running; with `--keep`, the folders stay). So a job the server gives
+  again does not run beside its own first run. With `--isolate`, nothing is left to
+  clean: the processes of a job end at once with their agent. On Linux and macOS (the
+  processes of native jobs: Linux only); on Windows the Job Object of a job ends them.
 - **The secrets of the agents** are renewed every `--renew-agent-credentials` (24h by
   default; `never`): each agent asks for a new one between two jobs, keeps it, then uses
   it; the server keeps only their SHA-256 and refuses the one before as soon as the new

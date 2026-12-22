@@ -238,6 +238,9 @@ mod imp {
         {
             return failed("its user namespace");
         }
+        // Gone with its agent: a new user namespace forgot that it was asked.
+        // SAFETY: prctl only sets a flag of this process.
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
         // SAFETY: the strings are valid C strings; mount, open_tree and move_mount act
         // on the mount namespace of this process alone, which it has just made.
         unsafe {
