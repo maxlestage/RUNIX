@@ -322,22 +322,41 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
     (args, notes)
 }
 
-/// Pulls the image, unless it is here already.
-pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
+/// The word of Docker for an architecture a job names: `amd64` for `x86_64`.
+fn architecture(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
+/// Pulls the image, unless it is here already; for `arch` when the job names one: a tag
+/// is here for one architecture at a time, perhaps another one, pulled by hand.
+pub(crate) fn pull(image: &str, arch: Option<&str>, output: &Output) -> Result<(), String> {
     // Never an option of the docker command (`--privileged`).
     if !image.starts_with(|c: char| c.is_ascii_alphanumeric()) {
         return Err(format!("`{image}` is not an image name"));
     }
+    let arch = arch.map(architecture);
     let present = docker()
-        .args(["image", "inspect", "--format", "{{.Id}}", image])
-        .stdout(Stdio::null())
+        .args(["image", "inspect", "--format", "{{.Architecture}}", image])
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && arch.is_none_or(|a| String::from_utf8_lossy(&out.stdout).trim() == a)
+        });
     if !present {
-        output.line(Stream::Runix, &format!("$ docker pull {image}"));
+        let platform = arch.map(|a| format!("--platform=linux/{a}"));
+        output.line(
+            Stream::Runix,
+            &match &platform {
+                Some(platform) => format!("$ docker pull {platform} {image}"),
+                None => format!("$ docker pull {image}"),
+            },
+        );
         let mut pull = docker();
-        pull.args(["pull", "--quiet", image]);
+        pull.args(["pull", "--quiet"]).args(platform).arg(image);
         match process::run_command(pull, None, output) {
             End::Exited(0) => {}
             End::Exited(code) => return Err(format!("cannot pull {image} (exit code {code})")),
@@ -661,16 +680,19 @@ impl Drop for DiskWatch {
 }
 
 impl Container {
-    /// Pulls the image if needed, then starts a container that waits for the steps.
+    /// Pulls the image if needed, then starts a container that waits for the steps; of
+    /// the architecture `arch`, when the job names one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         image: &str,
+        arch: Option<&str>,
         name: &str,
         resources: Option<&Resources>,
         internal: &[String],
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Container, String> {
-        pull(image, output)?;
+        pull(image, arch, output)?;
         let (args, notes) = limits(resources);
         for note in notes {
             output.line(Stream::Runix, &format!("note: {note}"));
@@ -703,6 +725,7 @@ impl Container {
             .args(held(PIDS_LIMIT))
             .args(crate::leftovers::labels())
             .args(["--workdir", WORKSPACE])
+            .args(arch.map(|a| format!("--platform=linux/{}", architecture(a))))
             .args(&args)
             .args(["--entrypoint", "sh", image, "-c"])
             .arg(WAIT_FOR_STEPS);

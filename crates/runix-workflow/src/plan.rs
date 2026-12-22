@@ -453,6 +453,15 @@ pub fn normalize_arch(arch: &str) -> String {
     }
 }
 
+/// The architecture a target names after its system: `arm64` for `macos-arm64`, `x86_64`
+/// for `linux-x64`. What follows may be something else (`macos-15`, `ubuntu-24.04`): none.
+fn arch_of(target: &str) -> Option<String> {
+    let first = target.split(" · ").next().unwrap_or("");
+    let (system, arch) = first.split_once(['-', '_'])?;
+    os_of(system)?;
+    Some(normalize_arch(arch)).filter(|a| matches!(a.as_str(), "arm64" | "x86_64"))
+}
+
 /// The operating system a target names: `linux`, `macos` or `windows`.
 pub(crate) fn os_of(target: &str) -> Option<String> {
     let first = target
@@ -569,7 +578,8 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     (None, Some(machine)) => machine.architecture.as_ref(),
                     _ => None,
                 }
-                .map(|a| normalize_arch(&fill(a, &values))),
+                .map(|a| normalize_arch(&fill(a, &values)))
+                .or_else(|| arch_of(&target)),
                 pool: job
                     .machine
                     .as_ref()
@@ -741,6 +751,58 @@ mod tests {
             })
             .collect();
         assert_eq!(whens, [When::Success, When::Failure, When::Always]);
+    }
+
+    #[test]
+    fn a_runner_keeps_the_architecture_it_names() {
+        let of = |job: &str| {
+            let workflow = crate::parse(&format!(
+                "jobs:\n  a:\n{job}    steps:\n      - run: make\n"
+            ))
+            .unwrap();
+            plan(&workflow, &crate::Context::default())
+                .jobs
+                .into_iter()
+                .map(|j| (j.os.unwrap_or_default(), j.arch.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        for (runner, os, arch) in [
+            ("macos-arm64", "macos", "arm64"),
+            ("macos-x86_64", "macos", "x86_64"),
+            ("linux-arm64", "linux", "arm64"),
+            ("linux-aarch64", "linux", "arm64"),
+            ("linux-amd64", "linux", "x86_64"),
+            ("linux-x64", "linux", "x86_64"),
+            ("Linux_ARM64", "linux", "arm64"),
+            ("linux", "linux", ""),
+            ("macos-15", "macos", ""),
+            ("ubuntu-24.04", "linux", ""),
+            ("{ os: linux, arch: aarch64 }", "linux", "arm64"),
+            ("{ os: macos-arm64 }", "macos", "arm64"),
+            // Said twice, and not the same: `arch` is the word for it.
+            ("{ os: linux-arm64, arch: x64 }", "linux", "x86_64"),
+        ] {
+            assert_eq!(
+                of(&format!("    runner: {runner}\n")),
+                [(os.to_owned(), arch.to_owned())],
+                "{runner}"
+            );
+        }
+        // From a matrix, read once its values are there.
+        let two = [
+            ("linux".to_owned(), "arm64".to_owned()),
+            ("macos".to_owned(), "x86_64".to_owned()),
+        ];
+        assert_eq!(
+            of(
+                "    runner: '${{ matrix.on }}'\n    matrix:\n      on: [linux-arm64, macos-x86_64]\n"
+            ),
+            two
+        );
+        assert_eq!(
+            of("    runner: 'linux-${{ matrix.arch }}'\n    matrix:\n      arch: [arm64, amd64]\n"),
+            [two[0].clone(), ("linux".to_owned(), "x86_64".to_owned())]
+        );
     }
 
     #[test]

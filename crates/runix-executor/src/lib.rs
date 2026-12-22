@@ -1494,6 +1494,7 @@ fn run_attempt(
         Some(image) => {
             match docker::Container::start(
                 image,
+                job.arch.as_deref(),
                 &boxed,
                 job.resources.as_ref(),
                 &context.internal,
