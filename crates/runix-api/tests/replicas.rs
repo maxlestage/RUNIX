@@ -345,7 +345,16 @@ fn a_bucket_stopped_while_jobs_upload_and_download_stops_none() {
         files.iter().all(|f| has(&two.bucket, &f.sha256))
     });
     eventually("nothing is behind", || server.metric(behind) == Some(0.0));
-    assert!(server.health("object storage").0);
+    let replica = "runix_object_storage_files_behind{place=\"replica-1\"}";
+    eventually("nor in the replica", || server.metric(replica) == Some(0.0));
+    // Nor said to be: the file the check of the store writes is not counted.
+    for place in ["object storage", "object storage replica 1"] {
+        let (ok, detail) = server.health(place);
+        assert!(ok && !detail.contains("behind"), "{detail}");
+        eventually("the file of the check is sent", || {
+            server.metric(replica) == Some(0.0) && server.metric(behind) == Some(0.0)
+        });
+    }
     assert!(unhealthy("object-storage-unhealthy").is_none());
 
     // The folder of the server emptied, a machine that never ran the job gets the folder
