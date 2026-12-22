@@ -4594,59 +4594,6 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
     };
-    let line = |a: &protocol::AgentView| {
-        let mut state = vec![if a.online { "online" } else { "offline" }.to_owned()];
-        if a.paused {
-            state.push("paused".into());
-        }
-        if let Some(why) = &a.noncompliant {
-            state.push(format!("not compliant: {why}"));
-        }
-        if !a.organisations.is_empty() || !a.projects.is_empty() {
-            let reserved: Vec<&str> = a
-                .organisations
-                .iter()
-                .chain(&a.projects)
-                .map(String::as_str)
-                .collect();
-            state.push(format!("reserved to {}", reserved.join(", ")));
-        }
-        if !a.tags.is_empty() {
-            state.push(format!("tags {}", a.tags.join(", ")));
-        }
-        let r = &a.reserved;
-        let reserved = runix_scheduler::Taken {
-            cpus: r.cpus,
-            memory: r.memory,
-            disk: r.disk,
-            gpus: r.gpus,
-        }
-        .of_machine(a.cpus, a.memory, a.gpus)
-        .map_or(String::new(), |r| format!(" · {r}"));
-        // In the units of what is reserved, on the same line.
-        let gb = runix_scheduler::size;
-        let machine = a.machine.as_ref().map_or(String::new(), |m| {
-            format!(
-                " · memory {} free of {}{} · disk {} free of {}",
-                gb(m.memory_available),
-                gb(m.memory_total),
-                m.load
-                    .map_or(String::new(), |l| format!(" · load {:.2}", l[0])),
-                gb(m.disk_available),
-                gb(m.disk_total)
-            )
-        });
-        format!(
-            "{} {} · {} {} · {}/{} running{reserved}{machine} · {}",
-            a.id,
-            a.name,
-            a.platform,
-            a.architecture,
-            a.running,
-            a.capacity,
-            state.join(", ")
-        )
-    };
     let result = match (agent, action) {
         (None, _) if json => api.get(protocol::AGENTS).and_then(print_json),
         (None, _) => api
@@ -4657,7 +4604,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
                     println!("no agent");
                 }
                 for a in &list {
-                    println!("{}", line(a));
+                    println!("{}", agent_line(a));
                 }
             }),
         (Some(agent), "show") if json => api.get(&protocol::agent(&agent)).and_then(print_json),
@@ -4665,7 +4612,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
             .get(&protocol::agent(&agent))
             .and_then(parse::<protocol::AgentDetail>)
             .map(|d| {
-                println!("{}", line(&d.agent));
+                println!("{}", agent_line(&d.agent));
                 let t = &d.totals;
                 println!(
                     "{} job(s): {} passed, {} failed, {} other, {} running · ran {}",
@@ -4723,8 +4670,228 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
                 &serde_json::json!({}),
             )
             .and_then(parse::<protocol::AgentView>)
-            .map(|a| println!("{} {}", paint.ok("✓"), line(&a))),
+            .map(|a| println!("{} {}", paint.ok("✓"), agent_line(&a))),
     };
+    done(result, paint)
+}
+
+/// An agent, on one line.
+fn agent_line(a: &protocol::AgentView) -> String {
+    let mut state = vec![if a.online { "online" } else { "offline" }.to_owned()];
+    if a.paused {
+        state.push("paused".into());
+    }
+    if let Some(group) = &a.group {
+        state.push(format!(
+            "group {group}{}",
+            if a.group_paused { " (paused)" } else { "" }
+        ));
+    }
+    if let Some(why) = &a.noncompliant {
+        state.push(format!("not compliant: {why}"));
+    }
+    if !a.organisations.is_empty() || !a.projects.is_empty() {
+        let reserved: Vec<&str> = a
+            .organisations
+            .iter()
+            .chain(&a.projects)
+            .map(String::as_str)
+            .collect();
+        state.push(format!("reserved to {}", reserved.join(", ")));
+    }
+    if !a.tags.is_empty() {
+        state.push(format!("tags {}", a.tags.join(", ")));
+    }
+    let r = &a.reserved;
+    let reserved = runix_scheduler::Taken {
+        cpus: r.cpus,
+        memory: r.memory,
+        disk: r.disk,
+        gpus: r.gpus,
+    }
+    .of_machine(a.cpus, a.memory, a.gpus)
+    .map_or(String::new(), |r| format!(" · {r}"));
+    // In the units of what is reserved, on the same line.
+    let gb = runix_scheduler::size;
+    let machine = a.machine.as_ref().map_or(String::new(), |m| {
+        format!(
+            " · memory {} free of {}{} · disk {} free of {}",
+            gb(m.memory_available),
+            gb(m.memory_total),
+            m.load
+                .map_or(String::new(), |l| format!(" · load {:.2}", l[0])),
+            gb(m.disk_available),
+            gb(m.disk_total)
+        )
+    });
+    format!(
+        "{} {} · {} {} · {}/{} running{reserved}{machine} · {}",
+        a.id,
+        a.name,
+        a.platform,
+        a.architecture,
+        a.running,
+        a.capacity,
+        state.join(", ")
+    )
+}
+
+/// `runix agent set`.
+pub fn agent_set(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
+    use crate::AgentSetting as S;
+    let crate::AgentCommand::Set {
+        agent,
+        tags,
+        organisations,
+        projects,
+        group,
+        capacity,
+        reset,
+        server,
+        token,
+    } = command
+    else {
+        return ExitCode::FAILURE;
+    };
+    let given = [
+        ("tags", S::Tags, tags.is_some()),
+        ("organisations", S::Organisations, organisations.is_some()),
+        ("projects", S::Projects, projects.is_some()),
+        ("group", S::Group, group.is_some()),
+        ("capacity", S::Capacity, capacity.is_some()),
+    ];
+    if let Some((name, ..)) = given.iter().find(|(_, s, set)| *set && reset.contains(s)) {
+        eprintln!(
+            "{} --{name} and --reset {name}: one or the other",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    if reset.is_empty() && !given.iter().any(|(_, _, set)| *set) {
+        eprintln!(
+            "{} nothing to change: --tags, --organisations, --projects, --group, --capacity, or --reset one of them",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    // `none`: an empty list, which is not what the machine registered.
+    let list = |given: Option<Vec<String>>, setting: S| match given {
+        Some(only) if only.len() == 1 && only[0] == "none" => Some(Some(Vec::new())),
+        Some(all) => Some(Some(all)),
+        None => reset.contains(&setting).then_some(None),
+    };
+    let set = protocol::SetAgent {
+        tags: list(tags, S::Tags),
+        organisations: list(organisations, S::Organisations),
+        projects: list(projects, S::Projects),
+        group: group
+            .map(Some)
+            .or_else(|| reset.contains(&S::Group).then_some(None)),
+        capacity: capacity
+            .map(Some)
+            .or_else(|| reset.contains(&S::Capacity).then_some(None)),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = api
+        .put(&protocol::agent(&agent), &set)
+        .and_then(parse::<protocol::AgentView>)
+        .map(|a| println!("{} {}", paint.ok("✓"), agent_line(&a)));
+    done(result, paint)
+}
+
+/// A runner group, on one line.
+fn group_line(g: &protocol::RunnerGroup) -> String {
+    let reserved: Vec<&str> = g
+        .organisations
+        .iter()
+        .chain(&g.projects)
+        .map(String::as_str)
+        .collect();
+    format!(
+        "{}{} · {} · {} · {}/{} running",
+        g.name,
+        if g.paused { " · paused" } else { "" },
+        if reserved.is_empty() {
+            "reserved to nobody".to_owned()
+        } else {
+            format!("reserved to {}", reserved.join(", "))
+        },
+        if g.agents.is_empty() {
+            "no machine".to_owned()
+        } else {
+            format!(
+                "{} ({} online of {})",
+                g.agents.join(", "),
+                g.online,
+                g.agents.len()
+            )
+        },
+        g.running,
+        g.capacity
+    )
+}
+
+/// `runix agent group …`.
+pub fn groups(command: crate::GroupCommand, paint: &Paint) -> ExitCode {
+    use crate::GroupCommand as C;
+    let (server, token) = match &command {
+        C::Set { server, token, .. }
+        | C::List { server, token, .. }
+        | C::Pause { server, token, .. }
+        | C::Resume { server, token, .. }
+        | C::Delete { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let path = |name: &str| format!("{}/{name}", protocol::RUNNER_GROUPS);
+    let turn =
+        |name: &str, to: &str| api.post(&format!("{}/{to}", path(name)), &serde_json::json!({}));
+    let changed = match command {
+        C::List { json: true, .. } => {
+            return done(api.get(protocol::RUNNER_GROUPS).and_then(print_json), paint);
+        }
+        C::List { .. } => {
+            let result = api
+                .get(protocol::RUNNER_GROUPS)
+                .and_then(parse::<Vec<protocol::RunnerGroup>>)
+                .map(|list| {
+                    if list.is_empty() {
+                        println!("no runner group");
+                    }
+                    for g in &list {
+                        println!("{}", group_line(g));
+                    }
+                });
+            return done(result, paint);
+        }
+        C::Delete { name, .. } => {
+            let result = api
+                .delete(&path(&name))
+                .and_then(parse::<protocol::RunnerGroup>)
+                .map(|g| println!("{} group {} removed", paint.ok("✓"), g.name));
+            return done(result, paint);
+        }
+        C::Set {
+            name,
+            organisations,
+            projects,
+            ..
+        } => api.put(
+            &path(&name),
+            &protocol::SetRunnerGroup {
+                organisations,
+                projects,
+            },
+        ),
+        C::Pause { name, .. } => turn(&name, "pause"),
+        C::Resume { name, .. } => turn(&name, "resume"),
+    };
+    let result = changed
+        .and_then(parse::<protocol::RunnerGroup>)
+        .map(|g| println!("{} {}", paint.ok("✓"), group_line(&g)));
     done(result, paint)
 }
 

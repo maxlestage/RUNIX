@@ -555,7 +555,7 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
         let _ = writeln!(
             out,
             "runix_agents_paused {}",
-            inner.agents.iter().filter(|a| a.paused).count()
+            inner.agents.iter().filter(|a| a.on_pause()).count()
         );
         let (ready, oldest) = ready_jobs(&inner);
         metric(
@@ -1159,9 +1159,9 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
     let taking = inner
         .agents
         .iter()
-        .filter(|a| a.online && !a.paused && a.profile.machine.execution != "simulated")
+        .filter(|a| a.online && !a.on_pause() && a.profile.machine.execution != "simulated")
         .count();
-    let paused = inner.agents.iter().filter(|a| a.paused).count();
+    let paused = inner.agents.iter().filter(|a| a.on_pause()).count();
     checks.push(Check {
         service: "agents".into(),
         ok: true,

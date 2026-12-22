@@ -181,7 +181,15 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("POST", "/api/v1/agents/{agent}/pause" | "/api/v1/agents/{agent}/resume") => {
             (format!("agent.{last}"), on("agent"))
         }
+        ("PUT", "/api/v1/agents/{agent}") => ("agent.set".to_owned(), on("agent")),
         ("DELETE", "/api/v1/agents/{agent}") => ("agent.revoke".to_owned(), on("agent")),
+        ("PUT", "/api/v1/runner-groups/{name}") => ("group.set".to_owned(), on("runner group")),
+        ("DELETE", "/api/v1/runner-groups/{name}") => {
+            ("group.delete".to_owned(), on("runner group"))
+        }
+        ("POST", "/api/v1/runner-groups/{name}/pause" | "/api/v1/runner-groups/{name}/resume") => {
+            (format!("group.{last}"), on("runner group"))
+        }
         ("PUT", "/api/v1/teams/{name}") => ("team.set".to_owned(), on("team")),
         ("DELETE", "/api/v1/teams/{name}") => ("team.delete".to_owned(), on("team")),
         ("POST", protocol::PROJECTS) => ("project.create".to_owned(), None),
@@ -881,6 +889,30 @@ mod audit_tests {
                 "/api/v1/agents/mac-mini/pause"
             ),
             ("agent.pause".into(), Some("agent mac-mini".into()))
+        );
+        assert_eq!(
+            d(
+                Method::PUT,
+                "/api/v1/agents/{agent}",
+                "/api/v1/agents/mac-mini"
+            ),
+            ("agent.set".into(), Some("agent mac-mini".into()))
+        );
+        assert_eq!(
+            d(
+                Method::PUT,
+                "/api/v1/runner-groups/{name}",
+                "/api/v1/runner-groups/macs"
+            ),
+            ("group.set".into(), Some("runner group macs".into()))
+        );
+        assert_eq!(
+            d(
+                Method::POST,
+                "/api/v1/runner-groups/{name}/pause",
+                "/api/v1/runner-groups/macs/pause"
+            ),
+            ("group.pause".into(), Some("runner group macs".into()))
         );
         assert_eq!(
             d(Method::PUT, "/api/v1/teams/{name}", "/api/v1/teams/backend"),

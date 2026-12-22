@@ -32,6 +32,7 @@ mod events;
 mod external;
 mod forge;
 mod generic;
+mod groups;
 mod guard;
 mod hooks;
 mod idempotency;
@@ -89,7 +90,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use runix_db::{AgentRow, Db, JobRow, PipelineRow};
+use runix_db::{AgentRow, Db, GroupRow, JobRow, PipelineRow};
 use runix_executor::{JobResult, Status, Stream};
 use runix_runner::protocol::{
     self, AgentView, Assignment, Finish, Heartbeat, JobState, JobView, Line, PipelineView,
@@ -360,6 +361,13 @@ struct Agent {
     /// The projects it is reserved to (`acme/api`), or groups of them (`acme/mobile/*`):
     /// it takes their jobs too.
     projects: Vec<String>,
+    /// What its machine registered of what follows from the server (its tags, its pools,
+    /// its capacity, its reservations): what is written, never what it takes in the end.
+    offered: groups::Offered,
+    /// What the server changed of them.
+    settings: protocol::AgentSettings,
+    /// The runner group it is in.
+    group: Option<Arc<GroupRow>>,
     /// Its order of registration.
     seq: u64,
     /// It takes no new job; it finishes those it runs.
@@ -434,12 +442,8 @@ impl Agent {
     /// Why it may not take the jobs of `project` (`acme/api`), if it may not: it is
     /// reserved to other organisations or projects, does not comply, or is paused.
     fn refusal(&self, project: &str) -> Option<Refused> {
-        let organisation = project.split('/').next().unwrap_or_default();
         // First: nothing else is said of a machine of others.
-        if self.reserved()
-            && !self.organisations.iter().any(|o| o == organisation)
-            && (self.projects.is_empty() || !runix_auth::covers(&self.projects, project))
-        {
+        if !self.accepts(project) {
             Some(Refused::Others)
         } else if let Some(why) = &self.noncompliant {
             Some(Refused::Why(format!(
@@ -449,13 +453,9 @@ impl Agent {
         } else if self.paused {
             Some(Refused::Why(format!("{}: paused", self.name)))
         } else {
-            None
+            self.paused_group()
+                .map(|group| Refused::Why(format!("{}: its group {group} is paused", self.name)))
         }
-    }
-
-    /// It is reserved to some organisations or projects.
-    fn reserved(&self) -> bool {
-        !self.organisations.is_empty() || !self.projects.is_empty()
     }
 
     /// It may take the jobs of `project`.
@@ -465,15 +465,24 @@ impl Agent {
 
     /// Some jobs are not for it.
     fn restricted(&self) -> bool {
-        self.paused || self.noncompliant.is_some() || self.reserved()
+        self.on_pause() || self.noncompliant.is_some() || self.reserved()
     }
 
     /// As it was just written: online, seen now (one that does not come back is lost
-    /// after the usual delay), running nothing known yet.
+    /// after the usual delay), running nothing known yet; as its machine registered it,
+    /// until it is [set up](Agent::set_up).
     fn kept(mut row: AgentRow) -> Agent {
         // Its name on this server, not that of its host: what the scheduler says of it.
         row.profile.machine.name.clone_from(&row.name);
         Agent {
+            offered: groups::Offered::of(
+                &row.profile,
+                row.capacity,
+                &row.organisations,
+                &row.projects,
+            ),
+            settings: row.settings,
+            group: None,
             id: row.id,
             name: row.name,
             secret: row.secret,
@@ -502,8 +511,11 @@ impl Agent {
     }
 
     fn row(&self) -> AgentRow {
+        let mut profile = self.profile.clone();
+        profile.tags.clone_from(&self.offered.tags);
+        profile.pools.clone_from(&self.offered.pools);
         AgentRow {
-            projects: self.projects.clone(),
+            projects: self.offered.projects.clone(),
             id: self.id.clone(),
             seq: self.seq,
             name: self.name.clone(),
@@ -511,9 +523,10 @@ impl Agent {
             previous: self.previous,
             renewed_at: self.renewed_at,
             certificate: self.certificate,
-            profile: self.profile.clone(),
-            capacity: self.capacity,
-            organisations: self.organisations.clone(),
+            profile,
+            capacity: self.offered.capacity,
+            organisations: self.offered.organisations.clone(),
+            settings: self.settings.clone(),
             paused: self.paused,
             revoked_at: None,
             left: false,
@@ -752,6 +765,8 @@ struct Lease {
 #[derive(Default)]
 struct Inner {
     agents: Vec<Agent>,
+    /// The runner groups, by name.
+    groups: Vec<Arc<GroupRow>>,
     /// [`Policy::make_room_after`].
     make_room_after: Duration,
     /// The leases of the dynamic secrets given to the running jobs.
@@ -1000,6 +1015,8 @@ async fn open_with(
         make_room_after: config.policy.make_room_after,
         ..Inner::default()
     };
+    // Before the agents, which are set up with them.
+    inner.groups = db.groups().await?.into_iter().map(Arc::new).collect();
     for row in db.agents().await? {
         inner.registered = inner.registered.max(row.seq);
         if row.revoked_at.is_some() {
@@ -1012,6 +1029,7 @@ async fn open_with(
             continue;
         }
         let mut agent = Agent::kept(row);
+        agent.set_up(&inner.groups);
         agent.note("known from the database by a server that started again");
         inner.agents.push(agent);
     }
@@ -1317,8 +1335,17 @@ fn routes(server: Server) -> Router {
         .route(protocol::AGENTS, get(agents))
         .route(
             "/api/v1/agents/{agent}",
-            get(runners::show).delete(runners::revoke),
+            get(runners::show)
+                .put(groups::set_agent)
+                .delete(runners::revoke),
         )
+        .route(protocol::RUNNER_GROUPS, get(groups::list))
+        .route(
+            "/api/v1/runner-groups/{name}",
+            axum::routing::put(groups::set).delete(groups::remove),
+        )
+        .route("/api/v1/runner-groups/{name}/pause", post(groups::pause))
+        .route("/api/v1/runner-groups/{name}/resume", post(groups::resume))
         .route("/api/v1/agents/{agent}/pause", post(runners::pause))
         .route("/api/v1/agents/{agent}/log", get(runners::log))
         .route("/api/v1/system/log", get(system::log))
@@ -2687,42 +2714,12 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         )
         .into_response();
     }
-    let mut organisations = Vec::new();
-    for o in &request.organisations {
-        let o = o.trim().to_ascii_lowercase();
-        if o == "*" || Quota::parse(&format!("{o}=1")).is_err() {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "`{o}` is not an organisation: the owner of projects, as acme for acme/api"
-                ),
-            )
-            .into_response();
-        }
-        if !organisations.contains(&o) {
-            organisations.push(o);
-        }
-    }
-    organisations.sort();
-    // The projects it is reserved to: paths of repositories, `acme/api`, or groups of
-    // them, `acme/mobile/*`; each once.
-    let mut projects = Vec::new();
-    for p in &request.projects {
-        let p = runix_auth::project_of(p);
-        if !runix_auth::valid_project(&p) {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "`{p}` is not a project: the path of a repository, as acme/api, or of a group of them, as acme/mobile/*"
-                ),
-            )
-            .into_response();
-        }
-        if !projects.contains(&p) {
-            projects.push(p);
-        }
-    }
-    projects.sort();
+    let reserved = access::organisations(&request.organisations)
+        .and_then(|o| Ok((o, access::projects(&request.projects)?)));
+    let (organisations, projects) = match reserved {
+        Ok(reserved) => reserved,
+        Err(refusal) => return refusal.into_response(),
+    };
     if let Err(refusal) = access::may_reserve(&who, &registrant, &organisations, &projects) {
         return refusal.into_response();
     }
@@ -2755,11 +2752,18 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         .into_response();
     }
     let again = used.as_ref().and_then(|s| inner.holding(s));
-    let (id, seq, paused, presence) = match again.map(|i| &inner.agents[i]) {
-        Some(a) => (a.id.clone(), a.seq, a.paused, a.presence.clone()),
+    let (id, seq, paused, presence, settings) = match again.map(|i| &inner.agents[i]) {
+        Some(a) => (
+            a.id.clone(),
+            a.seq,
+            a.paused,
+            a.presence.clone(),
+            a.settings.clone(),
+        ),
         None => {
             let seq = inner.registered + 1;
-            (format!("agent-{seq}"), seq, false, Vec::new())
+            let settings = Default::default();
+            (format!("agent-{seq}"), seq, false, Vec::new(), settings)
         }
     };
     request.profile.machine.name.clone_from(&request.name);
@@ -2780,6 +2784,7 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         revoked_at: None,
         left: false,
         presence,
+        settings,
     };
     // Its code is taken last, once nothing else can refuse it.
     let taken = if code {
@@ -2814,16 +2819,22 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
     );
     if let Some(i) = again {
         inner.heard_from(i);
+        let inner = &mut *inner;
         let agent = &mut inner.agents[i];
         agent.name = row.name;
         agent.secret = row.secret;
         agent.previous = row.previous;
         agent.renewed_at = row.renewed_at;
         agent.certificate = row.certificate;
+        agent.offered = groups::Offered::of(
+            &row.profile,
+            row.capacity,
+            &row.organisations,
+            &row.projects,
+        );
         agent.profile = row.profile;
-        agent.capacity = row.capacity;
-        agent.organisations = row.organisations;
-        agent.projects = row.projects;
+        // What the server changed of it stays.
+        agent.set_up(&inner.groups);
         agent.note(format!("registered again, still {id}: {what}"));
     } else {
         inner.registered = seq;
@@ -4936,5 +4947,7 @@ pub(crate) fn agent_view(a: &Agent, taken: runix_scheduler::Taken, now: Instant)
             .certificate
             .map(|c| c.iter().map(|b| format!("{b:02x}")).collect()),
         tags: a.profile.tags.clone(),
+        group: a.group.as_ref().map(|g| g.name.clone()),
+        group_paused: a.paused_group().is_some(),
     }
 }

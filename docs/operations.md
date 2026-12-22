@@ -521,6 +521,38 @@ it ran go back to the queue, whatever their retry. Paused and revoked stay so ov
 restart of the server, and the audit trail keeps each of these actions: who did it, and to
 which agent.
 
+#### Machines set from the server
+
+```sh
+runix agent set mac-mini --tags gpu,eu-west --capacity 1
+runix agent group set macs --organisations acme
+runix agent set mac-mini --group macs
+runix agent group pause macs
+runix agent group list
+runix agent set mac-mini --reset tags,group
+```
+
+The same tokens change, from the server and without a shell on the machine, the tags of
+an agent, the organisations and projects it is reserved to, its group and how many jobs it
+runs at once (`PUT /api/v1/agents/{agent}`). It holds at once, for the jobs that wait too,
+whatever the version of the agent; a job already running ends where it is. The server
+keeps it apart from what the machine registered: an agent that registers again, its
+machine or its command line changed, keeps it, as does a server that restarts (PostgreSQL),
+and `--reset` gives a setting back to what the machine registered last. The capacity is
+only lowered from here: more jobs at once than its machine offers is refused, and is
+changed on the machine.
+
+A runner group is a name for machines reserved and paused together; a machine is in one at
+most. The machines of `macs`, reserved to acme, take the jobs of acme only. A machine
+reserved by itself too takes only the jobs both accept: a group never opens a machine that
+its owner reserved. Its name is also a pool: `machine: { os: macos, pool: macs }` in a
+workflow asks for one of its machines (so a group cannot have the name of a [pool the
+agents detect](workflow.md#architectures-and-pools)). Paused, its machines finish what they
+run and take no new job, the jobs waiting saying so (`mac-mini: its group macs is paused`);
+resumed, they take jobs again, but those paused by themselves. A group is removed once no
+machine is in it. The audit trail keeps who changed which machine and which group, and the
+log of each agent what changed.
+
 ```sh
 runix server --runner-capabilities docker,git --min-agent-version 0.2.0
 ```

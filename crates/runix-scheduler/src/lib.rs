@@ -356,7 +356,10 @@ fn pool_requirement(pool: &str) -> &'static str {
         "mac-release" => {
             "a Mac with Xcode and a signing configuration, which no agent looks for yet: none joins it"
         }
-        _ => "a machine registered in it",
+        "mac-tvos" => "a Mac with Xcode and tvOS simulators",
+        "mac-watchos" => "a Mac with Xcode and watchOS simulators",
+        "mac-visionos" => "a Mac with Xcode and visionOS simulators",
+        _ => "a machine of the runner group of that name",
     }
 }
 

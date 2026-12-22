@@ -19,6 +19,10 @@
 //! A machine that does not comply with the policies of the runners (a capability, the
 //! version of its agent) is given no job, and the jobs waiting say why; it is held to
 //! them again as soon as they change.
+//!
+//! The server changes the tags, the reservations, the group and the capacity of a machine
+//! without touching it: they hold at once, over a new registration and a restart, until
+//! they are given back. A group reserves and pauses its machines together, and is a pool.
 
 use std::time::Duration;
 
@@ -1311,4 +1315,365 @@ fn a_reason_names_a_machine_as_it_registered() {
     } else {
         std::mem::forget(first);
     }
+}
+
+/// Sends `body` to a route of the API with `method`: the status and the answer.
+fn call(server: &str, method: &str, path: &str, body: serde_json::Value) -> (u16, String) {
+    let request = ureq::http::Request::builder()
+        .method(method)
+        .uri(format!("{server}{path}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .unwrap();
+    let mut answer = http().run(request).unwrap();
+    (
+        answer.status().as_u16(),
+        answer.body_mut().read_to_string().unwrap(),
+    )
+}
+
+fn set(server: &str, agent: &str, body: serde_json::Value) -> (u16, String) {
+    call(server, "PUT", &protocol::agent(agent), body)
+}
+
+fn group(server: &str, name: &str, body: serde_json::Value) -> (u16, String) {
+    call(
+        server,
+        "PUT",
+        &format!("{}/{name}", protocol::RUNNER_GROUPS),
+        body,
+    )
+}
+
+fn agent_named(server: &str, name: &str) -> AgentView {
+    get::<Vec<AgentView>>(server, protocol::AGENTS)
+        .into_iter()
+        .find(|a| a.name == name)
+        .unwrap()
+}
+
+/// [`submit`], for a job on the machine `runner` asks for.
+fn submit_on(server: &str, repository: &str, runner: &str) -> u64 {
+    let (status, body) = call(
+        server,
+        "POST",
+        protocol::PIPELINES,
+        serde_json::json!({
+            "workflow": format!("jobs:\n  build:\n    {runner}\n    steps: [{{ run: 'true' }}]\n"),
+            "source": { "repository": repository, "revision": "abc123" },
+        }),
+    );
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str::<Submitted>(&body).unwrap().pipeline
+}
+
+#[test]
+fn a_machine_is_set_from_the_server() {
+    use serde_json::json;
+    let server = start();
+    let a = register(&server, "a", 2, &[]).unwrap();
+
+    // Refused, and nothing changes.
+    for (body, why) in [
+        (json!({}), "nothing to change"),
+        (json!({ "capacity": 3 }), "a takes 2 at once at most"),
+        (json!({ "capacity": 0 }), "a capacity of at least 1"),
+        (json!({ "tags": ["two words"] }), "is not a tag"),
+        (
+            json!({ "tags": ["gpu"], "organisations": ["a/b"] }),
+            "is not an organisation",
+        ),
+        (json!({ "projects": ["acme"] }), "is not a project"),
+        (json!({ "group": "macs" }), "no runner group macs"),
+    ] {
+        let (status, said) = set(&server, "a", body.clone());
+        assert_eq!(status, 400, "{body}: {said}");
+        assert!(said.contains(why), "{body}: {said}");
+    }
+    assert_eq!(set(&server, "nobody", json!({ "capacity": 1 })).0, 404);
+    let view = agent_named(&server, "a");
+    assert_eq!((view.capacity, view.tags, view.group), (2, vec![], None));
+
+    // Its tags: a job that waited for them goes to it at once.
+    let tagged = submit_on(
+        &server,
+        "https://github.com/acme/api.git",
+        "runner: { os: linux, labels: [gpu] }",
+    );
+    assert!(a.next().unwrap().is_none());
+    assert_eq!(
+        waiting(&server, tagged).as_deref(),
+        Some("a: no tag gpu (it has none)")
+    );
+    let (status, body) = set(&server, "a", json!({ "tags": ["gpu", "gpu"] }));
+    assert_eq!(status, 200, "{body}");
+    let view: AgentView = serde_json::from_str(&body).unwrap();
+    assert_eq!(view.tags, ["gpu"]);
+    assert_eq!(a.next().unwrap().expect("gpu").task.pipeline, tagged);
+
+    // Its capacity, below what the machine offers: one job runs, it is given no other.
+    assert_eq!(set(&server, "a", json!({ "capacity": 1 })).0, 200);
+    let next = submit(&server, "https://github.com/acme/api.git");
+    assert!(a.next().unwrap().is_none());
+    // Given back: as its machine registered it; the rest stays.
+    let (status, body) = set(&server, "a", json!({ "capacity": null }));
+    assert_eq!(status, 200, "{body}");
+    let view: AgentView = serde_json::from_str(&body).unwrap();
+    assert_eq!((view.capacity, view.tags), (2, vec!["gpu".to_owned()]));
+    assert_eq!(a.next().unwrap().expect("room").task.pipeline, next);
+
+    // Reserved from the server; an empty list is not what the machine says: with none, it
+    // is shared again.
+    let (status, body) = set(&server, "a", json!({ "organisations": ["ACME"] }));
+    assert_eq!(status, 200, "{body}");
+    let view: AgentView = serde_json::from_str(&body).unwrap();
+    assert_eq!(view.organisations, ["acme"]);
+    let other = submit(&server, "https://github.com/other/app.git");
+    assert_eq!(
+        waiting(&server, other).as_deref(),
+        Some("1 machine is reserved to others")
+    );
+    assert_eq!(set(&server, "a", json!({ "organisations": [] })).0, 200);
+    assert_ne!(
+        waiting(&server, other).as_deref(),
+        Some("1 machine is reserved to others")
+    );
+
+    // Its log says it, and the audit trail who did it.
+    let log: String = http()
+        .get(format!("{server}{}/a/log", protocol::AGENTS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(log.contains("set from the server: tags gpu"), "{log}");
+    assert!(
+        log.contains("set from the server: capacity 2, as its machine registered"),
+        "{log}"
+    );
+    let trail: Vec<protocol::AuditEntry> =
+        get(&server, &format!("{}?action=agent.set", protocol::AUDIT));
+    assert_eq!(trail[0].object.as_deref(), Some("agent a"));
+    assert_eq!(trail[0].status, 200);
+    assert!(trail[0].actor.starts_with("token:"), "{:?}", trail[0]);
+}
+
+#[test]
+fn a_group_reserves_and_pauses_its_machines_together() {
+    use serde_json::json;
+    let server = start();
+    let a = register(&server, "a", 1, &[]).unwrap();
+    let b = register(&server, "b", 1, &["other"]).unwrap();
+    let c = register(&server, "c", 1, &[]).unwrap();
+    let groups = || -> Vec<protocol::RunnerGroup> { get(&server, protocol::RUNNER_GROUPS) };
+    let turn = |to: &str| {
+        let path = format!("{}/builders{to}", protocol::RUNNER_GROUPS);
+        let method = if to.is_empty() { "DELETE" } else { "POST" };
+        call(&server, method, &path, json!({}))
+    };
+
+    for (name, body, why) in [
+        ("mac-ios", json!({}), "a pool machines join by what they"),
+        ("Two%20words", json!({}), "a group name is"),
+        ("builders", json!({ "projects": ["acme"] }), "not a project"),
+    ] {
+        let (status, said) = group(&server, name, body);
+        assert_eq!(status, 400, "{name}: {said}");
+        assert!(said.contains(why), "{name}: {said}");
+    }
+    assert_eq!(turn("/pause").0, 404);
+    assert!(groups().is_empty());
+
+    // Its name is a pool: a job asks for it, and says what it lacks until it has one.
+    let pooled = submit_on(
+        &server,
+        "https://github.com/acme/api.git",
+        "machine: { os: linux, pool: builders }",
+    );
+    assert!(c.next().unwrap().is_none());
+    let why = waiting(&server, pooled).unwrap();
+    assert!(
+        why.contains(
+            "c: not in pool builders (it needs a machine of the runner group of that name)"
+        ),
+        "{why}"
+    );
+    let (status, body) = group(&server, "builders", json!({ "organisations": ["acme"] }));
+    assert_eq!(status, 201, "{body}");
+    for name in ["a", "b"] {
+        let (status, body) = set(&server, name, json!({ "group": "builders" }));
+        assert_eq!(status, 200, "{body}");
+        let view: AgentView = serde_json::from_str(&body).unwrap();
+        assert_eq!(view.group.as_deref(), Some("builders"));
+        assert!(view.pools.contains(&"builders".to_owned()), "{body}");
+    }
+    assert_eq!(
+        groups(),
+        [protocol::RunnerGroup {
+            name: "builders".into(),
+            organisations: vec!["acme".into()],
+            projects: Vec::new(),
+            paused: false,
+            agents: vec!["a".into(), "b".into()],
+            online: 2,
+            running: 0,
+            capacity: 2,
+        }]
+    );
+    // b is reserved to other, its group to acme: it takes the jobs of neither, as the
+    // group opens nothing its owner closed.
+    assert!(b.next().unwrap().is_none());
+    let others = submit(&server, "https://github.com/other/app.git");
+    assert!(b.next().unwrap().is_none());
+    assert!(a.next().unwrap().expect("pooled").task.pipeline == pooled);
+    assert!(c.next().unwrap().expect("others").task.pipeline == others);
+
+    // Paused: it takes nothing more, the jobs that wait say so, and what it runs goes on.
+    let (status, body) = turn("/pause");
+    assert_eq!(status, 200, "{body}");
+    let view = agent_named(&server, "a");
+    assert_eq!(
+        (view.paused, view.group_paused, view.running),
+        (false, true, 1)
+    );
+    let next = submit_on(
+        &server,
+        "https://github.com/acme/api.git",
+        "machine: { os: linux, pool: builders }",
+    );
+    let why = waiting(&server, next).unwrap();
+    assert!(why.contains("a: its group builders is paused"), "{why}");
+    assert!(!why.contains("b:"), "{why}");
+    // Changed meanwhile, it stays paused.
+    let (status, body) = group(&server, "builders", json!({ "projects": ["acme/*"] }));
+    assert_eq!(status, 200, "{body}");
+    let now = &groups()[0];
+    assert!(now.paused && now.organisations.is_empty(), "{now:?}");
+    let (status, body) = turn("/resume");
+    assert_eq!(status, 200, "{body}");
+
+    // Not removed while machines are in it: they would be open to all.
+    let (status, body) = turn("");
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("2 machines are in builders"), "{body}");
+    for name in ["a", "b"] {
+        assert_eq!(set(&server, name, json!({ "group": null })).0, 200);
+    }
+    assert_eq!(turn("").0, 200);
+    assert!(groups().is_empty());
+    let view = agent_named(&server, "a");
+    assert_eq!(view.group, None);
+    assert!(!view.pools.contains(&"builders".to_owned()));
+
+    // Who did what.
+    let trail: Vec<protocol::AuditEntry> = get(&server, protocol::AUDIT);
+    for action in ["group.set", "group.pause", "group.resume", "group.delete"] {
+        assert!(
+            trail.iter().any(|e| e.action == action
+                && e.object.as_deref() == Some("runner group builders")),
+            "{action}: {trail:?}"
+        );
+    }
+}
+
+#[test]
+fn what_the_server_set_outlives_a_registration_and_a_restart() {
+    use serde_json::json;
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, first) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    let mut a = Client::new(&server);
+    let mut machine = registration("a", 4, &["acme"]);
+    machine.profile.tags = vec!["slow".into()];
+    let secret = a.register(&machine).unwrap().secret;
+    assert_eq!(
+        group(&server, "builders", json!({ "projects": ["acme/api"] })).0,
+        201
+    );
+    assert_eq!(
+        call(
+            &server,
+            "POST",
+            &format!("{}/builders/pause", protocol::RUNNER_GROUPS),
+            json!({})
+        )
+        .0,
+        200
+    );
+    let (status, body) = set(
+        &server,
+        "a",
+        json!({ "tags": ["gpu"], "group": "builders", "capacity": 2 }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let as_set = |server: &str| {
+        let view = agent_named(server, "a");
+        assert_eq!(view.id, "agent-1");
+        assert_eq!((view.capacity, view.tags), (2, vec!["gpu".to_owned()]));
+        assert_eq!(view.organisations, ["acme"]);
+        assert_eq!(view.group.as_deref(), Some("builders"));
+        assert!(view.group_paused);
+        assert_eq!(view.pools, ["linux-general", "builders"]);
+    };
+    as_set(&server);
+
+    // Its machine changed, and registers again: the same, and what it offers now counts.
+    machine.secret = Some(secret);
+    machine.profile.machine.cpus = 8;
+    machine.capacity = 3;
+    let secret = a.register(&machine).unwrap().secret;
+    as_set(&server);
+    drop(first);
+
+    // Another server on the same database.
+    let (address, second) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    as_set(&server);
+    let groups: Vec<protocol::RunnerGroup> = get(&server, protocol::RUNNER_GROUPS);
+    assert_eq!(groups[0].projects, ["acme/api"]);
+    assert!(groups[0].paused);
+    assert_eq!(groups[0].agents, ["a"]);
+
+    // Given back, it is what its machine registered last, never what was set.
+    let (status, body) = set(
+        &server,
+        "a",
+        json!({ "tags": null, "group": null, "capacity": null }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let given_back = |server: &str| {
+        let view = agent_named(server, "a");
+        assert_eq!((view.capacity, view.tags), (3, vec!["slow".to_owned()]));
+        assert_eq!(view.pools, ["linux-general"]);
+        assert_eq!(view.group, None);
+    };
+    given_back(&server);
+    // A machine that offers less than it is set to is not given more.
+    assert_eq!(set(&server, "a", json!({ "capacity": 3 })).0, 200);
+    machine.secret = Some(secret);
+    machine.capacity = 1;
+    let mut a = Client::new(&server);
+    a.register(&machine).unwrap();
+    assert_eq!(agent_named(&server, "a").capacity, 1);
+    drop(second);
+
+    // With the database away: an error, and nothing changed.
+    let (address, _third) = start_at(Some(&postgres.url));
+    let server = format!("http://{address}");
+    drop(postgres);
+    let (status, body) = set(&server, "a", json!({ "tags": ["gpu"] }));
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(group(&server, "macs", json!({})).0, 500);
+    assert_eq!(agent_named(&server, "a").tags, ["slow"]);
+    let groups: Vec<protocol::RunnerGroup> = get(&server, protocol::RUNNER_GROUPS);
+    assert_eq!(groups.len(), 1);
 }

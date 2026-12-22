@@ -249,6 +249,14 @@ runix agent show mac-mini --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
 runix agent logs mac-mini --server http://ci.example.org:7878 --timestamps
 runix agent resume mac-mini --server http://ci.example.org:7878
+runix agent set mac-mini --tags gpu --organisations acme --capacity 1 --server http://ci.example.org:7878
+runix agent set mac-mini --reset tags --server http://ci.example.org:7878
+runix agent group set macs --organisations acme --server http://ci.example.org:7878
+runix agent set mac-mini --group macs --server http://ci.example.org:7878
+runix agent group list --server http://ci.example.org:7878
+runix agent group pause macs --server http://ci.example.org:7878
+runix agent group resume macs --server http://ci.example.org:7878
+runix agent group delete macs --server http://ci.example.org:7878
 runix agent revoke agent-3 --server http://ci.example.org:7878
 runix agent stop
 runix agent start
@@ -361,6 +369,12 @@ Over a server that serves HTTPS with a private authority (`runix server --tls-ce
 --tls-key`), `RUNIX_TLS_CA` names that authority for the agent and the command; with
 `--agent-ca`, an agent also presents its certificate, `RUNIX_TLS_CERT` and
 `RUNIX_TLS_KEY` (mutual TLS), or is refused.
+`runix agent set` changes from the server the tags, the organisations and projects a
+machine is reserved to (`none` for none), its runner group and its capacity, without a
+shell on it, and `--reset tags` (or `organisations`, `projects`, `group`, `capacity`) gives
+one back to what the machine registered. `runix agent group` makes, lists, pauses, resumes
+and removes the groups. See [machines set from the
+server](operations.md#machines-set-from-the-server).
 `runix runner run --ephemeral` (with the token) is an agent for one job: it registers,
 takes one job, runs it in a folder of its own, reports it, removes that folder and leaves
 the server, which no longer lists it and refuses its secret from then on; no identity is

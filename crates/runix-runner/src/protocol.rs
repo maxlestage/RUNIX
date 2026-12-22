@@ -1798,9 +1798,107 @@ pub struct AgentView {
     /// it is bound; none without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,
-    /// The tags its owner gave it (`runix agent run --tags gpu`).
+    /// The tags its owner gave it (`runix agent run --tags gpu`, or `runix agent set`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// The runner group it is in, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// That group is paused: it takes no new job either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_paused: bool,
+}
+
+/// What the server changed of an agent, kept apart from what its machine registered:
+/// what is none is as the machine says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organisations: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<String>>,
+    /// The runner group it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The most jobs it is given at once: never above what its machine offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<usize>,
+}
+
+/// `PUT` of an agent (`/api/v1/agents/{agent}`): only the fields it names change; `null`
+/// gives back what the machine registered (and takes it out of its group).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgent {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub tags: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub organisations: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub projects: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub group: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub capacity: Option<Option<usize>>,
+}
+
+/// A field that is there, `null` or not: absent, it is none.
+fn named<'de, D, T>(field: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(field).map(Some)
+}
+
+/// The runner groups: machines reserved, paused and asked for (as a pool) together. Not
+/// under `/api/v1/agents/`, where the agents themselves are.
+pub const RUNNER_GROUPS: &str = "/api/v1/runner-groups";
+
+/// `PUT` of a runner group (`/api/v1/runner-groups/{name}`): to whom its machines are
+/// reserved; nobody named, it reserves nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRunnerGroup {
+    #[serde(default)]
+    pub organisations: Vec<String>,
+    #[serde(default)]
+    pub projects: Vec<String>,
+}
+
+/// A runner group, as the API shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerGroup {
+    pub name: String,
+    pub organisations: Vec<String>,
+    pub projects: Vec<String>,
+    /// Its machines take no new job; they finish those they run.
+    pub paused: bool,
+    /// Its machines, by name: those the token may see. What follows counts these.
+    pub agents: Vec<String>,
+    pub online: usize,
+    pub running: usize,
+    pub capacity: usize,
 }
 
 /// `GET`: an agent, the jobs it ran (the newest first) and what they add up to, an

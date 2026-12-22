@@ -108,6 +108,18 @@ pub fn architecture(arch: &str) -> String {
     }
 }
 
+/// The pools of [`pools`], all of them: a runner group takes none of these names.
+pub const POOLS: [&str; 8] = [
+    "linux-general",
+    "linux-heavy",
+    "mac-native",
+    "mac-ios",
+    "mac-tvos",
+    "mac-watchos",
+    "mac-visionos",
+    "mac-release",
+];
+
 /// The pools a machine may join, from what it can do: the pools of the RUNIX design.
 pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
     let mut pools: Vec<String> = Vec::new();
@@ -269,6 +281,8 @@ mod tests {
             ]
         );
         assert!(pools("windows", |_| true).is_empty());
+        let all = ["linux", "macos"].map(|platform| pools(platform, |_| true));
+        assert_eq!(all.concat(), POOLS);
         assert_eq!(architecture("aarch64"), "arm64");
         assert_eq!(architecture("x86_64"), "x86_64");
     }

@@ -186,6 +186,11 @@ simulators of that system). They are the same for both architectures: `architect
 an Intel Mac of `mac-native` from one with an Apple chip. No machine joins `mac-release`
 yet: it needs a signing configuration, which no agent looks for.
 
+Any other name is that of a runner group, the machines put together on the server
+(`runix agent set mac-mini --group macs`): `pool: macs` asks for one of them, and the job
+waits, saying so, when no machine is in it. See [machines set from the
+server](operations.md#machines-set-from-the-server).
+
 ### Matrix
 
 Every combination of the values of the axes is a job, named after its values

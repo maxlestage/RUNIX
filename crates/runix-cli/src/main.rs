@@ -2600,6 +2600,106 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Change an agent from its server, without touching its machine: its tags, to whom
+    /// it is reserved, its group, how many jobs it is given at once. What is not named
+    /// stays; what is changed holds at once, and when the agent registers again.
+    Set {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        /// Its tags (`gpu,eu-west`) instead of those its machine registered; `none`: no tag.
+        #[arg(long, value_delimiter = ',', value_name = "TAGS|none")]
+        tags: Option<Vec<String>>,
+        /// Reserved to these organisations; `none`: to none.
+        #[arg(long, value_delimiter = ',', value_name = "ORGANISATIONS|none")]
+        organisations: Option<Vec<String>>,
+        /// Reserved to these projects (`acme/api`, `acme/mobile/*`); `none`: to none.
+        #[arg(long, value_delimiter = ',', value_name = "PROJECTS|none")]
+        projects: Option<Vec<String>>,
+        /// The runner group it goes in (`runix agent group list`).
+        #[arg(long)]
+        group: Option<String>,
+        /// The most jobs it is given at once: at most what its machine registered with.
+        #[arg(long, value_name = "N")]
+        capacity: Option<usize>,
+        /// Give these back: as its machine registered them, and in no group.
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "WHAT")]
+        reset: Vec<AgentSetting>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The runner groups: machines reserved or paused together, which a job asks for by
+    /// name (`machine: { os: macos, pool: macs }`). `runix agent set NAME --group macs`
+    /// puts one there.
+    Group {
+        #[command(subcommand)]
+        command: GroupCommand,
+    },
+}
+
+/// What `runix agent set --reset` gives back.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AgentSetting {
+    Tags,
+    Organisations,
+    Projects,
+    Group,
+    Capacity,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GroupCommand {
+    /// Make a group, or change to whom its machines are reserved: nobody, when it is not
+    /// said. A machine reserved itself takes only the jobs both accept.
+    Set {
+        /// Its name: lowercase letters, digits, `-`, `_` and `.`.
+        name: String,
+        /// Its machines take the jobs of these organisations (`acme` for `acme/api`) only.
+        #[arg(long, value_delimiter = ',')]
+        organisations: Vec<String>,
+        /// Or of these projects (`acme/api`, `acme/mobile/*`).
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The groups: to whom they are reserved, their machines, what these run.
+    List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Pause a group: its machines take no new job, and finish those they run.
+    Pause {
+        name: String,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Resume a group: its machines take jobs again, but those paused themselves.
+    Resume {
+        name: String,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove a group, once no machine is in it.
+    Delete {
+        name: String,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4940,6 +5040,12 @@ fn main() -> ExitCode {
                 | AgentCommand::Resume { .. }
                 | AgentCommand::Revoke { .. }),
         } => remote::agents(command, &paint),
+        Command::Agent {
+            command: command @ AgentCommand::Set { .. },
+        } => remote::agent_set(command, &paint),
+        Command::Agent {
+            command: AgentCommand::Group { command },
+        } => remote::groups(command, &paint),
         Command::Agent {
             command:
                 AgentCommand::Logs {

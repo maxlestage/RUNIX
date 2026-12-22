@@ -69,19 +69,28 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The permission a route asks for; none for those that are not a person's (the agents
-/// about their jobs, the webhooks of the forge) or that anyone may reach.
-pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
-    use Permission::*;
-    // Pausing, resuming or revoking an agent, reading its log: managing the runners.
-    if matches!(
+/// The routes that manage the runners: setting, pausing, resuming or revoking an agent,
+/// reading its log; the groups of them.
+fn manages(route: &str) -> bool {
+    matches!(
         route,
         "/api/v1/agents/{agent}"
             | "/api/v1/agents/{agent}/pause"
             | "/api/v1/agents/{agent}/resume"
             | "/api/v1/agents/{agent}/log"
             | "/agents/{agent}"
-    ) {
+            | protocol::RUNNER_GROUPS
+            | "/api/v1/runner-groups/{name}"
+            | "/api/v1/runner-groups/{name}/pause"
+            | "/api/v1/runner-groups/{name}/resume"
+    )
+}
+
+/// The permission a route asks for; none for those that are not a person's (the agents
+/// about their jobs, the webhooks of the forge) or that anyone may reach.
+pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
+    use Permission::*;
+    if manages(route) {
         return Some(Permission::Runners);
     }
     // The agents about their jobs use the secret of their registration; registering
@@ -624,29 +633,80 @@ pub(crate) fn registrant(who: &Identity, code: bool) -> String {
     }
 }
 
-/// Refused (403) when `who`, named `registrant`, is limited to projects and the agent it registers is not
-/// reserved to them: it would take the jobs of others, with their code and their
-/// secrets.
+/// The organisations a machine or a group is reserved to, as they are written: each once.
+pub(crate) fn organisations(given: &[String]) -> Result<Vec<String>, crate::Refusal> {
+    let mut organisations = Vec::new();
+    for o in given {
+        let o = o.trim().to_ascii_lowercase();
+        if o == "*" || crate::Quota::parse(&format!("{o}=1")).is_err() {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "`{o}` is not an organisation: the owner of projects, as acme for acme/api"
+                ),
+            ));
+        }
+        if !organisations.contains(&o) {
+            organisations.push(o);
+        }
+    }
+    organisations.sort();
+    Ok(organisations)
+}
+
+/// The projects it is reserved to: paths of repositories, `acme/api`, or groups of them,
+/// `acme/mobile/*`; each once.
+pub(crate) fn projects(given: &[String]) -> Result<Vec<String>, crate::Refusal> {
+    let mut projects = Vec::new();
+    for p in given {
+        let p = runix_auth::project_of(p);
+        if !runix_auth::valid_project(&p) {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "`{p}` is not a project: the path of a repository, as acme/api, or of a group of them, as acme/mobile/*"
+                ),
+            ));
+        }
+        if !projects.contains(&p) {
+            projects.push(p);
+        }
+    }
+    projects.sort();
+    Ok(projects)
+}
+
+/// Why what is reserved to these takes the jobs of projects `who` does not reach, if it
+/// does: a token limited to some would have the code and the secrets of others there.
+pub(crate) fn outside(
+    who: &Identity,
+    organisations: &[String],
+    projects: &[String],
+) -> Option<String> {
+    if who.projects.is_empty() {
+        return None;
+    }
+    if organisations.is_empty() && projects.is_empty() {
+        return Some("it would take the jobs of every project, reserved to none".to_owned());
+    }
+    if let Some(p) = projects.iter().find(|p| !who.covers(p)) {
+        return Some(format!("{p} is not one of them"));
+    }
+    organisations
+        .iter()
+        .find(|o| !runix_auth::covers_organisation(&who.projects, o))
+        .map(|o| format!("it does not reach the whole organisation {o}"))
+}
+
+/// Refused (403) when `who`, named `registrant`, is limited to projects and the agent it
+/// registers is not reserved to them.
 pub(crate) fn may_reserve(
     who: &Identity,
     registrant: &str,
     organisations: &[String],
     projects: &[String],
 ) -> Result<(), crate::Refusal> {
-    if who.projects.is_empty() {
-        return Ok(());
-    }
-    let wrong = if projects.is_empty() {
-        Some("the agent is not reserved to projects".to_owned())
-    } else if let Some(p) = projects.iter().find(|p| !who.covers(p)) {
-        Some(format!("{p} is not one of them"))
-    } else {
-        organisations
-            .iter()
-            .find(|o| !runix_auth::covers_organisation(&who.projects, o))
-            .map(|o| format!("it does not reach the whole organisation {o}"))
-    };
-    match wrong {
+    match outside(who, organisations, projects) {
         None => Ok(()),
         Some(wrong) => Err(refuse(
             StatusCode::FORBIDDEN,

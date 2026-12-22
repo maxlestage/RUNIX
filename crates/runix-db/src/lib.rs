@@ -5,7 +5,9 @@
 //!
 //! The schema is in `migrations/`, applied when the server connects.
 
-use runix_runner::protocol::{AuditEntry, JobState, Line, Release, Source, StoredArtifact, Tool};
+use runix_runner::protocol::{
+    AgentSettings, AuditEntry, JobState, Line, Release, Source, StoredArtifact, Tool,
+};
 use runix_runner_agent::Profile;
 pub use runix_secrets::Sealed;
 use runix_workflow::Plan;
@@ -45,6 +47,21 @@ pub struct AgentRow {
     pub left: bool,
     /// The periods it was online that ended, [from, to) in milliseconds since 1970.
     pub presence: Vec<(u64, u64)>,
+    /// What the server changed of it, apart from what its machine registered (the rest of
+    /// this row).
+    pub settings: AgentSettings,
+}
+
+/// A runner group, as it is kept: its machines are those whose settings name it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupRow {
+    pub name: String,
+    /// The organisations its machines are reserved to; none when it reserves nothing.
+    pub organisations: Vec<String>,
+    /// The projects they are reserved to, as they are to its organisations.
+    pub projects: Vec<String>,
+    /// Its machines take no new job.
+    pub paused: bool,
 }
 
 /// A request sent with an `Idempotency-Key`, and its answer once it has one, as it is
@@ -365,7 +382,7 @@ impl Db {
         let rows = sqlx::query(
             "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
                     revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
-                    certificate_sha256, projects
+                    certificate_sha256, projects, settings
              FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
@@ -403,6 +420,7 @@ impl Db {
                         .and_then(|t| u64::try_from(t).ok()),
                     left: row.try_get("left_by_itself")?,
                     presence: decode("presence", row.try_get("presence")?)?,
+                    settings: decode("settings", row.try_get("settings")?)?,
                 })
             })
             .collect()
@@ -1427,6 +1445,51 @@ impl Db {
             .collect()
     }
 
+    /// Creates or changes a runner group.
+    pub async fn save_group(&self, group: &GroupRow) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO runner_groups (name, organisations, projects, paused)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (name) DO UPDATE SET organisations = $2, projects = $3, paused = $4,
+                 updated_at = now()",
+        )
+        .bind(&group.name)
+        .bind(Json(&group.organisations))
+        .bind(Json(&group.projects))
+        .bind(group.paused)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a runner group.
+    pub async fn delete_group(&self, name: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM runner_groups WHERE name = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The runner groups, by name.
+    pub async fn groups(&self) -> Result<Vec<GroupRow>, Error> {
+        let rows = sqlx::query(
+            "SELECT name, organisations, projects, paused FROM runner_groups ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(GroupRow {
+                    name: row.try_get("name")?,
+                    organisations: decode("organisations", row.try_get("organisations")?)?,
+                    projects: decode("projects", row.try_get("projects")?)?,
+                    paused: row.try_get("paused")?,
+                })
+            })
+            .collect()
+    }
+
     /// Keeps a project made.
     pub async fn save_project(&self, project: &runix_auth::Project) -> Result<(), Error> {
         sqlx::query(
@@ -1719,12 +1782,13 @@ async fn upsert_agent(on: impl sqlx::PgExecutor<'_>, agent: &AgentRow) -> Result
         "INSERT INTO agents
                  (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
                   revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
-                  certificate_sha256, projects)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                  certificate_sha256, projects, settings)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
              ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
                  capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
                  presence = $10, previous_sha256 = $11, renewed_at = $12,
-                 left_by_itself = $13, certificate_sha256 = $14, projects = $15",
+                 left_by_itself = $13, certificate_sha256 = $14, projects = $15,
+                 settings = $16",
     )
     .bind(&agent.id)
     .bind(int(agent.seq))
@@ -1741,6 +1805,7 @@ async fn upsert_agent(on: impl sqlx::PgExecutor<'_>, agent: &AgentRow) -> Result
     .bind(agent.left)
     .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
     .bind(Json(&agent.projects))
+    .bind(Json(&agent.settings))
     .execute(on)
     .await?;
     Ok(())

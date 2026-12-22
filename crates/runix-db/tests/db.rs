@@ -1,9 +1,9 @@
 //! Against a real PostgreSQL, in Docker. Skipped where Docker is not available.
 
 use runix_db::scratch::Postgres;
-use runix_db::{AgentRow, Db, JobRow, PipelineRow};
+use runix_db::{AgentRow, Db, GroupRow, JobRow, PipelineRow};
 use runix_executor::{Status, Stream};
-use runix_runner::protocol::{JobState, Line, Source};
+use runix_runner::protocol::{AgentSettings, JobState, Line, Source};
 use runix_runner_agent::{Capability, Machine, Profile};
 use runix_workflow::Context;
 
@@ -87,6 +87,13 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             (1_700_000_000_000, 1_700_000_360_000),
             (1_700_000_900_000, 1_700_001_000_000),
         ],
+        settings: AgentSettings {
+            tags: Some(vec!["gpu".into()]),
+            organisations: Some(Vec::new()),
+            projects: None,
+            group: Some("macs".into()),
+            capacity: Some(1),
+        },
     };
     db.save_agent(&agent).await.unwrap();
     assert_eq!(db.agents().await.unwrap(), vec![agent.clone()]);
@@ -250,6 +257,7 @@ async fn the_database_refuses_what_makes_no_sense() {
         revoked_at: None,
         left: false,
         presence: Vec::new(),
+        settings: Default::default(),
     };
     db.save_agent(&agent).await.unwrap();
     // The same secret for another agent.
@@ -605,6 +613,34 @@ async fn quotas_are_kept_changed_and_removed() {
             ("other".to_owned(), None),
         ]
     );
+}
+
+#[tokio::test]
+async fn runner_groups_are_kept_changed_and_removed() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    assert!(db.groups().await.unwrap().is_empty());
+    let macs = GroupRow {
+        name: "macs".into(),
+        organisations: vec!["acme".into()],
+        projects: vec!["other/lib".into()],
+        paused: false,
+    };
+    let builders = GroupRow {
+        name: "builders".into(),
+        ..GroupRow::default()
+    };
+    db.save_group(&macs).await.unwrap();
+    db.save_group(&builders).await.unwrap();
+    let macs = GroupRow {
+        projects: Vec::new(),
+        paused: true,
+        ..macs
+    };
+    db.save_group(&macs).await.unwrap();
+    assert_eq!(db.groups().await.unwrap(), vec![builders.clone(), macs]);
+    db.delete_group("macs").await.unwrap();
+    assert_eq!(db.groups().await.unwrap(), vec![builders]);
 }
 
 #[tokio::test]
