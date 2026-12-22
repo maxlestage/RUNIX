@@ -497,6 +497,44 @@ jobs:
 Quote a version that ends in 0 (`"1.20"`): YAML reads 1.20 as the number 1.2. A
 container brings its own tools: a job with `container:` cannot also declare toolchains.
 
+### Lock
+
+`node: "22"` or `container: rust:1` is not the same thing from one day to the next.
+`runix lock` writes `.runix/lock.toml`, to commit beside the workflow: for each toolchain
+its exact version and the SHA-256 of its archive on Linux and macOS, x86-64 and ARM64; for
+each image of a `container:` or of a service, its digest.
+
+```toml
+version = 1
+
+[[toolchain]]
+language = "node"
+wanted = "22"
+version = "22.12.0"
+[toolchain.sha256]
+linux-x86_64 = "…"
+macos-arm64 = "…"
+
+[[image]]
+name = "postgres:17"
+digest = "sha256:…"
+```
+
+When this file is in the commit, each job gets what it says, on every machine: an archive
+with another SHA-256 is not installed, an image is pulled by its digest even when its tag
+has moved, and the log says `locked`. A toolchain or an image the workflow asks for and the
+file does not hold fails the job before its first step, with the command to run. Without
+the file, nothing changes: the versions are those of the day.
+
+The file holds no address: RUNIX computes it from the version, on the official site of the
+language. It is a promise about toolchains and images, not about what the steps download by
+themselves (`apt-get install`, `curl`): the lockfiles of the languages are for that.
+
+`runix lock` leaves what is locked already as it is; `runix lock --update` moves to the
+versions of the day, and `runix lock --check`, in a job, fails when the file is not that of
+the workflow. The cached result of a job is not reused when the toolchain or the image it
+is locked to changes.
+
 ### Shell
 
 The steps of a job run in `sh`, unless it names its shell with `shell:`. On Windows,

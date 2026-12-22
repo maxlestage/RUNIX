@@ -393,7 +393,52 @@ pub(crate) fn pull(image: &str, arch: Option<&str>, output: &Output) -> Result<(
             End::Error(e) => return Err(format!("cannot pull {image}: {e}")),
         }
     }
+    let used = used(image);
+    if let Ok(mut images) = output.images.lock()
+        && !images.contains(&used)
+    {
+        images.push(used);
+    }
     Ok(())
+}
+
+/// What an image that is here is: its digest, as Docker keeps it from the registry it
+/// came from; none for one built here.
+fn used(image: &str) -> crate::UsedImage {
+    if let Some((name, digest)) = image.split_once('@') {
+        return crate::UsedImage {
+            name: name.to_owned(),
+            digest: Some(digest.to_owned()),
+            locked: true,
+        };
+    }
+    let mut inspect = docker();
+    inspect.args([
+        "image",
+        "inspect",
+        "--format",
+        "{{join .RepoDigests \"\\n\"}}",
+        image,
+    ]);
+    let said = looked(inspect, Duration::from_secs(60)).unwrap_or_default();
+    // `rust:1` is `rust@sha256:…`; an image named twice has a digest for each name.
+    let bare = match image.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => name,
+        _ => image,
+    };
+    let digests: Vec<(&str, &str)> = said
+        .lines()
+        .filter_map(|l| l.trim().split_once('@'))
+        .collect();
+    crate::UsedImage {
+        name: image.to_owned(),
+        digest: digests
+            .iter()
+            .find(|(name, _)| *name == bare || name.ends_with(&format!("/{bare}")))
+            .or(digests.first())
+            .map(|(_, digest)| (*digest).to_owned()),
+        locked: false,
+    }
 }
 
 /// A running container, removed when dropped.

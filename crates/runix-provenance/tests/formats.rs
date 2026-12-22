@@ -85,8 +85,9 @@ fn statement(files: &[(&str, &[u8])], origin: Origin) -> Statement {
                 },
                 resolved_dependencies: vec![Dependency {
                     uri: format!("git+{SOURCE}"),
-                    digest: Commit {
-                        git_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                    digest: Resolved {
+                        git_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+                        ..Default::default()
                     },
                 }],
             },

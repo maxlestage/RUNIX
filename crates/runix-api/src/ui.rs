@@ -660,6 +660,38 @@ pub(crate) async fn release(
     page(StatusCode::OK, &r.version, false, true, &body)
 }
 
+/// The toolchains and the images a job was given, as its agent says them.
+fn built_with(job: &crate::Job) -> String {
+    if job.toolchains.is_empty() && job.images.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<h2>Built with</h2><ul class=\"files\">");
+    let mut line = |name: String, digest: Option<&str>, locked: bool| {
+        let digest = digest.map_or(String::new(), |d| {
+            format!(" · sha256 {}", d.strip_prefix("sha256:").unwrap_or(d))
+        });
+        let _ = write!(
+            out,
+            "<li><span class=\"name\">{}</span> <span class=\"meta\">{}{}</span></li>",
+            esc(&name),
+            if locked { "locked" } else { "of that day" },
+            esc(&digest)
+        );
+    };
+    for t in &job.toolchains {
+        let version = match &t.build {
+            Some(build) => format!("{} {}+{build}", t.language, t.version),
+            None => format!("{} {}", t.language, t.version),
+        };
+        line(version, t.sha256.as_deref(), t.locked);
+    }
+    for i in &job.images {
+        line(i.name.clone(), i.digest.as_deref(), i.locked);
+    }
+    out.push_str("</ul>");
+    out
+}
+
 /// What a release depends on, and what is known of it now.
 fn dependencies(r: &runix_runner::protocol::Release) -> String {
     let mut out = String::new();
@@ -2452,6 +2484,7 @@ pub(crate) async fn job(
         }
         body.push_str("</ul>");
     }
+    body.push_str(&built_with(job));
     if !job.tests.is_empty() {
         let s = runix_tests::summary(&job.tests);
         let _ = write!(

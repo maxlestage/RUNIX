@@ -239,7 +239,13 @@ pub(crate) fn pinned(original: &Pipeline) -> runix_workflow::Plan {
     for (planned, job) in plan.jobs.iter_mut().zip(&original.jobs) {
         for used in &job.toolchains {
             if let Some(version) = planned.toolchains.get_mut(&used.language) {
-                *version = used.version.clone();
+                // One its commit locks is given again by the lock, as it is asked for.
+                if !used.locked {
+                    *version = match &used.build {
+                        Some(build) => format!("{}+{build}", used.version),
+                        None => used.version.clone(),
+                    };
+                }
             }
         }
     }
@@ -389,6 +395,7 @@ mod tests {
             ended_at: None,
             cache: None,
             toolchains: Vec::new(),
+            images: Vec::new(),
             usage: None,
         }
     }
@@ -508,6 +515,7 @@ mod tests {
             language: "node".into(),
             wanted: "22".into(),
             version: version.into(),
+            ..Default::default()
         };
         let mut a = job(passed.clone(), &[("app", "a")], &[]);
         let mut b = a.clone();

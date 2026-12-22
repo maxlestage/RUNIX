@@ -125,15 +125,44 @@ pub struct JobResult {
     /// installs again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolchains: Vec<UsedToolchain>,
+    /// The images its container and its services were started from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<UsedImage>,
 }
 
 /// A toolchain a job was given: its language, the version its workflow asked for
 /// (`lts`, `22`) and the one it got (`22.12.0`).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsedToolchain {
     pub language: String,
     pub wanted: String,
     pub version: String,
+    /// The date of its build, for Python.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The SHA-256 of the archive it was installed from, on this machine, one day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Where this archive was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// It is the one of `.runix/lock.toml`: the agent says so, an older one does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+}
+
+/// An image a job ran in, or a service of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsedImage {
+    /// As its workflow names it.
+    pub name: String,
+    /// What it was, as its registry names it (`sha256:…`): none for an image built on the
+    /// machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// It was asked for by this digest, from `.runix/lock.toml` or the workflow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 /// What the steps of a job consumed on their machine (Linux, macOS), all its attempts
@@ -427,6 +456,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
+                        images: Vec::new(),
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -464,6 +494,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
+                        images: Vec::new(),
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -526,6 +557,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
             })
         })
         .collect();
@@ -896,6 +928,8 @@ struct Output {
     usage: Mutex<Option<Usage>>,
     /// The toolchains it was given, in its last attempt.
     toolchains: Mutex<Vec<UsedToolchain>>,
+    /// The images it ran.
+    images: Mutex<Vec<UsedImage>>,
 }
 
 impl Output {
@@ -974,6 +1008,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
             toolchains: Mutex::new(Vec::new()),
+            images: Mutex::new(Vec::new()),
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -996,14 +1031,40 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
             };
         }
     };
+    // What it is built with, as the repository locks it: before anything else.
+    let (job, given) = match given(job, &context.project) {
+        Ok(given) => given,
+        Err(why) => {
+            output.line(Stream::Runix, &why);
+            return JobResult {
+                id: job.id.clone(),
+                status: Status::Failed {
+                    step: 0,
+                    code: None,
+                },
+                attempts: 0,
+                duration: started.elapsed(),
+                log: Some(log_path),
+                artifacts: Vec::new(),
+                tests: Vec::new(),
+                coverage: None,
+                cache: None,
+                usage: None,
+                toolchains: Vec::new(),
+                images: Vec::new(),
+            };
+        }
+    };
+    let job = &*job;
     // The cache: reuse the earlier result when nothing it depends on changed.
     let mut caching = None;
     let mut note = None;
     if let Some(rule) = &job.cache {
-        match look_up(job, rule, &context.project, &context.cache) {
+        match look_up(job, &given, rule, &context.project, &context.cache) {
             Ok((verdict, entry, key, signature, inputs)) => {
                 let decision = match &verdict {
                     Ok((run, saved)) => runix_cache::Decision::Hit {
@@ -1030,6 +1091,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
                             toolchains: Vec::new(),
+                            images: Vec::new(),
                         };
                     }
                     Err(cause) => note = Some(runix_cache::Note::miss(cause)),
@@ -1058,7 +1120,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             );
         }
         let mut diagnostics = Vec::new();
-        let result = run_attempt(job, context, &output, attempt, &mut diagnostics);
+        let result = run_attempt(job, &given, context, &output, attempt, &mut diagnostics);
         let reason = match &result {
             Attempt::Passed(artifacts) => {
                 break (Status::Passed, artifacts.clone());
@@ -1115,6 +1177,11 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .toolchains
             .lock()
             .map(|mut t| std::mem::take(&mut *t))
+            .unwrap_or_default(),
+        images: output
+            .images
+            .lock()
+            .map(|mut i| std::mem::take(&mut *i))
             .unwrap_or_default(),
     }
 }
@@ -1181,15 +1248,79 @@ pub type CacheVerdict = (
 /// for a job that keeps no cache.
 pub fn cache_verdict(job: &PlannedJob, project: &Path) -> Option<Result<CacheVerdict, String>> {
     let rule = job.cache.as_ref()?;
-    Some(
-        look_up(job, rule, project, &project.join(runix_cache::DIR))
-            .map(|(verdict, entry, ..)| (verdict, entry)),
-    )
+    Some(given(job, project).and_then(|(job, given)| {
+        look_up(&job, &given, rule, project, &project.join(runix_cache::DIR))
+            .map(|(verdict, entry, ..)| (verdict, entry))
+    }))
+}
+
+/// A toolchain a job asks for: its language, its version, and the build its repository
+/// locks, if it locks any.
+struct Given {
+    language: String,
+    wanted: String,
+    locked: Option<runix_toolchains::lock::Locked>,
+}
+
+/// A job as `.runix/lock.toml` says it is built, when its repository has one: its images
+/// by their digest, and its toolchains. What the lock does not hold is an error: a file
+/// that is there is a promise for all of them.
+fn given<'a>(
+    job: &'a PlannedJob,
+    project: &Path,
+) -> Result<(std::borrow::Cow<'a, PlannedJob>, Vec<Given>), String> {
+    use std::borrow::Cow;
+    let used = !job.toolchains.is_empty() || job.container.is_some() || !job.services.is_empty();
+    let lock = if used { lock_of(project)? } else { None };
+    let toolchains = job
+        .toolchains
+        .iter()
+        .map(|(language, wanted)| {
+            Ok(Given {
+                language: language.clone(),
+                wanted: wanted.clone(),
+                locked: match &lock {
+                    Some(lock) => Some(lock.toolchain(language, wanted)?.clone()),
+                    None => None,
+                },
+            })
+        })
+        .collect::<Result<Vec<Given>, String>>()?;
+    let Some(lock) = lock else {
+        return Ok((Cow::Borrowed(job), toolchains));
+    };
+    let mut job = job.clone();
+    if let Some(image) = &mut job.container {
+        *image = lock.image(image)?;
+    }
+    for service in &mut job.services {
+        service.image = lock.image(&service.image)?;
+    }
+    Ok((Cow::Owned(job), toolchains))
+}
+
+/// The lock of a repository; none when it has none. Never a link: it would show what is
+/// on the machine.
+fn lock_of(project: &Path) -> Result<Option<runix_toolchains::lock::Lock>, String> {
+    use runix_toolchains::lock::{FILE, LARGEST, Lock};
+    let path = project.join(FILE);
+    let about = match fs::symlink_metadata(&path) {
+        Ok(about) => about,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{FILE}: {e}")),
+    };
+    let folder = path.parent().map(fs::symlink_metadata);
+    if !about.is_file() || !matches!(folder, Some(Ok(f)) if f.is_dir()) || about.len() > LARGEST {
+        return Err(format!("{FILE}: not a file `runix lock` wrote"));
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("{FILE}: {e}"))?;
+    Lock::parse(&text).map(Some)
 }
 
 /// The decision of the cache for a job on this machine, with what to record if it runs.
 fn look_up(
     job: &PlannedJob,
+    given: &[Given],
     rule: &runix_workflow::CacheRule,
     project: &Path,
     cache: &Path,
@@ -1200,15 +1331,27 @@ fn look_up(
     let inputs = runix_cache::inputs(project, &files, &rule.inputs)?;
     // What the job does: its steps, its image, its matrix values, its variables.
     let does = (&job.actions, &job.container, &job.matrix, &job.services);
-    let signature = runix_cache::sha256(
-        if job.env.is_empty() {
-            serde_json::to_string(&does)
-        } else {
-            serde_json::to_string(&(does, &job.env))
+    let mut said = if job.env.is_empty() {
+        serde_json::to_string(&does)
+    } else {
+        serde_json::to_string(&(does, &job.env))
+    }
+    .map_err(|e| e.to_string())?;
+    // And what it does it with: a test that passed with a compiler says nothing of
+    // another one.
+    if let Some(shell) = &job.shell {
+        said += &format!("\nshell {shell}");
+    }
+    for g in given {
+        said += &format!("\ntoolchain {} {}", g.language, g.wanted);
+        if let Some(locked) = &g.locked {
+            let of = runix_toolchains::here()
+                .ok()
+                .and_then(|p| locked.sha256.get(p.name));
+            said += &format!(" {} {}", locked.version, of.map_or("", String::as_str));
         }
-        .map_err(|e| e.to_string())?
-        .as_bytes(),
-    );
+    }
+    let signature = runix_cache::sha256(said.as_bytes());
     let cache = runix_cache::Cache::in_dir(cache.to_path_buf());
     let mut verdict = cache.verdict(&key, &signature, &inputs);
     let entry = cache.get(&key);
@@ -1383,6 +1526,7 @@ impl Place<'_> {
 /// it kept all the same (those of its steps `when: failure` or `always`).
 fn run_attempt(
     job: &PlannedJob,
+    given: &[Given],
     context: &RunContext,
     output: &Output,
     attempt: u32,
@@ -1637,14 +1781,27 @@ fn run_attempt(
         let home = runix_toolchains::home();
         let mut bins = Vec::new();
         let mut used = Vec::new();
-        for (language, version) in &job.toolchains {
-            match runix_toolchains::ensure(&home, language, version) {
+        for one in given {
+            let ready = match &one.locked {
+                Some(locked) => runix_toolchains::ensure_locked(&home, locked),
+                None => runix_toolchains::ensure(&home, &one.language, &one.wanted),
+            };
+            match ready {
                 Ok(toolchain) => {
-                    output.line(Stream::Runix, &toolchain.describe());
+                    let locked = if one.locked.is_some() {
+                        " · locked"
+                    } else {
+                        ""
+                    };
+                    output.line(Stream::Runix, &format!("{}{locked}", toolchain.describe()));
                     used.push(UsedToolchain {
                         language: toolchain.language.clone(),
                         wanted: toolchain.wanted.clone(),
                         version: toolchain.version.clone(),
+                        build: toolchain.build.clone(),
+                        sha256: toolchain.sha256.clone(),
+                        url: toolchain.url.clone(),
+                        locked: one.locked.is_some(),
                     });
                     env.extend(toolchain.env);
                     bins.push(toolchain.bin);
@@ -2569,6 +2726,7 @@ mod tests {
             cancel: Arc::default(),
             usage: Mutex::default(),
             toolchains: Mutex::default(),
+            images: Mutex::default(),
         };
         output.line(Stream::Stdout, "one");
         output.line(Stream::Runix, "with hunter22");

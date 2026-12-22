@@ -692,6 +692,9 @@ pub struct JobView {
     /// `22.12.0`): those a replay installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolchains: Vec<runix_executor::UsedToolchain>,
+    /// The images its container and its services were started from, with their digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<runix_executor::UsedImage>,
     /// Its failure does not fail the pipeline, nor stop the jobs that depend on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_failure: bool,

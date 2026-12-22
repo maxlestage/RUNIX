@@ -1699,6 +1699,7 @@ fn serve_agent(
                     cache: None,
                     usage: None,
                     toolchains: Vec::new(),
+                    images: Vec::new(),
                 });
                 say(&format!("{}: {:?}", result.id, result.status));
                 let mut result = result;
@@ -2570,6 +2571,7 @@ fn execute(
             cache: None,
             usage: None,
             toolchains: Vec::new(),
+            images: Vec::new(),
         }
     };
     // Git and what it starts are found by the next agent if this one is killed (they
@@ -2994,6 +2996,7 @@ mod transfer_tests {
             cache: None,
             usage: None,
             toolchains: Vec::new(),
+            images: Vec::new(),
         };
         assert!(matches!(
             client.report(TASK, 1, result, Vec::new()),

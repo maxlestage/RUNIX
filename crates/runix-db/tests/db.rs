@@ -60,6 +60,7 @@ fn job(state: JobState) -> JobRow {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -171,6 +172,14 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             language: "node".into(),
             wanted: "lts".into(),
             version: "22.12.0".into(),
+            sha256: Some("ab".into()),
+            locked: true,
+            ..Default::default()
+        }],
+        images: vec![runix_executor::UsedImage {
+            name: "rust:1".into(),
+            digest: Some("sha256:ab".into()),
+            locked: false,
         }],
     };
     db.save_job(1, 0, "build", &running).await.unwrap();

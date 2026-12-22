@@ -156,6 +156,7 @@ fn passed() -> JobResult {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
     }
 }
 

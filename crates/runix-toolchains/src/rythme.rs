@@ -14,7 +14,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{Holds, How, MARK, Release, agent, install, installed, kept, matches, platform, whole};
+use crate::{
+    Holds, How, MARK, Platform, Release, agent, here, install, installed, kept, matches, whole,
+};
 
 /// Where Rythme publishes its releases, as its own `install.sh` reads them.
 pub(crate) const RELEASES: &str = "https://pub-557c67d3ac8344c8a14acaf22f106562.r2.dev/releases";
@@ -53,7 +55,7 @@ pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String
         if installed(dir, wanted) {
             return Ok((wanted.to_owned(), How::Kept));
         }
-        let release = published(releases, &format!("v{wanted}"))?.ok_or_else(|| {
+        let release = published(releases, &format!("v{wanted}"), here()?)?.ok_or_else(|| {
             format!(
                 "not published: {releases}/v{wanted}/SHA256SUMS answers 404; `latest` is the last version published"
             )
@@ -64,7 +66,7 @@ pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String
         return Err("not a version of Rythme: a whole one (4.0.0), or latest".to_owned());
     }
     let newest = || kept(dir, wanted).into_iter().rfind(|v| whole(v));
-    let release = match published(releases, LATEST)
+    let release = match published(releases, LATEST, here()?)
         .and_then(|r| r.ok_or_else(|| format!("{releases}/latest/SHA256SUMS answers 404")))
     {
         Ok(release) => release,
@@ -103,7 +105,7 @@ fn latest(releases: &str, dir: &Path, mut release: Release) -> Result<(String, H
         };
         // Another version may have been published between its sum and its program: the new
         // one is then read whole. The same sum again: the error stands.
-        match published(releases, LATEST) {
+        match published(releases, LATEST, here()?) {
             Ok(Some(now)) if now.sha256 != sha256 => release = now,
             _ => return Err(error),
         }
@@ -129,7 +131,7 @@ fn with_sum(dir: &Path, sha256: &str) -> Option<String> {
 /// Downloads `release`, checks it and keeps it under its version.
 fn fetch(dir: &Path, release: Release) -> Result<(String, How), String> {
     let started = Instant::now();
-    let (version, sha256, bytes) = install(dir, &release)?;
+    let (version, sha256, bytes) = install(dir, &release, None)?;
     Ok((
         version,
         How::Installed {
@@ -141,11 +143,14 @@ fn fetch(dir: &Path, release: Release) -> Result<(String, How), String> {
     ))
 }
 
-/// What the folder `tag` of `releases` publishes for this machine; none when there is no
+/// What the folder `tag` of `releases` publishes for a platform; none when there is no
 /// such folder.
-fn published(releases: &str, tag: &str) -> Result<Option<Release>, String> {
-    let (os, arch) = platform("rythme")?;
-    let os = if os == "darwin" { "macos" } else { os };
+pub(crate) fn published(
+    releases: &str,
+    tag: &str,
+    platform: Platform,
+) -> Result<Option<Release>, String> {
+    let (os, arch) = platform.names("rythme");
     let file = format!("rythme-{os}-{arch}.tar.gz");
     let url = format!("{releases}/{tag}/SHA256SUMS");
     let sums = match agent().get(&url).call() {
@@ -169,6 +174,7 @@ fn published(releases: &str, tag: &str) -> Result<Option<Release>, String> {
         url: format!("{releases}/{tag}/{file}"),
         sha256,
         holds: Holds::Program,
+        build: None,
     }))
 }
 
@@ -199,7 +205,7 @@ pub(crate) fn version_of(bin: &Path, release: &Release) -> Result<String, String
         .rsplitn(3, '/')
         .nth(2)
         .ok_or_else(|| format!("{}: not the address of a release", release.url))?;
-    if let Some(same) = published(releases, &format!("v{version}"))?
+    if let Some(same) = published(releases, &format!("v{version}"), here()?)?
         && same.sha256 != release.sha256
     {
         return Err(format!(

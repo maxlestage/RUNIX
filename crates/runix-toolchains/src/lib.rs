@@ -19,6 +19,9 @@
 //!   pipeline, find it there. A whole version found there needs no network; a partial one
 //!   is resolved again, and without network the newest one kept that matches is used.
 //!
+//! With a `.runix/lock.toml` in the repository ([`lock`]), the very build it says, checked
+//! against its SHA-256, in a folder named by it: a job without a lock never gets that one.
+//!
 //! Its `bin` goes first in the `PATH` of the steps of the job (and Java's folder is its
 //! `JAVA_HOME`). The downloads trust the authorities of `SSL_CERT_FILE` when it is set,
 //! as curl does, for the machines behind a proxy that inspects TLS.
@@ -30,6 +33,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+pub mod lock;
 mod rythme;
 
 /// The languages a job may declare, with where they come from.
@@ -82,6 +86,12 @@ pub struct Toolchain {
     pub wanted: String,
     /// As installed (`22.12.0`).
     pub version: String,
+    /// The date of its build, for Python: the same version is built several times.
+    pub build: Option<String>,
+    /// The SHA-256 of the archive it was installed from.
+    pub sha256: Option<String>,
+    /// Where this archive was.
+    pub url: Option<String>,
     /// What goes first in the `PATH`.
     pub bin: PathBuf,
     /// What the steps are also given (`JAVA_HOME`).
@@ -139,6 +149,185 @@ impl Toolchain {
     }
 }
 
+/// The platform of this machine, as a lock names it.
+pub fn here() -> Result<Platform, String> {
+    Platform::named(&format!(
+        "{}-{}",
+        std::env::consts::OS,
+        match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            other => other,
+        }
+    ))
+}
+
+/// The toolchain a lock says, from the cache of the machine (`home`), or installed there
+/// first: this version, this build, and this SHA-256 or nothing.
+pub fn ensure_locked(home: &Path, locked: &lock::Locked) -> Result<Toolchain, String> {
+    ensure_locked_from(rythme::RELEASES, home, locked)
+}
+
+/// [`ensure_locked`], the releases of Rythme at another address laid out the same.
+#[doc(hidden)]
+pub fn ensure_locked_from(
+    rythme_releases: &str,
+    home: &Path,
+    locked: &lock::Locked,
+) -> Result<Toolchain, String> {
+    let name = format!("toolchain {} {}", locked.language, locked.version);
+    let platform = here().map_err(|e| format!("{name}: {e}"))?;
+    let sha256 = locked.sha256.get(platform.name).ok_or_else(|| {
+        format!(
+            "{name} is not locked for {}: run `runix lock --update {}`",
+            platform.name, locked.language
+        )
+    })?;
+    let release = Release {
+        version: locked.version.clone(),
+        url: address(
+            rythme_releases,
+            &locked.language,
+            &locked.version,
+            locked.build.as_deref(),
+            platform,
+        )
+        .map_err(|e| format!("{name}: {e}"))?,
+        sha256: sha256.clone(),
+        holds: match locked.language.as_str() {
+            "rust" => Holds::Installer,
+            "rythme" => Holds::Program,
+            _ => Holds::Folder,
+        },
+        build: locked.build.clone(),
+    };
+    by_sum(home, &locked.language, &locked.wanted, release).map_err(|e| format!("{name}: {e}"))
+}
+
+/// The build `release` is, in a folder named by its SHA-256.
+fn by_sum(
+    home: &Path,
+    language: &str,
+    wanted: &str,
+    release: Release,
+) -> Result<Toolchain, String> {
+    let dir = home.join("locked").join(language);
+    let how = if installed(&dir, &release.sha256) {
+        How::Kept
+    } else {
+        let started = Instant::now();
+        let (_, sha256, bytes) = install(&dir, &release, Some(&release.sha256))?;
+        How::Installed {
+            url: release.url.clone(),
+            sha256,
+            bytes,
+            took: started.elapsed(),
+        }
+    };
+    Ok(ready(
+        &dir.join(&release.sha256),
+        language,
+        wanted,
+        &release.version,
+        how,
+    ))
+}
+
+/// Where the archive of a version is, on the site of its language.
+fn address(
+    rythme_releases: &str,
+    language: &str,
+    version: &str,
+    build: Option<&str>,
+    platform: Platform,
+) -> Result<String, String> {
+    let (os, arch) = platform.names(language);
+    Ok(match language {
+        "node" => format!("https://nodejs.org/dist/v{version}/node-v{version}-{os}-{arch}.tar.gz"),
+        "go" => format!("https://go.dev/dl/go{version}.{os}-{arch}.tar.gz"),
+        "rust" => {
+            let triple = platform.triple();
+            match dated(version) {
+                Some((channel, date)) => format!(
+                    "https://static.rust-lang.org/dist/{date}/rust-{channel}-{triple}.tar.gz"
+                ),
+                None => {
+                    format!("https://static.rust-lang.org/dist/rust-{version}-{triple}.tar.gz")
+                }
+            }
+        }
+        "python" => {
+            let build = build.ok_or("the date of its build is not there")?;
+            format!(
+                "{PYTHON_BUILDS}/{build}/cpython-{version}+{build}-{}-install_only.tar.gz",
+                platform.triple()
+            )
+        }
+        "java" => format!(
+            "https://api.adoptium.net/v3/binary/version/{}/{os}/{arch}/jdk/hotspot/normal/eclipse",
+            java_release(version).replace('+', "%2B")
+        ),
+        _ => format!("{rythme_releases}/v{version}/rythme-{os}-{arch}.tar.gz"),
+    })
+}
+
+/// What `language` at `wanted` is today, on every platform it has a build for: what a
+/// lock keeps. Rythme, whose site lists no versions, is installed in `home` to know it.
+pub fn locked(home: &Path, language: &str, wanted: &str) -> Result<lock::Locked, String> {
+    locked_from(rythme::RELEASES, home, language, wanted)
+}
+
+/// [`locked`], the releases of Rythme at another address laid out the same.
+#[doc(hidden)]
+pub fn locked_from(
+    rythme_releases: &str,
+    home: &Path,
+    language: &str,
+    wanted: &str,
+) -> Result<lock::Locked, String> {
+    let wanted = lock::wanted(wanted);
+    let name = format!("toolchain {language} {wanted}");
+    if !known(language) {
+        return Err(format!("{name}: RUNIX does not install this language"));
+    }
+    // The first platform says which version it is; the others give that very one.
+    let mut asked = match language {
+        "rythme" => from(rythme_releases, home, language, wanted)?.version,
+        _ => wanted.to_owned(),
+    };
+    let mut found: Option<lock::Locked> = None;
+    let _kept = Remembered::start();
+    for platform in Platform::ALL {
+        let release = match language {
+            "rythme" => rythme::published(rythme_releases, &format!("v{asked}"), platform)
+                .map_err(|e| format!("{name}: {e}"))?,
+            _ => resolve(language, &asked, platform).map_err(|e| format!("{name}: {e}"))?,
+        };
+        let Some(release) = release else { continue };
+        let locked = found.get_or_insert_with(|| lock::Locked {
+            language: language.to_owned(),
+            wanted: wanted.to_owned(),
+            version: release.version.clone(),
+            build: release.build.clone(),
+            sha256: Default::default(),
+        });
+        asked = precise(&release.version, release.build.as_deref());
+        locked.sha256.insert(
+            platform.name.to_owned(),
+            release.sha256.to_ascii_lowercase(),
+        );
+    }
+    found.ok_or_else(|| format!("{name}: nothing for any platform"))
+}
+
+/// A version to ask for again, on another machine or another day, and get the same:
+/// `3.13.1+20251201` for a Python.
+pub fn precise(version: &str, build: Option<&str>) -> String {
+    match build {
+        Some(build) => format!("{version}+{build}"),
+        None => version.to_owned(),
+    }
+}
+
 /// The toolchain of `language` at `wanted`, from the cache of the machine (`home`), or
 /// installed there first.
 pub fn ensure(home: &Path, language: &str, wanted: &str) -> Result<Toolchain, String> {
@@ -158,7 +347,7 @@ fn from(
     language: &str,
     wanted: &str,
 ) -> Result<Toolchain, String> {
-    let wanted = wanted.trim().trim_start_matches(['v', 'V']).to_owned();
+    let wanted = lock::wanted(wanted).to_owned();
     if !known(language) {
         return Err(format!(
             "no toolchain `{language}`: RUNIX installs {}",
@@ -169,27 +358,10 @@ fn from(
         return Err(format!("toolchain {language}: no version"));
     }
     let dir = home.join(language);
-    let ready = |version: &str, how: How| {
-        // A JDK for macOS keeps its tools in Contents/Home.
-        let mut root = dir.join(version);
-        if root.join("Contents/Home/bin").is_dir() {
-            root = root.join("Contents/Home");
-        }
-        Toolchain {
-            language: language.to_owned(),
-            wanted: wanted.clone(),
-            version: version.to_owned(),
-            bin: root.join("bin"),
-            env: if language == "java" {
-                vec![("JAVA_HOME".into(), root.display().to_string())]
-            } else {
-                Vec::new()
-            },
-            how,
-        }
-    };
+    let ready =
+        |version: &str, how: How| ready(&dir.join(version), language, &wanted, version, how);
     // A whole version already kept: no network.
-    if whole(&wanted) && installed(&dir, &wanted) {
+    if names_one(language, &wanted) && installed(&dir, &wanted) {
         return Ok(ready(&wanted, How::Kept));
     }
     if language == "rythme" {
@@ -197,7 +369,10 @@ fn from(
             .map(|(version, how)| ready(&version, how))
             .map_err(|e| format!("toolchain rythme {wanted}: {e}"));
     }
-    let release = match resolve(language, &wanted) {
+    let none = |platform: Platform| format!("nothing for {}", platform.name);
+    let release = match here()
+        .and_then(|platform| resolve(language, &wanted, platform)?.ok_or_else(|| none(platform)))
+    {
         Ok(release) => release,
         Err(e) => {
             // Without its index, the newest kept that matches.
@@ -207,11 +382,16 @@ fn from(
             };
         }
     };
+    // A Python of one build: another may be kept under its version.
+    if language == "python" && wanted.contains('+') {
+        return by_sum(home, language, &wanted, release)
+            .map_err(|e| format!("toolchain {language} {wanted}: {e}"));
+    }
     if installed(&dir, &release.version) {
         return Ok(ready(&release.version, How::Kept));
     }
     let started = Instant::now();
-    let (version, sha256, bytes) = install(&dir, &release)
+    let (version, sha256, bytes) = install(&dir, &release, None)
         .map_err(|e| format!("toolchain {language} {}: {e}", release.version))?;
     Ok(ready(
         &version,
@@ -224,6 +404,37 @@ fn from(
     ))
 }
 
+/// The toolchain in the folder `at`.
+fn ready(at: &Path, language: &str, wanted: &str, version: &str, how: How) -> Toolchain {
+    // A JDK for macOS keeps its tools in Contents/Home.
+    let mut root = at.to_path_buf();
+    if root.join("Contents/Home/bin").is_dir() {
+        root = root.join("Contents/Home");
+    }
+    // Where it came from, as it was written when it was installed.
+    let mark = std::fs::read_to_string(at.join(MARK)).unwrap_or_default();
+    let (url, sha256) = mark.split_once('\n').unwrap_or_default();
+    Toolchain {
+        language: language.to_owned(),
+        wanted: wanted.to_owned(),
+        version: version.to_owned(),
+        build: (language == "python")
+            .then(|| url.rsplit_once('/')?.0.rsplit('/').next())
+            .flatten()
+            .filter(|b| !b.is_empty() && b.bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_owned),
+        url: Some(url.to_owned()).filter(|u| !u.is_empty()),
+        sha256: Some(sha256.trim().to_owned()).filter(|s| !s.is_empty()),
+        bin: root.join("bin"),
+        env: if language == "java" {
+            vec![("JAVA_HOME".into(), root.display().to_string())]
+        } else {
+            Vec::new()
+        },
+        how,
+    }
+}
+
 /// What to download for a version.
 struct Release {
     version: String,
@@ -231,6 +442,7 @@ struct Release {
     /// As the site publishes it.
     sha256: String,
     holds: Holds,
+    build: Option<String>,
 }
 
 /// What an archive holds.
@@ -251,6 +463,32 @@ fn whole(version: &str) -> bool {
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `nightly-2026-12-21`: its channel and its date.
+fn dated(version: &str) -> Option<(&str, &str)> {
+    let (channel, date) = version.split_once('-')?;
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    (matches!(channel, "beta" | "nightly") && date.len() == 10 && date.split('-').all(digits))
+        .then_some((channel, date))
+}
+
+/// The name Temurin gives the release of a Java: `jdk-21.0.5+11`, `jdk8u432-b06`.
+fn java_release(version: &str) -> String {
+    if version.starts_with("8u") {
+        format!("jdk{version}")
+    } else {
+        format!("jdk-{version}")
+    }
+}
+
+/// Whether a version is one release, and no other tomorrow.
+fn names_one(language: &str, version: &str) -> bool {
+    match language {
+        "rust" => whole(version) || dated(version).is_some(),
+        "java" => version.contains('+') || version.starts_with("8u"),
+        _ => whole(version),
+    }
 }
 
 /// The numbers of a version, to sort them.
@@ -325,6 +563,19 @@ fn agent() -> ureq::Agent {
 }
 
 fn get_text(url: &str) -> Result<String, String> {
+    if let Some(known) = ANSWERS.with_borrow(|a| a.as_ref()?.get(url).cloned()) {
+        return Ok(known);
+    }
+    let text = download(url)?;
+    ANSWERS.with_borrow_mut(|a| {
+        if let Some(answers) = a {
+            answers.insert(url.to_owned(), text.clone());
+        }
+    });
+    Ok(text)
+}
+
+fn download(url: &str) -> Result<String, String> {
     let mut r = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
     r.body_mut()
         .with_config()
@@ -333,34 +584,104 @@ fn get_text(url: &str) -> Result<String, String> {
         .map_err(|e| format!("{url}: {e}"))
 }
 
-/// The system and the processor of this machine, as each site names them.
-fn platform(language: &str) -> Result<(&'static str, &'static str), String> {
-    let os = match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "darwin",
-        other => {
-            return Err(format!(
-                "no {language} toolchain installed by RUNIX for {other} yet"
-            ));
-        }
-    };
-    let arch = match (language, std::env::consts::ARCH) {
-        ("node", "x86_64") => "x64",
-        ("go", "x86_64") => "amd64",
-        (_, "aarch64") => "arm64",
-        (_, "x86_64") => "x86_64",
-        (_, other) => return Err(format!("no {language} toolchain for the processor {other}")),
-    };
-    Ok((os, arch))
+/// A system and a processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Platform {
+    /// `linux-x86_64`, as a lock names it.
+    pub name: &'static str,
 }
 
-fn resolve(language: &str, wanted: &str) -> Result<Release, String> {
+impl Platform {
+    const ALL: [Platform; 4] = [
+        Platform {
+            name: lock::PLATFORMS[0],
+        },
+        Platform {
+            name: lock::PLATFORMS[1],
+        },
+        Platform {
+            name: lock::PLATFORMS[2],
+        },
+        Platform {
+            name: lock::PLATFORMS[3],
+        },
+    ];
+
+    fn named(name: &str) -> Result<Platform, String> {
+        Platform::ALL
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("no toolchain installed by RUNIX for {name} yet"))
+    }
+
+    fn mac(self) -> bool {
+        self.name.starts_with("macos")
+    }
+
+    fn arm(self) -> bool {
+        self.name.ends_with("arm64")
+    }
+
+    /// Its system and its processor, as the site of `language` names them.
+    fn names(self, language: &str) -> (&'static str, &'static str) {
+        let os = match (language, self.mac()) {
+            (_, false) => "linux",
+            ("java", true) => "mac",
+            ("rythme", true) => "macos",
+            (_, true) => "darwin",
+        };
+        let arch = match (language, self.arm()) {
+            ("java", true) => "aarch64",
+            (_, true) => "arm64",
+            ("node" | "java", false) => "x64",
+            ("go", false) => "amd64",
+            (_, false) => "x86_64",
+        };
+        (os, arch)
+    }
+
+    /// The target of Rust and of python-build-standalone.
+    fn triple(self) -> String {
+        let arch = if self.arm() { "aarch64" } else { "x86_64" };
+        let system = if self.mac() {
+            "apple-darwin"
+        } else {
+            "unknown-linux-gnu"
+        };
+        format!("{arch}-{system}")
+    }
+}
+
+thread_local! {
+    /// What the sites answered, while one lock is made.
+    static ANSWERS: std::cell::RefCell<Option<std::collections::HashMap<String, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, an index asked again on this thread is not downloaded again.
+struct Remembered;
+
+impl Remembered {
+    fn start() -> Remembered {
+        ANSWERS.with_borrow_mut(|a| *a = Some(Default::default()));
+        Remembered
+    }
+}
+
+impl Drop for Remembered {
+    fn drop(&mut self) {
+        ANSWERS.with_borrow_mut(|a| *a = None);
+    }
+}
+
+/// The release `wanted` names on a platform; none when the language has nothing for it.
+fn resolve(language: &str, wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
     match language {
-        "node" => node(wanted),
-        "go" => go(wanted),
-        "rust" => rust(wanted),
-        "python" => python(wanted),
-        _ => java(wanted),
+        "node" => node(wanted, platform),
+        "go" => go(wanted, platform),
+        "rust" => rust(wanted, platform),
+        "python" => python(wanted, platform),
+        _ => java(wanted, platform),
     }
 }
 
@@ -371,8 +692,8 @@ struct NodeRelease {
     lts: serde_json::Value,
 }
 
-fn node(wanted: &str) -> Result<Release, String> {
-    let (os, arch) = platform("node")?;
+fn node(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    let (os, arch) = platform.names("node");
     let index: Vec<NodeRelease> =
         serde_json::from_str(&get_text(NODE_INDEX)?).map_err(|e| format!("{NODE_INDEX}: {e}"))?;
     let found = index
@@ -395,19 +716,17 @@ fn node(wanted: &str) -> Result<Release, String> {
     let file = format!("node-v{found}-{os}-{arch}.tar.gz");
     let sums_url = format!("https://nodejs.org/dist/v{found}/SHASUMS256.txt");
     let sums = get_text(&sums_url)?;
-    let sha256 = sums
-        .lines()
-        .find_map(|l| {
-            let (sum, name) = l.split_once(char::is_whitespace)?;
-            (name.trim() == file).then(|| sum.to_owned())
-        })
-        .ok_or_else(|| format!("{sums_url} names no {file}"))?;
-    Ok(Release {
+    let sha256 = sums.lines().find_map(|l| {
+        let (sum, name) = l.split_once(char::is_whitespace)?;
+        (name.trim() == file).then(|| sum.to_owned())
+    });
+    Ok(sha256.map(|sha256| Release {
         url: format!("https://nodejs.org/dist/v{found}/{file}"),
         version: found,
         sha256,
         holds: Holds::Folder,
-    })
+        build: None,
+    }))
 }
 
 const NODE_INDEX: &str = "https://nodejs.org/dist/index.json";
@@ -429,8 +748,8 @@ struct GoFile {
     kind: String,
 }
 
-fn go(wanted: &str) -> Result<Release, String> {
-    let (os, arch) = platform("go")?;
+fn go(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    let (os, arch) = platform.names("go");
     let index: Vec<GoRelease> =
         serde_json::from_str(&get_text(GO_INDEX)?).map_err(|e| format!("{GO_INDEX}: {e}"))?;
     // Go 1.21 and later name their first release `1.21.0`; older ones `1.20`.
@@ -442,24 +761,14 @@ fn go(wanted: &str) -> Result<Release, String> {
     let file = release
         .files
         .iter()
-        .find(|f| f.kind == "archive" && f.os == os && f.arch == arch)
-        .ok_or_else(|| format!("Go {} has no archive for {os}-{arch}", release.version))?;
-    Ok(Release {
+        .find(|f| f.kind == "archive" && f.os == os && f.arch == arch);
+    Ok(file.map(|file| Release {
         version: release.version.trim_start_matches("go").to_owned(),
         url: format!("https://go.dev/dl/{}", file.filename),
         sha256: file.sha256.clone(),
         holds: Holds::Folder,
-    })
-}
-
-/// The target of Rust and of python-build-standalone for this machine.
-fn triple(language: &str) -> Result<String, String> {
-    let (os, arch) = platform(language)?;
-    let arch = if arch == "arm64" { "aarch64" } else { arch };
-    Ok(match os {
-        "linux" => format!("{arch}-unknown-linux-gnu"),
-        _ => format!("{arch}-apple-darwin"),
-    })
+        build: None,
+    }))
 }
 
 /// A value of a TOML line `key = "value"` in the section `[section]` of a manifest.
@@ -482,17 +791,27 @@ fn toml_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn rust(wanted: &str) -> Result<Release, String> {
-    let target = triple("rust")?;
+fn rust(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
+    let target = platform.triple();
     let channel = match wanted {
         "latest" => "stable",
         other => other,
     };
-    let url = format!("https://static.rust-lang.org/dist/channel-rust-{channel}.toml");
+    // A beta or a nightly of a day is in the folder of that day.
+    let (channel, url) = match dated(channel) {
+        Some((channel, date)) => (
+            channel,
+            format!("https://static.rust-lang.org/dist/{date}/channel-rust-{channel}.toml"),
+        ),
+        None => (
+            channel,
+            format!("https://static.rust-lang.org/dist/channel-rust-{channel}.toml"),
+        ),
+    };
     let manifest = get_text(&url).map_err(|e| format!("Rust has no release {wanted} ({e})"))?;
     let section = format!("pkg.rust.target.{target}");
     if toml_value(&manifest, &section, "available") != Some("true") {
-        return Err(format!("Rust {wanted} has nothing for {target}"));
+        return Ok(None);
     }
     let number = toml_value(&manifest, "pkg.rust", "version")
         .and_then(|v| v.split_whitespace().next())
@@ -509,7 +828,7 @@ fn rust(wanted: &str) -> Result<Release, String> {
         ),
         _ => number.to_owned(),
     };
-    Ok(Release {
+    Ok(Some(Release {
         version,
         url: toml_value(&manifest, &section, "url")
             .ok_or_else(|| format!("{url}: no archive for {target}"))?
@@ -518,50 +837,69 @@ fn rust(wanted: &str) -> Result<Release, String> {
             .ok_or_else(|| format!("{url}: no SHA-256 for {target}"))?
             .to_owned(),
         holds: Holds::Installer,
-    })
+        build: None,
+    }))
 }
 
+/// The releases of python-build-standalone, each in a folder named by its date.
+const PYTHON_BUILDS: &str =
+    "https://github.com/astral-sh/python-build-standalone/releases/download";
 const PYTHON_LATEST: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
 
-fn python(wanted: &str) -> Result<Release, String> {
+fn python(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
     #[derive(Deserialize)]
     struct Latest {
         asset_url_prefix: String,
     }
-    let suffix = format!("-{}-install_only.tar.gz", triple("python")?);
-    let latest: Latest = serde_json::from_str(&get_text(PYTHON_LATEST)?)
-        .map_err(|e| format!("{PYTHON_LATEST}: {e}"))?;
-    let sums_url = format!("{}/SHA256SUMS", latest.asset_url_prefix);
+    let suffix = format!("-{}-install_only.tar.gz", platform.triple());
+    let (wanted, prefix) = match wanted.split_once('+') {
+        Some((wanted, build)) if !build.is_empty() && build.bytes().all(|b| b.is_ascii_digit()) => {
+            (wanted, format!("{PYTHON_BUILDS}/{build}"))
+        }
+        _ => {
+            let latest: Latest = serde_json::from_str(&get_text(PYTHON_LATEST)?)
+                .map_err(|e| format!("{PYTHON_LATEST}: {e}"))?;
+            (wanted, latest.asset_url_prefix)
+        }
+    };
+    let sums_url = format!("{prefix}/SHA256SUMS");
     let sums = get_text(&sums_url)?;
     // `cpython-3.13.18+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz`
-    let mut found: Vec<(String, String, String)> = sums
+    let numbered = |v: &str| v.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let builds: Vec<(&str, &str, &str, &str)> = sums
         .lines()
         .filter_map(|l| {
             let (sum, name) = l.split_once(char::is_whitespace)?;
             let name = name.trim();
-            let version = name.strip_prefix("cpython-")?.strip_suffix(&suffix)?;
-            let (version, _) = version.split_once('+')?;
+            let (version, rest) = name.strip_prefix("cpython-")?.split_once('+')?;
             // Not an alpha, a beta or a release candidate.
-            version
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b == b'.')
-                .then(|| (version.to_owned(), name.to_owned(), sum.to_owned()))
+            (numbered(version) && matches(version, wanted)).then_some((version, rest, name, sum))
         })
-        .filter(|(version, _, _)| matches(version, wanted))
         .collect();
-    found.sort_by_key(|(v, _, _)| numbers(v));
-    let (version, name, sha256) = found.pop().ok_or_else(|| {
-        format!("CPython has no build {wanted} in the latest release of python-build-standalone")
-    })?;
-    Ok(Release {
-        version,
-        url: format!("{}/{name}", latest.asset_url_prefix),
-        sha256,
-        holds: Holds::Folder,
-    })
+    let version = builds
+        .iter()
+        .map(|(version, ..)| *version)
+        .max_by_key(|v| numbers(v))
+        .ok_or_else(|| {
+            format!(
+                "CPython has no build {wanted} in {prefix}, a release of python-build-standalone"
+            )
+        })?;
+    Ok(builds
+        .iter()
+        .filter(|(v, ..)| *v == version)
+        .find_map(|(_, rest, name, sum)| {
+            Some(Release {
+                version: version.to_owned(),
+                url: format!("{prefix}/{name}"),
+                sha256: (*sum).to_owned(),
+                holds: Holds::Folder,
+                build: Some(rest.strip_suffix(&suffix)?.to_owned()),
+            })
+        }))
 }
 
-fn java(wanted: &str) -> Result<Release, String> {
+fn java(wanted: &str, platform: Platform) -> Result<Option<Release>, String> {
     #[derive(Deserialize)]
     struct Available {
         most_recent_lts: u32,
@@ -581,6 +919,35 @@ fn java(wanted: &str) -> Result<Release, String> {
         link: String,
         checksum: String,
     }
+    let (os, arch) = platform.names("java");
+    if names_one("java", wanted) {
+        // The very one, by the name of its release.
+        #[derive(Deserialize)]
+        struct Named {
+            binaries: Vec<Binary>,
+        }
+        let url = format!(
+            "https://api.adoptium.net/v3/assets/release_name/eclipse/{}?architecture={arch}&heap_size=normal&image_type=jdk&os={os}",
+            java_release(wanted).replace('+', "%2B")
+        );
+        let named: Named = match download(&url) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{url}: {e}"))?,
+            Err(e) if e.contains("404") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        return Ok(named
+            .binaries
+            .into_iter()
+            .map(|b| b.package)
+            .find(|p| p.link.ends_with(".tar.gz"))
+            .map(|p| Release {
+                version: wanted.to_owned(),
+                url: p.link,
+                sha256: p.checksum,
+                holds: Holds::Folder,
+                build: None,
+            }));
+    }
     let feature = match wanted {
         "lts" | "latest" | "stable" => {
             let url = "https://api.adoptium.net/v3/info/available_releases";
@@ -593,14 +960,9 @@ fn java(wanted: &str) -> Result<Release, String> {
             }
         }
         other => other.parse().map_err(|_| {
-            format!("Java: `{other}` is not a version Temurin gives: a feature version (21), lts or latest")
+            format!("Java: `{other}` is not a version Temurin gives: a feature version (21), a whole one (21.0.5+11), lts or latest")
         })?,
     };
-    let (os, arch) = platform("java")?;
-    let (os, arch) = (
-        if os == "darwin" { "mac" } else { os },
-        if arch == "arm64" { "aarch64" } else { "x64" },
-    );
     let url = format!(
         "https://api.adoptium.net/v3/assets/latest/{feature}/hotspot?architecture={arch}&image_type=jdk&os={os}&vendor=eclipse"
     );
@@ -608,9 +970,8 @@ fn java(wanted: &str) -> Result<Release, String> {
         serde_json::from_str(&get_text(&url)?).map_err(|e| format!("{url}: {e}"))?;
     let asset = assets
         .into_iter()
-        .find(|a| a.binary.package.link.ends_with(".tar.gz"))
-        .ok_or_else(|| format!("Temurin has no Java {feature} for {os}-{arch}"))?;
-    Ok(Release {
+        .find(|a| a.binary.package.link.ends_with(".tar.gz"));
+    Ok(asset.map(|asset| Release {
         version: asset
             .release_name
             .trim_start_matches("jdk-")
@@ -619,12 +980,18 @@ fn java(wanted: &str) -> Result<Release, String> {
         url: asset.binary.package.link,
         sha256: asset.binary.package.checksum,
         holds: Holds::Folder,
-    })
+        build: None,
+    }))
 }
 
 /// Downloads the archive of a release, checks its SHA-256, and unpacks it (its first
-/// folder left out) into `dir/VERSION`; its version, SHA-256 and size.
-fn install(dir: &Path, release: &Release) -> Result<(String, String, u64), String> {
+/// folder left out) into `dir/VERSION`, or the folder `named`; its version, SHA-256 and
+/// size.
+fn install(
+    dir: &Path,
+    release: &Release,
+    named: Option<&str>,
+) -> Result<(String, String, u64), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let unique = format!(
         "{}.partial-{}-{}",
@@ -665,8 +1032,13 @@ fn install(dir: &Path, release: &Release) -> Result<(String, String, u64), Strin
             .collect();
         if !sha256.eq_ignore_ascii_case(&release.sha256) {
             return Err(format!(
-                "{}: its SHA-256 is {sha256}, the site publishes {}: not installed",
-                release.url, release.sha256
+                "{}: its SHA-256 is {sha256}, {} {}: not installed",
+                release.url,
+                match named {
+                    Some(_) => "not the one asked for,",
+                    None => "the site publishes",
+                },
+                release.sha256
             ));
         }
         let mut version = release.version.clone();
@@ -700,10 +1072,11 @@ fn install(dir: &Path, release: &Release) -> Result<(String, String, u64), Strin
         }
         std::fs::write(partial.join(MARK), format!("{}\n{sha256}\n", release.url))
             .map_err(|e| e.to_string())?;
-        let target = dir.join(&version);
+        let folder = named.unwrap_or(&version);
+        let target = dir.join(folder);
         if std::fs::rename(&partial, &target).is_err() {
             // Another job installed it meanwhile: its copy stays.
-            if !installed(dir, &version) {
+            if !installed(dir, folder) {
                 let _ = std::fs::remove_dir_all(&target);
                 std::fs::rename(&partial, &target)
                     .map_err(|e| format!("{}: {e}", target.display()))?;

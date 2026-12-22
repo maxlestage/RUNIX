@@ -481,6 +481,61 @@ fn git_uri(repository: &str) -> String {
     }
 }
 
+/// The toolchains and the images of the jobs, as their agents say them: each archive
+/// where it was and its SHA-256, each image by its digest; once.
+fn built_with(p: &crate::Pipeline) -> Vec<slsa::Dependency> {
+    let sha256 = |text: &str| {
+        let hex = text.strip_prefix("sha256:").unwrap_or(text);
+        (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hex.to_ascii_lowercase())
+    };
+    let toolchains = p.jobs.iter().flat_map(|j| &j.toolchains).filter_map(|t| {
+        let url = t.url.as_ref().filter(|u| u.starts_with("https://"))?;
+        Some((url.clone(), sha256(t.sha256.as_deref()?)?))
+    });
+    let images = p.jobs.iter().flat_map(|j| &j.images).filter_map(|i| {
+        let digest = sha256(i.digest.as_deref()?)?;
+        Some((image_uri(&i.name, &digest), digest))
+    });
+    let all: std::collections::BTreeSet<(String, String)> = toolchains.chain(images).collect();
+    all.into_iter()
+        .map(|(uri, sha256)| slsa::Dependency {
+            uri,
+            digest: slsa::Resolved {
+                git_commit: None,
+                sha256: Some(sha256),
+            },
+        })
+        .collect()
+}
+
+/// The package URL of an image: `pkg:docker/rust@sha256:…?tag=1`, with its registry when
+/// it is not that of Docker.
+fn image_uri(name: &str, digest: &str) -> String {
+    let name = name.split('@').next().unwrap_or(name);
+    let (name, tag) = match name.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => (name, Some(tag)),
+        _ => (name, None),
+    };
+    let (registry, path) = match name.split_once('/') {
+        Some((host, path)) if host.contains(['.', ':']) || host == "localhost" => {
+            (Some(host), path)
+        }
+        _ => (None, name),
+    };
+    let more: Vec<String> = registry
+        .map(|r| format!("repository_url={r}"))
+        .into_iter()
+        .chain(tag.map(|t| format!("tag={t}")))
+        .collect();
+    let more = if more.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", more.join("&"))
+    };
+    format!("pkg:docker/{path}@sha256:{digest}{more}")
+}
+
 /// What the server says of a pipeline that passed; none when it kept no file.
 fn statement(server: &crate::Server, p: &Pipeline, origin: Origin) -> Option<slsa::Statement> {
     let proven = p.proven.as_ref()?;
@@ -584,17 +639,25 @@ fn statement(server: &crate::Server, p: &Pipeline, origin: Origin) -> Option<sls
                     jobs,
                     declared,
                     replay_of: p.replay_of,
-                    reported_by_agent: vec!["jobs[].result".into(), "jobs[].tools".into()],
+                    reported_by_agent: [
+                        "jobs[].result",
+                        "jobs[].tools",
+                        "resolvedDependencies[].digest.sha256",
+                    ]
+                    .map(Into::into)
+                    .into(),
                 },
                 resolved_dependencies: proven
                     .commit
                     .iter()
                     .map(|commit| slsa::Dependency {
                         uri: git_uri(&p.source.repository),
-                        digest: slsa::Commit {
-                            git_commit: commit.clone(),
+                        digest: slsa::Resolved {
+                            git_commit: Some(commit.clone()),
+                            sha256: None,
                         },
                     })
+                    .chain(built_with(p))
                     .collect(),
             },
             run_details: slsa::RunDetails {

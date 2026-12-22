@@ -663,6 +663,8 @@ struct Job {
     usage: Option<runix_executor::Usage>,
     /// The toolchains it was given, at the versions installed for it.
     toolchains: Vec<runix_executor::UsedToolchain>,
+    /// The images it ran.
+    images: Vec<runix_executor::UsedImage>,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -730,6 +732,7 @@ impl Job {
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
+            images: self.images.clone(),
             received: self.received,
             queued_at: self.queued.map(epoch_millis),
             started_at: self.started.map(epoch_millis),
@@ -1317,6 +1320,7 @@ async fn open_with(
                 cache: row.cache.clone(),
                 usage: row.usage,
                 toolchains: row.toolchains.clone(),
+                images: row.images.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 no_room_since: None,
                 received: row.received,
@@ -4006,6 +4010,7 @@ async fn finish(
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
+            p.jobs[job].images = result.images.clone();
         }
         // What a job that passed took, on this machine: where it goes next time.
         let took = (status == Status::Passed)
@@ -4433,6 +4438,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
             }),
             _ => None,
         })
@@ -4480,6 +4486,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),
+                images: job.images.clone(),
             })
             .collect(),
         replay_of: p.replay_of,

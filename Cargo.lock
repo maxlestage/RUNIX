@@ -2989,6 +2989,7 @@ dependencies = [
  "runix-security",
  "runix-simulator",
  "runix-tests",
+ "runix-toolchains",
  "runix-workflow",
  "serde",
  "serde-saphyr",
@@ -3242,6 +3243,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "toml",
  "ureq",
 ]
 

@@ -190,13 +190,17 @@ pub struct Declared {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dependency {
     pub uri: String,
-    pub digest: Commit,
+    pub digest: Resolved,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Commit {
-    pub git_commit: String,
+pub struct Resolved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,8 +254,8 @@ impl Statement {
         self.predicate
             .build_definition
             .resolved_dependencies
-            .first()
-            .map(|d| d.digest.git_commit.as_str())
+            .iter()
+            .find_map(|d| d.digest.git_commit.as_deref())
     }
 
     pub fn repository(&self) -> &str {

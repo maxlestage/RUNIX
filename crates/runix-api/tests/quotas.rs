@@ -212,6 +212,7 @@ fn passed() -> runix_executor::JobResult {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
     }
 }
 

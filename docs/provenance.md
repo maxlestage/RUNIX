@@ -90,7 +90,9 @@ Google Cloud Build sign without a key: they do not check this one.
   files of another RUNIX entered), `declared`, `replay_of` for a replay, and
   `reported_by_agent`: the fields the machine reports by itself, that the server cannot
   check.
-- `resolvedDependencies`: the repository and its commit.
+- `resolvedDependencies`: the repository and its commit; then the toolchains RUNIX installed
+  for the jobs (the address of each archive and its SHA-256) and the images of their
+  containers and services (`pkg:docker/NAME@sha256:…`), as the machines report them.
 - `runDetails`: `builder.id`, the address of the pipeline, when it began and ended.
 
 `builder.id` is `--builder-id` of the server, or else its `--public-url`, or else the

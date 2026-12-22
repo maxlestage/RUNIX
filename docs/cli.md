@@ -612,6 +612,20 @@ repository and branch (those of the workflow of the last push the webhook receiv
 their expressions, the next minute one comes due (UTC), and what the last one started
 (its pipeline, or why none) ([`GET /api/v1/schedules`](api.md)).
 
+`runix lock` writes `.runix/lock.toml`, the exact version and the SHA-256 of each toolchain
+of the workflow and the digest of each image, which its jobs then get on every machine
+([Lock](workflow.md#lock)). What is locked already stays; `--update` moves everything to the
+versions of the day, `--update node` or `--update postgres:17` only that one. The digest of
+an image is asked of its registry by Docker, with its sign-ins. `--check` writes nothing:
+exit code 1 when something of the workflow is not locked, or is locked for nothing:
+
+```
+$ runix lock
+✓ node 22 → 22.12.0 · linux-arm64, linux-x86_64, macos-arm64, macos-x86_64
+✓ postgres:17 → sha256:…
+✓ wrote .runix/lock.toml: commit it
+```
+
 `pipeline simulate` plays the pipeline on the server as it is now, and runs nothing:
 the plan the server would make of it (its stages, what its conditions skip, the jobs
 that wait for an approval), the machine each job would go to among those registered

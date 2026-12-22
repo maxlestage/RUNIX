@@ -37,6 +37,7 @@ mod docs;
 mod doctor;
 mod host;
 mod kubernetes;
+mod lock;
 mod profile;
 mod remote;
 mod service;
@@ -83,6 +84,19 @@ enum Command {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
+    },
+    /// Lock what the workflow is built with, in .runix/lock.toml, to commit: the exact
+    /// version and the SHA-256 of each toolchain, the digest of each image. The jobs then
+    /// get these and no others, on every machine, until --update; one that is not in it
+    /// does not start.
+    Lock {
+        /// Write nothing: exit code 1 when the lock is not that of the workflow.
+        #[arg(long, conflicts_with = "update")]
+        check: bool,
+        /// Move to the versions of the day: everything, or one language (`node`) or one
+        /// image (`rust:1`).
+        #[arg(long, value_name = "NAME", num_args = 0..=1)]
+        update: Option<Option<String>>,
     },
     /// Sign in to a server: its token is checked, then kept with the server as a profile
     /// (readable by this user only) that the commands which talk to a server use when not
@@ -5018,6 +5032,7 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Init { force, template } => init(force, template, &paint),
         Command::Validate { file } => validate(&file, &paint),
+        Command::Lock { check, update } => lock::run(check, update, &paint),
         Command::Update {
             check,
             server,
