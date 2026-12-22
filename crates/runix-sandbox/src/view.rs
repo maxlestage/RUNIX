@@ -489,6 +489,11 @@ mod imp {
         126
     }
 
+    fn gone(what: &str) -> i32 {
+        eprintln!("runix: the job is not kept apart: {what} is not there any more");
+        126
+    }
+
     fn c(text: &str) -> CString {
         CString::new(text).unwrap_or_default()
     }
@@ -510,7 +515,8 @@ mod imp {
             .ok_or_else(|| failed(path))
     }
 
-    fn put(tree: libc::c_int, to: &str) -> Result<(), i32> {
+    /// Puts a tree taken aside at `to`; whether there is anything there.
+    fn put(tree: libc::c_int, to: &str) -> Result<bool, i32> {
         // SAFETY: a tree taken aside, and a valid C string.
         let moved = unsafe {
             libc::syscall(
@@ -522,7 +528,12 @@ mod imp {
                 MOVE_MOUNT_F_EMPTY_PATH,
             )
         };
-        let result = if moved == 0 { Ok(()) } else { Err(failed(to)) };
+        let nothing = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        let result = match moved {
+            0 => Ok(true),
+            _ if nothing => Ok(false),
+            _ => Err(failed(to)),
+        };
         // SAFETY: ours, and used no more.
         unsafe { libc::close(tree) };
         result
@@ -723,17 +734,17 @@ mod imp {
             };
             let tree = take(blank)?;
             harmless(tree)?;
-            trees.push((tree, target.clone()));
+            trees.push((tree, target.clone(), true));
         }
         for path in items(read) {
             let tree = take(&path)?;
             read_only(tree, c"")?;
-            trees.push((tree, path));
+            trees.push((tree, path, false));
         }
         for path in items(write) {
             let tree = take(&path)?;
             harmless(tree)?;
-            trees.push((tree, path));
+            trees.push((tree, path, false));
         }
         let mut devices = Vec::new();
         for name in DEVICES {
@@ -749,8 +760,13 @@ mod imp {
         // The rest of the machine, as it is mounted now: only read.
         read_only(libc::AT_FDCWD, c"/")?;
         dev(devices)?;
-        for (tree, to) in trees {
-            put(tree, &to)?;
+        for (tree, to, hides) in trees {
+            // What was to be hidden and has gone since (the socket of a program that
+            // stopped) has nothing left to hide. Were it back during this step, the job
+            // would see it, as anything that comes after the job started.
+            if !put(tree, &to)? && !hides {
+                return Err(gone(&to));
+            }
         }
         // The first process of its namespace of processes: it runs the command as its
         // child and waits for it, so that the command is not that first process (which
@@ -808,7 +824,9 @@ mod imp {
             } else {
                 std::fs::write(&to, b"")
             })?;
-            put(tree, &to)?;
+            if !put(tree, &to)? {
+                return Err(gone(&to));
+            }
         }
         for (link, to) in [
             ("/dev/fd", "/proc/self/fd"),
@@ -858,7 +876,9 @@ mod imp {
             let path = format!("/proc/{}", name.to_string_lossy());
             let tree = take(&path)?;
             read_only(tree, c"")?;
-            put(tree, &path)?;
+            if !put(tree, &path)? {
+                return Err(gone(&path));
+            }
         }
         // Where it was, as it is now: its workspace, shown again.
         if std::env::set_current_dir(cwd).is_err() {

@@ -372,3 +372,33 @@ fn a_job_whose_files_never_pass_ends_all_the_same_and_says_so() {
     drop(requests);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A server that forgot its agent, then answers that there are too many requests, or is
+/// behind a proxy that has nobody to ask: the agent keeps its jobs and registers later.
+#[test]
+fn an_agent_forgotten_registers_again_once_the_server_answers() {
+    let jobs = Mutex::new(vec!["job"]);
+    let registered = Mutex::new(0);
+    let server = serve(Arc::new(move |path, _| {
+        let mut registered = registered.lock().unwrap();
+        match path {
+            protocol::REGISTER => {
+                *registered += 1;
+                match *registered {
+                    2 => (429, String::new()),
+                    3 => (502, String::new()),
+                    _ => usual(path, &jobs),
+                }
+            }
+            // Known once, forgotten, then known again.
+            protocol::NEXT if *registered == 1 => (401, String::new()),
+            _ => usual(path, &jobs),
+        }
+    }));
+    let folder = folder("forgotten");
+    let name = finished("job");
+    let (result, said) = work(&server, &folder, |_| !server.when(&name).is_empty());
+    assert!(result.is_ok(), "{result:?} {said:?}");
+    assert_eq!(server.when(protocol::REGISTER).len(), 4, "{said:?}");
+    let _ = std::fs::remove_dir_all(folder);
+}

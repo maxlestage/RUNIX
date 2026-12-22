@@ -18,14 +18,14 @@ pub mod tls;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use protocol::{Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
 use protocol::{StoredArtifact, StoredFile};
-use runix_executor::{Artifact, Event, JobResult, Single, Status, Stream};
+use runix_executor::{Artifact, End, Event, JobResult, Single, Status, Stream};
 use runix_runner_agent::Profile;
 use serde::{Deserialize, Serialize};
 
@@ -213,12 +213,12 @@ impl Client {
     }
 
     /// Says the agent is alive, with the jobs it runs and what its machine uses; the
-    /// server answers with those of the jobs that were cancelled.
+    /// server answers with those of the jobs to stop.
     pub fn heartbeat(
         &self,
         running: Vec<Task>,
         machine: Option<protocol::MachineLoad>,
-    ) -> Result<Vec<Task>, Error> {
+    ) -> Result<protocol::Beat, Error> {
         self.heartbeat_with(running, machine, Vec::new())
     }
 
@@ -228,7 +228,7 @@ impl Client {
         running: Vec<Task>,
         machine: Option<protocol::MachineLoad>,
         log: Vec<Line>,
-    ) -> Result<Vec<Task>, Error> {
+    ) -> Result<protocol::Beat, Error> {
         self.post::<_, protocol::Beat>(
             protocol::HEARTBEAT,
             &Heartbeat {
@@ -237,7 +237,7 @@ impl Client {
                 log,
             },
         )
-        .map(|beat| beat.map(|b| b.cancel).unwrap_or_default())
+        .map(Option::unwrap_or_default)
     }
 
     /// The next job for this machine, if there is one.
@@ -329,7 +329,11 @@ impl Client {
         self.post_with::<_, serde_json::Value>(
             request,
             &Finish {
-                result,
+                // Its artifacts are named once, as the server keeps them.
+                result: JobResult {
+                    artifacts: Vec::new(),
+                    ..result
+                },
                 attempt: Some(attempt),
                 artifacts,
                 cache,
@@ -340,13 +344,23 @@ impl Client {
 
     /// Of these SHA-256, the files the server does not have yet.
     pub fn missing(&self, sha256: &[String]) -> Result<Vec<String>, Error> {
-        self.post(protocol::BLOBS_MISSING, &sha256)
-            .map(Option::unwrap_or_default)
+        let mut missing = Vec::new();
+        for some in sha256.chunks(ASKED) {
+            missing.extend(
+                self.post::<_, Vec<String>>(protocol::BLOBS_MISSING, &some)?
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(missing)
     }
 
     /// Sends a file of an artifact, under its SHA-256: compressed (gzip) when that makes
     /// it smaller. The bytes that went. It takes the time it takes, as long as bytes go.
     pub fn upload(&self, sha256: &str, path: &Path) -> Result<u64, Error> {
+        paced(|| self.file(sha256, path))
+    }
+
+    fn file(&self, sha256: &str, path: &Path) -> Result<Result<u64, Duration>, Error> {
         let unreadable = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", path.display()));
         let gzip = runix_artifacts::transfer::compressible(path).map_err(unreadable)?;
         let body: Box<dyn std::io::Read + Send> = if gzip {
@@ -361,17 +375,22 @@ impl Client {
     /// Sends a blob held in memory, as it is.
     pub fn upload_bytes(&self, sha256: &str, bytes: Vec<u8>) -> Result<u64, Error> {
         let size = bytes.len() as u64;
-        self.blob(sha256, Box::new(std::io::Cursor::new(bytes)), size, false)
+        let bytes: Arc<[u8]> = bytes.into();
+        paced(|| {
+            let body = std::io::Cursor::new(bytes.clone());
+            self.blob(sha256, Box::new(body), size, false)
+        })
     }
 
-    /// Sends the blob of `size` bytes `body` reads, compressed when `gzip`.
+    /// Sends the blob of `size` bytes `body` reads, compressed when `gzip`; how long to
+    /// wait first when the server has had too many requests.
     fn blob(
         &self,
         sha256: &str,
         body: Box<dyn std::io::Read + Send>,
         size: u64,
         gzip: bool,
-    ) -> Result<u64, Error> {
+    ) -> Result<Result<u64, Duration>, Error> {
         let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.ready()?;
         // Once the server has the whole file, it puts it in its bucket, then answers.
@@ -395,11 +414,14 @@ impl Client {
             }))
             .map_err(|e| Error::Unreachable(e.to_string()))?;
         match response.status().as_u16() {
-            200..=299 => Ok(sent.load(Ordering::Relaxed)),
+            200..=299 => Ok(Ok(sent.load(Ordering::Relaxed))),
             401 => Err(Error::Unknown),
-            code @ (429 | 502..=504) => {
-                Err(Error::Unreachable(format!("{} answers {code}", self.base)))
+            429 => {
+                let after = response.headers().get("Retry-After");
+                let seconds = after.and_then(|v| v.to_str().ok()?.parse().ok());
+                Ok(Err(Duration::from_secs(seconds.unwrap_or(1))))
             }
+            code @ 502..=504 => Err(Error::Unreachable(format!("{} answers {code}", self.base))),
             code => Err(Error::Refused(
                 code,
                 response.body_mut().read_to_string().unwrap_or_default(),
@@ -545,6 +567,30 @@ impl Client {
                 status,
                 response.body_mut().read_to_string().unwrap_or_default(),
             )),
+        }
+    }
+}
+
+/// How many files the server is asked about in one request.
+const ASKED: usize = 10_000;
+
+/// Sends one file, again when the server has had too many requests, once it said to wait:
+/// thousands of small ones are no reason to begin again from the first. Not for ever.
+fn paced(mut send: impl FnMut() -> Result<Result<u64, Duration>, Error>) -> Result<u64, Error> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match send()? {
+            Ok(sent) => return Ok(sent),
+            Err(_) if waited > Duration::from_secs(120) => {
+                return Err(Error::Unreachable(
+                    "the server has too many requests (429)".into(),
+                ));
+            }
+            Err(wait) => {
+                let wait = wait.clamp(Duration::from_millis(200), REGISTER_WAIT);
+                std::thread::sleep(wait);
+                waited += wait;
+            }
         }
     }
 }
@@ -819,7 +865,14 @@ fn deliver(client: &Client, job: &mut Ended, say: &dyn Fn(&str)) -> Result<(), E
         job.stored = Some(stored);
     }
     given_back(
-        flush(client, job.task, job.attempt, &job.lines, &mut job.sent),
+        flush(
+            client,
+            job.task,
+            job.attempt,
+            &job.lines,
+            &mut job.sent,
+            say,
+        ),
         say,
     )?;
     let recorded = (job.result.status == Status::Passed)
@@ -898,7 +951,18 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<(Vec<StoredArtifact
             let path = paths.get(sha256).ok_or_else(|| {
                 Error::Refused(0, format!("the server asked for an unknown file {sha256}"))
             })?;
-            sent.wire += client.upload(sha256, path)?;
+            // One of thousands, cut on its way (a server that has too many requests may
+            // close before it reads the file): the same one again, a moment later.
+            let mut tries = 0;
+            sent.wire += loop {
+                match client.upload(sha256, path) {
+                    Err(Error::Unreachable(_)) if sent.files > 0 && tries < 5 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    went => break went?,
+                }
+            };
             sent.files += 1;
             sent.size += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         }
@@ -1318,17 +1382,21 @@ fn serve_agent(
             for (&task, job) in running.iter_mut() {
                 if away.is_none() {
                     let talked = (|| -> Result<(), Error> {
-                        given_back(
-                            flush(&client, task, job.attempt, &job.lines, &mut job.sent),
-                            say,
-                        )?;
+                        let sent =
+                            flush(&client, task, job.attempt, &job.lines, &mut job.sent, say);
+                        if let Err(Error::Refused(409, _)) = &sent
+                            && !job.cancel.swap(true, Ordering::Relaxed)
+                        {
+                            say(&unexpected(task));
+                        }
+                        given_back(sent, &|_| {})?;
                         // What was typed in its shell, handed to it; the end, its end of
                         // input.
                         if let Some(to) = &job.typed
                             && !job.handle.is_finished()
                         {
                             let typed = match client.typed(task, job.attempt) {
-                                Err(Error::Refused(409, _)) => protocol::Typed::default(),
+                                Err(Error::Refused(..)) => protocol::Typed::default(),
                                 other => other?,
                             };
                             for line in typed.lines {
@@ -1476,7 +1544,7 @@ fn serve_agent(
                     let _ = std::fs::remove_file(Ended::file(queue, job.task, job.attempt));
                 }
                 if !config.keep {
-                    let _ = std::fs::remove_dir_all(&job.dir);
+                    let _ = runix_executor::remove(&job.dir);
                 }
             }
             // While jobs run, often enough to stop a cancelled one quickly.
@@ -1516,7 +1584,15 @@ fn serve_agent(
                     let over = lines.len().saturating_sub(OUTBOX);
                     lines.drain(..over);
                 }
-                for task in beat? {
+                let protocol::Beat { cancel, lost } = beat?;
+                for task in lost {
+                    if let Some(job) = running.get(&task)
+                        && !job.cancel.swap(true, Ordering::Relaxed)
+                    {
+                        say(&unexpected(task));
+                    }
+                }
+                for task in cancel {
                     if let Some(job) = running.get(&task)
                         && !job.cancel.swap(true, Ordering::Relaxed)
                     {
@@ -1579,10 +1655,13 @@ fn serve_agent(
                     task.job,
                     runix_executor::slug(&assignment.job.id)
                 ));
-                // An attempt before this one is not delivered yet: its files are there.
+                // An attempt before this one is not delivered yet, or still runs here (the
+                // server gave it back while this agent did not answer): its files are
+                // there.
                 if ended
                     .iter()
                     .map(|e| &e.dir)
+                    .chain(running.values().map(|r| &r.dir))
                     .chain(delivering.iter().map(|d| &d.dir))
                     .any(|taken| *taken == dir)
                 {
@@ -1602,6 +1681,15 @@ fn serve_agent(
                 {
                     lines.push(Line::now(Stream::Runix, text));
                 }
+                // Stopped first: never two attempts of one job at once.
+                let before = running.remove(&task);
+                if let Some(before) = &before {
+                    before.cancel.store(true, Ordering::Relaxed);
+                    say(&format!(
+                        "pipeline #{} job {}: its attempt {} still runs here, stopped first",
+                        task.pipeline, task.job, before.attempt
+                    ));
+                }
                 let handle = {
                     let lines = lines.clone();
                     let dir = dir.clone();
@@ -1610,6 +1698,12 @@ fn serve_agent(
                     let cancel = cancel.clone();
                     let client = client.clone();
                     std::thread::spawn(move || {
+                        if let Some(before) = before {
+                            let _ = before.handle.join();
+                            if !keep {
+                                let _ = runix_executor::remove(&before.dir);
+                            }
+                        }
                         play(&assignment, &dir, keep, lines, cancel, input, &client)
                     })
                 };
@@ -1664,7 +1758,26 @@ fn serve_agent(
                 }
                 say("the server does not know this agent any more: registering again");
                 client.secret = None;
-                registered = client.register(&register)?;
+                // Its jobs go on while the server does not answer.
+                let mut wait = config.poll.max(Duration::from_millis(200));
+                registered = loop {
+                    match client.register(&register) {
+                        Ok(registered) => break registered,
+                        Err(e @ Error::Unreachable(_)) => {
+                            if stop.load(Ordering::Relaxed) && running.is_empty() {
+                                return Err(e);
+                            }
+                            if client.next_server() {
+                                say(&format!("{e}: trying {}", client.server()));
+                            } else {
+                                say(&format!("{e} (retrying)"));
+                            }
+                            std::thread::sleep(wait);
+                            wait = (wait * 2).min(REGISTER_WAIT);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 keep(&client, &registered);
                 renew_at = renewal(registered.renew_every);
             }
@@ -1723,8 +1836,31 @@ fn given_back(result: Result<(), Error>, say: &dyn Fn(&str)) -> Result<(), Error
     }
 }
 
+/// What an agent says when it stops a job the server does not expect of it any more.
+fn unexpected(task: Task) -> String {
+    format!(
+        "pipeline #{} job {}: the server gave it to another agent, or forgot it: stopping it here",
+        task.pipeline, task.job
+    )
+}
+
 /// The most lines sent in one request.
 const BATCH: usize = 1000;
+
+/// The most bytes of them, as they are written: more would be refused whole, by the server
+/// or by a proxy before it (1 MB, for nginx as it comes).
+const BATCH_BYTES: usize = 512 << 10;
+
+/// How many of these lines to send at once: one at least.
+fn batch(lines: &[Line]) -> usize {
+    let mut bytes = 0;
+    let fits = lines.iter().take(BATCH).take_while(|line| {
+        // In JSON, with its date and its stream.
+        bytes += 80 + serde_json::to_string(&line.text).map_or(0, |text| text.len());
+        bytes <= BATCH_BYTES
+    });
+    fits.count().max(1).min(lines.len())
+}
 
 /// Sends the lines printed since the last time. They are dropped only once the server
 /// has them: a batch sent again is numbered, and kept once.
@@ -1734,16 +1870,29 @@ fn flush(
     attempt: u32,
     lines: &Mutex<Vec<Line>>,
     sent: &mut u64,
+    say: &dyn Fn(&str),
 ) -> Result<(), Error> {
     loop {
         let batch: Vec<Line> = {
             let lines = lines.lock().expect("lines");
-            lines[..lines.len().min(BATCH)].to_vec()
+            lines[..batch(&lines)].to_vec()
         };
         if batch.is_empty() {
             return Ok(());
         }
-        client.lines_from(task, attempt, *sent, &batch)?;
+        match client.lines_from(task, attempt, *sent, &batch) {
+            // Refused as they are, they always would be: the job goes on without them. (403:
+            // this agent is refused; the next heartbeat says so.)
+            Err(Error::Refused(code, why)) if !matches!(code, 403 | 409) => {
+                say(&format!(
+                    "{} line(s) of pipeline #{} job {} are refused by the server ({code}: {why}): dropped",
+                    batch.len(),
+                    task.pipeline,
+                    task.job
+                ));
+            }
+            sent => sent?,
+        }
         lines.lock().expect("lines").drain(..batch.len());
         *sent += batch.len() as u64;
     }
@@ -1910,7 +2059,7 @@ fn execute(
         }
     };
     let task = assignment.task;
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = runix_executor::remove(dir);
     let source = dir.join("source");
     let logs = dir.join("logs");
     say(
@@ -1939,11 +2088,50 @@ fn execute(
             toolchains: Vec::new(),
         }
     };
-    if let Err(e) = std::fs::create_dir_all(&logs)
-        .map_err(|e| e.to_string())
-        .and_then(|()| clone(&assignment.source, assignment.git.as_ref(), dir, &source))
-    {
-        return lost(format!("cannot get the source: {e}"));
+    // Git and what it starts are found by the next agent if this one is killed (they
+    // would write on in the folder where the job given again is cloned), and the folder of
+    // the job. Not once the job ended: its result is still to be delivered from there.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    let attempt = format!(
+        "work-{}-{unique}{}",
+        std::process::id(),
+        runix_executor::leftovers::tag()
+    );
+    let _marker = runix_executor::leftovers::Left {
+        attempt: Some(attempt.clone()),
+        work: (!keep).then(|| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())),
+        ..Default::default()
+    }
+    .mark();
+    let made = std::fs::create_dir_all(&logs)
+        .and_then(|()| std::fs::write(dir.join(runix_executor::leftovers::OWN), &attempt));
+    let started = Instant::now();
+    let cloned = match made {
+        Err(e) => Err((End::Error(String::new()), e.to_string())),
+        Ok(()) => clone(
+            &assignment.source,
+            assignment.git.as_ref(),
+            &attempt,
+            &source,
+            assignment
+                .job
+                .timeout
+                .map(|t| started + Duration::from_secs(t)),
+            &cancel,
+        ),
+    };
+    if let Err((end, why)) = cloned {
+        let status = match end {
+            End::Cancelled => Status::Cancelled("cancelled while its source was cloned".into()),
+            End::TimedOut => Status::TimedOut { step: 0 },
+            _ => return lost(format!("cannot get the source: {why}")),
+        };
+        return JobResult {
+            status,
+            duration: started.elapsed(),
+            ..lost(format!("cannot get the source: {why}"))
+        };
     }
     let on_event: Arc<dyn Fn(&Event) + Send + Sync> = {
         let lines = lines.clone();
@@ -2018,42 +2206,40 @@ pub fn cache_dir(job_dir: &Path, repository: &str) -> PathBuf {
 }
 
 /// `git clone` of the repository, then the revision checked out; a private repository
-/// with the credential the server gave, which Git gets through its environment. `dir`:
-/// the folder of the job.
+/// with the credential the server gave, which Git gets through its environment. Stopped at
+/// the deadline, or once the job is cancelled: a server may take the connection and never
+/// answer.
 fn clone(
     source: &protocol::Source,
     credential: Option<&credentials::GitCredential>,
-    dir: &Path,
+    attempt: &str,
     into: &Path,
-) -> Result<(), String> {
-    // Git and what it starts are found by the next agent if this one is killed: they
-    // would write on in the folder where the job given again is cloned.
-    let at = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let _marker = runix_executor::leftovers::Left {
-        attempt: Some(at.display().to_string()),
-        ..Default::default()
-    }
-    .mark();
+    deadline: Option<Instant>,
+    cancel: &AtomicBool,
+) -> Result<(), (End, String)> {
+    let refused = |why: String| (End::Error(String::new()), why);
     // Its key and the hosts it trusts, over SSH, removed once the clone is done.
     let prepared = credential
         .map(credentials::GitCredential::prepare)
-        .transpose()?;
-    let git = |args: &[&str], cwd: Option<&Path>| -> Result<(), String> {
+        .transpose()
+        .map_err(refused)?;
+    let git = |args: &[&str], cwd: Option<&Path>| -> Result<(), (End, String)> {
         let mut cmd = Command::new("git");
         cmd.args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env(runix_executor::leftovers::ATTEMPT, &at);
+            .env(runix_executor::leftovers::ATTEMPT, attempt);
         if let Some(prepared) = &prepared {
             cmd.envs(prepared.environment().iter().map(|(k, v)| (k, v)));
         }
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        let out = cmd.output().map_err(|e| format!("git: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        match runix_executor::run_quietly(cmd, deadline, cancel) {
+            (End::Exited(0), _) => Ok(()),
+            (End::Error(e), _) => Err(refused(format!("git: {e}"))),
+            (end @ End::TimedOut, _) => Err((end, "git: out of time: stopped".into())),
+            (end @ End::Cancelled, _) => Err((end, "git: cancelled: stopped".into())),
+            (end, why) => Err((end, why)),
         }
     };
     let target = into.to_string_lossy();

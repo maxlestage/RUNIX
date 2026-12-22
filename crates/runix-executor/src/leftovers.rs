@@ -37,6 +37,9 @@ impl Swept {
 /// The variable that tells the processes of an attempt of a job from any other.
 pub const ATTEMPT: &str = "RUNIX_ATTEMPT";
 
+/// The file, in the folder [`Left::work`], that says which attempt it is of.
+pub const OWN: &str = ".runix-attempt";
+
 /// What something that runs has on this machine, to clean if its process is killed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Left {
@@ -50,6 +53,11 @@ pub struct Left {
     /// The names there of what is of no use to anybody: an SSH key, empty folders.
     #[serde(default)]
     pub temporary: Vec<String>,
+    /// The folder of the job in the working folder of its agent, wherever that is: its
+    /// source, its logs. Removed if it holds a file [`OWN`] that names the same attempt:
+    /// a path means something else in another container, or later. It stays with `--keep`.
+    #[serde(default)]
+    pub work: Option<PathBuf>,
     /// How the names of its containers begin, for who reads the marker (they are found
     /// by their label).
     #[serde(default)]
@@ -72,11 +80,13 @@ impl Drop for Marker {
 }
 
 #[cfg(unix)]
+pub(crate) use here::labels;
+#[cfg(unix)]
 pub(crate) use here::listed;
 #[cfg(unix)]
 pub use here::sweep;
 #[cfg(unix)]
-pub(crate) use here::{labels, tag};
+pub use here::tag;
 
 #[cfg(unix)]
 impl Left {
@@ -113,7 +123,7 @@ pub(crate) fn labels() -> Vec<String> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn tag() -> String {
+pub fn tag() -> String {
     String::new()
 }
 
@@ -129,7 +139,7 @@ mod here {
 
     use serde::{Deserialize, Serialize};
 
-    use super::{ATTEMPT, Left, Marker, Swept};
+    use super::{ATTEMPT, Left, Marker, OWN, Swept};
 
     /// The label of what Docker holds for a job: the [`Owner`] that runs it.
     const LABEL: &str = "runix.owner";
@@ -322,7 +332,7 @@ mod here {
     /// The end of the names this process gives (`-3f2a9c01`): no other process gives
     /// them, whatever its number. A container left under the same number would else
     /// refuse its name to the job given again.
-    pub(crate) fn tag() -> String {
+    pub fn tag() -> String {
         me().map(tag_of).unwrap_or_default()
     }
 
@@ -630,6 +640,19 @@ mod here {
         }
     }
 
+    /// The folder of the job of a marker, in the working folder of its agent: if it is
+    /// still that of this attempt, and of the user that ran it.
+    fn own(job: &Stale) -> Option<&Path> {
+        let work = job.left.work.as_deref()?;
+        let named = fs::read_to_string(work.join(OWN)).ok()?;
+        let meta = fs::symlink_metadata(work).ok()?;
+        (Some(named.trim()) == job.left.attempt.as_deref()
+            && !named.trim().is_empty()
+            && meta.is_dir()
+            && meta.uid() == job.user)
+            .then_some(work)
+    }
+
     /// The scripts of steps in `temp` (`runix-step-PID-N.ps1`), of this user, with the
     /// number of the process that wrote each.
     fn scripts(temp: &Path) -> Vec<(String, u32)> {
@@ -677,6 +700,10 @@ mod here {
             for name in kept.chain(&job.left.temporary) {
                 swept.folders += usize::from(remove(temp, name, job.user));
                 left |= fs::symlink_metadata(temp.join(name)).is_ok_and(|m| m.uid() == job.user);
+            }
+            if !keep && let Some(work) = own(job) {
+                swept.folders += usize::from(runix_sandbox::remove(work).is_ok());
+                left |= work.exists();
             }
             // What could not be removed is tried again by the next one.
             if !left {
@@ -742,7 +769,9 @@ mod here {
                 temp,
                 owner,
                 &Left {
-                    attempt: Some(folder.into()),
+                    // Of this test alone: the others look for theirs at the same time.
+                    attempt: Some(temp.join(folder).display().to_string()),
+                    work: None,
                     folders: vec![folder.into()],
                     temporary: vec![key.into()],
                     containers: None,
@@ -1017,6 +1046,41 @@ mod here {
             let _ = fs::remove_dir_all(&temp);
         }
 
+        /// The folder of a job in the working folder of its agent goes with it, unless it
+        /// is another attempt's by now, or folders are kept.
+        #[test]
+        fn the_folder_of_a_job_is_removed_if_it_is_still_its_own() {
+            let me = me().unwrap();
+            let temp = temp("work");
+            let work = |name: &str, own: &str| {
+                let work = temp.join("agent").join(name);
+                fs::create_dir_all(work.join("source")).unwrap();
+                fs::write(work.join(OWN), own).unwrap();
+                work
+            };
+            let left = |work: &Path| {
+                let left = Left {
+                    attempt: Some("one".into()),
+                    work: Some(work.to_path_buf()),
+                    ..Left::default()
+                };
+                let marker = mark(&temp, &ended(), &left).unwrap();
+                marker._held.unlock().unwrap();
+                std::mem::forget(marker);
+            };
+            let (mine, other) = (work("p1-0-a", "one"), work("p1-0-b", "two"));
+            left(&mine);
+            left(&other);
+            assert_eq!(sweep_in(&temp, me, false).folders, 1);
+            assert!(!mine.exists());
+            assert!(other.exists());
+            let kept = work("p1-0-c", "one");
+            left(&kept);
+            assert_eq!(sweep_in(&temp, me, true).folders, 0);
+            assert!(kept.exists());
+            let _ = fs::remove_dir_all(&temp);
+        }
+
         /// The folder of a job that keeps folders has the same name each time.
         #[test]
         fn a_folder_another_job_works_in_is_not_removed_with_the_one_before() {
@@ -1041,7 +1105,7 @@ mod here {
             let run = |workspace: &str| {
                 std::process::Command::new("sleep")
                     .arg("60")
-                    .env(ATTEMPT, workspace)
+                    .env(ATTEMPT, temp.join(workspace))
                     .spawn()
                     .unwrap()
             };

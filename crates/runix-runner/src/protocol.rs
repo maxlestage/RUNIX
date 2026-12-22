@@ -448,6 +448,10 @@ pub struct Beat {
     /// Of the jobs it runs, those to stop: they were cancelled.
     #[serde(default)]
     pub cancel: Vec<Task>,
+    /// Those the server no longer expects of it (given to another agent while it did not
+    /// answer, or forgotten): their results would be refused.
+    #[serde(default)]
+    pub lost: Vec<Task>,
 }
 
 /// A job of a pipeline: the pipeline, and the index of the job in its plan.

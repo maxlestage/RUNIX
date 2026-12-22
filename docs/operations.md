@@ -66,14 +66,25 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   is set aside in the `queue`
   folder of an agent that keeps its identity, delivered at its next start, and the
   server gives the job back as an orphan. A result the server refuses as it is (4xx) is
-  dropped at once; the log of the agent says each of these.
+  dropped at once; the log of the agent says each of these. A result names up to some
+  hundred thousand files (128 MB of names).
+- **An agent out of touch** (its network cut, its machine asleep) for longer than
+  `--offline-after`: the server gives its jobs back, and those with `retry: { on:
+  [runner_lost] }` run again elsewhere. Back in touch, the agent learns that they are no
+  longer expected of it and stops them (`the server gave it to another agent, or forgot
+  it: stopping it here`); given one of them again, it ends its first attempt before it
+  starts the next.
+- **What a job writes**: a line is kept up to 256 kB, and says how long it was beyond; what
+  the server refuses of a log is dropped, said by the agent, and stops neither the job nor
+  the agent.
 - **What a killed agent leaves**: an agent stopped without warning (killed, its machine
   cut) leaves the processes its jobs started, their containers and their folders. The
   next agent of the same user that starts on the machine cleans them before it runs
   anything, and says so (`cleaned what an agent stopped here left: 2 process(es) of jobs,
-  1 container(s), 2 folder(s)`). So a job the server gives again does not run beside its
-  own first run, nor does the clone of its source, and the SSH key of a clone cut short
-  does not stay.
+  1 container(s), 2 folder(s)`): their workspaces, the source and the logs of each in the
+  folder of the agent, the folder of an ephemeral agent. So a job the server gives again
+  does not run beside its own first run, nor does the clone of its source, and the SSH key
+  of a clone cut short does not stay.
   - A name proves nothing: while a job runs, a marker on the disk
     (`runix-jobs-UID/` in the temporary folder, readable by its user only) says which
     process runs it (its number, when it started, the boot of the machine, the namespace
@@ -81,8 +92,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
     it, which ends with it: so the agent of a container started again in place (a pod of
     `runix kubernetes`, `docker restart`), or replaced by another one that has the same
     temporary folder, is known to be gone too. Only what the marker of a process that is
-    gone lists is removed; a process is stopped when it has the workspace of such a
-    marker, runs as its user and is counted in the same namespace.
+    gone lists is removed; a process is stopped when it is of the attempt of such a
+    marker (`RUNIX_ATTEMPT`), runs as its user and is counted in the same namespace.
   - So what a job that ended left running on purpose (a daemon, a service it deployed)
     is not stopped, a working folder kept with `--keep` stays (that of a run interrupted
     or killed too), and nothing else named `runix-…` in the temporary folder is touched. A job that asks for `resources` or

@@ -1187,8 +1187,17 @@ fn routes(server: Server) -> Router {
         .route(protocol::SCHEDULES, get(cron::list))
         .route(protocol::HEARTBEAT, post(heartbeat))
         .route(protocol::NEXT, post(next))
-        .route("/api/v1/agents/jobs/{pipeline}/{job}/lines", post(lines))
-        .route("/api/v1/agents/jobs/{pipeline}/{job}/finish", post(finish))
+        // Of agents that proved who they are. A batch of lines is cut near 1 MB, but one
+        // line may be larger once written in JSON.
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/lines",
+            post(lines).layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
+        )
+        // The files of its artifacts, one by one: a site or a documentation has thousands.
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/finish",
+            post(finish).layer(axum::extract::DefaultBodyLimit::max(128 << 20)),
+        )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/folders",
             get(folders::find).post(folders::keep),
@@ -2572,7 +2581,13 @@ async fn heartbeat(
                         .is_some_and(|j| matches!(j.state, JobState::Done(Status::Cancelled(_))))
                 })
                 .collect();
-            Json(protocol::Beat { cancel }).into_response()
+            let agent = &inner.agents[me];
+            let lost = beat
+                .running
+                .into_iter()
+                .filter(|t| !agent.running.contains(t))
+                .collect();
+            Json(protocol::Beat { cancel, lost }).into_response()
         }
         Err(refusal) => refusal.into_response(),
     }

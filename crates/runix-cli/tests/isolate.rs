@@ -378,3 +378,107 @@ __attribute__((constructor)) static void out(void) {{
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// A daemon of the machine that stops while a job runs takes its socket away: hidden from
+/// the job as it started, there is nothing left to hide at its next step.
+#[test]
+fn a_socket_that_goes_away_between_two_steps_stops_no_job() {
+    let dir = Folder(std::env::temp_dir().join(format!("runix-socket-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    // Out of the folders hidden whole.
+    let run = Folder(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("runix-daemon-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&run.0);
+    std::fs::create_dir_all(&run.0).unwrap();
+    let (home, app) = (dir.0.join("home"), dir.0.join("app"));
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let (gone, stays) = (run.0.join("gone.sock"), run.0.join("stays.sock"));
+    let daemon = std::os::unix::net::UnixListener::bind(&gone).unwrap();
+    let _other = std::os::unix::net::UnixListener::bind(&stays).unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  two:\n    runner: linux\n    steps:\n      - run: 'echo first; while [ -e {gone} ]; do sleep 0.1; done'\n      - run: '[ -S {stays} ] || echo second'\n",
+            gone = gone.display(),
+            stays = stays.display()
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        done(
+            Command::new("git")
+                .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+                .args(args)
+                .current_dir(&app),
+        );
+    }
+    let mut server = Running(
+        runix(&home)
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.0.join("data"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|word| word.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let said = dir.0.join("agent.txt");
+    let mut agent = Running(
+        runix(&home)
+            .args(["agent", "run", "--isolate", "--server", &address, "--work"])
+            .arg(dir.0.join("work"))
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    done(
+        runix(&home)
+            .args(["pipeline", "submit", "--server", &address])
+            .current_dir(&app),
+    );
+    let log = || get(&format!("{address}/api/v1/pipelines/1/jobs/0/log")).1;
+    let mut daemon = Some(daemon);
+    let started = Instant::now();
+    loop {
+        if agent.0.try_wait().unwrap().is_some() {
+            let why = std::fs::read_to_string(&said).unwrap();
+            assert!(
+                why.contains("this machine cannot keep a job apart")
+                    && std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+                "{why}"
+            );
+            eprintln!("skipped: {why}");
+            return;
+        }
+        // Seen by the job itself, it would never end its first step: it is hidden there,
+        // and the file in its place goes with the socket.
+        if daemon.is_some() && log().contains("| first") {
+            daemon = None;
+            std::fs::remove_file(&gone).unwrap();
+        }
+        let (_, body) = get(&format!("{address}/api/v1/pipelines/1"));
+        let pipeline: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if !pipeline["outcome"].is_null() {
+            assert_eq!(pipeline["outcome"], "Passed", "{}", log());
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{}", log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(log().contains("| second"), "{}", log());
+}

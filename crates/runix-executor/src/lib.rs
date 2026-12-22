@@ -19,8 +19,12 @@ pub mod leftovers;
 pub mod pieces;
 mod process;
 
+/// How a command of the agent itself is run.
+pub use process::{End, run_quietly};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
+/// Removes a folder a job may have made read-only in part.
+pub use runix_sandbox::remove;
 mod services;
 mod sources;
 
@@ -885,6 +889,21 @@ impl Output {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The beginning of a line, less the beginning of a secret at its end: cut there, it
+    /// would not be found, nor masked.
+    fn whole<'a>(&self, text: &'a str) -> &'a str {
+        let begun = |mask: &String| {
+            mask.char_indices()
+                .map(|(at, _)| &mask[..at])
+                .skip(1)
+                .filter(|begins| text.ends_with(begins))
+                .map(str::len)
+                .last()
+        };
+        let secret = self.masks.iter().filter_map(begun).max().unwrap_or(0);
+        &text[..text.len() - secret]
+    }
+
     fn line(&self, stream: Stream, text: &str) {
         let masked = runix_secrets::mask(text, &self.masks);
         let text = masked.as_str();
@@ -1288,6 +1307,7 @@ impl Place<'_> {
                 vec![name.to_owned()]
             },
             temporary: vec![self.apart.clone()],
+            work: None,
             containers: Some(self.containers.to_owned()),
         }
         .mark();
@@ -1355,9 +1375,12 @@ fn run_attempt(
         context.run,
         slug(&job.id)
     );
+    // What names its sandbox: its folder and its group of processes are this process's
+    // alone, whatever its number (each agent in a container is the number 1 of its own).
+    let alone = format!("runix-{}-{unique}{tag}", std::process::id());
     let place = Place {
         attempt: &name,
-        apart: format!("runix-apart-runix-{}-{unique}", std::process::id()),
+        apart: format!("runix-apart-{alone}"),
         containers: &boxed,
         private: context.private.is_some(),
         keep: context.keep,
@@ -1470,10 +1493,7 @@ fn run_attempt(
             if resources.is_none() {
                 limits.processes = Some(PROCESSES_APART);
             }
-            let sandbox = runix_sandbox::Sandbox::new(
-                &format!("runix-{}-{unique}", std::process::id()),
-                &limits,
-            );
+            let sandbox = runix_sandbox::Sandbox::new(&alone, &limits);
             for line in sandbox.report() {
                 output.line(Stream::Runix, &line);
             }

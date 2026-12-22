@@ -659,6 +659,7 @@ fn what_a_job_kept_apart_had_goes_with_its_killed_agent() {
         (!running(&held).is_empty()).then_some(())
     });
     assert_eq!(mess.left("runix-apart-").len(), 1);
+    assert!(mess.dir.join("work/p1-0-apart/source/.git").exists());
     drop(first);
     // Its processes end with it, without the next one.
     until("its job goes on", || {
@@ -666,5 +667,8 @@ fn what_a_job_kept_apart_had_goes_with_its_killed_agent() {
     });
     let (_second, said) = agent(&mess, &address, None);
     let line = cleaned(&said);
-    assert!(line.contains("2 folder(s)"), "{line}");
+    // Its workspace, what it had of its own, and its folder in that of the agent: the
+    // source of the project, its logs.
+    assert!(line.contains("3 folder(s)"), "{line}");
+    assert!(!mess.dir.join("work/p1-0-apart").exists());
 }

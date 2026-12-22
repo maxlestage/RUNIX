@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use crate::{Output, Stream};
@@ -215,18 +215,94 @@ fn with_its_runner(cmd: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 fn with_its_runner(_: &mut Command) {}
 
-/// Sends every line of `reader` to the output.
-fn forward(reader: impl Read, stream: Stream, output: &Output) {
+/// The most kept of a line: what a tool writes without ever ending its line (a bundle, a
+/// file in base64) would fill the memory of the agent, then be refused by the server.
+const LONGEST: usize = 256 << 10;
+
+/// How long what a command started may still write once it has ended: it keeps the
+/// output open (a server, a daemon), and the step does not wait for it to end.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// A line a command wrote, and the bytes of it that were not kept.
+struct Printed {
+    stream: Stream,
+    text: String,
+    over: u64,
+}
+
+/// Sends every line of `reader` to `to`. Once nobody takes them any more, reads on to the
+/// end all the same: what still writes there would be stopped by it.
+fn forward(reader: impl Read, stream: Stream, to: &SyncSender<Printed>) {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
-    loop {
+    let mut over = 0;
+    let mut heard = true;
+    let mut send = |line: &mut Vec<u8>, over: &mut u64| {
+        if *over > 0 {
+            // Not in the middle of a character.
+            let whole = match std::str::from_utf8(line) {
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                _ => line.len(),
+            };
+            *over += (line.len() - whole) as u64;
+            line.truncate(whole);
+        }
+        if heard {
+            let text = String::from_utf8_lossy(line)
+                .trim_end_matches('\r')
+                .to_owned();
+            let over = *over;
+            heard = to.send(Printed { stream, text, over }).is_ok();
+        }
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&line);
-                output.line(stream, text.trim_end_matches(['\n', '\r']));
+        *over = 0;
+    };
+    loop {
+        let read = match reader.fill_buf() {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => &[],
+        };
+        if read.is_empty() {
+            if !line.is_empty() {
+                send(&mut line, &mut over);
             }
+            return;
+        }
+        let end = read.iter().position(|b| *b == b'\n');
+        let more = &read[..end.unwrap_or(read.len())];
+        let kept = more.len().min(LONGEST - line.len());
+        line.extend_from_slice(&more[..kept]);
+        over += (more.len() - kept) as u64;
+        let used = more.len() + usize::from(end.is_some());
+        reader.consume(used);
+        if end.is_some() {
+            send(&mut line, &mut over);
+        }
+    }
+}
+
+/// Writes in the output what comes from [`forward`], until its end or `until`, once that
+/// is known; whether the end came.
+fn show(printed: &Receiver<Printed>, output: &Output, until: &Mutex<Option<Instant>>) -> bool {
+    loop {
+        match printed.recv_timeout(Duration::from_millis(50)) {
+            Ok(Printed { stream, text, over }) => {
+                let text = if over > 0 {
+                    let kept = output.whole(&text);
+                    let all = text.len() as u64 + over;
+                    format!("{kept}… (a line of {all} bytes: its end is not kept)")
+                } else {
+                    text
+                };
+                output.line(stream, &text);
+            }
+            Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let until = until.lock().map_or(None, |until| *until);
+        if until.is_some_and(|at| Instant::now() >= at) {
+            return false;
         }
     }
 }
@@ -343,6 +419,60 @@ pub fn run_command(cmd: Command, deadline: Option<Instant>, output: &Output) -> 
     follow(cmd, deadline, output, None, None, false)
 }
 
+/// Runs a command of the agent itself (Git), stopped at the deadline or once `cancel` is
+/// set, with what it started: how it ended, and what it wrote of its errors.
+pub fn run_quietly(
+    mut cmd: Command,
+    deadline: Option<Instant>,
+    cancel: &AtomicBool,
+) -> (End, String) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return (End::Error(e.to_string()), String::new()),
+    };
+    let (to, printed) = sync_channel(64);
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || forward(err, Stream::Stderr, &to));
+    }
+    let ended = AtomicBool::new(false);
+    let written = Mutex::new(String::new());
+    let end = std::thread::scope(|scope| {
+        let (written, ended) = (&written, &ended);
+        scope.spawn(move || {
+            let mut last = None;
+            loop {
+                match printed.recv_timeout(Duration::from_millis(50)) {
+                    Ok(line) => {
+                        if let Ok(mut written) = written.lock()
+                            && written.len() < LONGEST
+                        {
+                            written.push_str(&line.text);
+                            written.push('\n');
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if ended.load(Ordering::Relaxed)
+                    && last.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1)
+                {
+                    return;
+                }
+            }
+        });
+        let (end, _) = wait(&mut child, deadline, &|| cancel.load(Ordering::Relaxed));
+        ended.store(true, Ordering::Relaxed);
+        end
+    });
+    let written = written.into_inner().unwrap_or_default();
+    (end, written.trim().to_owned())
+}
+
 /// [`run_command`], its process group followed by the sandbox of the job; what it
 /// consumed counted in the usage of the job when it is `measured` (a step on this
 /// machine, not a command that drives a container).
@@ -376,20 +506,46 @@ fn follow(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let stdin = child.stdin.take();
+    // Read by threads that are not waited for: a process that left the group of the
+    // command may hold its output for ever.
+    let (to, printed) = sync_channel(64);
+    if let Some(out) = stdout {
+        let to = to.clone();
+        std::thread::spawn(move || forward(out, Stream::Stdout, &to));
+    }
+    if let Some(err) = stderr {
+        let to = to.clone();
+        std::thread::spawn(move || forward(err, Stream::Stderr, &to));
+    }
+    drop(to);
+    let until = Mutex::new(None);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        if let Some(out) = stdout {
-            scope.spawn(|| forward(out, Stream::Stdout, output));
-        }
-        if let Some(err) = stderr {
-            scope.spawn(|| forward(err, Stream::Stderr, output));
-        }
+        let shown = {
+            let until = &until;
+            scope.spawn(move || show(&printed, output, until))
+        };
         if let (Some(to), Some(input)) = (stdin, input) {
             let done = &done;
             scope.spawn(move || feed(to, input, output, done));
         }
-        let (end, usage) = wait(&mut child, deadline, output);
+        let (end, usage) = wait(&mut child, deadline, &|| output.cancelled());
         done.store(true, Ordering::Relaxed);
+        let stopped = matches!(end, End::TimedOut | End::Cancelled);
+        if let Ok(mut until) = until.lock() {
+            let more = if stopped {
+                Duration::from_secs(1)
+            } else {
+                DRAIN
+            };
+            *until = Some(Instant::now() + more);
+        }
+        if !shown.join().unwrap_or(true) && !stopped {
+            output.line(
+                Stream::Runix,
+                "the command has ended, and something it started still runs: what it writes from now on is not shown",
+            );
+        }
         let end = match sandbox.map_or(Ok(()), runix_sandbox::Sandbox::settled) {
             Ok(()) => end,
             Err(e) => End::Error(e),
@@ -410,7 +566,7 @@ type Consumed = Option<(u64, u64)>;
 fn wait(
     child: &mut std::process::Child,
     deadline: Option<Instant>,
-    output: &Output,
+    cancelled: &dyn Fn() -> bool,
 ) -> (End, Consumed) {
     loop {
         match reap(child, false) {
@@ -431,7 +587,7 @@ fn wait(
             let consumed = reap(child, true).ok().flatten().and_then(|(_, c)| c);
             return (End::TimedOut, consumed);
         }
-        if output.cancelled() {
+        if cancelled() {
             stop(child);
             let consumed = reap(child, true).ok().flatten().and_then(|(_, c)| c);
             return (End::Cancelled, consumed);
@@ -499,4 +655,32 @@ fn reap(
         child.try_wait()?
     };
     Ok(status.map(|s| (s.code(), None)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_without_an_end_is_cut_and_the_others_are_whole() {
+        let (to, printed) = sync_channel(8);
+        let mut text = b"one\r\n\n".to_vec();
+        // One byte, then characters of two: the last one kept is cut in half.
+        text.push(b'x');
+        text.extend("é".repeat(LONGEST).into_bytes());
+        text.extend(b"\nlast");
+        forward(&text[..], Stream::Stdout, &to);
+        drop(to);
+        let lines: Vec<Printed> = printed.iter().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!((lines[0].text.as_str(), lines[0].over), ("one", 0));
+        assert_eq!((lines[1].text.as_str(), lines[1].over), ("", 0));
+        assert_eq!((lines[3].text.as_str(), lines[3].over), ("last", 0));
+        assert_eq!(lines[2].text.len(), LONGEST - 1);
+        assert_eq!(
+            lines[2].text.len() as u64 + lines[2].over,
+            1 + 2 * LONGEST as u64
+        );
+        assert!(lines[2].text.chars().skip(1).all(|c| c == 'é'));
+    }
 }

@@ -593,6 +593,21 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     } else {
         (work, None)
     };
+    // If it is killed, the next agent removes that folder.
+    let _marker = mine.as_ref().filter(|_| !options.keep).and_then(|mine| {
+        let attempt = format!(
+            "ephemeral-{}{}",
+            std::process::id(),
+            runix_executor::leftovers::tag()
+        );
+        std::fs::write(mine.join(runix_executor::leftovers::OWN), &attempt).ok()?;
+        runix_executor::leftovers::Left {
+            attempt: Some(attempt),
+            work: Some(std::path::absolute(mine).ok()?),
+            ..Default::default()
+        }
+        .mark()
+    });
     // What it has besides that folder, hidden from the jobs it keeps apart: the folder it
     // shares with other agents, its key and its certificate.
     let mut besides = vec![shared];
