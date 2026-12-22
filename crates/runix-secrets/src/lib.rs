@@ -150,8 +150,13 @@ impl Vault {
         {
             return Vault::from_hex(&text);
         }
-        if let Ok(text) = std::fs::read_to_string(file) {
-            return Vault::from_hex(&text);
+        match std::fs::read_to_string(file) {
+            Ok(text) => return Vault::from_hex(&text),
+            // One that is there is never replaced: what it sealed would be lost.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", file.display()));
+            }
+            Err(_) => {}
         }
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
@@ -841,11 +846,17 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl SigningKey {
+    /// The key of `file`, made on the first start only: a file that is there and cannot be
+    /// read is an error. Another key in its place would sign releases that nobody who
+    /// keeps the former public key could check.
     pub fn open(file: &Path) -> Result<SigningKey, String> {
         let seed: [u8; 32] = match std::env::var("RUNIX_SIGNING_KEY") {
             Ok(text) if !text.is_empty() => bytes_of(&text)?,
             _ => match std::fs::read_to_string(file) {
                 Ok(text) => bytes_of(&text).map_err(|e| format!("{}: {e}", file.display()))?,
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {e}", file.display()));
+                }
                 Err(_) => {
                     let mut seed = [0u8; 32];
                     getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
@@ -901,5 +912,16 @@ mod signing {
         let other = SigningKey::open(&dir.join("other.key")).unwrap();
         assert!(verify(&other.public(), "release 1.0.0", &signature).is_err());
         assert!(verify("zz", "release 1.0.0", &signature).is_err());
+
+        // One that is there and cannot be read (here, a folder), or says nothing, is an
+        // error, and stays as it is.
+        std::fs::create_dir(dir.join("folder.key")).unwrap();
+        let refused = SigningKey::open(&dir.join("folder.key")).err().unwrap();
+        assert!(refused.contains("folder.key: "), "{refused}");
+        assert!(dir.join("folder.key").is_dir());
+        std::fs::write(dir.join("empty.key"), "").unwrap();
+        assert!(SigningKey::open(&dir.join("empty.key")).is_err());
+        assert_eq!(std::fs::read(dir.join("empty.key")).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
