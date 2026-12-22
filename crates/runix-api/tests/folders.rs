@@ -756,9 +756,7 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
     assert_eq!(found.sha256, digest(&sealed));
     // What the server gives back opens only with that key.
     let back = work.join("back");
-    agent
-        .folder_file(assignment.task, &found.sha256, &back)
-        .unwrap();
+    agent.folder_file(assignment.task, &found, &back).unwrap();
     let opened = work.join("opened");
     runix_secrets::files::decrypt(&key.0, &back, &opened).unwrap();
     assert_eq!(

@@ -386,6 +386,7 @@ impl Container {
         }
         run.args(["--detach", "--name", name, "--label", "runix=job"])
             .args(held(PIDS_LIMIT))
+            .args(crate::leftovers::labels())
             .args(["--workdir", WORKSPACE])
             .args(&args)
             .args(["--entrypoint", "sh", image, "-c"])

@@ -14,13 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_executor::Stream;
 use runix_runner::protocol::{self, Collection, Line};
 use runix_workflow::Action;
 
-use crate::{Server, Shared};
+use crate::{Server, Shared, refuse};
 
 /// How long the server keeps the artifacts, and how much.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,8 +259,16 @@ pub(crate) fn schedule(server: Weak<Server>) {
 
 /// `GET /api/v1/artifacts/check`: the store reconciled with the database: each file
 /// referenced read again and checked against its SHA-256, what uses those missing or
-/// damaged, and how many files nothing references.
+/// damaged, and how many files nothing references. One at a time: it reads the whole
+/// store, and goes on when who asked for it is gone.
 pub(crate) async fn check(State(server): State<Shared>) -> Response {
+    let Ok(alone) = server.checking.clone().try_lock_owned() else {
+        return refuse(
+            StatusCode::CONFLICT,
+            "the store is being checked already (it goes on when who asked for it is gone): again once that ends",
+        )
+        .into_response();
+    };
     // What uses each file, from the state as it is.
     let mut used: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     {
@@ -295,6 +303,7 @@ pub(crate) async fn check(State(server): State<Shared>) -> Response {
     }
     let store = server.store.clone();
     let answer = tokio::task::spawn_blocking(move || {
+        let _alone = alone;
         let mut answer = protocol::StoreCheck {
             files: used.len(),
             ..Default::default()

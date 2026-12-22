@@ -50,16 +50,54 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
   orphan: it goes back to the queue as above, or ends unavailable (`agent box no longer
   runs it (it restarted, or lost it)`), and the log of the agent says so.
+- **Results on their way**: an agent delivers the results of its jobs (the files of
+  their artifacts first) while it goes on saying it is alive, taking jobs and running
+  them, up to four at a time. A file takes the time it takes: only a transfer where
+  nothing passes for a minute is given up, then tried again. Once the server has the
+  whole of a file, or a result, it is waited for a minute, and a second more for each
+  5 MB of files it goes through before it answers (it copies them to its bucket, reads
+  them again): a node whose machine died does not keep a small result from the next one.
+  When the delivery of a result fails while the server answers everything else, it is
+  tried ten times, less and less often (over some minutes); the others do not wait for
+  it. Then a job whose files do not pass ends as it did, without its artifacts, and its
+  log says so (`artifacts not sent, tried 10 times: …`); a result the server never takes
+  is set aside in the `queue`
+  folder of an agent that keeps its identity, delivered at its next start, and the
+  server gives the job back as an orphan. A result the server refuses as it is (4xx) is
+  dropped at once; the log of the agent says each of these.
 - **What a killed agent leaves**: an agent stopped without warning (killed, its machine
   cut) leaves the processes its jobs started, their containers and their folders. The
-  next agent that starts on the machine cleans them before it runs anything, and says
-  so (`cleaned what an agent stopped here left: 2 process(es) of jobs, 1 container(s),
-  2 folder(s)`): everything a job has there is named after the process of its agent,
-  and what is named after a process no longer there is removed (never what belongs to
-  an agent still running; with `--keep`, the folders stay). So a job the server gives
-  again does not run beside its own first run. With `--isolate`, nothing is left to
-  clean: the processes of a job end at once with their agent. On Linux and macOS (the
-  processes of native jobs: Linux only); on Windows the Job Object of a job ends them.
+  next agent of the same user that starts on the machine cleans them before it runs
+  anything, and says so (`cleaned what an agent stopped here left: 2 process(es) of jobs,
+  1 container(s), 2 folder(s)`). So a job the server gives again does not run beside its
+  own first run, nor does the clone of its source, and the SSH key of a clone cut short
+  does not stay.
+  - A name proves nothing: while a job runs, a marker on the disk
+    (`runix-jobs-UID/` in the temporary folder, readable by its user only) says which
+    process runs it (its number, when it started, the boot of the machine, the namespace
+    its number is counted in) and what it has there. That process also holds a lock on
+    it, which ends with it: so the agent of a container started again in place (a pod of
+    `runix kubernetes`, `docker restart`), or replaced by another one that has the same
+    temporary folder, is known to be gone too. Only what the marker of a process that is
+    gone lists is removed; a process is stopped when it has the workspace of such a
+    marker, runs as its user and is counted in the same namespace.
+  - So what a job that ended left running on purpose (a daemon, a service it deployed)
+    is not stopped, a working folder kept with `--keep` stays (that of a run interrupted
+    or killed too), and nothing else named `runix-…` in the temporary folder is touched. A job that asks for `resources` or
+    runs with `--isolate` still leaves nothing running when it ends.
+  - The containers and the networks of the jobs have the same identity as a label
+    (`runix.owner`), with that of the machine (its `machine-id` and its name): agents
+    that share the Docker daemon of another machine, or run in containers beside each
+    other, never remove those of the others. What an agent in a container left there is
+    cleaned with its marker (above); replaced by a container that has a temporary folder
+    of its own, its marker is lost with the first: remove its containers by hand
+    (`docker ps --filter label=runix.owner`).
+  - An agent started with `--keep` leaves the working folders it finds, for good. Agents
+    with different temporary folders (`TMPDIR`) do not see the markers of each other.
+  - With `--isolate`, there is no process left to clean: those of a job end at once with
+    their agent. On Linux and macOS (the processes of native jobs: Linux only); on
+    Windows the Job Object of a job ends its processes, whatever ends the agent; nothing
+    removes there the working folders a killed agent left in the temporary folder.
 - **The secrets of the agents** are renewed every `--renew-agent-credentials` (24h by
   default; `never`): each agent asks for a new one between two jobs, keeps it, then uses
   it; the server keeps only their SHA-256 and refuses the one before as soon as the new
@@ -664,7 +702,9 @@ checked against its SHA-256 (a copy lost or damaged in the folder is fetched aga
 the bucket, when there is one). Those still missing or damaged are named with what uses
 them (`#12 build/dist: bin/app`, `release 1.0.0: dist/app`), and it fails; it also says
 how many files nothing references, which the next collection deletes. `--json` for a
-tool.
+tool. It reads the whole store, so it takes as long as that takes: the command waits for
+the answer, and the server does it once at a time (a second one is refused with 409
+meanwhile; it goes on when who asked for it is gone).
 
 The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
 `registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a

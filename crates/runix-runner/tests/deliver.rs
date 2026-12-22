@@ -1,0 +1,374 @@
+//! An agent that delivers results to its server: however long a file takes, and whatever
+//! the server answers for one of them, the agent goes on saying it is alive and
+//! delivering the others. The server is a small one of this test, which says when each
+//! request came.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runix_executor::{Artifact, JobResult, Status};
+use runix_runner::protocol::{self, Assignment, Source, Task};
+use runix_runner::{Config, Error, Play};
+
+/// A request: when it came, its path, its body.
+type Request = (Instant, String, Vec<u8>);
+
+/// What a server answers a request: its status and its body, after what it does first.
+type Answer = dyn Fn(&str, &[u8]) -> (u16, String) + Send + Sync;
+
+struct Server {
+    address: String,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+/// A request read whole: its length said, or in chunks.
+fn read(stream: &mut BufReader<TcpStream>) -> Option<(String, Vec<u8>)> {
+    let mut line = String::new();
+    stream.read_line(&mut line).ok().filter(|n| *n > 0)?;
+    let path = line.split_whitespace().nth(1)?.to_owned();
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        stream.read_line(&mut line).ok()?;
+        match line.trim().split_once(':') {
+            Some((name, value)) => {
+                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned())
+            }
+            None => break,
+        };
+    }
+    let mut body = Vec::new();
+    if headers.contains_key("transfer-encoding") {
+        loop {
+            let mut size = String::new();
+            stream.read_line(&mut size).ok()?;
+            let size = usize::from_str_radix(size.trim(), 16).ok()?;
+            let mut chunk = vec![0; size + 2];
+            stream.read_exact(&mut chunk).ok()?;
+            if size == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..size]);
+        }
+    } else if let Some(length) = headers.get("content-length") {
+        body = vec![0; length.parse().ok()?];
+        stream.read_exact(&mut body).ok()?;
+    }
+    Some((path, body))
+}
+
+fn serve(answer: Arc<Answer>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (answer, seen) = (answer.clone(), seen.clone());
+            std::thread::spawn(move || {
+                let mut stream = BufReader::new(stream);
+                while let Some((path, body)) = read(&mut stream) {
+                    seen.lock()
+                        .unwrap()
+                        .push((Instant::now(), path.clone(), body.clone()));
+                    let (status, text) = answer(&path, &body);
+                    let answered = write!(
+                        stream.get_mut(),
+                        "HTTP/1.1 {status} -\r\nContent-Length: {}\r\n\r\n{text}",
+                        text.len()
+                    );
+                    if answered.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Server { address, requests }
+}
+
+impl Server {
+    /// When the requests of this path came.
+    fn when(&self, path: &str) -> Vec<Instant> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p == path)
+            .map(|(at, _, _)| *at)
+            .collect()
+    }
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("runix-deliver-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// What the server answers besides: an agent registered, heard from every second, and
+/// one job of each name, `jobs`, handed out in order.
+fn usual(path: &str, jobs: &Mutex<Vec<&'static str>>) -> (u16, String) {
+    match path {
+        protocol::REGISTER => (
+            200,
+            serde_json::json!({ "agent": "a", "secret": "s", "offline_after": 3 }).to_string(),
+        ),
+        protocol::HEARTBEAT => (200, r#"{"cancel":[]}"#.into()),
+        protocol::NEXT => {
+            let mut jobs = jobs.lock().unwrap();
+            if jobs.is_empty() {
+                return (204, String::new());
+            }
+            let name = jobs.remove(0);
+            let plan = runix_workflow::plan(
+                &runix_workflow::parse(&format!(
+                    "jobs:\n  {name}:\n    runner: linux\n    steps:\n      - run: echo\n"
+                ))
+                .unwrap(),
+                &runix_workflow::Context::default(),
+            );
+            let assignment = Assignment {
+                task: Task {
+                    pipeline: name.len() as u64,
+                    job: 0,
+                },
+                pipeline: "p".into(),
+                source: Source {
+                    repository: "r".into(),
+                    revision: "v".into(),
+                },
+                job: plan.jobs[0].clone(),
+                attempt: 1,
+                secrets: Vec::new(),
+                peers: Vec::new(),
+                git: None,
+                cache: None,
+                folders_key: None,
+            };
+            (200, serde_json::to_string(&assignment).unwrap())
+        }
+        _ => (204, String::new()),
+    }
+}
+
+/// Every job passes at once; the one named `large` keeps an artifact.
+fn play() -> Play {
+    Arc::new(|assignment, dir, _, _, _, _, _| {
+        let artifacts = if assignment.job.id == "large" {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("app"), "built").unwrap();
+            vec![Artifact {
+                name: "dist".into(),
+                dir: dir.to_path_buf(),
+                files: vec![("app".into(), "ab".repeat(32))],
+            }]
+        } else {
+            Vec::new()
+        };
+        JobResult {
+            id: assignment.job.id.clone(),
+            status: Status::Passed,
+            attempts: 1,
+            duration: Duration::ZERO,
+            log: None,
+            artifacts,
+            tests: Vec::new(),
+            coverage: None,
+            cache: None,
+            usage: None,
+            toolchains: Vec::new(),
+        }
+    })
+}
+
+fn config(server: &Server, work: &Path) -> Config {
+    Config {
+        server: server.address.clone(),
+        token: "t".into(),
+        name: "box".into(),
+        capacity: 2,
+        work: work.to_path_buf(),
+        poll: Duration::from_millis(20),
+        keep: false,
+        organisations: Vec::new(),
+        projects: Vec::new(),
+    }
+}
+
+/// An agent that keeps its results in `work`, until `done` says so; what it said.
+fn work(
+    server: &Server,
+    work: &Path,
+    done: impl Fn(&[String]) -> bool,
+) -> (Result<(), Error>, Vec<String>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    let agent = {
+        let (config, stop, said) = (config(server, work), stop.clone(), said.clone());
+        std::thread::spawn(move || {
+            runix_runner::serve_as(
+                &config,
+                &runix_runner_agent::detect(&config.work),
+                Some(&config.work.join(runix_runner::IDENTITY)),
+                &stop,
+                &|text| said.lock().unwrap().push(text.to_owned()),
+                play(),
+            )
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done(&said.lock().unwrap()) && !agent.is_finished() {
+        assert!(Instant::now() < deadline, "{:?}", said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let ended = agent.join().unwrap();
+    let said = said.lock().unwrap().clone();
+    (ended, said)
+}
+
+fn finished(name: &str) -> String {
+    protocol::finish(Task {
+        pipeline: name.len() as u64,
+        job: 0,
+    })
+}
+
+#[test]
+fn an_agent_is_heard_from_and_works_while_a_file_goes_to_its_server() {
+    let dir = folder("slow");
+    let blob = protocol::blob(&"ab".repeat(32));
+    let jobs = Mutex::new(vec!["large", "ok"]);
+    let server = serve(Arc::new(move |path: &str, body: &[u8]| {
+        if path == protocol::BLOBS_MISSING {
+            return (200, String::from_utf8_lossy(body).into_owned());
+        }
+        if path == blob {
+            // Longer than the time after which the server gives the jobs of a silent
+            // agent back (3 s here).
+            std::thread::sleep(Duration::from_secs(5));
+            return (201, String::new());
+        }
+        usual(path, &jobs)
+    }));
+    let (ended, said) = work(&server, &dir, |_| {
+        !server.when(&finished("large")).is_empty() && !server.when(&finished("ok")).is_empty()
+    });
+    ended.unwrap();
+    let sent = server.when(&protocol::blob(&"ab".repeat(32)));
+    assert_eq!(sent.len(), 1, "sent once: {said:?}");
+    let large = server.when(&finished("large"))[0];
+    assert!(large - sent[0] >= Duration::from_secs(5));
+    // The other job was taken, run and delivered meanwhile.
+    assert!(server.when(&finished("ok"))[0] < large, "{said:?}");
+    // Never silent for as long as the server waits for.
+    let beats: Vec<Instant> = server
+        .when(protocol::HEARTBEAT)
+        .into_iter()
+        .filter(|at| (sent[0]..large).contains(at))
+        .collect();
+    assert!(beats.len() >= 3, "{} heartbeats", beats.len());
+    let mut last = sent[0];
+    for at in beats.into_iter().chain([large]) {
+        assert!(
+            at - last < Duration::from_secs(3),
+            "silent: {:?}",
+            at - last
+        );
+        last = at;
+    }
+    // Each of them names the job whose file is on its way: it is not an orphan.
+    for (at, path, body) in server.requests.lock().unwrap().iter() {
+        if path == protocol::HEARTBEAT && (sent[0]..large).contains(at) {
+            let beat: protocol::Heartbeat = serde_json::from_slice(body).unwrap();
+            assert!(beat.running.iter().any(|t| t.pipeline == 5), "{beat:?}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.join(runix_runner::QUEUE))
+            .unwrap()
+            .count(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_result_that_never_passes_stops_neither_the_others_nor_the_agent() {
+    let dir = folder("never");
+    let refuse = Arc::new(AtomicBool::new(true));
+    let refusing = refuse.clone();
+    // `never`: the server fails each time; `bad`: it refuses it for good; `ok`: taken.
+    let jobs = Mutex::new(vec!["never", "bad", "ok"]);
+    let server = serve(Arc::new(move |path: &str, _: &[u8]| {
+        if path == finished("never") && refusing.load(Ordering::Relaxed) {
+            return (500, "no".into());
+        }
+        if path == finished("bad") {
+            return (422, "not a result".into());
+        }
+        usual(path, &jobs)
+    }));
+    let given_up = |said: &[String]| said.iter().any(|l| l.contains("tried 10 times"));
+    let (ended, said) = work(&server, &dir, given_up);
+    ended.unwrap();
+    assert_eq!(server.when(&finished("never")).len(), 10, "{said:?}");
+    assert_eq!(server.when(&finished("ok")).len(), 1, "{said:?}");
+    assert!(
+        server.when(&finished("ok"))[0] < server.when(&finished("never"))[3],
+        "the others did not wait: {said:?}"
+    );
+    // Refused as it is: not sent again, not kept.
+    assert_eq!(server.when(&finished("bad")).len(), 1, "{said:?}");
+    let queue = dir.join(runix_runner::QUEUE);
+    assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 1);
+    // Kept for its next start, and delivered then.
+    refuse.store(false, Ordering::Relaxed);
+    let (ended, said) = work(&server, &dir, |_| {
+        std::fs::read_dir(&queue).unwrap().count() == 0
+    });
+    ended.unwrap();
+    assert_eq!(server.when(&finished("never")).len(), 11, "{said:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_job_whose_files_never_pass_ends_all_the_same_and_says_so() {
+    let dir = folder("cut");
+    let jobs = Mutex::new(vec!["large"]);
+    let server = serve(Arc::new(move |path: &str, body: &[u8]| {
+        if path == protocol::BLOBS_MISSING {
+            return (200, String::from_utf8_lossy(body).into_owned());
+        }
+        // A proxy in between that lets no file through.
+        if path.starts_with("/api/v1/agents/blobs/") {
+            return (502, String::new());
+        }
+        usual(path, &jobs)
+    }));
+    let (ended, said) = work(&server, &dir, |_| {
+        !server.when(&finished("large")).is_empty()
+    });
+    ended.unwrap();
+    let requests = server.requests.lock().unwrap();
+    let count = |wanted: &str| requests.iter().filter(|(_, p, _)| p == wanted).count();
+    assert_eq!(count(&protocol::blob(&"ab".repeat(32))), 10, "{said:?}");
+    let lines: String = requests
+        .iter()
+        .filter(|(_, p, _)| p.contains("/lines"))
+        .map(|(_, _, body)| String::from_utf8_lossy(body).into_owned())
+        .collect();
+    assert!(
+        lines.contains("artifacts not sent, tried 10 times"),
+        "{lines}"
+    );
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
+}

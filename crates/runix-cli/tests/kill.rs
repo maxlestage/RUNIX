@@ -24,11 +24,20 @@ impl Drop for Child {
     }
 }
 
-fn folder(name: &str) -> PathBuf {
+/// Removed when dropped, whether the test passed or not.
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn folder(name: &str) -> Folder {
     let dir = std::env::temp_dir().join(format!("runix-kill-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Folder(dir)
 }
 
 fn runix(dir: &Path, args: &[&str]) -> (bool, String) {
@@ -111,7 +120,8 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
             return;
         }
     };
-    let dir = folder("server");
+    let folder = folder("server");
+    let dir = &folder.0;
     let data = dir.join("data");
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -123,7 +133,11 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
     let first = serve(&listen, &postgres.url, &data);
 
     // Three jobs: one quick, one that writes 30 lines over some seconds and keeps an
-    // artifact, one that needs it. Each writes a mark where it ran, once a run.
+    // artifact, one that needs it. Each writes a mark where it ran, once a run. The long
+    // one waits after its 20th line until the test has killed the server a second time:
+    // however slow the machine, no server is killed while it hands out the job after (it
+    // would be given to an agent that never got it).
+    let go = dir.join("go");
     let marks = dir.join("marks");
     std::fs::create_dir_all(&marks).unwrap();
     let app = dir.join("app");
@@ -133,9 +147,11 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
     std::fs::write(
         app.join(".runix/pipeline.yml"),
         format!(
-            "jobs:\n  quick:\n    runner: {os}\n    steps:\n      - run: {}\n      - run: echo quick done\n  long:\n    runner: {os}\n    steps:\n      - run: {}\n      - run: for i in $(seq 1 30); do echo line $i of the long job; sleep 0.25; done\n      - run: mkdir out && echo built > out/app.txt\n      - artifact: {{ upload: out, name: dist }}\n  after:\n    runner: {os}\n    needs: [long]\n    steps:\n      - run: {}\n      - run: echo after the long job\n",
+            "jobs:\n  quick:\n    runner: {os}\n    steps:\n      - run: {}\n      - run: echo quick done\n  long:\n    runner: {os}\n    steps:\n      - run: {}\n      - run: for i in $(seq 1 30); do echo line $i of the long job; sleep 0.25; while [ $i = 20 ] && [ -d {} ] && [ ! -f {} ]; do sleep 0.1; done; done\n      - run: mkdir out && echo built > out/app.txt\n      - artifact: {{ upload: out, name: dist }}\n  after:\n    runner: {os}\n    needs: [long]\n    steps:\n      - run: {}\n      - run: echo after the long job\n",
             mark("quick"),
             mark("long"),
+            dir.display(),
+            go.display(),
             mark("after"),
         ),
     )
@@ -155,7 +171,7 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
     }
     let work = dir.join("work");
     let (ok, said) = runix(
-        &dir,
+        dir,
         &[
             "agent",
             "register",
@@ -206,6 +222,7 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
         text(&server, log).filter(|l| l.contains("line 16 of the long job"))
     });
     drop(second);
+    std::fs::write(&go, "").unwrap();
     std::thread::sleep(Duration::from_millis(700));
     let _third = serve(&listen, &postgres.url, &data);
 
@@ -256,7 +273,7 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
         Some("built\n")
     );
     // The store and the database agree, and nothing is left to deliver.
-    let (ok, said) = runix(&dir, &["artifacts", "check", "--server", &server]);
+    let (ok, said) = runix(dir, &["artifacts", "check", "--server", &server]);
     assert!(ok, "{said}");
     assert!(
         said.contains("every one there and as its SHA-256 says"),
@@ -268,5 +285,4 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
             .map_or(true, |d| d.count() == 0)
             .then_some(())
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }

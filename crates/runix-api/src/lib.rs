@@ -766,6 +766,8 @@ struct Server {
     inner: Mutex<Inner>,
     db: Option<Db>,
     store: runix_artifacts::Store,
+    /// Held while the store is reconciled (`artifacts check`).
+    checking: Arc<Mutex<()>>,
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
@@ -853,6 +855,7 @@ pub fn router(config: Config) -> Router {
     };
     routes(Server {
         store: store(&config),
+        checking: Arc::default(),
         registry_files: runix_artifacts::Mirror::new(
             config.data.join("registry"),
             "registry",
@@ -1132,6 +1135,7 @@ async fn open_with(
     }
     Ok(routes(Server {
         store: store(&config),
+        checking: Arc::default(),
         registry_files: runix_artifacts::Mirror::new(
             config.data.join("registry"),
             "registry",

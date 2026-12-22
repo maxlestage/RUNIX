@@ -112,13 +112,17 @@ async fn receive(
             }
         }
     }
-    let finished = match into {
+    // Written to the disk for good, then sent whole to the bucket: not on this thread,
+    // the server would answer nobody else meanwhile.
+    let finished = tokio::task::spawn_blocking(move || match into {
         Into::Plain(i) => (*i).finish(),
         Into::Gzip(i) => (*i).finish().map(|(size, _)| size),
-    };
+    })
+    .await;
     match finished {
-        Ok(_) => StatusCode::CREATED.into_response(),
-        Err(e) => put_error(e),
+        Ok(Ok(_)) => StatusCode::CREATED.into_response(),
+        Ok(Err(e)) => put_error(e),
+        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

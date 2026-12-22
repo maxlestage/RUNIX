@@ -87,7 +87,9 @@ impl Services {
     ) -> Result<Services, String> {
         let network = format!("{prefix}-net");
         let created = docker()
-            .args(["network", "create", "--label", "runix=service", &network])
+            .args(["network", "create", "--label", "runix=service"])
+            .args(crate::leftovers::labels())
+            .arg(&network)
             .output()
             .map_err(|e| format!("the docker command is missing ({e})"))?;
         if !created.status.success() {
@@ -125,6 +127,7 @@ impl Services {
             .args(["--label", "runix=service"])
             .args(docker::held(docker::SERVICE_PIDS_LIMIT))
             .args(docker::given(most.cpus, most.memory))
+            .args(crate::leftovers::labels())
             .args(["--network", &self.network])
             .args(["--network-alias", &service.name]);
         // The names only: the values go through the environment of the docker command,

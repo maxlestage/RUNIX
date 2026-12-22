@@ -6412,6 +6412,7 @@ fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline
 }
 
 /// Whether this machine has a program, for the tests that run its pipelines.
+#[cfg(unix)]
 fn has(program: &str, arg: &str) -> bool {
     Command::new(program)
         .arg(arg)

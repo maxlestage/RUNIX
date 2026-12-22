@@ -85,7 +85,7 @@ pub(crate) fn before(
         let sealed = folders::partial(&into, &found.meta.key)?;
         let clear = folders::partial(&into, &found.meta.key)?;
         let opened = client
-            .folder_file(assignment.task, &found.sha256, &sealed)
+            .folder_file(assignment.task, &found, &sealed)
             .map_err(|e| e.to_string())
             .and_then(|_| runix_secrets::files::decrypt(&key.0, &sealed, &clear));
         let _ = std::fs::remove_file(&sealed);

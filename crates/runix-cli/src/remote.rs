@@ -2614,7 +2614,7 @@ pub fn check_store(server: &str, token: Option<String>, json: bool, paint: &Pain
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
     };
-    let answer = match calls.get(protocol::ARTIFACTS_CHECK) {
+    let answer = match calls.get_patiently(protocol::ARTIFACTS_CHECK) {
         Ok(text) => text,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -3585,6 +3585,21 @@ impl Calls {
         self.answer(
             http()
                 .get(format!("{}{path}", self.server))
+                .header("Authorization", &self.auth)
+                .call(),
+        )
+    }
+
+    /// [`Calls::get`] of what the server takes as long as it needs to answer: it only has
+    /// to be reached in time.
+    fn get_patiently(&self, path: &str) -> Result<String, String> {
+        self.answer(
+            http()
+                .get(format!("{}{path}", self.server))
+                .config()
+                .timeout_global(None)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .build()
                 .header("Authorization", &self.auth)
                 .call(),
         )

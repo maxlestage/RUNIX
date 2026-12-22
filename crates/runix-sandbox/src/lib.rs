@@ -59,7 +59,7 @@ pub mod egress;
 pub mod seccomp;
 pub mod view;
 
-pub use view::{AUTHORITIES, View, homes};
+pub use view::{AUTHORITIES, View, homes, remove};
 
 /// Hides what the agent holds from the jobs it runs as its own user: the variables
 /// named (its token) are wiped from its environment, where `/proc/PID/environ` shows

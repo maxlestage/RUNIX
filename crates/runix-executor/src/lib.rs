@@ -1267,12 +1267,31 @@ fn run_attempt(
         *coverage = None;
     }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let workdir = std::env::temp_dir().join(format!(
-        "runix-{}-{unique}-run{}-{}-{attempt}",
+    let tag = leftovers::tag();
+    let folder = format!(
+        "runix-{}-{unique}-run{}-{}-{attempt}{tag}",
         std::process::id(),
         context.run,
         slug(&job.id)
-    ));
+    );
+    let workdir = std::env::temp_dir().join(&folder);
+    // The name of its container, and how those of its services begin.
+    let boxed = format!(
+        "runix-{}-{unique}-{}-{}-{attempt}{tag}",
+        std::process::id(),
+        context.run,
+        slug(&job.id)
+    );
+    // Said on the disk while it runs, for the next agent to clean if this one is killed.
+    // Declared first, so removed last: once nothing it lists is there any more.
+    let _marker = leftovers::Left {
+        workspace: Some(workdir.clone()),
+        // To be looked at, however this ends: an interrupted run keeps it too.
+        folders: if context.keep { vec![] } else { vec![folder] },
+        temporary: vec![format!("runix-apart-runix-{}-{unique}", std::process::id())],
+        containers: Some(boxed.clone()),
+    }
+    .mark();
     let _ = fs::remove_dir_all(&workdir);
     // New: never a folder someone else made there first. Kept apart, entered by its user
     // only; otherwise as its user makes any (a container it starts may read it).
@@ -1308,15 +1327,9 @@ fn run_attempt(
     let running_services = if job.services.is_empty() {
         None
     } else {
-        let prefix = format!(
-            "runix-{}-{unique}-{}-{}-{attempt}",
-            std::process::id(),
-            context.run,
-            slug(&job.id)
-        );
         match services::Services::start(
             &job.services,
-            &prefix,
+            &boxed,
             job.container.is_some(),
             &context.most,
             deadline,
@@ -1336,15 +1349,9 @@ fn run_attempt(
     // A container of the image, when the job asks for one; removed when the attempt ends.
     let container = match &job.container {
         Some(image) => {
-            let name = format!(
-                "runix-{}-{unique}-{}-{}-{attempt}",
-                std::process::id(),
-                context.run,
-                slug(&job.id)
-            );
             match docker::Container::start(
                 image,
-                &name,
+                &boxed,
                 job.resources.as_ref(),
                 &context.internal,
                 output,

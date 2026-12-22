@@ -56,6 +56,11 @@ pub struct Config {
 #[derive(Clone)]
 pub struct Client {
     http: ureq::Agent,
+    /// For what may take long: the files, and the results whose files the server reads
+    /// again before it answers. Without a limit for the whole, only for each step.
+    transfers: ureq::Agent,
+    /// The longest a transfer goes without a byte passing.
+    stalled: Duration,
     base: String,
     /// Every node it may talk to; `base` is one of them.
     servers: Vec<String>,
@@ -85,14 +90,38 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// The longest a request takes, its answer included; and to reach a server.
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// The longest a transfer goes without a byte passing.
+const STALLED: Duration = Duration::from_secs(60);
+
+/// The bytes a second the server goes through, at the least, before it answers for a
+/// file: it hashes it, it copies it to its bucket or gets it from there.
+const HANDLED: u64 = 5_000_000;
+
 impl Client {
     pub fn new(server: &str) -> Client {
+        Client::limited(server, LIMIT, STALLED)
+    }
+
+    fn limited(server: &str, limit: Duration, stalled: Duration) -> Client {
         let (tls, broken) = match tls::config() {
             Ok(tls) => (tls, None),
             Err(e) => (ureq::tls::TlsConfig::default(), Some(e)),
         };
         let http = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(Some(limit))
+            .http_status_as_error(false)
+            .tls_config(tls.clone())
+            .build()
+            .into();
+        let transfers = ureq::Agent::config_builder()
+            .timeout_resolve(Some(limit))
+            .timeout_connect(Some(limit))
+            .timeout_per_write(Some(stalled))
+            .timeout_recv_response(Some(stalled))
+            .timeout_recv_body(Some(stalled))
             .http_status_as_error(false)
             .tls_config(tls)
             .build()
@@ -104,11 +133,20 @@ impl Client {
             .collect();
         Client {
             http,
+            transfers,
+            stalled,
             base: servers.first().cloned().unwrap_or_default(),
             servers,
             secret: None,
             broken,
         }
+    }
+
+    /// The longest the server is waited for when it has `bytes` of files to go through
+    /// before it answers: by their size, as a server whose machine died says nothing
+    /// either, and another node may take what this one was given.
+    fn patience(&self, bytes: u64) -> Duration {
+        self.stalled + Duration::from_secs(bytes / HANDLED)
     }
 
     /// Whether it can talk to a server at all: not when its TLS files are wrong.
@@ -277,8 +315,19 @@ impl Client {
         artifacts: Vec<protocol::StoredArtifact>,
         cache: Option<runix_cache::Entry>,
     ) -> Result<(), Error> {
-        self.post::<_, serde_json::Value>(
-            &protocol::finish(task),
+        // The server may read the files of its artifacts again before it answers.
+        let files: u64 = artifacts
+            .iter()
+            .flat_map(|a| a.files.iter().map(|f| f.size))
+            .sum();
+        let request = self
+            .transfers
+            .post(format!("{}{}", self.base, protocol::finish(task)))
+            .config()
+            .timeout_recv_response(Some(self.patience(files)))
+            .build();
+        self.post_with::<_, serde_json::Value>(
+            request,
             &Finish {
                 result,
                 attempt: Some(attempt),
@@ -295,9 +344,8 @@ impl Client {
             .map(Option::unwrap_or_default)
     }
 
-    /// Sends a file, under its SHA-256.
-    /// Sends a file of an artifact: compressed (gzip) when that makes it smaller. The
-    /// bytes that went.
+    /// Sends a file of an artifact, under its SHA-256: compressed (gzip) when that makes
+    /// it smaller. The bytes that went. It takes the time it takes, as long as bytes go.
     pub fn upload(&self, sha256: &str, path: &Path) -> Result<u64, Error> {
         let unreadable = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", path.display()));
         let gzip = runix_artifacts::transfer::compressible(path).map_err(unreadable)?;
@@ -307,10 +355,15 @@ impl Client {
         } else {
             Box::new(std::fs::File::open(path).map_err(unreadable)?)
         };
+        let size = std::fs::metadata(path).map_err(unreadable)?.len();
         self.ready()?;
+        // Once the server has the whole file, it puts it in its bucket, then answers.
         let mut request = self
-            .http
+            .transfers
             .put(format!("{}{}", self.base, protocol::blob(sha256)))
+            .config()
+            .timeout_recv_response(Some(self.patience(size)))
+            .build()
             .header("Content-Type", "application/octet-stream");
         if gzip {
             request = request.header("Content-Encoding", runix_artifacts::transfer::GZIP);
@@ -367,19 +420,31 @@ impl Client {
     }
 
     /// Writes the file of an archive [`Client::folders`] gave to `target`, checked
-    /// against its SHA-256.
-    pub fn folder_file(&self, task: Task, sha256: &str, target: &Path) -> Result<u64, Error> {
+    /// against its SHA-256. It takes the time it takes, as long as bytes come.
+    pub fn folder_file(
+        &self,
+        task: Task,
+        archive: &protocol::FolderArchive,
+        target: &Path,
+    ) -> Result<u64, Error> {
         use sha2::Digest;
+        let sha256 = &archive.sha256;
+        // The first byte comes once the server has got the whole archive from its bucket
+        // and checked it. One limit for each read: the client has no other for the body
+        // than its whole time.
+        let patience = self.patience(archive.size);
         self.ready()?;
         let mut request = self
-            .http
+            .transfers
             .get(format!(
                 "{}{}",
                 self.base,
                 protocol::folder_file(task, sha256)
             ))
             .config()
-            .timeout_global(Some(Duration::from_secs(900)))
+            .timeout_recv_response(Some(patience))
+            .timeout_recv_body(None)
+            .timeout_per_read(Some(patience))
             .build();
         if let Some(secret) = &self.secret {
             request = request.header("Authorization", format!("Bearer {secret}"));
@@ -410,7 +475,7 @@ impl Client {
             size += n as u64;
         }
         let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if got != sha256 {
+        if got != *sha256 {
             let _ = std::fs::remove_file(target);
             return Err(Error::Refused(
                 0,
@@ -436,8 +501,15 @@ impl Client {
         path: &str,
         body: &B,
     ) -> Result<Option<T>, Error> {
+        self.post_with(self.http.post(format!("{}{path}", self.base)), body)
+    }
+
+    fn post_with<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        mut request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        body: &B,
+    ) -> Result<Option<T>, Error> {
         self.ready()?;
-        let mut request = self.http.post(format!("{}{path}", self.base));
         if let Some(secret) = &self.secret {
             request = request.header("Authorization", format!("Bearer {secret}"));
         }
@@ -552,6 +624,9 @@ struct Ended {
     stored: Option<Vec<StoredArtifact>>,
     dir: PathBuf,
     share: Option<Share>,
+    /// How many times its delivery failed, and when it did last.
+    tries: u32,
+    failed: Option<Instant>,
 }
 
 /// The folder, in the working folder of an agent, where the results the server does
@@ -612,11 +687,143 @@ impl Ended {
                 stored: q.stored,
                 dir: q.dir,
                 share: None,
+                tries: 0,
+                failed: None,
             })
             .collect();
         kept.sort_by_key(|e| (e.task.pipeline, e.task.job, e.attempt));
         kept
     }
+
+    /// What it is called in the log of the agent.
+    fn name(&self) -> String {
+        format!(
+            "the result of {} (pipeline #{}, attempt {})",
+            self.result.id, self.task.pipeline, self.attempt
+        )
+    }
+
+    /// Whether to deliver it now: never tried, or the server answered since it failed
+    /// (`heard`), and it waited longer each time.
+    fn due(&self, heard: Option<Instant>, poll: Duration) -> bool {
+        self.failed.is_none_or(|failed| {
+            heard.is_some_and(|at| at > failed)
+                && failed.elapsed() >= poll * 2u32.saturating_pow(self.tries).min(30)
+        })
+    }
+}
+
+/// How many results an agent delivers at the same time: a small one does not wait for the
+/// gigabytes of another.
+const DELIVERIES: usize = 4;
+
+/// How many times the delivery of a result is tried while the server answers everything
+/// else: beyond, its files are not going to pass, or its result is not.
+const TRIES: u32 = 10;
+
+/// A result on its way to the server, on a thread of its own: however long its files
+/// take, the agent says it is alive and works on.
+struct Delivery {
+    task: Task,
+    /// The folder of its job, in use until it is delivered.
+    dir: PathBuf,
+    /// The result, what happened to it, and what to say of it.
+    handle: JoinHandle<(Ended, Result<(), Error>, Vec<String>)>,
+}
+
+impl Delivery {
+    fn start(client: Client, mut job: Ended) -> Delivery {
+        Delivery {
+            task: job.task,
+            dir: job.dir.clone(),
+            handle: std::thread::spawn(move || {
+                let said = std::cell::RefCell::new(Vec::new());
+                let done = deliver(&client, &mut job, &|text| {
+                    said.borrow_mut().push(text.to_owned());
+                });
+                (job, done, said.into_inner())
+            }),
+        }
+    }
+}
+
+/// Waits up to `limit`, less when one of the results on their way is delivered (or is
+/// not).
+fn pause(limit: Duration, delivering: &[Delivery]) {
+    let until = Instant::now() + limit;
+    while !delivering.iter().any(|d| d.handle.is_finished()) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(if delivering.is_empty() {
+            left
+        } else {
+            left.min(Duration::from_millis(5))
+        });
+    }
+}
+
+/// Delivers a result to the server: the files of its artifacts first, then its last
+/// lines, then the result itself.
+fn deliver(client: &Client, job: &mut Ended, say: &dyn Fn(&str)) -> Result<(), Error> {
+    if job.stored.is_none() {
+        let mut stored = Vec::new();
+        // Those of a job that failed too: what it keeps to tell why.
+        if matches!(
+            job.result.status,
+            Status::Passed | Status::Failed { .. } | Status::TimedOut { .. }
+        ) && !job.result.artifacts.is_empty()
+        {
+            let last = job.tries + 1 >= TRIES;
+            let note = match upload(client, &job.result.artifacts) {
+                Ok((artifacts, sent)) => {
+                    let files: usize = artifacts.iter().map(|a| a.files.len()).sum();
+                    stored = artifacts;
+                    format!(
+                        "{} sent to the server ({files} file{}; {})",
+                        if stored.len() == 1 {
+                            "1 artifact".to_owned()
+                        } else {
+                            format!("{} artifacts", stored.len())
+                        },
+                        if files == 1 { "" } else { "s" },
+                        went(&sent)
+                    )
+                }
+                Err(Error::Unknown) => return Err(Error::Unknown),
+                // Sent again when the server answers (500: it could not keep them, its
+                // bucket did not answer).
+                Err(e @ (Error::Unreachable(_) | Error::Refused(500, _))) if !last => {
+                    return Err(e);
+                }
+                // The job ended as it did, all the same.
+                Err(e) if last => format!("artifacts not sent, tried {TRIES} times: {e}"),
+                Err(e) => format!("artifacts not sent: {e}"),
+            };
+            if let Ok(mut lines) = job.lines.lock() {
+                lines.push(Line::now(Stream::Runix, note));
+            }
+        }
+        job.stored = Some(stored);
+    }
+    given_back(
+        flush(client, job.task, job.attempt, &job.lines, &mut job.sent),
+        say,
+    )?;
+    let recorded = (job.result.status == Status::Passed)
+        .then(|| job.share.as_ref().and_then(Share::recorded))
+        .flatten();
+    given_back(
+        client.report_cached(
+            job.task,
+            job.attempt,
+            job.result.clone(),
+            job.stored.clone().unwrap_or_default(),
+            recorded,
+        ),
+        say,
+    )
 }
 
 /// What is read of a body, counted as it goes.
@@ -672,15 +879,25 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<(Vec<StoredArtifact
         });
     }
     let all: Vec<String> = paths.keys().cloned().collect();
-    let missing = client.missing(&all)?;
+    let mut missing = client.missing(&all)?;
     let mut sent = Sent::default();
-    for sha256 in &missing {
-        let path = paths.get(sha256).ok_or_else(|| {
-            Error::Refused(0, format!("the server asked for an unknown file {sha256}"))
-        })?;
-        sent.wire += client.upload(sha256, path)?;
-        sent.files += 1;
-        sent.size += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    while !missing.is_empty() {
+        let asked = Instant::now();
+        for sha256 in &missing {
+            let path = paths.get(sha256).ok_or_else(|| {
+                Error::Refused(0, format!("the server asked for an unknown file {sha256}"))
+            })?;
+            sent.wire += client.upload(sha256, path)?;
+            sent.files += 1;
+            sent.size += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        }
+        // The server forgets, after an hour, a file no result has named yet: when they
+        // took long, whether it still has the first ones.
+        missing = if asked.elapsed() < Duration::from_secs(600) {
+            Vec::new()
+        } else {
+            client.missing(&all)?
+        };
     }
     Ok((stored, sent))
 }
@@ -1076,6 +1293,8 @@ fn serve_agent(
         ));
     }
     let mut failures = 0u32;
+    // The results on their way.
+    let mut delivering: Vec<Delivery> = Vec::new();
 
     loop {
         let stopping = stop.load(Ordering::Relaxed);
@@ -1155,6 +1374,8 @@ fn serve_agent(
                     stored: None,
                     dir: job.dir,
                     share: job.share,
+                    tries: 0,
+                    failed: None,
                 };
                 if let Some(queue) = &queue
                     && let Err(e) = job.keep(queue)
@@ -1169,60 +1390,77 @@ fn serve_agent(
             if let Some(e) = away {
                 return Err(e);
             }
-            // Their results, in order, until the server has them.
-            while let Some(job) = ended.first_mut() {
-                if job.stored.is_none() {
-                    // The files of its artifacts go to the server first.
-                    let mut stored = Vec::new();
-                    // Those of a job that failed too: what it keeps to tell why.
-                    if matches!(
-                        job.result.status,
-                        Status::Passed | Status::Failed { .. } | Status::TimedOut { .. }
-                    ) && !job.result.artifacts.is_empty()
-                    {
-                        let note = match upload(&client, &job.result.artifacts) {
-                            Ok((artifacts, sent)) => {
-                                let files: usize = artifacts.iter().map(|a| a.files.len()).sum();
-                                stored = artifacts;
-                                format!(
-                                    "{} sent to the server ({files} file{}; {})",
-                                    if stored.len() == 1 {
-                                        "1 artifact".to_owned()
-                                    } else {
-                                        format!("{} artifacts", stored.len())
-                                    },
-                                    if files == 1 { "" } else { "s" },
-                                    went(&sent)
-                                )
-                            }
-                            // Sent again when the server answers.
-                            Err(e @ (Error::Unreachable(_) | Error::Unknown)) => return Err(e),
-                            Err(e) => format!("artifacts not sent: {e}"),
-                        };
-                        if let Ok(mut lines) = job.lines.lock() {
-                            lines.push(Line::now(Stream::Runix, note));
-                        }
-                    }
-                    job.stored = Some(stored);
+            // Their results, the oldest first, on threads of their own: the agent goes on
+            // saying it is alive meanwhile, and the server never gives its jobs back for
+            // a file that takes long.
+            let mut started = false;
+            let mut at = 0;
+            while at < ended.len() && delivering.len() < DELIVERIES {
+                if ended[at].due(last_beat, config.poll) {
+                    let job = ended.remove(at);
+                    delivering.push(Delivery::start(client.clone(), job));
+                    started = true;
+                } else {
+                    at += 1;
                 }
-                given_back(
-                    flush(&client, job.task, job.attempt, &job.lines, &mut job.sent),
-                    say,
-                )?;
-                let recorded = (job.result.status == Status::Passed)
-                    .then(|| job.share.as_ref().and_then(Share::recorded))
-                    .flatten();
-                given_back(
-                    client.report_cached(
-                        job.task,
-                        job.attempt,
-                        job.result.clone(),
-                        job.stored.clone().unwrap_or_default(),
-                        recorded,
-                    ),
-                    say,
-                )?;
-                let job = ended.remove(0);
+            }
+            // Most take a moment: given it, the next job is asked with this one done.
+            if started {
+                pause(Duration::from_millis(500), &delivering);
+            }
+            let mut at = 0;
+            while at < delivering.len() {
+                if !delivering[at].handle.is_finished() {
+                    at += 1;
+                    continue;
+                }
+                let delivery = delivering.remove(at);
+                let Ok((mut job, done, told)) = delivery.handle.join() else {
+                    say(&format!(
+                        "a result of pipeline #{} was not delivered: its thread panicked",
+                        delivery.task.pipeline
+                    ));
+                    continue;
+                };
+                for text in told {
+                    say(&text);
+                }
+                match done {
+                    Ok(()) => {}
+                    // Never taken as it is: the server gives the job back. (403: this
+                    // agent is refused, not its result; the next heartbeat says so.)
+                    Err(Error::Refused(code @ 400..=499, why)) if code != 403 => {
+                        say(&format!(
+                            "{} is refused by the server ({code}: {why}): dropped",
+                            job.name()
+                        ));
+                    }
+                    Err(e) => {
+                        job.tries += 1;
+                        job.failed = Some(Instant::now());
+                        // Whether the server answers at all, or still knows this agent,
+                        // is for the next heartbeat to say: now.
+                        last_beat = None;
+                        if job.tries < TRIES {
+                            say(&format!("{} is not delivered yet: {e}", job.name()));
+                            ended.push(job);
+                            continue;
+                        }
+                        // The others go on without it.
+                        let given_up =
+                            format!("{} is not delivered, tried {TRIES} times ({e})", job.name());
+                        if let Some(queue) = &queue
+                            && job.keep(queue).is_ok()
+                        {
+                            say(&format!(
+                                "{given_up}: kept in {}, delivered at the next start",
+                                queue.display()
+                            ));
+                            continue;
+                        }
+                        say(&format!("{given_up}: dropped"));
+                    }
+                }
                 if let Some(queue) = &queue {
                     let _ = std::fs::remove_file(Ended::file(queue, job.task, job.attempt));
                 }
@@ -1253,6 +1491,7 @@ fn serve_agent(
                         .keys()
                         .copied()
                         .chain(ended.iter().map(|e| e.task))
+                        .chain(delivering.iter().map(|d| d.task))
                         .collect(),
                     Some(machine),
                     log.clone(),
@@ -1284,6 +1523,7 @@ fn serve_agent(
             if !stopping
                 && running.is_empty()
                 && ended.is_empty()
+                && delivering.is_empty()
                 && renew_at.is_some_and(|at| Instant::now() >= at)
             {
                 match client.renew() {
@@ -1322,12 +1562,21 @@ fn serve_agent(
                 let lines = Arc::new(Mutex::new(Vec::new()));
                 let task = assignment.task;
                 let attempt = assignment.attempt;
-                let dir = config.work.join(format!(
+                let mut dir = config.work.join(format!(
                     "p{}-{}-{}",
                     task.pipeline,
                     task.job,
                     runix_executor::slug(&assignment.job.id)
                 ));
+                // An attempt before this one is not delivered yet: its files are there.
+                if ended
+                    .iter()
+                    .map(|e| &e.dir)
+                    .chain(delivering.iter().map(|d| &d.dir))
+                    .any(|taken| *taken == dir)
+                {
+                    dir.as_mut_os_string().push(format!("-{attempt}"));
+                }
                 let cancel = Arc::new(AtomicBool::new(false));
                 let (typed, input) = if assignment.job.debug {
                     let (to, from) = std::sync::mpsc::channel();
@@ -1373,7 +1622,7 @@ fn serve_agent(
             Ok(took) => {
                 failures = 0;
                 let over = stopping || (once && taken > 0);
-                if over && running.is_empty() && ended.is_empty() {
+                if over && running.is_empty() && ended.is_empty() && delivering.is_empty() {
                     if once {
                         // Its job reported (or none taken): it leaves, for good.
                         client.leave()?;
@@ -1385,11 +1634,12 @@ fn serve_agent(
                     return Ok(());
                 }
                 if !took {
-                    std::thread::sleep(if running.is_empty() {
+                    let limit = if running.is_empty() {
                         config.poll
                     } else {
                         config.poll.min(Duration::from_millis(200))
-                    });
+                    };
+                    pause(limit, &delivering);
                 }
             }
             Err(Error::Unknown) => {
@@ -1416,7 +1666,7 @@ fn serve_agent(
                 } else {
                     say(&format!("{e} (retrying)"));
                 }
-                if stopping && running.is_empty() {
+                if stopping && running.is_empty() && delivering.is_empty() {
                     if !ended.is_empty() {
                         match &queue {
                             Some(queue) => {
@@ -1518,7 +1768,9 @@ pub fn real(isolate: Option<Vec<PathBuf>>, most: runix_executor::Most) -> Play {
 /// An error when the home of the user is not known: there is no telling what to hide.
 pub fn private(work: &Path, more: &[PathBuf]) -> Result<runix_executor::View, String> {
     let homes = runix_executor::homes()?;
-    let mut hide = vec![work.to_path_buf(), std::env::temp_dir()];
+    let temp = std::env::temp_dir();
+    std::fs::create_dir_all(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let mut hide = vec![work.to_path_buf(), temp.clone()];
     hide.extend_from_slice(more);
     hide.extend(homes.iter().cloned());
     for path in [
@@ -1590,7 +1842,8 @@ pub fn private(work: &Path, more: &[PathBuf]) -> Result<runix_executor::View, St
         read,
         write: Vec::new(),
         home: homes.into_iter().next(),
-        scratch: Some(work.to_path_buf()),
+        // With the working folders: what a killed agent leaves is found there.
+        scratch: Some(temp),
     })
 }
 
@@ -1677,7 +1930,7 @@ fn execute(
     };
     if let Err(e) = std::fs::create_dir_all(&logs)
         .map_err(|e| e.to_string())
-        .and_then(|()| clone(&assignment.source, assignment.git.as_ref(), &source))
+        .and_then(|()| clone(&assignment.source, assignment.git.as_ref(), dir, &source))
     {
         return lost(format!("cannot get the source: {e}"));
     }
@@ -1752,19 +2005,31 @@ pub fn cache_dir(job_dir: &Path, repository: &str) -> PathBuf {
 }
 
 /// `git clone` of the repository, then the revision checked out; a private repository
-/// with the credential the server gave, which Git gets through its environment.
+/// with the credential the server gave, which Git gets through its environment. `dir`:
+/// the folder of the job.
 fn clone(
     source: &protocol::Source,
     credential: Option<&credentials::GitCredential>,
+    dir: &Path,
     into: &Path,
 ) -> Result<(), String> {
+    // Git and what it starts are found by the next agent if this one is killed: they
+    // would write on in the folder where the job given again is cloned.
+    let at = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let _marker = runix_executor::leftovers::Left {
+        workspace: Some(at.clone()),
+        ..Default::default()
+    }
+    .mark();
     // Its key and the hosts it trusts, over SSH, removed once the clone is done.
     let prepared = credential
         .map(credentials::GitCredential::prepare)
         .transpose()?;
     let git = |args: &[&str], cwd: Option<&Path>| -> Result<(), String> {
         let mut cmd = Command::new("git");
-        cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+        cmd.args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("RUNIX_WORKSPACE", &at);
         if let Some(prepared) = &prepared {
             cmd.envs(prepared.environment().iter().map(|(k, v)| (k, v)));
         }
@@ -1887,5 +2152,184 @@ mod identity_tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A server that takes a file slowly: `bytes` a time, every 100 ms, then says it has
+    /// it. A client that goes stops it.
+    fn slow(bytes: usize) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = vec![0; bytes];
+                let mut end = Vec::new();
+                while let Ok(n) = stream.read(&mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    end.extend_from_slice(&buffer[..n]);
+                    // The last chunk, empty.
+                    if end.ends_with(b"\r\n0\r\n\r\n") {
+                        let _ =
+                            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+                        break;
+                    }
+                    end.drain(..end.len().saturating_sub(16));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        address
+    }
+
+    /// A file larger than what the system holds of it on its way, that does not compress.
+    fn file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("runix-{name}-{}", std::process::id()));
+        let mut seed = 1u32;
+        let bytes: Vec<u8> = (0..32 << 20)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_file_takes_longer_than_any_other_request_may() {
+        let path = file("transfer");
+        let limit = Duration::from_millis(500);
+        let client = Client::limited(&slow(1 << 20), limit, limit);
+        let began = Instant::now();
+        let sent = client.upload(&"ab".repeat(32), &path).unwrap();
+        assert_eq!(sent, 32 << 20);
+        assert!(began.elapsed() > limit * 2, "{:?}", began.elapsed());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_file_that_does_not_go_on_is_given_up() {
+        let path = file("stalled");
+        // Taken by nobody: accepted by the system alone.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let limit = Duration::from_millis(500);
+        let client = Client::limited(&address, limit, limit);
+        let began = Instant::now();
+        assert!(matches!(
+            client.upload(&"ab".repeat(32), &path),
+            Err(Error::Unreachable(_))
+        ));
+        assert!(began.elapsed() < Duration::from_secs(20));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A server that reads what it is sent, then answers `answer` after `wait`.
+    fn late(wait: Duration, answer: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    // Small requests: whole well before the answer.
+                    let mut answering = stream.try_clone().unwrap();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(wait);
+                        let _ = answering.write_all(answer.as_bytes());
+                        let _ = answering.shutdown(std::net::Shutdown::Write);
+                    });
+                    let mut buffer = [0; 4096];
+                    while stream.read(&mut buffer).is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        address
+    }
+
+    const TASK: Task = Task {
+        pipeline: 1,
+        job: 0,
+    };
+
+    /// The machine of the server died once it had the request: a small one does not wait
+    /// for the time a large file takes, another node is there to take it.
+    #[test]
+    fn a_server_that_says_nothing_is_waited_for_by_the_size_of_what_it_got() {
+        assert!(Client::new("http://a").patience(1 << 10) <= Duration::from_secs(60));
+        // A gigabyte on its way to a bucket, at 100 Mbit/s.
+        assert!(Client::new("http://a").patience(1 << 30) > Duration::from_secs(200));
+
+        let limit = Duration::from_millis(500);
+        let never = late(Duration::from_secs(600), "");
+        let client = Client::limited(&never, limit, limit);
+        let path = std::env::temp_dir().join(format!("runix-small-{}", std::process::id()));
+        std::fs::write(&path, "small").unwrap();
+        let began = Instant::now();
+        assert!(matches!(
+            client.upload(&"ab".repeat(32), &path),
+            Err(Error::Unreachable(_))
+        ));
+        let result = JobResult {
+            id: "build".into(),
+            status: Status::Passed,
+            attempts: 1,
+            duration: Duration::ZERO,
+            log: None,
+            artifacts: Vec::new(),
+            tests: Vec::new(),
+            coverage: None,
+            cache: None,
+            usage: None,
+            toolchains: Vec::new(),
+        };
+        assert!(matches!(
+            client.report(TASK, 1, result, Vec::new()),
+            Err(Error::Unreachable(_))
+        ));
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            began.elapsed()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The server gets a large archive from its bucket and reads it whole before its
+    /// first byte: longer than a transfer may otherwise stall.
+    #[test]
+    fn the_archive_of_folders_the_server_has_to_fetch_first_is_waited_for() {
+        let limit = Duration::from_millis(500);
+        let server = late(
+            limit * 3,
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\narchive",
+        );
+        let client = Client::limited(&server, limit, limit);
+        let mut archive = protocol::FolderArchive {
+            meta: runix_executor::folders::Meta {
+                key: "0123456789abcdef".into(),
+                files: Default::default(),
+                directories: vec!["deps".into()],
+            },
+            sha256: runix_artifacts::sha256_of_bytes(b"archive"),
+            size: 10 * HANDLED,
+            machine: None,
+            branch: None,
+        };
+        let target = std::env::temp_dir().join(format!("runix-archive-{}", std::process::id()));
+        assert_eq!(client.folder_file(TASK, &archive, &target).unwrap(), 7);
+        // A small one is not.
+        archive.size = 7;
+        assert!(matches!(
+            client.folder_file(TASK, &archive, &target),
+            Err(Error::Unreachable(_))
+        ));
+        let _ = std::fs::remove_file(&target);
     }
 }

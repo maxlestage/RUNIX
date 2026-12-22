@@ -194,7 +194,7 @@ impl Apart {
         let root = scratch.join(format!("runix-apart-{name}"));
         // One an agent stopped without warning left is ours to remove; one we may not
         // remove is someone else's, and never used.
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = remove(&root);
         private(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         told(&root)?;
         std::fs::write(root.join(FIRST), b"").map_err(|e| format!("{}: {e}", root.display()))?;
@@ -404,12 +404,20 @@ impl Apart {
 
 impl Drop for Apart {
     fn drop(&mut self) {
-        // What the job made read-only (the cache of modules of Go) is removed too.
+        let _ = remove(&self.root);
+    }
+}
+
+/// Removes a folder with all it holds, what a job made read-only there (the cache of
+/// modules of Go) too.
+pub fn remove(folder: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(folder) {
         #[cfg(unix)]
-        if std::fs::remove_dir_all(&self.root).is_err() {
-            writable(&self.root);
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            writable(folder);
+            std::fs::remove_dir_all(folder)
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        done => done,
     }
 }
 
