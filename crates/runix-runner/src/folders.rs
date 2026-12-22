@@ -34,8 +34,6 @@ pub(crate) struct Shared {
     /// What the server keeps for the job, and whether it is of this very key and branch.
     on_server: Vec<SealedPiece>,
     same: bool,
-    /// The files of the key say all there is in the folders: kept once.
-    pinned: bool,
     read_only: bool,
     /// With the key of the folders of its repository on the server.
     sealer: Option<Sealer>,
@@ -187,13 +185,12 @@ pub(crate) fn before(
 ) -> Option<Shared> {
     let (job, task) = (&assignment.job.id, assignment.task);
     let folders = assignment.job.folders.as_ref()?;
-    let (meta, pinned) = folders::key(&assignment.job, project)?;
+    let meta = folders::key(&assignment.job, project)?;
     let mut shared = Shared {
         place: folders::place(cache, job, folders.branch.as_deref()),
         meta,
         on_server: Vec::new(),
         same: false,
-        pinned,
         read_only: folders.read_only,
         sealer: assignment
             .folders_key
@@ -273,7 +270,7 @@ pub(crate) fn after(
     say: &dyn Fn(String),
 ) {
     let Some(sealer) = &shared.sealer else { return };
-    if shared.read_only || (shared.same && shared.pinned) {
+    if shared.read_only {
         return;
     }
     let Some(archive) = folders::archive(&shared.place, &shared.meta.key) else {

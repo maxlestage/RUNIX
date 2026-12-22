@@ -857,6 +857,10 @@ mod tests {
                 "{error}"
             );
         }
+        for cache in ["{ tools: cargo }", "3"] {
+            let error = planned(cache).unwrap_err().to_string();
+            assert!(error.contains("a list of them ([cargo, npm])"), "{error}");
+        }
         let error = planned("[]").unwrap_err().to_string();
         assert!(error.contains("cache: the list names no tool"), "{error}");
     }

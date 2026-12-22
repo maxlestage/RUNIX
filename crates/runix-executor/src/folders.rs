@@ -13,7 +13,7 @@
 //! comes, never written on this machine. An archive is put back only in the image it was
 //! made in: what a tool built for one is not for another.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,10 @@ pub struct Meta {
     /// The workspace it was made in, when what it holds names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// How many files its tools had downloaded: what a job downloads beyond them is kept
+    /// too, under the same key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<usize>,
 }
 
 /// Where the folders are put back and read: the workspace of a job.
@@ -63,6 +67,75 @@ impl Workspace<'_> {
             Workspace::Machine { workdir, .. } => workdir.display().to_string(),
             Workspace::Container(..) => docker::WORKSPACE.to_owned(),
         }
+    }
+
+    /// The files in `folder` (a path of the workspace), no link followed; none when it is
+    /// not there.
+    fn files(&self, folder: &str) -> Result<Vec<PathBuf>, String> {
+        let folder = plain(Path::new(folder));
+        let mut files = Vec::new();
+        match self {
+            Workspace::Machine { workdir, held } => {
+                // Refused when a step made it a link that leads out of the workspace.
+                inside::read(workdir, &folder, *held)?;
+                let mut folders = vec![folder];
+                while let Some(folder) = folders.pop() {
+                    let path = workdir.join(&folder);
+                    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let said = |e: std::io::Error| format!("{}: {e}", folder.display());
+                    for entry in fs::read_dir(&path).map_err(said)? {
+                        let entry = entry.map_err(said)?;
+                        let kind = entry.file_type().map_err(said)?;
+                        if kind.is_dir() {
+                            folders.push(folder.join(entry.file_name()));
+                        } else if kind.is_file() {
+                            files.push(folder.join(entry.file_name()));
+                        }
+                    }
+                }
+            }
+            Workspace::Container(container, ..) => {
+                let Some(name) = folder.to_str() else {
+                    return Ok(files);
+                };
+                let quoted = name.replace('\'', "'\\''");
+                let there = format!("if [ -d '{quoted}' ]; then echo yes; fi");
+                if container.ask(&there)?.is_empty() {
+                    return Ok(files);
+                }
+                // Its entries begin with its own name.
+                let above = folder.parent().unwrap_or(Path::new(""));
+                container.get(name, |from| {
+                    let mut tar = tar::Archive::new(from);
+                    for entry in tar.entries().map_err(|e| e.to_string())? {
+                        let entry = entry.map_err(|e| e.to_string())?;
+                        if entry.header().entry_type().is_file() {
+                            files.push(above.join(entry.path().map_err(|e| e.to_string())?));
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(files)
+    }
+
+    /// Of the downloads of the tools of a job, how many files there are, and the folders
+    /// of what it made itself ([`tools::made`]).
+    fn downloads(&self, kit: &Kit) -> Result<(usize, BTreeSet<PathBuf>), String> {
+        let (mut files, mut made) = (Vec::new(), BTreeSet::new());
+        for folder in &kit.downloads {
+            let found = self.files(folder)?;
+            made.extend(found.iter().filter_map(|f| tools::made(f)));
+            files.extend(found);
+        }
+        files.retain(|f| !f.ancestors().any(|a| made.contains(a)));
+        // One in another is left out with it.
+        let all = made.clone();
+        made.retain(|m| !m.ancestors().skip(1).any(|a| all.contains(a)));
+        Ok((files.len(), made))
     }
 }
 
@@ -142,12 +215,10 @@ fn prune(cache: &Path, place: &Path) {
     Pieces::of(cache).sweep(&listed, pieces::SPARED);
 }
 
-/// The key of the folders of `job` in `project`, and what makes it; and whether its files
-/// say all there is in the folders, which are then kept once for it. None when it keeps
-/// no folder.
-pub fn key(job: &PlannedJob, project: &Path) -> Option<(Meta, bool)> {
-    let kit = tools::kit(job, project)?;
-    Some((meta(&kit, job, project), kit.pinned && !kit.key.is_empty()))
+/// The key of the folders of `job` in `project`, and what makes it. None when it keeps no
+/// folder.
+pub fn key(job: &PlannedJob, project: &Path) -> Option<Meta> {
+    Some(meta(&tools::kit(job, project)?, job, project))
 }
 
 fn meta(kit: &Kit, job: &PlannedJob, project: &Path) -> Meta {
@@ -158,6 +229,7 @@ fn meta(kit: &Kit, job: &PlannedJob, project: &Path) -> Meta {
         directories: kit.directories.clone(),
         image: job.container.clone(),
         at: None,
+        downloads: None,
     }
 }
 
@@ -170,6 +242,8 @@ pub(crate) struct Restored {
     read_only: bool,
     /// What was restored, when it was of this very key and of its own branch.
     exact: Option<Vec<Piece>>,
+    /// How many files its tools had then ([`Meta::downloads`]).
+    had: Option<usize>,
     /// The files of the project what was restored was made from.
     sources: Sources,
     /// Those of this run.
@@ -468,6 +542,7 @@ pub(crate) fn restore(
         meta,
         read_only,
         exact: None,
+        had: None,
         sources: Sources::new(),
         checked: Checked::default(),
     };
@@ -504,6 +579,7 @@ pub(crate) fn restore(
                 );
                 restored.sources = sources;
                 restored.exact = branch.is_none().then_some(exact.pieces);
+                restored.had = exact.meta.downloads;
                 (restored, line)
             }
             Err(e) => (
@@ -587,6 +663,7 @@ fn write_head(sources: &Sources, target: &mut dyn Write) -> Result<(), String> {
 /// length, then JSON), then the folders (tar); the folders that are not there.
 fn pack(
     directories: &[String],
+    made: &BTreeSet<PathBuf>,
     sources: &Sources,
     workdir: &Path,
     held: bool,
@@ -601,7 +678,7 @@ fn pack(
         // The archive would hold what a link leads to, and the next run its files.
         let path = inside::read(workdir, Path::new(dir), held)?;
         if path.is_dir() {
-            add(&mut tar, workdir, &path, Path::new(dir), held)
+            add(&mut tar, workdir, &path, Path::new(dir), made, held)
                 .map_err(|e| format!("{dir}: {e}"))?;
         } else {
             missing.push(dir.to_owned());
@@ -619,6 +696,7 @@ fn add(
     workdir: &Path,
     path: &Path,
     name: &Path,
+    made: &BTreeSet<PathBuf>,
     held: bool,
 ) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -633,13 +711,14 @@ fn add(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let (path, name) = (entry.path(), name.join(entry.file_name()));
-        if crate::tools::is_setting(&plain(&name)) {
+        let inside = plain(&name);
+        if tools::is_setting(&inside) || made.contains(&inside) {
             continue;
         }
         let said = |e: std::io::Error| format!("{}: {e}", name.display());
         let kind = entry.file_type().map_err(said)?;
         if kind.is_dir() {
-            add(tar, workdir, &path, &name, held)?;
+            add(tar, workdir, &path, &name, made, held)?;
         } else if kind.is_symlink() {
             let metadata = entry.metadata().map_err(said)?;
             let mut header = self::header(&metadata, tar::EntryType::Symlink);
@@ -678,6 +757,7 @@ impl<R: Read> Read for Summed<R> {
 /// written last.
 fn pack_out(
     directories: &[String],
+    made: &BTreeSet<PathBuf>,
     checked: &Checked,
     container: &docker::Container,
     target: &mut dyn Write,
@@ -685,7 +765,9 @@ fn pack_out(
     write_head(&Sources::new(), target)?;
     let directories: Vec<PathBuf> = directories.iter().map(|d| plain(Path::new(d))).collect();
     let kept = |path: &Path| {
-        directories.iter().any(|d| path.starts_with(d)) && !crate::tools::is_setting(path)
+        directories.iter().any(|d| path.starts_with(d))
+            && !tools::is_setting(path)
+            && !path.ancestors().any(|a| made.contains(a))
     };
     let mut into = tar::Builder::new(target);
     let mut there: HashSet<PathBuf> = HashSet::new();
@@ -803,8 +885,17 @@ pub(crate) fn keep(restored: &Restored, workspace: Workspace) -> String {
         return "cache directories: not kept: a pull request from a fork reads them, never writes them".into();
     }
     let unchanged = || format!("cache directories: key {key} already kept, unchanged");
-    // The files of the key say all there is in them.
-    if restored.exact.is_some() && kit.pinned && !kit.key.is_empty() {
+    if let Workspace::Container(container, ..) = workspace {
+        container.quiet();
+    }
+    let (downloads, made) = match workspace.downloads(kit) {
+        Ok(found) => found,
+        Err(e) => return format!("cache directories: not kept: {e}"),
+    };
+    // The files of the key say all there is in them, once a job downloaded it all: the
+    // first one may have needed only some of it, or nothing yet.
+    let grew = !kit.downloads.is_empty() && restored.had.is_none_or(|had| downloads > had);
+    if restored.exact.is_some() && kit.pinned && !kit.key.is_empty() && !grew {
         return unchanged();
     }
     let here = Pieces::of(&restored.cache);
@@ -813,11 +904,11 @@ pub(crate) fn keep(restored: &Restored, workspace: Workspace) -> String {
         .cut(|to| match workspace {
             Workspace::Machine { workdir, held } => {
                 let sources = restored.checked.unchanged(workdir);
-                pack(&kit.directories, &sources, workdir, held, to)
+                pack(&kit.directories, &made, &sources, workdir, held, to)
             }
             Workspace::Container(container, ..) => {
                 container.quiet();
-                pack_out(&kit.directories, &restored.checked, container, to)
+                pack_out(&kit.directories, &made, &restored.checked, container, to)
             }
         })
         .and_then(|(pieces, missing)| {
@@ -827,6 +918,7 @@ pub(crate) fn keep(restored: &Restored, workspace: Workspace) -> String {
             let archive = Archive {
                 meta: Meta {
                     at: kit.stays().then(|| workspace.path()),
+                    downloads: (!kit.downloads.is_empty()).then_some(downloads),
                     ..restored.meta.clone()
                 },
                 pieces,
@@ -853,13 +945,21 @@ pub(crate) fn keep(restored: &Restored, workspace: Workspace) -> String {
                     String::new()
                 }
             );
-            // What a tool did not make is nothing to say.
+            // A download a tool did not make is nothing to say; that it built nothing where
+            // it was looked for is: its project may have it build elsewhere.
             let missing: Vec<String> = missing
                 .into_iter()
-                .filter(|m| kit.named.contains(m))
+                .filter(|m| kit.named.contains(m) || kit.outputs.contains(m))
                 .collect();
             if !missing.is_empty() {
                 line.push_str(&format!("; not there: {}", missing.join(", ")));
+            }
+            if !made.is_empty() {
+                let made: Vec<String> = made.iter().map(|m| m.display().to_string()).collect();
+                line.push_str(&format!(
+                    "; left out, made by the job itself: {}",
+                    tools::some(&made)
+                ));
             }
             line
         }

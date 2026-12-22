@@ -342,6 +342,140 @@ fn npm_downloads_once() {
     assert!(second.contains(" already kept, unchanged"), "{second}");
 }
 
+/// The first job of a key may need nothing yet of its lockfile, or only some of it: what a
+/// later one downloads is kept too, though its key is the same.
+#[test]
+fn what_is_downloaded_later_under_the_same_key_is_kept_too() {
+    if !here("npm") {
+        return;
+    }
+    let project = Project::new("later");
+    project
+        .write("package.json", PACKAGE)
+        .write("package-lock.json", PACKAGE_LOCK);
+    let home = project.home();
+    let env = [("HOME", home.as_str())];
+    let (passed, before) = project.run(&job("npm", "", &env, "node --version\n", false));
+    assert!(passed && before.contains("npm kept (key "), "{before}");
+    let script = "npm ci\nnode -e 'console.log(\"odd\", require(\"is-odd\")(3))'\n";
+    // `twice` asks that the first one be kept, and that the second one needs no network.
+    let Some((first, second)) = twice(&project, "npm", "", &env, script) else {
+        return;
+    };
+    assert!(first.contains(" restored (key "), "{first}");
+    assert!(second.contains("odd true"), "{second}");
+    assert!(second.contains(" already kept, unchanged"), "{second}");
+}
+
+/// Two modules, the second one calling the first.
+fn modules(project: &Project, method: &str) {
+    let pom = |body: &str| {
+        format!(
+            "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>{body}</project>\n"
+        )
+    };
+    let parent = "<parent><groupId>t</groupId><artifactId>p</artifactId><version>1-SNAPSHOT</version></parent>";
+    project
+        .write("pom.xml", &pom("<groupId>t</groupId><artifactId>p</artifactId><version>1-SNAPSHOT</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules><properties><maven.compiler.source>17</maven.compiler.source><maven.compiler.target>17</maven.compiler.target></properties>"))
+        .write("a/pom.xml", &pom(&format!("{parent}<artifactId>a</artifactId>")))
+        .write("b/pom.xml", &pom(&format!("{parent}<artifactId>b</artifactId><dependencies><dependency><groupId>t</groupId><artifactId>a</artifactId><version>1-SNAPSHOT</version></dependency></dependencies>")))
+        .write(
+            "a/src/main/java/A.java",
+            &format!("public class A {{ public static int {method}() {{ return 1; }} }}\n"),
+        )
+        .write(
+            "b/src/main/java/B.java",
+            "public class B { int one = A.one(); }\n",
+        );
+}
+
+/// A module that `mvn install` put in the local repository is not there for the next
+/// commit: it would be built against what that one no longer has, and pass.
+#[test]
+fn what_maven_installed_is_not_kept_for_another_commit() {
+    if !here("mvn") {
+        return;
+    }
+    let project = Project::new("modules");
+    modules(&project, "one");
+    let Some(first) = downloads(&project, "maven", "", &[], "mvn -B -q install\n") else {
+        return;
+    };
+    let left = "; left out, made by the job itself: .runix-cache/maven/repository/t/a, .runix-cache/maven/repository/t/b, .runix-cache/maven/repository/t/p";
+    assert!(first.contains(left), "{first}");
+
+    modules(&project, "other");
+    let (passed, second) = project.run(&job("maven", "", &[], "mvn -B -pl b compile\n", false));
+    assert!(second.contains(" restored (key "), "{second}");
+    assert!(!passed && second.contains("t:a:jar:1-SNAPSHOT"), "{second}");
+}
+
+/// Yarn 1 copies the packages of the project in its cache under a new name at each run:
+/// none is kept, or it would grow for ever.
+#[test]
+fn what_yarn_copies_of_the_project_is_not_kept() {
+    if !here("yarn") {
+        return;
+    }
+    let project = Project::new("copies");
+    project
+        .write("package.json", r#"{ "name": "app", "version": "1.0.0", "private": true, "license": "MIT", "dependencies": { "core": "file:./core" } }"#)
+        .write("yarn.lock", "# yarn lockfile v1\n\n\n\"core@file:./core\":\n  version \"1.0.0\"\n")
+        .write("core/package.json", r#"{ "name": "core", "version": "1.0.0" }"#)
+        .write("core/index.js", "module.exports = 'one';\n");
+    let home = project.home();
+    let env = [("HOME", home.as_str())];
+    let script = "yarn install --frozen-lockfile\nnode -p 'require(\"core\")'\n";
+    let (passed, first) = project.run(&job("yarn", "", &env, script, false));
+    assert!(passed && first.contains("\none"), "{first}");
+    assert!(
+        first.contains("; left out, made by the job itself: .runix-cache/yarn/classic/v"),
+        "{first}"
+    );
+    project.write("core/index.js", "module.exports = 'two';\n");
+    let (passed, second) = project.run(&job("yarn", "", &env, script, false));
+    assert!(passed && second.contains("\ntwo"), "{second}");
+    assert!(second.contains(" already kept, unchanged"), "{second}");
+}
+
+/// An artifact of the whole workspace has not what its tools downloaded, unless it is
+/// what is asked for.
+#[test]
+fn the_downloads_are_not_in_an_artifact_of_the_workspace() {
+    let project = Project::new("artifact");
+    let mut workflow = job(
+        "npm",
+        "",
+        &[],
+        "echo one > \"$npm_config_cache/one\"\necho two > two\n",
+        false,
+    );
+    workflow.push_str("      - artifact: { upload: ., name: all }\n");
+    workflow.push_str("      - artifact: { upload: .runix-cache/npm, name: npm }\n");
+    let (passed, log) = project.run(&workflow);
+    assert!(passed, "{log}");
+    let kept = project.0.join("project/.runix/artifacts/1/build");
+    assert!(kept.join("all/two").exists(), "{log}");
+    assert!(!kept.join("all/.runix-cache").exists(), "{log}");
+    assert!(kept.join("npm/one").exists(), "{log}");
+}
+
+/// A project that builds elsewhere than where its output is looked for: said.
+#[test]
+fn an_output_that_is_not_where_it_is_looked_for_is_said() {
+    let project = Project::new("elsewhere");
+    project
+        .write("Cargo.toml", CARGO_TOML)
+        .write("Cargo.lock", CARGO_LOCK)
+        .write(".cargo/config.toml", "[build]\ntarget-dir = \"out\"\n");
+    let (passed, log) = project.run(&job("cargo", "", &[], "mkdir out\n", false));
+    assert!(passed, "{log}");
+    assert!(
+        log.contains("cargo kept (key ") && log.contains("); not there: target"),
+        "{log}"
+    );
+}
+
 #[test]
 fn pnpm_and_yarn_download_once() {
     let script = |install: &str| {
@@ -399,6 +533,28 @@ fn pnpm_and_yarn_download_once() {
                 first.contains("cache yarn: YARN_GLOBAL_FOLDER in "),
                 "{first}"
             );
+            assert!(second.contains("odd true"), "{second}");
+        }
+        // Yarn 3 has its cache in the project.
+        let project = Project::new("yarn3");
+        let package = PACKAGE.replace(
+            "\"private\": true",
+            "\"private\": true, \"packageManager\": \"yarn@3.8.7\"",
+        );
+        project
+            .write("web/package.json", &package)
+            .write("web/.yarnrc.yml", "nodeLinker: node-modules\n")
+            .write("web/yarn.lock", "# This file is generated by running \"yarn install\" inside your project.\n# Manual changes might be lost - proceed with caution!\n\n__metadata:\n  version: 6\n  cacheKey: 8\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  dependencies:\n    is-odd: 3.0.1\n  languageName: unknown\n  linkType: soft\n\n\"is-number@npm:^6.0.0\":\n  version: 6.0.0\n  resolution: \"is-number@npm:6.0.0\"\n  checksum: f73bfced022128b5684bf77e0266a74e5222522bbc40f81cc1e949170c774a3c14b59a208be025d2d97a9c6b79c7c45fe351ab1c2c780872464fdedde0ae067a\n  languageName: node\n  linkType: hard\n\n\"is-odd@npm:3.0.1\":\n  version: 3.0.1\n  resolution: \"is-odd@npm:3.0.1\"\n  dependencies:\n    is-number: ^6.0.0\n  checksum: 4e2b20764dd2296bafe44823d127f281c7039b37d2feaf5caffc1bf162502ef2920bcd4ad171490f371d3f15f52232c763a8ffc0b3633d4c83385fe20f3493af\n  languageName: node\n  linkType: hard\n");
+        let home = project.home();
+        let env = [
+            ("HOME", home.as_str()),
+            ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+        ];
+        let script = "cd web\ncorepack yarn install --immutable\nnode -e 'console.log(\"odd\", require(\"is-odd\")(3))'\n";
+        if let Some((first, second)) = twice(&project, "yarn", "", &env, script) {
+            let fetched = "will be fetched from the remote registry";
+            assert!(first.contains(fetched), "{first}");
+            assert!(!second.contains(fetched), "{second}");
             assert!(second.contains("odd true"), "{second}");
         }
     }

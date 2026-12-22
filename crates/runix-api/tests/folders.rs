@@ -740,6 +740,7 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
                 directories: vec!["deps".into()],
                 image: None,
                 at: None,
+                downloads: None,
             },
             sha256: runix_artifacts::sha256_of_bytes(&list),
             // What the agent says is not what counts.
@@ -989,6 +990,63 @@ fn what_one_machine_downloaded_is_not_downloaded_by_another() {
         assert!(!second.contains(never), "{never}\n{second}");
     }
     assert!(!npm || second.contains("is-number"), "{second}");
+    for folder in [repo, home] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// What a job downloads under a key the server already has goes to the server too: the
+/// first job of that key may have needed nothing of it.
+#[test]
+fn what_is_downloaded_later_under_the_same_key_is_shared_too() {
+    let npm = Command::new("npm").arg("--version").output();
+    if !npm.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no npm here");
+        return;
+    }
+    let server = start(temp("later-data"));
+    let (repo, home) = (temp("later-repo"), temp("later-home"));
+    let workflow = |script: &str, more: &str| {
+        format!(
+            "pipeline:\n  name: later\n  jobs:\n    build:\n      runner: {}\n      cache: npm\n{more}      env: {{ HOME: '{}' }}\n      steps:\n        - checkout\n        - run: {script}\n",
+            std::env::consts::OS,
+            home.display()
+        )
+    };
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    for (file, text) in [
+        (
+            "package.json",
+            r#"{ "name": "app", "version": "1.0.0", "private": true, "license": "MIT", "dependencies": { "is-number": "6.0.0" } }"#,
+        ),
+        (
+            "package-lock.json",
+            r#"{ "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {
+  "": { "name": "app", "version": "1.0.0", "license": "MIT", "dependencies": { "is-number": "6.0.0" } },
+  "node_modules/is-number": { "version": "6.0.0", "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz", "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==" }
+} }"#,
+        ),
+        (".runix/pipeline.yml", &workflow("node --version", "")),
+    ] {
+        std::fs::write(repo.join(file), text).unwrap();
+    }
+    git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "--quiet", "-m", "app"]);
+    let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+    let first = run_on(&server, &repo, &commit, "l-alpha");
+    assert!(first.contains("sent to the server"), "{first}");
+
+    let install = "npm ci && ls node_modules";
+    let later = |more: &str| submit_text(&server, &repo, &commit, "main", workflow(install, more));
+    let second = run(&server, later(""), "l-beta");
+    assert!(second.contains("is-number"), "{second}");
+    assert!(second.contains("sent to the server"), "{second}");
+    let alone = later("      resources: { network: none }\n");
+    let third = run(&server, alone, "l-gamma");
+    assert!(third.contains("): fetched and decrypted"), "{third}");
+    assert!(third.contains("is-number"), "{third}");
+    assert!(!third.contains("sent to the server"), "{third}");
     for folder in [repo, home] {
         let _ = std::fs::remove_dir_all(folder);
     }

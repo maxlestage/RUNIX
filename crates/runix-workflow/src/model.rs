@@ -201,7 +201,10 @@ pub const CACHED_TOOLS: [&str; 8] = [
 /// reads (all the files of the project when none are given). Or the tools whose
 /// downloads it keeps: `cache: cargo`, `cache: [cargo, npm]`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "cache: takes true, a tool (cargo), a list of them ([cargo, npm]), or { tools: [...], directories: [...], key: [...], inputs: [...] }, each a list"
+)]
 pub enum Cache {
     On(bool),
     Tool(String),

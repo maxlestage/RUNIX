@@ -245,8 +245,9 @@ const TOOLS: [Tool; 8] = [
             variables: &["GRADLE_USER_HOME"],
             option: None,
             folder: "gradle",
-            // Not the logs of its daemons.
-            kept: &["caches", "wrapper"],
+            // With the JDKs it downloads for a build that asks for another one, not the
+            // logs of its daemons.
+            kept: &["caches", "wrapper", "jdks"],
         }],
         output: None,
         config: Some(Config {
@@ -299,7 +300,8 @@ pub struct Kit {
     pub directories: Vec<String>,
     /// The files its key is made of, those the workflow names first.
     pub key: Vec<String>,
-    /// They say all there is in the folders: kept once for them.
+    /// They say all there is in the folders: kept once for them, or again when a job
+    /// downloaded more.
     pub pinned: bool,
     /// What each tool keeps, and what it does not: lines for the log.
     pub notes: Vec<String>,
@@ -307,6 +309,11 @@ pub struct Kit {
     pub(crate) names: String,
     /// The folders the workflow names: said when they are not there.
     pub(crate) named: Vec<String>,
+    /// The folders of downloads to look in once the job passed: for more than was put
+    /// back, and for what the job made there itself ([`made`]).
+    pub(crate) downloads: Vec<String>,
+    /// Where its tools build.
+    pub(crate) outputs: Vec<String>,
     /// The folders of which only some is put back in a workspace that is elsewhere.
     pub(crate) movable: Vec<(String, &'static [&'static str])>,
     variables: Vec<Variable>,
@@ -348,6 +355,40 @@ pub(crate) fn is_setting(path: &Path) -> bool {
             .iter()
             .flat_map(|d| files.clone().map(|f| Path::new(d.folder).join(f)));
         places.any(|place| path.starts_with(place))
+    })
+}
+
+/// The folder of what a job made itself, not downloaded, when `file` (a path of the
+/// workspace) says so. It is never kept: a later commit would find it instead of its own.
+///
+/// - What `mvn install` puts in the local repository has a `maven-metadata-local.xml`: a
+///   module that another commit installed would be taken for that of this one.
+/// - Yarn 1 copies a package of the project (`file:`) in its cache at each run, under a
+///   name of its own that no other run reads: it would only grow.
+pub(crate) fn made(file: &Path) -> Option<PathBuf> {
+    if file.file_name()? == "maven-metadata-local.xml" {
+        return Some(file.parent()?.to_path_buf());
+    }
+    let copy = |folder: &&Path| {
+        let name = folder.file_name().and_then(|n| n.to_str());
+        name.is_some_and(|n| n.starts_with("npm-") && is_a_copy(n))
+    };
+    file.ancestors().skip(1).find(copy).map(Path::to_path_buf)
+}
+
+/// `npm-core-1.0.0-0b1e6d0a-6b5b-4c8e-9d3f-0a1b2c3d4e5f-1797969019321`: a random number,
+/// then the time in milliseconds, where a package of a registry has its sum.
+fn is_a_copy(name: &str) -> bool {
+    let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let Some(name) = name.strip_suffix('-') else {
+        return false;
+    };
+    let end = name.len().checked_sub(36).and_then(|at| name.get(at..));
+    end.is_some_and(|end| {
+        end.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
     })
 }
 
@@ -410,10 +451,15 @@ fn folder_of(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-/// The folders where a tool builds: those of its lockfiles, and those of the manifests
-/// that are under no other.
+/// The folders where a tool builds: those of its lockfiles beside a manifest (Xcode keeps
+/// that of SwiftPM in its own project), and those of the manifests that are under no
+/// other.
 fn roots(files: &[String], locks: &[String], manifest: &str) -> BTreeSet<String> {
-    let mut roots: BTreeSet<String> = locks.iter().map(|l| folder_of(l).to_owned()).collect();
+    let mut roots: BTreeSet<String> = locks
+        .iter()
+        .map(|l| folder_of(l).to_owned())
+        .filter(|folder| files.contains(&join(folder, manifest)))
+        .collect();
     let mut manifests: Vec<&str> = files
         .iter()
         .filter(|f| f.rsplit('/').next() == Some(manifest))
@@ -438,6 +484,17 @@ fn berry(project: &Path, files: &[String], locks: &[String]) -> bool {
             std::fs::read_to_string(project.join(lock))
                 .is_ok_and(|text| text.lines().any(|l| l == "__metadata:"))
         })
+}
+
+/// The caches Yarn 2 and 3 have in the project, unless told otherwise: next to each
+/// lockfile, but where the repository holds them itself.
+fn beside(files: &[String], locks: &[String]) -> Vec<String> {
+    let folders = locks.iter().map(|l| join(folder_of(l), ".yarn/cache"));
+    let held = |folder: &String| {
+        let mut within = files.iter().filter(|f| Path::new(f).starts_with(folder));
+        within.any(|f| f.ends_with(".zip"))
+    };
+    folders.filter(|folder| !held(folder)).collect()
 }
 
 /// What `job` keeps of `project`, its tools included. None when it keeps no folder.
@@ -569,6 +626,27 @@ impl Kit {
                 kept.extend(downloads.kept.iter().map(|k| join(&folder, k)));
             }
         }
+        if later {
+            let cache = "YARN_CACHE_FOLDER";
+            let given = set(cache).filter(|_| !secret(cache));
+            match given.as_deref().map(|own| (own, within(own, container))) {
+                None => {
+                    let folders = beside(files, &locks);
+                    said.extend(folders.iter().cloned());
+                    kept.extend(folders);
+                }
+                Some((_, Some(folder))) => {
+                    said.push(format!("{cache} in {folder}"));
+                    kept.push(folder);
+                }
+                Some((own, None)) => not.push(format!(
+                    "{cache} is `{own}`, not a folder of the workspace: not kept"
+                )),
+            }
+        }
+        if tool.pinned || tool.name == "maven" {
+            self.downloads.extend(kept.iter().cloned());
+        }
         // Nothing is asked of a tool whose folders are elsewhere.
         if let Some((name, option)) = tool.asked
             && !kept.is_empty()
@@ -606,7 +684,14 @@ impl Kit {
                 self.movable
                     .extend(folders.iter().map(|f| (f.clone(), movable)));
             }
+            if folders.is_empty() && said.is_empty() && not.is_empty() {
+                not.push(format!(
+                    "no {} in the project: nothing is kept",
+                    output.manifest
+                ));
+            }
             said.extend(folders.iter().cloned());
+            self.outputs.extend(folders.iter().cloned());
             kept.extend(folders);
         }
         for folder in kept {
@@ -953,6 +1038,53 @@ mod tests {
         for other in [".runix-cache/cargo/registry", "cargo/config.toml"] {
             assert!(!is_setting(Path::new(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn what_a_job_made_itself_is_told_from_what_it_downloaded() {
+        let folder = |file: &str| made(Path::new(file)).map(|m| m.display().to_string());
+        let installed = "c/maven/repository/t/a";
+        assert_eq!(
+            folder(&format!("{installed}/maven-metadata-local.xml")).unwrap(),
+            installed
+        );
+        let copy = "c/v6/npm-@me-core-1.0.0-550d52a4-a70c-4e70-a40b-ed5aa092b2f5-1797968960408";
+        assert_eq!(folder(&format!("{copy}/index.js")).unwrap(), copy);
+        for downloaded in [
+            "c/maven/repository/junit/junit/4.13/junit-4.13.pom",
+            "c/maven/repository/junit/junit/maven-metadata-central.xml",
+            "c/v6/npm-is-odd-3.0.1-65101baf3727d728b66fa62f50cda7f2d3989601-integrity/index.js",
+            "c/v6/npm-x-1.0.0-6510/index.js",
+        ] {
+            assert_eq!(folder(downloaded), None, "{downloaded}");
+        }
+    }
+
+    #[test]
+    fn swift_builds_next_to_its_manifest_only() {
+        let xcode = "App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved";
+        let kit = kit_of("xcode", &[(xcode, "")], "    cache: swift\n");
+        assert!(kit.directories.is_empty(), "{kit:?}");
+        let why = "cache swift: no Package.swift in the project: nothing is kept";
+        assert_eq!(kit.notes, [why]);
+        let files = [(xcode, ""), ("Kit/Package.swift", "")];
+        let kit = kit_of("xcode-kit", &files, "    cache: swift\n");
+        assert_eq!(kit.directories, ["Kit/.build"]);
+    }
+
+    #[test]
+    fn the_cache_yarn_has_in_a_project_is_kept_unless_its_repository_holds_it() {
+        const LOCK: (&str, &str) = ("web/yarn.lock", "__metadata:\n  version: 6\n");
+        let kept = |name: &str, more: &[(&str, &str)], env: &str| {
+            let files = [&[LOCK], more].concat();
+            kit_of(name, &files, &format!("    cache: yarn\n{env}")).directories
+        };
+        let cache = "web/.yarn/cache".to_owned();
+        assert!(kept("yarn3", &[], "").contains(&cache));
+        let held = [("web/.yarn/cache/is-odd-npm-3.0.1.zip", "")];
+        assert!(!kept("yarn3-held", &held, "").contains(&cache));
+        let own = kept("yarn3-own", &[], "    env: { YARN_CACHE_FOLDER: ./mine }\n");
+        assert!(own.contains(&"mine".into()) && !own.contains(&cache));
     }
 
     #[test]

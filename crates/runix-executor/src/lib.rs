@@ -2413,6 +2413,16 @@ fn keep_artifact(
             .into_iter()
             .filter_map(|file| {
                 let inside = file.strip_prefix(&source).ok()?;
+                // The whole workspace is not what its tools downloaded, unless that is
+                // what is asked for.
+                let downloaded = |path: &Path| {
+                    let mut parts = path.components();
+                    let first = parts.find(|c| *c != std::path::Component::CurDir);
+                    first.is_some_and(|c| c.as_os_str() == tools::FOLDER)
+                };
+                if !downloaded(relative) && downloaded(&relative.join(inside)) {
+                    return None;
+                }
                 Some((
                     relative.join(inside),
                     inside.to_string_lossy().replace('\\', "/"),

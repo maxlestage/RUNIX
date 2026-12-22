@@ -330,7 +330,6 @@ jobs:
     cache:
       tools: [pnpm]
       directories: [.next/cache]
-      key: [next.config.js]
     steps:
       - checkout
       - run: corepack enable && pnpm install --frozen-lockfile && pnpm build
@@ -341,23 +340,25 @@ jobs:
 | `cargo` | the registry and the Git dependencies, and `target` next to each `Cargo.lock` (or next to a `Cargo.toml` that is under none) | `Cargo.lock` | `CARGO_HOME`, `CARGO_INSTALL_ROOT` |
 | `npm` | its cache | `package-lock.json`, `npm-shrinkwrap.json` | `npm_config_cache` |
 | `pnpm` | its store and its cache; the pnpm that Corepack downloads | `pnpm-lock.yaml` | `npm_config_store_dir`, `npm_config_cache_dir`, the same two as `pnpm_config_…` (pnpm 11 and later), `COREPACK_HOME` |
-| `yarn` | its cache; the Yarn that Corepack downloads | `yarn.lock` | `YARN_CACHE_FOLDER` (Yarn 1) or `YARN_GLOBAL_FOLDER` (later ones), `COREPACK_HOME` |
+| `yarn` | its cache (for Yarn 2 and 3, `.yarn/cache` next to each `yarn.lock`, unless the repository holds it); the Yarn that Corepack downloads | `yarn.lock` | `YARN_CACHE_FOLDER` (Yarn 1) or `YARN_GLOBAL_FOLDER` (later ones), `COREPACK_HOME` |
 | `python` | the caches of pip, uv (and of the Pythons it downloads) and Poetry | `requirements*.txt`, `requirements/*.txt`, `uv.lock`, `poetry.lock` | `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_CACHE_DIR`, `POETRY_CACHE_DIR` |
 | `maven` | the local repository, and the Maven that `mvnw` downloads | `pom.xml`, `.mvn/extensions.xml`, `maven-wrapper.properties` | `MAVEN_OPTS` (`-Dmaven.repo.local=…`), `MAVEN_USER_HOME` |
-| `gradle` | its caches, and the Gradle that `gradlew` downloads | `*.gradle`, `*.gradle.kts`, `gradle.lockfile`, `gradle/*.versions.toml`, `gradle-wrapper.properties` | `GRADLE_USER_HOME`, `GRADLE_OPTS` (`-Dorg.gradle.daemon=false`) |
-| `swift` | the `.build` of SwiftPM next to each `Package.resolved` (or `Package.swift`): the dependencies it cloned, and what it built | `Package.resolved` | none |
+| `gradle` | its caches, the Gradle that `gradlew` downloads, and the JDKs it downloads for a toolchain | `*.gradle`, `*.gradle.kts`, `gradle.lockfile`, `gradle/*.versions.toml`, `gradle-wrapper.properties` | `GRADLE_USER_HOME`, `GRADLE_OPTS` (`-Dorg.gradle.daemon=false`) |
+| `swift` | the `.build` of SwiftPM next to each `Package.resolved` of a package, or `Package.swift` that is under none (not what Xcode keeps for a project of its own): the dependencies it cloned, and what it built | `Package.resolved` | none |
 
 - **Key.** It is made of all these files in the project, those of its sub-folders too (a
   monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
   added to them. They are read, as those of `key:`, in the commit the job runs for,
   before its first step: a lockfile that a step writes does not count. The lockfiles of
-  npm, pnpm and Yarn say all there is in what is kept: it is kept once for each key. What
-  the other tools keep changes without them (`target`, a plugin of Maven) and is kept
-  again after each run that changed it, only the pieces that changed being added.
+  npm, pnpm and Yarn say all there is in what is kept: it is kept once for each key, and
+  again only when a job downloaded more files than were put back. What the other tools
+  keep changes without them (`target`, a plugin of Maven) and is kept again after each
+  run that changed it, only the pieces that changed being added.
 - **Where.** The downloads are in `.runix-cache`, at the root of the workspace, which
   neither `git status` nor `cargo package` sees. The variables hold absolute paths, given
   when the job starts: a step may change folder. A step that needs an empty folder (`git
-  clone … .`) finds this one: use `checkout`, or clone in a sub-folder.
+  clone … .`) finds this one: use `checkout`, or clone in a sub-folder. An artifact of the
+  whole workspace (`upload: .`) leaves it out.
 - **Variables of the workflow.** One that the workflow sets in `env:` is not changed: the
   folder it names is kept instead when it is in the workspace, and the log says so when it
   is not (``CARGO_HOME is `/root/.cargo`, not a folder of the workspace: not kept``).
@@ -370,6 +371,15 @@ jobs:
   init scripts of Gradle) are linked where the tool now looks for them, except for a job
   kept apart (`runix agent run --isolate`); they are never kept. `cargo install` still
   installs where it did.
+- **Build output.** `target` and `.build` are looked for where the tool puts them unless
+  told otherwise. A project that builds elsewhere by its own files (`target-dir` in
+  `.cargo/config.toml`) has nothing there: the log ends with `not there: target`, and the
+  folder is kept once `CARGO_TARGET_DIR` or `directories` names it.
+- **Maven.** What `mvn install` puts in the local repository is not kept, nor what else
+  was there of the same artifacts, and the log names it: a module installed by another
+  commit would be used in place of the one of this commit, and hide that it no longer
+  builds. A job for one module alone builds those it needs too, as on a new machine
+  (`mvn -pl app -am compile`).
 - **Swift.** SwiftPM refuses what it built in another place. When the workspace is not
   where the folders were kept (another machine with another temporary folder), its
   dependencies alone are put back, and the project is built again, without a download.
