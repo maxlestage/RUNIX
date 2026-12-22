@@ -1261,6 +1261,104 @@ fn an_installed_agent_is_started_and_stopped_by_its_manager() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// On a real Mac, with the real launchd: installed and started, the agent is online as
+/// what this Mac is, runs a job (held awake meanwhile), stops, starts again as the same
+/// agent, and leaves nothing once uninstalled.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_runs_its_agent_as_a_service_of_launchd() {
+    let run = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        )
+    };
+    let service = format!("gui/{}/org.runix.agent", run("id", &["-u"]).1);
+    let loaded = || run("launchctl", &["print", &service]).0;
+    if loaded() {
+        eprintln!("skipped: this Mac has an agent installed already, left alone");
+        return;
+    }
+    let data = folder("launchd-data");
+    let (_server, address) = server(&data, None);
+    let machine = Machine::new("launchd-home", &address);
+    // There in the home of any user of a Mac.
+    std::fs::create_dir_all(machine.home.join("Library/Logs")).unwrap();
+    let without_server = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .env("HOME", &machine.home)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    /// Not left on this Mac, whatever fails.
+    struct Installed(String);
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let _ = Command::new("launchctl")
+                .args(["bootout", &self.0])
+                .output();
+        }
+    }
+    let _installed = Installed(service.clone());
+
+    machine.passes(
+        Some(TOKEN),
+        &["agent", "install", "--name", "my-mac", "--start"],
+    );
+    let online = |all: &[serde_json::Value]| all.iter().any(|a| a["online"] == true);
+    let listed = agents(&address, online);
+    let architecture = run("uname", &["-m"]).1;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["name"], "my-mac");
+    assert_eq!(listed[0]["platform"], "macos");
+    assert_eq!(listed[0]["architecture"], architecture.as_str());
+
+    let app = repository(
+        &machine.home,
+        "jobs:\n  hello:\n    runner: macos\n    steps:\n      - run: uname -s\n      - run: ps -axo args= | grep '[c]affeinate -i -w'\n",
+    );
+    let submit = || {
+        let out = machine
+            .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    submit();
+    let log = machine.passes(Some(TOKEN), &["pipeline", "logs", "1"]);
+    assert!(log.contains("Darwin"), "{log}");
+
+    let until = |what: &str, wanted: bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while loaded() != wanted {
+            assert!(Instant::now() < deadline, "never {what}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    without_server(&["agent", "stop"]);
+    until("stopped", false);
+    without_server(&["agent", "start"]);
+    until("started", true);
+    submit();
+    let listed = agents(&address, online);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["id"], "agent-1");
+
+    without_server(&["agent", "uninstall"]);
+    until("uninstalled", false);
+    let left: Vec<_> = std::fs::read_dir(machine.home.join("Library/LaunchAgents"))
+        .unwrap()
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&machine.home);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// The name of the server behind a firewall: it resolves nowhere, only its proxy knows it.
 const BEHIND: &str = "ci.runix.invalid";
 
@@ -1413,7 +1511,8 @@ fn listening(pid: u32) -> Vec<String> {
 /// knows it too, by nothing but its own files, and nothing listens on the machine.
 #[test]
 fn an_agent_behind_a_firewall_reaches_its_server_by_the_proxy_alone() {
-    let data = folder("firewall-data");
+    // As the command finds it from there (the temporary folder of a Mac is a link).
+    let data = folder("firewall-data").canonicalize().unwrap();
     certificates(&data);
     let mut server = Command::new(env!("CARGO_BIN_EXE_runix"));
     let mut server = Child(

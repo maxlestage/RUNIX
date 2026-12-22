@@ -7,6 +7,7 @@
 //! a job for a Mac is only ever handed to a Mac.
 
 pub mod analytics;
+mod awake;
 pub mod caching;
 pub mod credentials;
 pub mod efficiency;
@@ -1506,6 +1507,7 @@ fn serve_agent(
     let mut failures = 0u32;
     // The results on their way.
     let mut delivering: Vec<Delivery> = Vec::new();
+    let mut awake = awake::Awake::here();
 
     loop {
         let stopping = stop.load(Ordering::Relaxed);
@@ -1859,6 +1861,9 @@ fn serve_agent(
             }
             Ok(took)
         })();
+        if let Some(why) = awake.hold(!running.is_empty() || !delivering.is_empty()) {
+            say(&why);
+        }
         match step {
             Ok(took) => {
                 failures = 0;
