@@ -4456,7 +4456,8 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         }
         .of_machine(a.cpus, a.memory, a.gpus)
         .map_or(String::new(), |r| format!(" · {r}"));
-        let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+        // In the units of what is reserved, on the same line.
+        let gb = runix_scheduler::size;
         let machine = a.machine.as_ref().map_or(String::new(), |m| {
             format!(
                 " · memory {} free of {}{} · disk {} free of {}",
