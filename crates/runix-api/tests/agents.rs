@@ -134,6 +134,7 @@ fn repository(name: &str) -> (PathBuf, String) {
 fn profile(name: &str, platform: &str, caps: &[&str]) -> Profile {
     Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: name.into(),

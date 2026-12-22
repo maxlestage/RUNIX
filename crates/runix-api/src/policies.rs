@@ -457,6 +457,7 @@ mod tests {
         use runix_runner_agent::{AGENT, Capability, Machine, Profile};
         let profile = |capabilities: &[(&str, bool, &str)]| Profile {
             tags: Vec::new(),
+            most: Default::default(),
             machine: Machine {
                 gpus: 0,
                 name: "box".into(),

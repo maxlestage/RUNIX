@@ -374,6 +374,14 @@ it of this machine. A machine with tags still takes the jobs that name none.
 `runix agent list` and `GET /api/v1/agents` (`tags`) say the tags of each agent; when
 they change, the agent registers again.
 
+`--job-cpus 2 --job-memory 4GB --job-disk 20GB` (same commands) say the most a job gets
+of the machine: one that names no limit has these, whatever its workflow leaves out, and
+each of its services the same CPUs and memory; one that asks for more in its `resources`
+goes to another machine, this one saying why (`linux-01: a job gets 4 GB of memory at most
+there, this one asks for 8 GB`). Without them, a job that limits nothing may use all the
+machine has: set them where the workflows are not all yours. When they change, the agent
+registers again, as for its tags.
+
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
 `runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
 its machine uses (memory, load, the disk it works on: measured by the agent and sent

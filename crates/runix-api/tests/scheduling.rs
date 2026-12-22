@@ -100,6 +100,7 @@ fn log(server: &str, pipeline: u64) -> String {
 fn profile(name: &str) -> Profile {
     Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: name.into(),

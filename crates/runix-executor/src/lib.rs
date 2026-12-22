@@ -392,6 +392,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         internal: options.internal.clone(),
         private: options.private.clone(),
         cloned: false,
+        most: Most::default(),
     });
 
     loop {
@@ -744,6 +745,34 @@ pub struct Single {
     /// Whether `project` was cloned for this job (by an agent), not the folder of who
     /// runs it: its links are then those of someone else, and not followed.
     pub cloned: bool,
+    /// The most the owner of its machine gives a job, and each of its services.
+    pub most: Most,
+}
+
+/// `job`, given no more than `most`: what it does not limit itself is limited to it.
+fn within(job: &PlannedJob, most: &Most) -> PlannedJob {
+    let mut job = job.clone();
+    if most.is_all() {
+        return job;
+    }
+    let resources = job.resources.get_or_insert_default();
+    if let Some(cpus) = most.cpus {
+        resources.cpu = Some(resources.cpu.map_or(cpus, |own| own.min(cpus)));
+    }
+    let size = |own: &Option<String>, most: Option<u64>| {
+        let own_bytes = own
+            .as_deref()
+            .and_then(|own| runix_workflow::units::parse_size(own).ok());
+        match most {
+            Some(most) if own_bytes.is_none_or(|own| own > most) => {
+                Some(runix_workflow::units::size_text(most))
+            }
+            _ => own.clone(),
+        }
+    };
+    resources.memory = size(&resources.memory, most.memory);
+    resources.disk = size(&resources.disk, most.disk);
+    job
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -768,8 +797,9 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         internal: single.internal.clone(),
         private: single.private.clone(),
         cloned: single.cloned,
+        most: single.most,
     };
-    let result = run_job(job, &context);
+    let result = run_job(&within(job, &single.most), &context);
     (context.emit)(&Event::Finished(Box::new(result.clone())));
     result
 }
@@ -798,6 +828,7 @@ struct RunContext {
     private: Option<View>,
     /// Whether its project was cloned for it ([`Single::cloned`]).
     cloned: bool,
+    most: Most,
 }
 
 impl RunContext {
@@ -1143,6 +1174,7 @@ fn copied_out(
 }
 
 /// What a job kept apart sees of its machine, and the homes of the user it hides.
+pub use runix_runner_agent::Most;
 pub use runix_sandbox::{AUTHORITIES, View, homes};
 
 /// Where the toolchains RUNIX installs on this machine are.
@@ -1286,6 +1318,7 @@ fn run_attempt(
             &job.services,
             &prefix,
             job.container.is_some(),
+            &context.most,
             deadline,
             output,
         ) {
@@ -2278,6 +2311,25 @@ fn keep_artifact(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_job_gets_no_more_than_the_owner_of_its_machine_gives() {
+        let workflow = runix_workflow::parse(
+            "jobs:\n  a:\n    runner: linux\n    resources: { cpu: 8, memory: 512MB }\n    steps: [{ run: 'true' }]\n",
+        )
+        .unwrap();
+        let job = &runix_workflow::plan(&workflow, &Default::default()).jobs[0];
+        let most = Most {
+            cpus: Some(2),
+            memory: Some(4 << 30),
+            disk: Some(20 << 30),
+        };
+        let held = within(job, &most).resources.unwrap();
+        assert_eq!(held.cpu, Some(2));
+        assert_eq!(held.memory.as_deref(), Some("512MB"));
+        assert_eq!(held.disk.as_deref(), Some("20GB"));
+        assert_eq!(within(job, &Most::default()).resources, job.resources);
+    }
+
     use super::*;
 
     #[test]

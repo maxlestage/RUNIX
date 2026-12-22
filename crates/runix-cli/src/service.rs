@@ -51,6 +51,8 @@ pub struct Install {
     pub projects: Vec<String>,
     /// Its tags.
     pub tags: Vec<String>,
+    /// The most a job gets.
+    pub most: crate::JobMost,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
     /// A unit of the system (Linux, as root) rather than of the user.
@@ -174,6 +176,7 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     if !install.tags.is_empty() {
         out.extend(["--tags".into(), install.tags.join(",")]);
     }
+    out.extend(install.most.options());
     if install.isolate {
         out.push("--isolate".into());
     }
@@ -474,6 +477,10 @@ pub fn install(install: Install, paint: &Paint) -> ExitCode {
         Ok(t) => t,
         Err(e) => return fail(e),
     };
+    // Said now, not by a service that does not start.
+    if let Err(e) = install.most.read() {
+        return fail(e);
+    }
     if !(install.server.starts_with("http://") || install.server.starts_with("https://")) {
         return fail(format!(
             "`{}` is not the address of a server: http://… or https://…",
@@ -653,6 +660,10 @@ mod tests {
             organisations: vec!["acme".into(), "other".into()],
             projects: vec!["third/app".into()],
             tags: vec!["gpu".into()],
+            most: crate::JobMost {
+                job_memory: Some("4GB".into()),
+                ..Default::default()
+            },
             isolate: true,
             system: false,
             start: false,
@@ -671,7 +682,7 @@ mod tests {
         assert!(text.contains(
             "ExecStart=\"/usr/local/bin/runix\" \"agent\" \"run\" \"--server\" \"https://ci.example.org\" \
              \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\" \
-             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\" \"--isolate\"\n"
+             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\" \"--job-memory\" \"4GB\" \"--isolate\"\n"
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));

@@ -2213,6 +2213,49 @@ pub(crate) enum SecretCommand {
     },
 }
 
+/// The most a job gets of a machine, as its owner says.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct JobMost {
+    /// The most CPUs a job gets, and each of its services: a job that names none has
+    /// these, one that asks for more goes to another machine.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    job_cpus: Option<u32>,
+    /// The most memory a job gets, and each of its services (`4GB`).
+    #[arg(long)]
+    job_memory: Option<String>,
+    /// The most a job writes on the disk (`20GB`).
+    #[arg(long)]
+    job_disk: Option<String>,
+}
+
+impl JobMost {
+    fn read(&self) -> Result<runix_runner_agent::Most, String> {
+        let size = |name: &str, text: &Option<String>| {
+            text.as_deref()
+                .map(|t| runix_workflow::units::parse_size(t).map_err(|e| format!("{name}: {e}")))
+                .transpose()
+        };
+        Ok(runix_runner_agent::Most {
+            cpus: self.job_cpus,
+            memory: size("--job-memory", &self.job_memory)?,
+            disk: size("--job-disk", &self.job_disk)?,
+        })
+    }
+
+    /// As the options of `runix agent run`.
+    fn options(&self) -> Vec<String> {
+        [
+            ("--job-cpus", self.job_cpus.map(|n| n.to_string())),
+            ("--job-memory", self.job_memory.clone()),
+            ("--job-disk", self.job_disk.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some([name.to_owned(), value?]))
+        .flatten()
+        .collect()
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum AgentCommand {
     /// What this machine is and what it can run, detected on the machine itself: the
@@ -2256,6 +2299,8 @@ pub(crate) enum AgentCommand {
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+        #[command(flatten)]
+        most: JobMost,
         /// Keep its jobs apart from this machine (Linux): one that runs on the machine
         /// itself sees neither the folder of the agent (its identity, its other jobs),
         /// nor the credentials of its user (SSH keys, tokens), nor the temporary folder
@@ -2300,6 +2345,8 @@ pub(crate) enum AgentCommand {
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+        #[command(flatten)]
+        most: JobMost,
     },
     /// Install the agent as a service of this machine, started with it and again when it
     /// stops: a unit of systemd on Linux (of the user; of the system with --system), a
@@ -2337,6 +2384,8 @@ pub(crate) enum AgentCommand {
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+        #[command(flatten)]
+        most: JobMost,
         /// Keep its jobs apart from this machine (Linux): one that runs on the machine
         /// itself sees neither the folder of the agent (its identity, its other jobs),
         /// nor the credentials of its user (SSH keys, tokens), nor the temporary folder
@@ -4807,6 +4856,7 @@ fn main() -> ExitCode {
                     organisations,
                     projects,
                     tags,
+                    most,
                     isolate,
                     system,
                     start,
@@ -4822,6 +4872,7 @@ fn main() -> ExitCode {
                 organisations,
                 projects,
                 tags,
+                most,
                 isolate,
                 system,
                 start,
@@ -4849,6 +4900,7 @@ fn main() -> ExitCode {
                     organisations,
                     projects,
                     tags,
+                    most,
                     isolate,
                     ephemeral,
                 },
@@ -4863,6 +4915,7 @@ fn main() -> ExitCode {
                 organisations,
                 projects,
                 tags,
+                most,
                 isolate,
                 ephemeral,
             },
@@ -4879,6 +4932,7 @@ fn main() -> ExitCode {
                     organisations,
                     projects,
                     tags,
+                    most,
                 },
         } => remote::agent_register(
             remote::AgentRun {
@@ -4891,6 +4945,7 @@ fn main() -> ExitCode {
                 organisations,
                 projects,
                 tags,
+                most,
                 isolate: false,
                 ephemeral: false,
             },

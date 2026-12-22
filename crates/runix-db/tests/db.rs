@@ -20,6 +20,7 @@ fn database() -> Option<Postgres> {
 fn profile() -> Profile {
     Profile {
         tags: vec!["gpu".into(), "eu-west".into()],
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: "mac-mini".into(),

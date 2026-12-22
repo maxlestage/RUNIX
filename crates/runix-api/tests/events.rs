@@ -480,6 +480,7 @@ pipeline:
 fn profile() -> Profile {
     Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: "elsewhere".into(),

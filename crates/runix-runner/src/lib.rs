@@ -730,7 +730,7 @@ pub fn serve(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_with(config, profile, stop, say, real(None))
+    serve_with(config, profile, stop, say, real(None, profile.most))
 }
 
 /// How an agent plays a job handed to it: its assignment, its folder, whether to keep
@@ -867,7 +867,14 @@ pub fn serve_kept(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_as(config, profile, Some(identity), stop, say, real(None))
+    serve_as(
+        config,
+        profile,
+        Some(identity),
+        stop,
+        say,
+        real(None, profile.most),
+    )
 }
 
 /// An ephemeral agent: registered with the token of `config`, it takes one job, runs
@@ -879,7 +886,7 @@ pub fn serve_once(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_once_with(config, profile, stop, say, real(None))
+    serve_once_with(config, profile, stop, say, real(None, profile.most))
 }
 
 /// [`serve_once`], each job run by `play`.
@@ -1483,11 +1490,13 @@ fn flush(
 
 /// How a real agent plays a job: with the executor. With `isolate`, a job that runs on
 /// the machine itself is kept apart from it ([`private`], with what the agent has besides
-/// to hide), or does not run.
-pub fn real(isolate: Option<Vec<PathBuf>>) -> Play {
+/// to hide), or does not run. It gets no more of the machine than `most`.
+pub fn real(isolate: Option<Vec<PathBuf>>, most: runix_executor::Most) -> Play {
     Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
         let isolate = isolate.as_deref();
-        execute(assignment, dir, keep, isolate, lines, cancel, input, client)
+        execute(
+            assignment, dir, keep, isolate, most, lines, cancel, input, client,
+        )
     })
 }
 
@@ -1625,6 +1634,7 @@ fn execute(
     dir: &Path,
     keep: bool,
     isolate: Option<&[PathBuf]>,
+    most: runix_executor::Most,
     lines: Arc<Mutex<Vec<Line>>>,
     cancel: Arc<AtomicBool>,
     input: Option<Arc<runix_executor::Input>>,
@@ -1708,6 +1718,7 @@ fn execute(
         internal: runix_executor::internal_networks(),
         private: view,
         cloned: true,
+        most,
     };
     // The folders it keeps: from the server, when this machine has not their key.
     let shared = assignment.job.folders.as_ref().map(|folders| {

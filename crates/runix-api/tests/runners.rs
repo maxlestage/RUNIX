@@ -146,6 +146,7 @@ fn registration(name: &str, capacity: usize, organisations: &[&str]) -> Register
         organisations: organisations.iter().map(|o| (*o).to_owned()).collect(),
         profile: Profile {
             tags: Vec::new(),
+            most: Default::default(),
             machine: Machine {
                 gpus: 0,
                 name: name.into(),

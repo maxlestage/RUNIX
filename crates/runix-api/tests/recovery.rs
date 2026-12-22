@@ -170,6 +170,7 @@ fn reports_sent_again_are_received_once() {
             projects: Vec::new(),
             profile: Profile {
                 tags: Vec::new(),
+                most: Default::default(),
                 machine: Machine {
                     gpus: 0,
                     name: "builder".into(),

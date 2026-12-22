@@ -147,6 +147,20 @@ pub fn available() -> Result<(), String> {
     }
 }
 
+/// The `docker run` options for so many CPUs and so much memory.
+pub(crate) fn given(cpus: Option<u32>, memory: Option<u64>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(cpus) = cpus {
+        args.extend(["--cpus".to_owned(), cpus.to_string()]);
+    }
+    if let Some(memory) = memory {
+        // The same value for memory and swap: no swap beyond the limit.
+        args.extend(["--memory".to_owned(), format!("{memory}b")]);
+        args.extend(["--memory-swap".to_owned(), format!("{memory}b")]);
+    }
+    args
+}
+
 /// The `docker run` options that enforce the resources of a job, and what they cannot
 /// enforce (said in the log of the job).
 pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
@@ -155,17 +169,11 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
     let Some(resources) = resources else {
         return (args, notes);
     };
-    if let Some(cpu) = resources.cpu {
-        args.extend(["--cpus".to_owned(), cpu.to_string()]);
-    }
+    let memory = resources.memory.as_deref().and_then(|m| parse_size(m).ok());
+    args.extend(given(resources.cpu, memory));
     // Its GPUs, through the NVIDIA runtime of Docker.
     if let Some(gpu) = resources.gpu {
         args.extend(["--gpus".to_owned(), gpu.to_string()]);
-    }
-    if let Some(memory) = resources.memory.as_deref().and_then(|m| parse_size(m).ok()) {
-        // The same value for memory and swap: no swap beyond the limit.
-        args.extend(["--memory".to_owned(), format!("{memory}b")]);
-        args.extend(["--memory-swap".to_owned(), format!("{memory}b")]);
     }
     match resources.network {
         Some(Network::None) => args.extend(["--network".to_owned(), "none".to_owned()]),
@@ -603,7 +611,10 @@ mod tests {
         };
         let (args, notes) = limits(Some(&resources));
         let text = args.join(" ");
-        assert!(text.contains("--cpus 4 --gpus 2"), "{text}");
+        assert!(
+            text.contains("--cpus 4 ") && text.contains("--gpus 2"),
+            "{text}"
+        );
         assert!(
             text.contains("--memory 8589934592b --memory-swap 8589934592b"),
             "{text}"

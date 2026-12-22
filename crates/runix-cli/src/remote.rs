@@ -566,6 +566,8 @@ pub struct AgentRun {
     pub tags: Vec<String>,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
+    /// The most a job gets.
+    pub most: crate::JobMost,
     /// One job, then it leaves.
     pub ephemeral: bool,
 }
@@ -643,6 +645,13 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    profile.most = match options.most.read() {
+        Ok(most) => most,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let config = runix_runner::Config {
         server: options.server,
         token,
@@ -700,7 +709,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             left.processes, left.containers, left.folders
         ));
     }
-    let play = runix_runner::real(options.isolate.then_some(besides));
+    let play = runix_runner::real(options.isolate.then_some(besides), profile.most);
     let served = if options.ephemeral {
         runix_runner::serve_once_with(&config, &profile, &stop, &say, play)
     } else {
@@ -739,6 +748,13 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
         Ok(tags) => tags,
         Err(e) => {
             eprintln!("{} --tags: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    profile.most = match options.most.read() {
+        Ok(most) => most,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };

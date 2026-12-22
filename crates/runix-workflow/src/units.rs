@@ -40,6 +40,16 @@ pub fn parse_duration(text: &str) -> Result<u64, String> {
     Ok(total)
 }
 
+/// `bytes` as a size of a workflow, never less: `4GB`, `1536MB`.
+pub fn size_text(bytes: u64) -> String {
+    for (unit, factor) in [("TB", 1u64 << 40), ("GB", 1 << 30), ("MB", 1 << 20)] {
+        if bytes >= factor && bytes.is_multiple_of(factor) {
+            return format!("{}{unit}", bytes / factor);
+        }
+    }
+    format!("{}KB", bytes.div_ceil(1 << 10).max(1))
+}
+
 /// A size in bytes: a number followed by `KB`, `MB`, `GB` or `TB` (powers of 1024).
 pub fn parse_size(text: &str) -> Result<u64, String> {
     let text = text.trim();
@@ -86,5 +96,8 @@ mod tests {
         assert!(parse_size("GB").is_err());
         assert!(parse_size("8 PB").is_err());
         assert!(parse_size("0GB").is_err());
+        for (bytes, text) in [(4 << 30, "4GB"), (1536 << 20, "1536MB"), (1025, "2KB")] {
+            assert_eq!(size_text(bytes), text);
+        }
     }
 }

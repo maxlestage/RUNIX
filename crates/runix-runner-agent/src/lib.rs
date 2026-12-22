@@ -66,6 +66,30 @@ pub struct Profile {
     /// them all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// The most each of its jobs gets, when its owner says so.
+    #[serde(default, skip_serializing_if = "Most::is_all")]
+    pub most: Most,
+}
+
+/// The most a job gets of its machine, as its owner says: a job that names no limit has
+/// these, one that asks for more goes elsewhere. None: all the machine has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Most {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    /// Bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<u64>,
+    /// Bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<u64>,
+}
+
+impl Most {
+    /// Whether a job gets all the machine has.
+    pub fn is_all(&self) -> bool {
+        *self == Most::default()
+    }
 }
 
 impl Profile {
@@ -177,6 +201,7 @@ pub fn detect(workdir: &Path) -> Profile {
         simulators,
         pools,
         tags: Vec::new(),
+        most: Most::default(),
     }
 }
 

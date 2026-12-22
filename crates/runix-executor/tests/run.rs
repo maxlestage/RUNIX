@@ -358,6 +358,7 @@ fn profile(platform: &str, arch: &str, caps: &[&'static str]) -> runix_runner_ag
     use runix_runner_agent::{Capability, Machine, Profile};
     Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: "box".into(),
