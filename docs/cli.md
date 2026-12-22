@@ -347,7 +347,7 @@ agent that ran with a token keeps its identity the same way. When its name, capa
 organisations, tags, certificate or machine change (an update of the system or of a tool
 is enough), it registers again if it has the token, and is still the same agent, as it is
 now; without the token it says so and stays as it was, until `runix agent register` with a
-token updates it. Revoked, it stops and does not come back, whatever changes on its
+token, in the same folder and while it is stopped, updates it. Revoked, it stops and does not come back, whatever changes on its
 machine: to make that machine a new agent on purpose, remove its `agent.json`. The server
 cannot tell a machine whose `agent.json` is gone from another one: to keep it out, revoke
 its token too (`runix token revoke`). One agent runs on a folder at a time (it holds

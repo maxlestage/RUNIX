@@ -481,7 +481,7 @@ fn write(
             println!(
                 "{}",
                 paint.dim(&format!(
-                    "start it: systemctl {user}daemon-reload && systemctl {user}enable --now {unit_name}"
+                    "start it: systemctl {user}daemon-reload && systemctl {user}enable {unit_name} && systemctl {user}restart {unit_name}"
                 ))
             );
         }
@@ -521,8 +521,10 @@ fn default_work(system: bool) -> Result<PathBuf, String> {
         return Ok(home()?.join(".runix/agent"));
     }
     std::env::var_os("XDG_STATE_HOME")
-        .filter(|d| !d.is_empty())
-        .map(|d| PathBuf::from(d).join("runix/agent"))
+        .map(PathBuf::from)
+        // From somewhere else, it would be another folder: not one, as its standard says.
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("runix/agent"))
         .map_or_else(|| home().map(|h| h.join(".local/state/runix/agent")), Ok)
 }
 
@@ -669,6 +671,41 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
         .or_else(|| std::env::var("RUNIX_TOKEN").ok())
         .filter(|t| !t.is_empty());
     let mut environment = Vec::new();
+    // What its server is told only as it registers.
+    let told: Vec<&str> = [
+        ("--organisations", !install.organisations.is_empty()),
+        ("--projects", !install.projects.is_empty()),
+        ("--tags", !install.tags.is_empty()),
+        (
+            "--name",
+            kept.as_ref().is_some_and(|k| {
+                k.name.is_some() && install.name.is_some() && install.name != k.name
+            }),
+        ),
+        (
+            "--capacity",
+            kept.as_ref().is_some_and(|k| {
+                k.capacity.is_some() && install.capacity.is_some() && install.capacity != k.capacity
+            }),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(option, given)| given.then_some(option))
+    .collect();
+    // Registered by a version that did not keep them: neither is guessed in silence.
+    let unknown: Vec<&str> = kept
+        .iter()
+        .flat_map(|k| {
+            [
+                ("--name", k.name.is_none() && install.name.is_none()),
+                (
+                    "--capacity",
+                    k.capacity.is_none() && install.capacity.is_none(),
+                ),
+            ]
+        })
+        .filter_map(|(option, missing)| missing.then_some(option))
+        .collect();
     let code = given
         .as_ref()
         .is_some_and(|t| t.starts_with(runix_auth::INVITATION_PREFIX));
@@ -687,10 +724,26 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
             ),
             Err(e) => return fail(e.to_string()),
         },
-        (Some(kept), None) => println!(
-            "  registered with {} as {}: no token is kept",
-            kept.server, kept.agent
-        ),
+        (Some(kept), None) => {
+            println!(
+                "  registered with {} as {}: no token is kept",
+                kept.server, kept.agent
+            );
+            if !unknown.is_empty() {
+                println!(
+                    "  {}: not kept by the runix that registered it, so by default here (the name of this machine, 1 job at a time): install it again with what runix agent list says of {}",
+                    unknown.join(", "),
+                    kept.agent
+                );
+            }
+            // Not to be taken for reserved, when its server gives it the jobs of anyone.
+            if !told.is_empty() {
+                println!(
+                    "  {}: its server knows of it what it registered with, and nothing else; to change that, install it again with a token or the code of an invitation",
+                    told.join(", ")
+                );
+            }
+        }
         (_, given) => match token(given, "a registration token, or the code of an invitation,") {
             Ok(token) => environment.push(("RUNIX_TOKEN", token)),
             Err(e) => return fail(e),
@@ -841,6 +894,11 @@ pub fn uninstall(kind: Kind, system: bool, paint: &Paint) -> ExitCode {
         println!(
             "{}",
             paint.dim("its folder and its database are kept: they are its data")
+        );
+    } else {
+        println!(
+            "{}",
+            paint.dim("its working folder is kept, with its identity: installed again, it is the same agent. To shut it out: runix agent revoke, where the server is managed")
         );
     }
     ExitCode::SUCCESS

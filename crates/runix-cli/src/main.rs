@@ -2409,7 +2409,8 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         start: bool,
     },
-    /// Stop the service of the agent and remove it.
+    /// Stop the service of the agent and remove it (its working folder stays, with its
+    /// identity).
     Uninstall {
         /// The service of the system (Linux, as root).
         #[arg(long)]

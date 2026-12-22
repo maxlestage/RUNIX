@@ -1409,9 +1409,11 @@ fn serve_agent(
                     }
                 }
             } else {
-                say(
-                    "this machine changed since it registered: runix agent register updates what the server knows of it",
-                );
+                // Of its folder, or it would be another agent; and not beside this one.
+                say(&format!(
+                    "this machine changed since it registered: runix agent register --work {} updates what the server knows of it (once this agent is stopped)",
+                    config.work.display()
+                ));
             }
             client = Client::new(&config.server);
             client.base = kept.server.clone();

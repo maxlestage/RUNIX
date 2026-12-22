@@ -2713,6 +2713,10 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         Err(refusal) => return refusal.into_response(),
     };
     let mut inner = server.inner.lock().await;
+    // Another node may lead: the number this one would give may be that of an agent there.
+    if server.retired() {
+        return away();
+    }
     // The secret of the agent it is already: that one is updated, whatever changed on its
     // machine, and stays as it was, paused or not. Revoked, it stays revoked.
     let used = request.secret.as_deref().map(hash);

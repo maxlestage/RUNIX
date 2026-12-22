@@ -751,13 +751,16 @@ Otherwise the token it is given is kept, never on its
 command line: in `~/.config/runix/agent.env` (Linux) or in the property list (macOS),
 readable by its owner only. With it, the machine registers again by itself when it changes,
 or when a server without a database started again and forgot its agents; without it, it
-stays as it was registered, and such a server refuses it until it registers again. Without `--start`, it says how to start it (`systemctl
---user enable --now runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
+stays as it was registered (another name, capacity, tag or reservation given then reaches
+its server only with a token or a code: the command says so), and such a server refuses it
+until it registers again. Without `--start`, it says how to start it (`systemctl
+--user enable` then `restart` of `runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
 service of Linux runs when the user is logged in, or always after `loginctl
 enable-linger`. `runix agent start` and `runix agent stop` start and stop the service
 installed (`systemctl start`/`stop`, or `launchctl bootstrap`/`bootout`), which stays
 installed and starts again with its machine; what its manager refuses is said, and the
-command fails. `runix agent uninstall` stops it and removes its files.
+command fails. `runix agent uninstall` stops it and removes its files; its working folder
+stays, with its identity: installed again, it is the same agent.
 
 ### Your own Mac
 

@@ -464,7 +464,10 @@ fn an_installed_agent_registers_with_its_server() {
 
     // Uninstalled: nothing left of it.
     let (ok, said) = runix(&home, None, &["agent", "uninstall"]);
-    assert!(ok, "{said}");
+    assert!(
+        ok && said.contains("its working folder is kept, with its identity"),
+        "{said}"
+    );
     let left: Vec<PathBuf> = [
         home.join(".config/systemd/user/runix-agent.service"),
         home.join(".config/runix/agent.env"),
@@ -597,6 +600,63 @@ fn a_registered_machine_is_installed_without_a_token() {
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0]["id"], "agent-1");
     assert_eq!(listed[0]["name"], "box");
+
+    // Told more of itself, without what registers it: its server does not learn it, and it
+    // is said, as it would take the jobs of anyone. The same as it has: nothing to say.
+    let said = machine.passes(
+        None,
+        &[
+            "agent",
+            "install",
+            "--projects",
+            "acme/app",
+            "--capacity",
+            "4",
+        ],
+    );
+    assert!(
+        said.contains("--projects, --capacity: its server knows of it what it registered with"),
+        "{said}"
+    );
+    let said = machine.passes(
+        None,
+        &["agent", "install", "--name", "box", "--capacity", "2"],
+    );
+    assert!(!said.contains("its server knows of it"), "{said}");
+    // One that runs already takes what is installed now once it starts again, not before.
+    assert!(
+        cfg!(target_os = "macos") || said.contains("systemctl --user restart runix-agent.service"),
+        "{said}"
+    );
+    // Registered by a version that kept neither its name nor its capacity: said, not
+    // guessed in silence.
+    let file = work.join("agent.json");
+    let whole = std::fs::read_to_string(&file).unwrap();
+    let mut older: serde_json::Value = serde_json::from_str(&whole).unwrap();
+    for key in ["name", "capacity"] {
+        older.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    std::fs::write(&file, older.to_string()).unwrap();
+    let said = machine.passes(None, &["agent", "install"]);
+    assert!(
+        said.contains("--name, --capacity: not kept by the runix that registered it")
+            && said.contains("runix agent list says of agent-1"),
+        "{said}"
+    );
+    let said = machine.passes(
+        None,
+        &["agent", "install", "--name", "box", "--capacity", "2"],
+    );
+    assert!(!said.contains("not kept by"), "{said}");
+    std::fs::write(&file, whole).unwrap();
+    // A folder of the state of its user said from nowhere is not taken for one.
+    let out = machine
+        .command(None, &["agent", "install"])
+        .env("XDG_STATE_HOME", "state")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(machine.service().get_args().any(|a| a == work.as_os_str()));
 
     // Installed with a folder said from here: written as it is found from anywhere.
     machine.passes(
@@ -1319,7 +1379,8 @@ fn a_mac_runs_its_agent_as_a_service_of_launchd() {
 
     let app = repository(
         &machine.home,
-        "jobs:\n  hello:\n    runner: macos\n    steps:\n      - run: uname -s\n      - run: ps -axo args= | grep '[c]affeinate -i -w'\n",
+        // Held awake once it has the job: at once, but not before its first step for sure.
+        "jobs:\n  hello:\n    runner: macos\n    timeout: 2m\n    steps:\n      - run: uname -s\n      - run: until ps -axo args= | grep '[c]affeinate -i -w'; do sleep 0.2; done\n",
     );
     let submit = || {
         let out = machine

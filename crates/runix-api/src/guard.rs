@@ -41,8 +41,8 @@ pub struct Limits {
     pub per_second: u32,
     /// Requests at once, above the average.
     pub burst: u32,
-    /// Failed authentications in a minute, the same credential counting once, before the address is locked out until the
-    /// minute ends; 0: never.
+    /// Failed authentications in a minute, the same credential counting once, before the
+    /// address is locked out until the minute ends; 0: never.
     pub auth_failures: u32,
 }
 
@@ -458,7 +458,9 @@ pub(crate) async fn limited(
     let tried = tries(&request);
     let (given, in_body) = (given(&request).filter(|_| tried), in_body(&request));
     let mut response = next.run(request).await;
+    // Nothing to remember when nothing locks out.
     if tried
+        && limits.auth_failures > 0
         && response.status() == StatusCode::UNAUTHORIZED
         && let Ok(mut guard) = counts.lock()
         && let Some(client) = guard.clients.get_mut(&ip)
