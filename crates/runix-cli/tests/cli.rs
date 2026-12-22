@@ -1503,6 +1503,7 @@ fn the_vulnerabilities_of_a_container_image() {
             "severity": "medium",
             "score": 5.5,
             "fixed": ["1.36.1-r17"],
+            "malicious": false,
         }])
     );
     // Neither an archive nor an image.

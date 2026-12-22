@@ -1532,8 +1532,8 @@ fn a_token_that_ends_while_the_overview_is_made_sees_no_more_than_it_could() {
         }),
     );
     assert_eq!(code, 200, "{body}");
-    // The agent goes silent: the next page writes that it is offline, and the database
-    // makes it wait.
+    // The agent goes silent: the server, or the page if it comes first, writes that it is
+    // offline, and the database makes it wait; the page with it.
     let held = postgres.hold("agents").unwrap();
     std::thread::sleep(offline_after + Duration::from_millis(500));
     std::thread::scope(|scope| {
@@ -1563,7 +1563,9 @@ fn a_token_that_ends_while_the_overview_is_made_sees_no_more_than_it_could() {
         }
         drop(held);
         let (code, body) = page.join().unwrap();
-        assert_eq!(code, 200);
+        // The page that wrote it goes on with what its token could see; the one that
+        // waited for the server to write it finds that its session ended.
+        assert!(matches!(code, 200 | 303), "{code}: {body}");
         for hidden in ["app.git", "machine-x", "Alerts", "/system"] {
             assert!(!body.contains(hidden), "{hidden}: {body}");
         }
