@@ -13,6 +13,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 pub fn output(program: &str, args: &[&str]) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
+        .envs(NO_DOWNLOAD)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -52,6 +53,14 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
         .success()
         .then(|| if out.trim().is_empty() { err } else { out })
 }
+
+/// Looking at a machine installs nothing on it: asked for their version, rustup, the
+/// `go` command and corepack download the one a project or nobody chose.
+const NO_DOWNLOAD: [(&str, &str); 3] = [
+    ("RUSTUP_AUTO_INSTALL", "0"),
+    ("GOTOOLCHAIN", "local"),
+    ("COREPACK_ENABLE_NETWORK", "0"),
+];
 
 /// The first line of the output of a tool, if it answers.
 fn version(program: &str, args: &[&str]) -> Option<String> {
@@ -365,6 +374,9 @@ mod tests {
         {
             assert_eq!(output("sh", &["-c", "exit 3"]), None);
             assert_eq!(output("sh", &["-c", "echo ok"]).as_deref(), Some("ok\n"));
+            // Nor does it install anything.
+            let asked = "echo $RUSTUP_AUTO_INSTALL $GOTOOLCHAIN $COREPACK_ENABLE_NETWORK";
+            assert_eq!(output("sh", &["-c", asked]).as_deref(), Some("0 local 0\n"));
             assert_eq!(
                 version("sh", &["-c", "echo; echo v1.2"]).as_deref(),
                 Some("v1.2")
