@@ -142,7 +142,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
     runtime.spawn(async move {
         loop {
             tokio::time::sleep(TICK).await;
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 break;
             };
             tick(&server, crate::seconds_now()).await;

@@ -14,15 +14,22 @@ mod checkout;
 pub mod docker;
 pub mod federation;
 pub mod folders;
+mod inside;
 pub mod leftovers;
+pub mod pieces;
 mod process;
 
+/// How a command of the agent itself is run.
+pub use process::{End, run_quietly};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
+/// Removes a folder a job may have made read-only in part.
+pub use runix_sandbox::remove;
 mod services;
+mod sources;
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -251,9 +258,9 @@ pub struct Options {
     /// The addresses and networks inside a job with `network: restricted` may reach
     /// ([`internal_networks`] of this machine, by default).
     pub internal: Vec<String>,
-    /// What its jobs run on this machine are kept apart from ([`Single::private`]);
+    /// What its jobs run on this machine see of it, kept apart ([`Single::private`]);
     /// none: they see the machine as their user does.
-    pub private: Vec<PathBuf>,
+    pub private: Option<View>,
 }
 
 /// The variable of the agent's environment that names the addresses and networks inside
@@ -289,7 +296,7 @@ impl Options {
             commit: None,
             peers: Vec::new(),
             internal: internal_networks(),
-            private: Vec::new(),
+            private: None,
         }
     }
 
@@ -390,6 +397,9 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         input: None,
         internal: options.internal.clone(),
         private: options.private.clone(),
+        cloned: false,
+        most: Most::default(),
+        unlimited: false,
     });
 
     loop {
@@ -735,16 +745,61 @@ pub struct Single {
     pub input: Option<Arc<process::Input>>,
     /// The addresses and networks inside it may reach, with `network: restricted`.
     pub internal: Vec<String>,
-    /// The folders and files of its machine the job is kept apart from, when it runs on
-    /// the machine itself: the folder of its agent, the credentials of its user. With
-    /// any, it also has a temporary folder and processes of its own, and does not run
-    /// unless that holds. None: it sees the machine as its user does.
-    pub private: Vec<PathBuf>,
+    /// What the job sees of its machine, when it runs on the machine itself and is kept
+    /// apart from it: it then does not run unless that holds. None: it sees the machine
+    /// as its user does.
+    pub private: Option<View>,
+    /// Whether `project` was cloned for this job (by an agent), not the folder of who
+    /// runs it: its links are then those of someone else, and not followed.
+    pub cloned: bool,
+    /// The most the owner of its machine gives a job, and each of its services.
+    pub most: Most,
+}
+
+/// `job`, given no more than `most`: what it does not limit itself is limited to it.
+fn within(job: &PlannedJob, most: &Most) -> PlannedJob {
+    let mut job = job.clone();
+    if most.is_all() {
+        return job;
+    }
+    let resources = job.resources.get_or_insert_default();
+    if let Some(cpus) = most.cpus {
+        resources.cpu = Some(resources.cpu.map_or(cpus, |own| own.min(cpus)));
+    }
+    let size = |own: &Option<String>, most: Option<u64>| {
+        let own_bytes = own
+            .as_deref()
+            .and_then(|own| runix_workflow::units::parse_size(own).ok());
+        match most {
+            Some(most) if own_bytes.is_none_or(|own| own > most) => {
+                Some(runix_workflow::units::size_text(most))
+            }
+            _ => own.clone(),
+        }
+    };
+    resources.memory = size(&resources.memory, most.memory);
+    resources.disk = size(&resources.disk, most.disk);
+    job
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
 /// decided that it should run (dependencies, conditions, machine).
 pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
+    let mut most = single.most;
+    let mut held = within(job, &most);
+    // More CPUs than this Docker has are all it has: it refuses such a container. What a
+    // job asks for itself is not lowered: Docker says why it does not start.
+    if (job.container.is_some() || !job.services.is_empty())
+        && let Some(cpus) = most.cpus
+        && let Some(there) = docker::cpus()
+        && cpus > there
+    {
+        most.cpus = Some(there);
+        let asks = job.resources.as_ref().is_some_and(|r| r.cpu.is_some());
+        if job.container.is_some() && !asks {
+            held = within(job, &most);
+        }
+    }
     let context = RunContext {
         run: single.run,
         dir: single.dir.clone(),
@@ -763,8 +818,11 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         input: single.input.clone(),
         internal: single.internal.clone(),
         private: single.private.clone(),
+        cloned: single.cloned,
+        most,
+        unlimited: job.resources.is_none(),
     };
-    let result = run_job(job, &context);
+    let result = run_job(&held, &context);
     (context.emit)(&Event::Finished(Box::new(result.clone())));
     result
 }
@@ -790,7 +848,14 @@ struct RunContext {
     /// The addresses and networks inside its jobs may reach (`network: restricted`).
     internal: Vec<String>,
     /// What its jobs run on the machine are kept apart from.
-    private: Vec<PathBuf>,
+    private: Option<View>,
+    /// Whether its project was cloned for it ([`Single::cloned`]).
+    cloned: bool,
+    /// What each of its services gets at most.
+    most: Most,
+    /// Its job sets no `resources` itself: those it has are what the owner of its machine
+    /// gives it at most.
+    unlimited: bool,
 }
 
 impl RunContext {
@@ -801,6 +866,14 @@ impl RunContext {
             .filter(|(name, _)| job.secrets.contains(name))
             .map(|(name, value)| (name.clone(), value.0.clone()))
             .collect()
+    }
+
+    /// Its project, by the same name on every machine: its repository, or its folder.
+    fn identity(&self) -> String {
+        match &self.source {
+            Some((repository, _)) => repository.clone(),
+            None => self.project.display().to_string(),
+        }
     }
 }
 
@@ -835,6 +908,21 @@ impl Output {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The beginning of a line, less the beginning of a secret at its end: cut there, it
+    /// would not be found, nor masked.
+    fn whole<'a>(&self, text: &'a str) -> &'a str {
+        let begun = |mask: &String| {
+            mask.char_indices()
+                .map(|(at, _)| &mask[..at])
+                .skip(1)
+                .filter(|begins| text.ends_with(begins))
+                .map(str::len)
+                .last()
+        };
+        let secret = self.masks.iter().filter_map(begun).max().unwrap_or(0);
+        &text[..text.len() - secret]
     }
 
     fn line(&self, stream: Stream, text: &str) {
@@ -1029,24 +1117,29 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
 }
 
 /// The tests of a JUnit report, or of every `.xml` report of a folder.
-fn read_reports(path: &Path) -> Result<Vec<runix_tests::TestCase>, String> {
+fn read_reports(
+    base: &Path,
+    relative: &Path,
+    held: bool,
+) -> Result<Vec<runix_tests::TestCase>, String> {
+    let path = inside::read(base, relative, held)?;
     let files: Vec<PathBuf> = if path.is_dir() {
-        let mut found: Vec<PathBuf> = fs::read_dir(path)
+        let mut found: Vec<PathBuf> = fs::read_dir(&path)
             .map_err(|e| e.to_string())?
             .flatten()
-            .map(|e| e.path())
+            .map(|e| relative.join(e.file_name()))
             .filter(|p| p.extension().is_some_and(|x| x == "xml"))
             .collect();
         found.sort();
         found
-    } else if path.is_file() {
-        vec![path.to_owned()]
+    } else if path.exists() {
+        vec![relative.to_owned()]
     } else {
         return Err(format!("no test report at {}", path.display()));
     };
     let mut cases = Vec::new();
     for file in files {
-        let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let text = inside::text(base, &file, held)?;
         cases.extend(
             runix_tests::parse_junit(&text).map_err(|e| format!("{}: {e}", file.display()))?,
         );
@@ -1116,6 +1209,56 @@ fn look_up(
     Ok((verdict, entry, key, signature, inputs))
 }
 
+/// Copies `path` out of the container of a job, to `relative` in `base`: a folder made
+/// anew each time, so that a link copied out before is never written through.
+fn copied_out(
+    container: &docker::Container,
+    path: &str,
+    base: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    let _ = fs::remove_dir_all(base);
+    new_folder(base, true).map_err(|e| format!("{}: {e}", base.display()))?;
+    let target = inside::place(base, relative).map_err(|e| e.to_string())?;
+    container.copy_out(path, &target)
+}
+
+/// What a job kept apart sees of its machine, and the homes of the user it hides.
+pub use runix_runner_agent::Most;
+pub use runix_sandbox::{AUTHORITIES, View, homes};
+
+/// Where the toolchains RUNIX installs on this machine are.
+pub fn toolchains() -> PathBuf {
+    runix_toolchains::home()
+}
+
+/// Where the plugins of this machine are.
+pub fn plugins() -> Vec<PathBuf> {
+    runix_plugin::folders(None)
+        .into_iter()
+        .map(|(folder, _)| folder)
+        .collect()
+}
+
+/// The processes at once of a job that asks for no limit of its own, kept apart or held
+/// by the owner of its machine: it is kept from filling the machine, not from building on
+/// one of many cores.
+const PROCESSES_APART: u64 = 16_384;
+
+/// Makes a folder, one only its owner enters when it is `private`; an error when there
+/// is something there.
+fn new_folder(path: &Path, private: bool) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut folder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    folder.create(path)
+}
+
 /// What the sandbox holds a job on its machine to.
 fn sandbox_limits(
     resources: &runix_workflow::model::Resources,
@@ -1158,6 +1301,71 @@ fn sandbox_limits(
 /// own, even when two agents of one process run jobs of the same name and number.
 pub(crate) static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Where an attempt works, and what is said of it on the disk while it runs, for the
+/// next agent to clean if this one is killed.
+struct Place<'a> {
+    attempt: &'a str,
+    apart: String,
+    containers: &'a str,
+    private: bool,
+    keep: bool,
+}
+
+/// The attempts of one job that work at once in folders of the same name but its number.
+const TOGETHER: u32 = 64;
+
+impl Place<'_> {
+    /// The folder `name` of the temporary folder, new: never one someone else made there
+    /// first. Kept apart, entered by its user only; otherwise as its user makes any (a
+    /// container it starts may read it).
+    fn make(&self, name: &str) -> std::io::Result<(PathBuf, Option<leftovers::Marker>)> {
+        // Said before it is there.
+        let marker = leftovers::Left {
+            attempt: Some(self.attempt.to_owned()),
+            // To be looked at, however this ends: an interrupted run keeps it too.
+            folders: if self.keep {
+                vec![]
+            } else {
+                vec![name.to_owned()]
+            },
+            temporary: vec![self.apart.clone()],
+            work: None,
+            containers: Some(self.containers.to_owned()),
+        }
+        .mark();
+        let path = std::env::temp_dir().join(name);
+        new_folder(&path, self.private)?;
+        Ok((path, marker))
+    }
+
+    /// The same folder from one run of `job` of `project` to the next, and from one
+    /// machine to another: what a tool built names where it was built, and Cargo builds
+    /// again what moved. Another of its attempts there has the next number.
+    fn same(
+        &self,
+        project: &str,
+        job: &str,
+    ) -> std::io::Result<(PathBuf, Option<leftovers::Marker>)> {
+        use sha2::Digest;
+        let project: String = sha2::Sha256::digest(project.as_bytes())[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        for number in 1..=TOGETHER {
+            let name = format!("runix-{project}-{}-{number}", slug(job));
+            // One a killed agent left is not taken before it is cleaned.
+            if leftovers::listed(&name) {
+                continue;
+            }
+            match self.make(&name) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => return made,
+            }
+        }
+        self.make(self.attempt)
+    }
+}
+
 /// Runs an attempt of `job`. When it does not pass, `diagnostics` gets the artifacts
 /// it kept all the same (those of its steps `when: failure` or `always`).
 fn run_attempt(
@@ -1175,29 +1383,57 @@ fn run_attempt(
         *coverage = None;
     }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let workdir = std::env::temp_dir().join(format!(
-        "runix-{}-{unique}-run{}-{}-{attempt}",
+    let tag = leftovers::tag();
+    let name = format!(
+        "runix-{}-{unique}-run{}-{}-{attempt}{tag}",
         std::process::id(),
         context.run,
         slug(&job.id)
-    ));
-    let _ = fs::remove_dir_all(&workdir);
-    if let Err(e) = fs::create_dir_all(&workdir) {
-        output.line(
-            Stream::Runix,
-            &format!("cannot create the working directory: {e}"),
-        );
-        return Attempt::Failed {
-            step: 0,
-            code: None,
-        };
-    }
+    );
+    // The name of its container, and how those of its services begin.
+    let boxed = format!(
+        "runix-{}-{unique}-{}-{}-{attempt}{tag}",
+        std::process::id(),
+        context.run,
+        slug(&job.id)
+    );
+    // What names its sandbox: its folder and its group of processes are this process's
+    // alone, whatever its number (each agent in a container is the number 1 of its own).
+    let alone = format!("runix-{}-{unique}{tag}", std::process::id());
+    let place = Place {
+        attempt: &name,
+        apart: format!("runix-apart-{alone}"),
+        containers: &boxed,
+        private: context.private.is_some(),
+        keep: context.keep,
+    };
+    // Its marker is removed last, once nothing it lists is there any more.
+    let made = fs::create_dir_all(std::env::temp_dir()).and_then(|()| {
+        if job.folders.is_some() && job.container.is_none() && !context.keep {
+            place.same(&context.identity(), &job.id)
+        } else {
+            place.make(&name)
+        }
+    });
+    let (workdir, _marker) = match made {
+        Ok(made) => made,
+        Err(e) => {
+            output.line(
+                Stream::Runix,
+                &format!("cannot create the working directory: {e}"),
+            );
+            return Attempt::Failed {
+                step: 0,
+                code: None,
+            };
+        }
+    };
     // What the server changed in it, by its policy.
     for note in &job.policy {
         output.line(Stream::Runix, &format!("policy: {note}"));
     }
     // The folders it keeps from one run to the next, back in its workspace.
-    let kept = job
+    let mut kept = job
         .folders
         .as_ref()
         .filter(|_| job.container.is_none())
@@ -1208,27 +1444,44 @@ fn run_attempt(
             (f, restored)
         });
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
+    // Cut from the network, by a policy of its server (a workflow that asks for it is
+    // refused): a container cannot join its services, and a job on the machine finds
+    // nothing at their address, but on a Mac, which leaves it the loopback.
+    if !job.services.is_empty()
+        && (job.container.is_some() || !cfg!(target_os = "macos"))
+        && let Some(network) = job
+            .resources
+            .as_ref()
+            .and_then(|r| r.network)
+            .and_then(runix_workflow::model::Network::cut)
+    {
+        let why = format!("a job with `network: {network}` cannot reach its services");
+        if job.container.is_some() {
+            output.line(Stream::Runix, &why);
+            let _ = runix_sandbox::remove(&workdir);
+            return Attempt::Failed {
+                step: 0,
+                code: None,
+            };
+        }
+        output.line(Stream::Runix, &format!("note: {why}"));
+    }
     // Its services, ready, before its steps; removed when the attempt ends.
     let running_services = if job.services.is_empty() {
         None
     } else {
-        let prefix = format!(
-            "runix-{}-{unique}-{}-{}-{attempt}",
-            std::process::id(),
-            context.run,
-            slug(&job.id)
-        );
         match services::Services::start(
             &job.services,
-            &prefix,
+            &boxed,
             job.container.is_some(),
+            &context.most,
             deadline,
             output,
         ) {
             Ok(s) => Some(s),
             Err(e) => {
                 output.line(Stream::Runix, &e);
-                let _ = fs::remove_dir_all(&workdir);
+                let _ = runix_sandbox::remove(&workdir);
                 return Attempt::Failed {
                     step: 0,
                     code: None,
@@ -1239,23 +1492,18 @@ fn run_attempt(
     // A container of the image, when the job asks for one; removed when the attempt ends.
     let container = match &job.container {
         Some(image) => {
-            let name = format!(
-                "runix-{}-{unique}-{}-{}-{attempt}",
-                std::process::id(),
-                context.run,
-                slug(&job.id)
-            );
             match docker::Container::start(
                 image,
-                &name,
+                &boxed,
                 job.resources.as_ref(),
                 &context.internal,
+                deadline,
                 output,
             ) {
                 Ok(container) => Some(container),
                 Err(e) => {
                     output.line(Stream::Runix, &e);
-                    let _ = fs::remove_dir_all(&workdir);
+                    let _ = runix_sandbox::remove(&workdir);
                     return Attempt::Failed {
                         step: 0,
                         code: None,
@@ -1265,16 +1513,17 @@ fn run_attempt(
         }
         None => None,
     };
-    // Kept apart, on the machine itself: the folders of its agent and of its user it
-    // is not to see, the temporary folder of the machine; its workspace, shown.
-    let view = (container.is_none() && !context.private.is_empty()).then(|| {
-        let mut hide = context.private.clone();
-        hide.push(std::env::temp_dir());
-        runix_sandbox::View {
-            hide,
-            show: vec![workdir.clone()],
-        }
-    });
+    // Kept apart, on the machine itself: its workspace, in what it sees of it.
+    let view = context
+        .private
+        .clone()
+        .filter(|_| container.is_none())
+        .map(|mut view| {
+            view.write.push(workdir.clone());
+            view
+        });
+    // What it made in its workspace is then read without following a link out of it.
+    let held = container.is_some() || view.is_some();
     // On the machine itself: the sandbox holds its resources, where the system allows.
     let mut sandbox = match (&container, &job.resources, &view) {
         (None, None, None) | (Some(_), _, _) => None,
@@ -1286,10 +1535,10 @@ fn run_attempt(
                 &context.internal,
             );
             limits.view = view.clone();
-            let sandbox = runix_sandbox::Sandbox::new(
-                &format!("runix-{}-{unique}", std::process::id()),
-                &limits,
-            );
+            if resources.is_none() || context.unlimited {
+                limits.processes = Some(PROCESSES_APART);
+            }
+            let sandbox = runix_sandbox::Sandbox::new(&alone, &limits);
             for line in sandbox.report() {
                 output.line(Stream::Runix, &line);
             }
@@ -1302,7 +1551,7 @@ fn run_attempt(
             Stream::Runix,
             "its agent keeps its jobs apart (--isolate), and this one cannot be: it does not run",
         );
-        let _ = fs::remove_dir_all(&workdir);
+        let _ = runix_sandbox::remove(&workdir);
         return Attempt::Failed {
             step: 0,
             code: None,
@@ -1312,7 +1561,7 @@ fn run_attempt(
         && let Err(e) = s.connect(&c.name)
     {
         output.line(Stream::Runix, &e);
-        let _ = fs::remove_dir_all(&workdir);
+        let _ = runix_sandbox::remove(&workdir);
         return Attempt::Failed {
             step: 0,
             code: None,
@@ -1329,6 +1578,7 @@ fn run_attempt(
         ("RUNIX_PIPELINE".into(), context.pipeline.clone()),
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
+        (leftovers::ATTEMPT.into(), name),
     ];
     // The variables of its workflow.
     env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1367,7 +1617,7 @@ fn run_attempt(
                     if let Some(sandbox) = sandbox.take() {
                         sandbox.stop_all();
                     }
-                    let _ = fs::remove_dir_all(&workdir);
+                    let _ = runix_sandbox::remove(&workdir);
                     return Attempt::Failed {
                         step: 0,
                         code: None,
@@ -1394,7 +1644,7 @@ fn run_attempt(
                 if let Some(sandbox) = sandbox.take() {
                     sandbox.stop_all();
                 }
-                let _ = fs::remove_dir_all(&workdir);
+                let _ = runix_sandbox::remove(&workdir);
                 return Attempt::Failed {
                     step: 0,
                     code: None,
@@ -1452,14 +1702,21 @@ fn run_attempt(
         match action {
             Action::Builtin { name } if name == "checkout" => {
                 output.line(Stream::Runix, "$ checkout");
-                let copied = checkout::copy_project(&context.project, &workdir)
+                let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
-                    .and_then(|count| match &container {
-                        Some(c) => c.copy_in(&workdir).map(|()| count),
-                        None => Ok(count),
+                    .and_then(|files| match &container {
+                        Some(c) => c.copy_in(&workdir, deadline, output).map(|()| files),
+                        None => Ok(files),
                     });
                 match copied {
-                    Ok(count) => output.line(Stream::Runix, &format!("{count} files copied")),
+                    Ok(files) => {
+                        output.line(Stream::Runix, &format!("{} files copied", files.len()));
+                        if let Some((_, restored)) = &mut kept
+                            && let Some(line) = restored.checked_out(&files, &workdir, held)
+                        {
+                            output.line(Stream::Runix, &line);
+                        }
+                    }
                     Err(e) => {
                         output.line(Stream::Runix, &format!("checkout failed: {e}"));
                         result = Some(Attempt::Failed { step, code: None });
@@ -1516,6 +1773,12 @@ fn run_attempt(
                 output.line(Stream::Runix, &format!("$ plugin {plugin}"));
                 // Looked for in the project (as checked out), then on the machine.
                 let found = runix_plugin::Reference::parse(plugin).and_then(|reference| {
+                    let manifest = Path::new(runix_plugin::PROJECT_DIR)
+                        .join(&reference.name)
+                        .join(runix_plugin::MANIFEST);
+                    if inside::read(&workdir, &manifest, held)?.exists() {
+                        inside::text(&workdir, &manifest, held)?;
+                    }
                     let plugin =
                         runix_plugin::find(&reference, &runix_plugin::folders(Some(&workdir)))?;
                     let inputs = runix_plugin::inputs(&plugin.manifest, with)?;
@@ -1615,7 +1878,7 @@ fn run_attempt(
                     continue;
                 };
                 let text = safe_relative(workflow).and_then(|relative| {
-                    fs::read_to_string(workdir.join(relative))
+                    inside::text(&workdir, relative, held)
                         .map_err(|e| format!("{workflow}: {e} (is it checked out?)"))
                 });
                 let text = match text {
@@ -1673,14 +1936,10 @@ fn run_attempt(
                 };
                 let read = safe_relative(report).and_then(|relative| match &container {
                     Some(c) => {
-                        let target = base.join(relative);
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                        c.copy_out(report, &target)?;
-                        read_reports(&target)
+                        copied_out(c, report, &base, relative)?;
+                        read_reports(&base, relative, held)
                     }
-                    None => read_reports(&base.join(relative)),
+                    None => read_reports(&base, relative, held),
                 });
                 match read {
                     Ok(cases) => {
@@ -1714,7 +1973,7 @@ fn run_attempt(
                         // The reports themselves, kept as an artifact whether the job
                         // passes or not.
                         if let Some(name) = artifact {
-                            match keep_artifact(&base, report, &job.id, name, context) {
+                            match keep_artifact(&base, report, held, job, name, context, output) {
                                 Ok(kept) => {
                                     output.line(
                                         Stream::Runix,
@@ -1746,19 +2005,14 @@ fn run_attempt(
             Action::Coverage { report } => {
                 output.line(Stream::Runix, &format!("$ coverage {report}"));
                 let read = safe_relative(report).and_then(|relative| {
-                    let path = match &container {
+                    let text = match &container {
                         Some(c) => {
-                            let target = workdir.join(".runix-reports").join(relative);
-                            if let Some(parent) = target.parent() {
-                                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                            }
-                            c.copy_out(report, &target)?;
-                            target
+                            let base = workdir.join(".runix-reports");
+                            copied_out(c, report, &base, relative)?;
+                            inside::text(&base, relative, held)?
                         }
-                        None => workdir.join(relative),
+                        None => inside::text(&workdir, relative, held)?,
                     };
-                    let text = fs::read_to_string(&path)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
                     runix_tests::coverage::parse(&text)
                 });
                 match read {
@@ -1797,14 +2051,10 @@ fn run_attempt(
                 let kept = match &container {
                     Some(c) => safe_relative(upload).and_then(|relative| {
                         let out = workdir.join(".runix-out");
-                        let target = out.join(relative);
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                        c.copy_out(upload, &target)?;
-                        keep_artifact(&out, upload, &job.id, name, context)
+                        copied_out(c, upload, &out, relative)?;
+                        keep_artifact(&out, upload, held, job, name, context, output)
                     }),
-                    None => keep_artifact(&workdir, upload, &job.id, name, context),
+                    None => keep_artifact(&workdir, upload, held, job, name, context, output),
                 };
                 match kept {
                     Ok(artifact) => {
@@ -1847,7 +2097,7 @@ fn run_attempt(
         && !job.debug
         && let Some((f, restored)) = &kept
     {
-        output.line(Stream::Runix, &folders::keep(restored, f, &workdir));
+        output.line(Stream::Runix, &folders::keep(restored, f, &workdir, held));
     }
     // What the job left running is stopped with it.
     if let Some(sandbox) = sandbox.take() {
@@ -1875,7 +2125,7 @@ fn run_attempt(
             &format!("working directory kept: {}", workdir.display()),
         );
     } else {
-        let _ = fs::remove_dir_all(&workdir);
+        let _ = runix_sandbox::remove(&workdir);
     }
     match result {
         None => Attempt::Passed(artifacts.into_iter().map(|(a, _)| a).collect()),
@@ -1913,9 +2163,9 @@ fn debug(
     // Its steps, one script each.
     let steps = workdir.join(DEBUG_STEPS);
     let mut written = Vec::new();
-    let wrote = fs::create_dir_all(&steps)
+    let wrote = inside::folder(workdir, Path::new(DEBUG_STEPS))
         .map_err(|e| e.to_string())
-        .and_then(|()| {
+        .and_then(|steps| {
             for (index, action) in job.actions.iter().enumerate() {
                 let text = job.steps.get(index).cloned().unwrap_or_default();
                 if let Action::Run { command, with, .. } = action {
@@ -1929,7 +2179,8 @@ fn debug(
                     }
                     script.push_str(command);
                     script.push('\n');
-                    fs::write(steps.join(format!("{}.sh", index + 1)), script)
+                    inside::place(&steps, Path::new(&format!("{}.sh", index + 1)))
+                        .and_then(|place| fs::write(place, script))
                         .map_err(|e| e.to_string())?;
                     written.push((index + 1, Some(text)));
                 } else {
@@ -1937,7 +2188,7 @@ fn debug(
                 }
             }
             match container {
-                Some(c) => c.copy_in(workdir),
+                Some(c) => c.copy_in(workdir, deadline, output),
                 None => Ok(()),
             }
         });
@@ -2091,56 +2342,115 @@ fn safe_relative(upload: &str) -> Result<&Path, String> {
 
 /// Copies `upload` (a file or a folder of the working directory) to the artifacts of
 /// the run, with the SHA-256 of every file in `SHA256SUMS`.
+#[allow(clippy::too_many_arguments)]
 fn keep_artifact(
     workdir: &Path,
     upload: &str,
-    job: &str,
+    held: bool,
+    job: &PlannedJob,
     name: &str,
     context: &RunContext,
+    output: &Output,
 ) -> Result<Artifact, String> {
     let relative = safe_relative(upload)?;
-    let source = workdir.join(relative);
+    let source = inside::read(workdir, relative, held)?;
     if !source.exists() {
         return Err(format!("`{upload}` does not exist"));
     }
-    let dir = context
-        .project
-        .join(ARTIFACTS_DIR)
+    let kept = Path::new(ARTIFACTS_DIR)
         .join(context.run.to_string())
         // Each job its own: two jobs of a run that keep an artifact of the same name
         // at the same time never take each other's files.
-        .join(slug(job))
+        .join(slug(&job.id))
         .join(slug(name));
+    // Through no link of a project an agent cloned: it would have it write elsewhere.
+    let dir = if context.cloned {
+        inside::folder(&context.project, &kept).map_err(|e| e.to_string())?
+    } else {
+        context.project.join(kept)
+    };
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Where each one is in the workspace, and its name in the artifact.
+    let list: Vec<(PathBuf, String)> = if source.is_dir() {
+        checkout::walk_with_links(&source)
+            .into_iter()
+            .filter_map(|file| {
+                let inside = file.strip_prefix(&source).ok()?;
+                Some((
+                    relative.join(inside),
+                    inside.to_string_lossy().replace('\\', "/"),
+                ))
+            })
+            .collect()
+    } else {
+        let name = relative.file_name().unwrap_or(relative.as_os_str());
+        vec![(relative.to_owned(), name.to_string_lossy().into_owned())]
+    };
+    // No more than the job may have on its disk: a file may say it holds more than it
+    // takes there.
+    let most = job
+        .resources
+        .as_ref()
+        .and_then(|r| r.disk.as_deref())
+        .and_then(|d| runix_workflow::units::parse_size(d).ok());
+    let mut total = 0;
+    let mut left_out = Vec::new();
     let mut files = Vec::new();
-    let base = if source.is_dir() {
-        source.clone()
-    } else {
-        source.parent().unwrap_or(workdir).to_path_buf()
-    };
-    let list = if source.is_dir() {
-        checkout::walk(&source)
-    } else {
-        vec![source.clone()]
-    };
-    for file in list {
-        let inside = file
-            .strip_prefix(&base)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (path, inside) in list {
+        // In a folder, a link is kept as the file it leads to in the workspace; one to
+        // a folder, to nothing or out of it is left out, and said.
+        let link = source.is_dir()
+            && workdir
+                .join(&path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_symlink());
+        let mut from = match inside::open(workdir, &path, held || link) {
+            Err(_) if link => {
+                left_out.push(inside);
+                continue;
+            }
+            file => file?,
+        };
+        let failed = |e: std::io::Error| format!("{inside}: {e}");
+        total += from.metadata().map_err(failed)?.len();
+        if most.is_some_and(|most| total > most) {
+            return Err(format!("`{upload}` is beyond the disk of the job"));
+        }
         let target = dir.join(&inside);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let bytes = fs::read(&file).map_err(|e| format!("{inside}: {e}"))?;
-        fs::write(&target, &bytes).map_err(|e| format!("{inside}: {e}"))?;
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let mut to = fs::File::create_new(&target).map_err(failed)?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            let read = from.read(&mut buffer).map_err(failed)?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+            to.write_all(&buffer[..read]).map_err(failed)?;
+        }
+        let hash: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         files.push((inside, hash));
+    }
+    if !left_out.is_empty() {
+        let shown = left_out
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        output.line(
+            Stream::Runix,
+            &format!(
+                "{} link{} to no file of the workspace left out: {shown}{}",
+                left_out.len(),
+                if left_out.len() == 1 { "" } else { "s" },
+                if left_out.len() > 5 { "…" } else { "" }
+            ),
+        );
     }
     files.sort();
     let sums: String = files
@@ -2157,6 +2467,25 @@ fn keep_artifact(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_job_gets_no_more_than_the_owner_of_its_machine_gives() {
+        let workflow = runix_workflow::parse(
+            "jobs:\n  a:\n    runner: linux\n    resources: { cpu: 8, memory: 512MB }\n    steps: [{ run: 'true' }]\n",
+        )
+        .unwrap();
+        let job = &runix_workflow::plan(&workflow, &Default::default()).jobs[0];
+        let most = Most {
+            cpus: Some(2),
+            memory: Some(4 << 30),
+            disk: Some(20 << 30),
+        };
+        let held = within(job, &most).resources.unwrap();
+        assert_eq!(held.cpu, Some(2));
+        assert_eq!(held.memory.as_deref(), Some("512MB"));
+        assert_eq!(held.disk.as_deref(), Some("20GB"));
+        assert_eq!(within(job, &Most::default()).resources, job.resources);
+    }
+
     use super::*;
 
     #[test]

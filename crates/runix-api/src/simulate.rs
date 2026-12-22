@@ -60,7 +60,7 @@ pub(crate) async fn simulate(
                     i,
                     Slot {
                         profile: &a.profile,
-                        online: a.online && !sidelined[i],
+                        online: a.online && !a.stopped && !sidelined[i],
                         running: a.running.len(),
                         capacity: a.capacity,
                     },

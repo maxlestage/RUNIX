@@ -105,9 +105,9 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
-| `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, measured every second), beyond which the running step is stopped; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
+| `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
-| `timeout` | A duration: `90s`, `30m`, `2h`, `1d` |
+| `timeout` | A duration: `90s`, `30m`, `2h`, `1d`, counted from its first step; the clone of its source may take as long again, and no longer. A step ends with its command: a program it leaves running (`npm start &`) goes on for the next steps, and what it writes is shown for 5 s more (with `resources` or `--isolate`, it is stopped with the step or the job) |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `{ directories: [...], key: [...] }`: folders of its workspace kept from one run to the next on its machine (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
@@ -189,26 +189,46 @@ Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 
 `cache: { directories: [...] }` keeps folders of the workspace of a job (dependencies,
 build output) on its machine, as Travis CI's `cache: directories:`: restored before its
-steps, kept once it passed (not when it failed), in one compressed archive. Its key is
-made of the job, the system and architecture of the machine, the folders, and the
-content of the files under `key:` (a lockfile): when no archive has that key, the newest
-one of the job is restored, and its log says which key file changed since; the new key
-is kept once the job passed. The three newest archives of a job stay. A path is relative
-to the workspace, without `..`; a job in a `container:` cannot keep folders. Its steps
-still run: with `directories` alone, its result is not reused (add `inputs` for that).
+steps, kept once it passed (not when it failed). Its key is made of the job, the system
+and architecture of the machine, the folders, and the content of the files under `key:`
+(a lockfile): when no archive has that key, the newest one of the job is restored, and
+its log says which key file changed since; the new key is kept once the job passed. With
+`key:`, an archive is kept once for each key: name the files that say all there is in the
+folders. Without it, the folders are kept again after each run that changed them (build
+output). The three newest archives of a job stay. A path is relative to the workspace,
+without `..`; a job in a `container:` cannot keep folders. Its steps still run: with
+`directories` alone, its result is not reused (add `inputs` for that).
+
+Only what changed is kept: an archive is cut in pieces by its content, around 1 MB each,
+and a piece is kept once on a machine for all the jobs and branches of a repository,
+compressed unless that gains nothing. A change makes the pieces around it new, and no
+other, even when all that follows moves. A piece damaged on the disk is told before
+anything is restored, and fetched again from the server.
+
+What Cargo, Make or Gradle built is not built again for having moved, nor for a new
+checkout:
+
+- a job that keeps folders always works in the same place, on every machine whose
+  temporary folder is the same (`/tmp/runix-386fb286-build-1`; the next number when
+  another of its runs is there at the same time);
+- after `checkout`, the files of the project whose content is the one the folders were
+  made from get their date of then; those that changed are new. The log says how many
+  (`212 of 214 files of the project as when they were kept: their dates too`).
 
 On a server, the folders are shared between its machines of the same system and
-architecture: an agent sends the archive it kept once the job passed (unless the server
-has that key already), and an agent that runs the job without that archive fetches the
-server's (of that key, or else its newest) before the steps. The server keeps the three
-newest of each job and branch, by repository, in its store (`folders.json` in its data folder says
-which). On the server they are encrypted: the agent encrypts an archive before it sends
-it, with AES-256-GCM a chunk at a time, under a key of the repository that the server
-derives from its secrets key and gives only with the jobs of that repository; it opens
-what it fetches with the same key. The server refuses an archive that is not encrypted,
-so the store and the bucket never hold one in clear. The jobs of a pull request from a
-fork read the folders of their repository and never write them, on their machine or on
-the server.
+architecture: once the job passed, an agent sends the pieces the server has not of the
+archive it kept; before the steps, an agent fetches the pieces it has not of the
+server's (of that key, or else its newest). The server keeps the three newest of each job
+and branch, by repository, in its store (`folders.json` in its data folder says which).
+On the server the pieces are encrypted: the agent encrypts them before it sends them,
+with AES-256-GCM, under a key of the repository that the server derives from its secrets
+key and gives only with the jobs of that repository; it opens what it fetches with the
+same key, and checks that it is the piece it asked for. The same piece of a repository is
+encrypted the same, for the server to hold it once: whoever reads the store sees that two
+archives share pieces and how large they are, nothing of what they hold. The server
+refuses a piece that is not encrypted, so the store and the bucket never hold one in
+clear. The jobs of a pull request from a fork read the folders of their repository and
+never write them, on their machine or on the server.
 
 Each branch keeps its own folders, as in Travis CI: a job restores those of the branch
 of its pipeline, and when that branch has none of its key, those of its fallback branch
@@ -231,7 +251,6 @@ jobs:
       CARGO_HOME: .cargo
     cache:
       directories: [.cargo/registry, target]
-      key: [Cargo.lock]
     steps:
       - checkout
       - run: cargo build --locked
@@ -239,7 +258,8 @@ jobs:
 
 The log of each run says what happened: `none kept yet for this job`, `restored (key
 3f2a…)`, `no archive of key 9c01…; restored from the newest, of key 3f2a… (changed since:
-Cargo.lock)`, `kept (key 9c01…, 41.2 MB)`.
+Cargo.lock)`, `kept (key 9c01…, 41.2 MB, 1.3 MB of it new)`; and on a server `fetched and
+decrypted, 1.3 MB of it: the rest was here`.
 
 ### Variables
 
@@ -371,6 +391,11 @@ An entry is a host, an address, or `*.` and a domain for the hosts under it
 (`*.crates.io` names `static.crates.io`, not `crates.io`). A host in `deny` is refused
 even when `allow` names it. Without `allow`, `restricted` is no network at all.
 
+A job with `network: none` or `restricted` cannot have [`services`](#services): they are
+reached through a network, and its own is cut. Such a workflow is refused when it is
+checked (`runix validate`, a run, a submission). A job on a Mac itself (`runner: macos`,
+no `container`) may: it keeps the loopback of its machine, where they are published.
+
 The way out is a proxy of the job, that listens on its loopback, given to its steps in
 `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` (and in lowercase), with `NO_PROXY` for the
 loopback. It takes HTTPS and any tunnel (`CONNECT host:port`), and plain HTTP. It
@@ -404,13 +429,45 @@ through it too.
 - On Windows, a job on its machine has no proxy: `restricted` is no network at all,
   in an AppContainer of its own as for `none`, and the log says so.
 
+### What a container may do
+
+A job in a `container:`, and each service of a job, is held by Docker whatever its
+daemon gives by default:
+
+- its root keeps only what installing and serving something need (`CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`,
+  `SETPCAP`, `SETUID`, `SYS_CHROOT`): no raw packets, no devices; and nothing in it
+  gains a privilege (`no-new-privileges`: `sudo` does nothing);
+- it starts 1024 processes at most, a service 4096;
+- two jobs never reach each other: the containers of jobs are on a network, `runix-jobs`
+  (made by the first job that needs it, and left there), where each reaches the outside
+  and none another; the services of a job are on a network of its own. A job on the
+  machine itself, and the machine, do reach them. Where Docker cannot make that
+  network, the log says so. These networks take the largest packet (MTU) and the IPv6 of
+  the default network of Docker (`bridge`), as its daemon is set. One that is there is
+  kept as it was made: after a change of the daemon (or for its IPv6, when an earlier
+  RUNIX made it), remove it once with `docker network rm runix-jobs`, no job running;
+- what it writes to the output of its first process is not kept: only the output of its
+  steps is its log.
+
+Its steps run as the user of its image. When that is not root, the workspace is given to
+that user, with each `checkout` (by the `chown` of the image; the log says when it
+cannot).
+
+A container still shares the kernel of the machine, and what the machine listens on for
+its own network is within its reach unless its `network` is `none` or `restricted`.
+
 ### Services
 
-The services of a job start, on a network of their own, before its first step, and
-its steps start once each one is ready: its `ready` command succeeds in it or, without
-one, it runs and its ports accept connections. A service that stops or is not ready in
-time fails the job before its steps, with the last lines it wrote. Whatever the steps
-do, the services and their network are removed afterwards.
+The services of a job start, on a network of their own, before its first step, and its
+steps start once each one is ready: its `ready` command succeeds in it or, without one,
+it runs and its ports accept connections. A service that stops or is not ready in time
+fails the job before its steps, with the last lines it wrote. Whatever the steps do, the
+services and their network are removed afterwards. Their disk is not limited: the `disk`
+of the job counts what the job writes, not what they do. A job whose `network` is `none`
+or `restricted` cannot have any (but on a Mac itself); one that a policy of its server
+cuts from the network fails before its steps in a container, and on the machine runs
+without reaching them: its log says so.
 
 The steps reach each one through `RUNIX_SERVICE_{NAME}_HOST`,
 `RUNIX_SERVICE_{NAME}_PORT` (its first port) and `RUNIX_SERVICE_{NAME}_PORT_{PORT}`: on

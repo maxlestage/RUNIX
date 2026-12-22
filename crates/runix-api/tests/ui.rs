@@ -80,6 +80,7 @@ fn sign_in(server: &str, token: &str) -> (u16, Option<String>) {
 fn profile() -> Profile {
     Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: "box".into(),

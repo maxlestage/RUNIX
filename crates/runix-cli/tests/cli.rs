@@ -5463,6 +5463,82 @@ fn a_submit_that_cannot_reach_its_server_is_sent_again_with_the_same_key() {
 }
 
 #[test]
+fn a_submit_begun_before_the_server_stopped_says_what_is_not_known() {
+    use std::io::{BufRead, Read, Write};
+    let dir = folder("submit-in-doubt");
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo built\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    // A server that stops in the middle of the request, then is back.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let keys = std::thread::spawn(move || {
+        let mut keys = Vec::new();
+        for turn in 0..2 {
+            let (socket, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(socket);
+            let (mut length, mut line) = (0, String::new());
+            while reader.read_line(&mut line).unwrap() > 2 {
+                let (name, value) = line.split_once(':').unwrap_or_default();
+                match name.to_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap(),
+                    "idempotency-key" => keys.push(value.trim().to_owned()),
+                    _ => {}
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            if turn == 1 {
+                let said = "whether it was done is not known";
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+                    said.len()
+                )
+                .unwrap();
+            }
+        }
+        keys
+    });
+    let out = bin()
+        .args(["pipeline", "submit", "--server", &server])
+        .current_dir(&app)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", "a-token-0123456789")
+        .output()
+        .unwrap();
+    let (said, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{said}{err}");
+    let keys = keys.join().unwrap();
+    assert!(keys.len() == 2 && keys[0] == keys[1], "{keys:?}");
+    assert!(
+        err.contains("409") && err.contains("whether it was done is not known"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("`runix pipeline list --server {server}`")),
+        "{err}"
+    );
+}
+
+#[test]
 fn the_artifact_store_is_reconciled_with_what_the_database_references() {
     use std::io::BufRead;
     use std::process::Stdio;
@@ -6336,6 +6412,7 @@ fn a_project_made_from_its_repository_is_in_its_organisation_before_any_pipeline
 }
 
 /// Whether this machine has a program, for the tests that run its pipelines.
+#[cfg(unix)]
 fn has(program: &str, arg: &str) -> bool {
     Command::new(program)
         .arg(arg)

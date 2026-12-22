@@ -1,6 +1,7 @@
 //! Artifacts kept in a bucket of an S3-compatible object store (RustFS, in Docker): a
 //! job's artifact reaches the bucket, is served again once the server's folder is
-//! emptied, and a second server with a folder of its own already has it.
+//! emptied, and a second server with a folder of its own already has it. And a bucket
+//! that takes long (a small one of this test): the server answers the others meanwhile.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -72,6 +73,12 @@ fn rustfs() -> Result<(RustFs, Bucket), String> {
 }
 
 fn start(data: PathBuf, bucket: Bucket) -> String {
+    let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+    start_on(cpus, data, bucket)
+}
+
+/// A server on a machine of so many CPUs: as many threads answer.
+fn start_on(cpus: usize, data: PathBuf, bucket: Bucket) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -93,6 +100,7 @@ fn start(data: PathBuf, bucket: Bucket) -> String {
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(cpus)
             .enable_all()
             .build()
             .unwrap()
@@ -595,4 +603,94 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
     for dir in [data, repo, work, package, npm_dir, temp("other")] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A bucket that has nothing, and that takes `slow` to say it has a file sent to it;
+/// true once one came.
+fn slow_bucket(slow: Duration) -> (Bucket, Arc<AtomicBool>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/artifacts", listener.local_addr().unwrap());
+    let came = Arc::new(AtomicBool::new(false));
+    let seen = came.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let mut stream = BufReader::new(stream);
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let _ = stream.read_exact(&mut vec![0; length]);
+                let status = if head.starts_with("PUT") {
+                    seen.store(true, Ordering::Relaxed);
+                    std::thread::sleep(slow);
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let _ = write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            });
+        }
+    });
+    (Bucket::new(&url, "us-east-1", KEY, SECRET).unwrap(), came)
+}
+
+#[test]
+fn the_agents_are_answered_while_a_file_goes_to_the_bucket() {
+    let slow = Duration::from_secs(4);
+    let (bucket, came) = slow_bucket(slow);
+    let dir = temp("slow");
+    // One thread for everybody.
+    let server = start_on(1, dir.join("data"), bucket);
+    let mut agent = runix_runner::Client::new(&server);
+    agent
+        .register(&protocol::Register {
+            token: TOKEN.into(),
+            name: "builder".into(),
+            capacity: 1,
+            profile: runix_runner_agent::detect(&dir),
+            organisations: Vec::new(),
+            projects: Vec::new(),
+        })
+        .unwrap();
+    let file = dir.join("app");
+    std::fs::write(&file, "built").unwrap();
+    let sending = {
+        let (agent, file) = (agent.clone(), file.clone());
+        std::thread::spawn(move || agent.upload(&runix_artifacts::sha256_of_bytes(b"built"), &file))
+    };
+    let began = Instant::now();
+    while !came.load(Ordering::Relaxed) {
+        assert!(began.elapsed() < Duration::from_secs(30), "never sent");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..5 {
+        let asked = Instant::now();
+        agent.heartbeat(Vec::new(), None).unwrap();
+        assert!(
+            asked.elapsed() < slow / 2,
+            "answered after {:?}",
+            asked.elapsed()
+        );
+    }
+    assert!(!sending.is_finished(), "the bucket has it already");
+    assert_eq!(sending.join().unwrap().unwrap(), 5);
+    let _ = std::fs::remove_dir_all(&dir);
 }

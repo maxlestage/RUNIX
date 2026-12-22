@@ -160,6 +160,7 @@ fn agent(server: &str) -> Client {
             organisations: Vec::new(),
             profile: Profile {
                 tags: Vec::new(),
+                most: Default::default(),
                 machine: Machine {
                     gpus: 0,
                     name: "builder".into(),

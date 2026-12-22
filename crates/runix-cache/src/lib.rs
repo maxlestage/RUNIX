@@ -221,7 +221,15 @@ pub fn inputs(
         if !globs.is_empty() && !set.is_match(&name) {
             continue;
         }
-        let bytes = fs::read(file).map_err(|e| format!("{name}: {e}"))?;
+        // A link is what it says, as a checkout copies it: it may lead to a folder, to
+        // nothing, or out of the project.
+        let link = file.symlink_metadata().is_ok_and(|m| m.is_symlink());
+        let bytes = if link {
+            fs::read_link(file).map(|to| to.to_string_lossy().into_owned().into_bytes())
+        } else {
+            fs::read(file)
+        }
+        .map_err(|e| format!("{name}: {e}"))?;
         found.insert(name, sha256(&bytes));
     }
     Ok(found)
@@ -546,6 +554,22 @@ mod tests {
         assert_eq!(left.len(), 2, "{left:?}");
         assert!(!left.contains(&"a.json".to_owned()) && !left.contains(&"old.json".to_owned()));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_what_it_says_wherever_it_leads() {
+        let root = temp("links");
+        fs::create_dir_all(root.join("v2")).unwrap();
+        let read = |to: &str| {
+            let _ = fs::remove_file(root.join("latest"));
+            std::os::unix::fs::symlink(to, root.join("latest")).unwrap();
+            inputs(&root, &[root.join("latest")], &[]).unwrap()
+        };
+        let (folder, nothing) = (read("v2"), read("nowhere"));
+        assert_eq!(folder["latest"], sha256(b"v2"));
+        assert_ne!(folder, nothing);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

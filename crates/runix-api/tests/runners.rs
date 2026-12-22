@@ -146,6 +146,7 @@ fn registration(name: &str, capacity: usize, organisations: &[&str]) -> Register
         organisations: organisations.iter().map(|o| (*o).to_owned()).collect(),
         profile: Profile {
             tags: Vec::new(),
+            most: Default::default(),
             machine: Machine {
                 gpus: 0,
                 name: name.into(),
@@ -391,6 +392,8 @@ fn a_job_its_agent_no_longer_runs_is_given_back() {
     assert_eq!(kept.pipeline, once);
     let state = |id: u64| -> PipelineView { get(&server, &format!("/api/v1/pipelines/{id}")) };
 
+    // It has them both.
+    box_.heartbeat(vec![lost, kept], None).unwrap();
     // Its heartbeats list one of them only (it restarted while running the other, say).
     // Twice is not yet enough: a heartbeat may cross the answer that gave a job.
     for _ in 0..2 {

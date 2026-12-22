@@ -8,11 +8,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::inside;
+
 /// Folders never copied when the project is not a Git repository.
 const SKIPPED: [&str; 3] = [".git", "target", ".runix"];
 
 /// Every file under `dir`, recursively, skipping [`SKIPPED`] folders.
 pub fn walk(dir: &Path) -> Vec<PathBuf> {
+    entries(dir, false)
+}
+
+/// As [`walk`], its links too, none of them followed.
+pub(crate) fn walk_with_links(dir: &Path) -> Vec<PathBuf> {
+    entries(dir, true)
+}
+
+fn entries(dir: &Path, links: bool) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return found;
@@ -26,9 +37,9 @@ pub fn walk(dir: &Path) -> Vec<PathBuf> {
         };
         if kind.is_dir() {
             if !SKIPPED.iter().any(|s| entry.file_name() == *s) {
-                found.extend(walk(&path));
+                found.extend(self::entries(&path, links));
             }
-        } else if kind.is_file() {
+        } else if kind.is_file() || links && kind.is_symlink() {
             found.push(path);
         }
     }
@@ -58,7 +69,9 @@ fn git_files(project: &Path) -> Option<Vec<PathBuf>> {
             .filter(|p| !p.is_empty())
             .map(|p| project.join(String::from_utf8_lossy(p).as_ref()))
             // A file deleted but not committed yet is not copied, nor the runs.
-            .filter(|p| p.is_file() && !is_run_output(project, p))
+            .filter(|p| {
+                p.symlink_metadata().is_ok_and(|m| !m.is_dir()) && !is_run_output(project, p)
+            })
             .collect(),
     )
 }
@@ -70,7 +83,7 @@ fn is_run_output(project: &Path, path: &Path) -> bool {
         .any(|dir| path.starts_with(project.join(dir)))
 }
 
-/// The files of the project that a job sees.
+/// The files (and the links) of the project that a job sees.
 pub fn files(project: &Path) -> Vec<PathBuf> {
     git_files(project).unwrap_or_else(|| {
         let mut files = walk(project);
@@ -79,16 +92,53 @@ pub fn files(project: &Path) -> Vec<PathBuf> {
     })
 }
 
-/// Copies the project into `workdir`; returns the number of files copied.
-pub fn copy_project(project: &Path, workdir: &Path) -> std::io::Result<usize> {
+/// Copies the project into `workdir`; the files copied, from there. Through no
+/// link: neither one a step made in the workspace, that would have it write elsewhere on
+/// the machine, nor one of the project, that is copied as the link it is.
+///
+/// One that leads out of the project is copied as the file it leads to when the project
+/// is the folder of who runs it (`runix pipeline run` in a part of a repository); it
+/// stays a link when it was `cloned` by an agent: whoever wrote it is not to have the
+/// files of the agent read.
+pub fn copy_project(project: &Path, workdir: &Path, cloned: bool) -> std::io::Result<Vec<PathBuf>> {
     let files = files(project);
+    let mut copied = Vec::with_capacity(files.len());
     for file in &files {
-        let inside = file.strip_prefix(project).map_err(std::io::Error::other)?;
-        let target = workdir.join(inside);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+        let relative = file.strip_prefix(project).map_err(std::io::Error::other)?;
+        if file.symlink_metadata()?.file_type().is_symlink() {
+            let target = inside::place_of_link(workdir, relative)?;
+            if !link(file, &target, project, cloned)? {
+                continue;
+            }
+        } else {
+            inside::copy(file, &inside::place(workdir, relative)?)?;
         }
-        fs::copy(file, &target)?;
+        copied.push(relative.to_path_buf());
     }
-    Ok(files.len())
+    Ok(copied)
+}
+
+#[cfg(unix)]
+fn link(file: &Path, target: &Path, project: &Path, cloned: bool) -> std::io::Result<bool> {
+    if !cloned
+        && let (Ok(real), Ok(project)) = (fs::canonicalize(file), fs::canonicalize(project))
+        && real.is_file()
+        && !real.starts_with(project)
+    {
+        return inside::copy(&real, target).map(|()| true);
+    }
+    std::os::unix::fs::symlink(fs::read_link(file)?, target).map(|()| true)
+}
+
+/// Where making a link takes a privilege: the file it leads to, when it is one of the
+/// project.
+#[cfg(not(unix))]
+fn link(file: &Path, target: &Path, project: &Path, _: bool) -> std::io::Result<bool> {
+    let (Ok(real), Ok(project)) = (fs::canonicalize(file), fs::canonicalize(project)) else {
+        return Ok(false);
+    };
+    if !real.is_file() || !real.starts_with(project) {
+        return Ok(false);
+    }
+    inside::copy(&real, target).map(|()| true)
 }

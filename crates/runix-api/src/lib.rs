@@ -337,6 +337,9 @@ struct Agent {
     /// row: an orphan at [`ORPHAN_AFTER`].
     unseen: std::collections::HashMap<Task, u32>,
     last_seen: Instant,
+    /// It said it stops: no job is placed on it, nor waits for it, though it is not
+    /// counted as lost before the usual delay (it may only restart).
+    stopped: bool,
     online: bool,
     /// Written to the database.
     stored: bool,
@@ -488,7 +491,7 @@ impl Agent {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Job {
     state: JobState,
     agent_id: Option<String>,
@@ -525,6 +528,8 @@ struct Job {
     queued_at: Option<std::time::Instant>,
     /// Lines received from the agent of the current attempt.
     received: u64,
+    /// Its agent said it runs it (this attempt): it has it, whatever it printed.
+    taken: bool,
     /// Lines typed in its shell (a job run to be debugged) its agent has not taken yet,
     /// and whether nothing more will be.
     typed: Vec<String>,
@@ -578,6 +583,7 @@ fn from_millis(millis: u64) -> SystemTime {
     UNIX_EPOCH + std::time::Duration::from_millis(millis)
 }
 
+#[derive(Clone)]
 struct Pipeline {
     id: u64,
     source: Source,
@@ -729,6 +735,10 @@ struct Inner {
     /// The jobs that get no network, whatever their workflow says: patterns of their ids
     /// (`test*`), as the policies of the server are now.
     offline_jobs: Vec<String>,
+    /// The last write to the database failed: it is away.
+    unwritten: bool,
+    /// When this state was last free to be asked ([`pulse`]).
+    pulse: Option<Instant>,
 }
 
 /// An entry of the shared cache: repository, job, system (`linux`), architecture.
@@ -766,17 +776,20 @@ struct Server {
     inner: Mutex<Inner>,
     db: Option<Db>,
     store: runix_artifacts::Store,
+    /// Held while the store is reconciled (`artifacts check`).
+    checking: Arc<Mutex<()>>,
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
     /// The schedules of `trigger: cron:`, by repository and branch.
     schedules: std::sync::Mutex<cron::Schedules>,
     /// The folders jobs keep, shared between the machines.
-    folders: std::sync::Mutex<folders::Kept>,
+    folders: Arc<std::sync::Mutex<folders::Kept>>,
     /// What is counted as it happens, for `/metrics`.
     metrics: Arc<std::sync::Mutex<observe::Metrics>>,
-    /// The limits per address, and the audit trail when there is no database.
-    guard: std::sync::Mutex<guard::Guard>,
+    /// The limits per address, and the audit trail when there is no database. A node of a
+    /// cluster holds the routes it serves itself to the same ones.
+    guard: Arc<std::sync::Mutex<guard::Guard>>,
     /// Sends the notifications.
     notifier: runix_notifications::Notifier,
     /// The events already told.
@@ -800,9 +813,11 @@ struct Server {
     /// The sign-ins begun at GitHub.
     github: std::sync::Mutex<Vec<github::Pending>>,
     /// The answers of the requests sent with an `Idempotency-Key`.
-    idempotent: std::sync::Mutex<idempotency::Keys>,
-    /// Why the last backup it made of itself failed, if it did.
-    backup_failed: std::sync::Mutex<Option<String>>,
+    idempotent: Arc<std::sync::Mutex<idempotency::Keys>>,
+    /// What it knows of the backups it makes of itself.
+    backups: std::sync::Mutex<backups::Known>,
+    /// Set once this node no longer leads (see [`cluster`]).
+    retired: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type Shared = Arc<Server>;
@@ -852,6 +867,7 @@ pub fn router(config: Config) -> Router {
     };
     routes(Server {
         store: store(&config),
+        checking: Arc::default(),
         registry_files: runix_artifacts::Mirror::new(
             config.data.join("registry"),
             "registry",
@@ -860,7 +876,10 @@ pub fn router(config: Config) -> Router {
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         external: external::Vault::from_env(),
         schedules: Default::default(),
-        folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
+        folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
+            config.data.join("folders.json"),
+            store(&config),
+        ))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
@@ -878,7 +897,8 @@ pub fn router(config: Config) -> Router {
         oidc: Default::default(),
         github: Default::default(),
         idempotent: Default::default(),
-        backup_failed: Default::default(),
+        backups: Default::default(),
+        retired: Default::default(),
         config,
     })
 }
@@ -886,6 +906,16 @@ pub fn router(config: Config) -> Router {
 /// The routes of the API, with the state written through to the database, and reloaded
 /// from it first.
 pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
+    open_with(config, db, Default::default(), Default::default()).await
+}
+
+/// [`open`], with what is remembered already of the addresses of the clients.
+async fn open_with(
+    config: Config,
+    db: Db,
+    guard: Arc<std::sync::Mutex<guard::Guard>>,
+    retired: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Router, runix_db::Error> {
     let mut inner = Inner {
         quotas: config.policy.quotas.clone(),
         ..Inner::default()
@@ -915,6 +945,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             unseen: Default::default(),
             // Seen now: an agent that does not come back is lost after the usual delay.
             last_seen: now,
+            stopped: false,
             online: true,
             stored: true,
             organisations: row.organisations,
@@ -994,12 +1025,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     inner.incidents = db.incidents().await?;
-    let mut named = Vec::new();
-    for (info, stored) in db.tokens().await? {
-        if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
-            named.push(access::Named { info, hash });
-        }
-    }
+    let named = access::loaded(db.tokens().await?);
     let teams = db.teams().await?;
     let projects = db.projects().await?;
     let idempotent = idempotency::loaded(db.idempotent_answers(idempotency::since()).await?);
@@ -1092,6 +1118,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
                 toolchains: row.toolchains.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 received: row.received,
+                taken: false,
                 queued: row.queued_at.map(from_millis),
                 started: row.started_at.map(from_millis),
                 ended: row.ended_at.map(from_millis),
@@ -1125,8 +1152,16 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
             stored: true,
         });
     }
+    // Before what follows: an end decided there is news.
+    let notified = notify::seed(&inner, &config.notify);
+    // What a job that ended decides for those that need it, were the server killed before
+    // it was written: nothing else would.
+    for pipeline in inner.pipelines.iter_mut().filter(|p| !p.done) {
+        settle(pipeline);
+    }
     Ok(routes(Server {
         store: store(&config),
+        checking: Arc::default(),
         registry_files: runix_artifacts::Mirror::new(
             config.data.join("registry"),
             "registry",
@@ -1135,17 +1170,20 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         vault,
         external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),
-        folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
+        folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
+            config.data.join("folders.json"),
+            store(&config),
+        ))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
-        notified: std::sync::Mutex::new(notify::seed(&inner, &config.notify)),
+        notified: std::sync::Mutex::new(notified),
         notices: Default::default(),
         digests: Default::default(),
         config,
         inner: Mutex::new(inner),
         db: Some(db),
         metrics: Default::default(),
-        guard: Default::default(),
+        guard,
         named: std::sync::RwLock::new(named),
         invitations: std::sync::RwLock::new(invited),
         teams: std::sync::RwLock::new(teams),
@@ -1153,9 +1191,35 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         rules: std::sync::RwLock::new(rules),
         oidc: Default::default(),
         github: Default::default(),
-        idempotent: std::sync::Mutex::new(idempotent),
-        backup_failed: Default::default(),
+        idempotent: Arc::new(std::sync::Mutex::new(idempotent)),
+        backups: Default::default(),
+        retired,
     }))
+}
+
+/// How often the state is looked at only to see whether it can be ([`Inner::pulse`]).
+const PULSE: Duration = Duration::from_millis(500);
+
+/// Takes the pulse of the server, as long as it is there.
+fn pulse(server: std::sync::Weak<Server>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        loop {
+            let Some(server) = there(&server) else {
+                break;
+            };
+            server.inner.lock().await.pulse(true);
+            drop(server);
+            tokio::time::sleep(PULSE).await;
+        }
+    });
+}
+
+/// The server, as long as it is there and leads.
+pub(crate) fn there(server: &std::sync::Weak<Server>) -> Option<Shared> {
+    server.upgrade().filter(|s| !s.retired())
 }
 
 fn routes(server: Server) -> Router {
@@ -1165,6 +1229,7 @@ fn routes(server: Server) -> Router {
     notify::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));
+    pulse(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::RENEW, post(renew))
@@ -1172,8 +1237,17 @@ fn routes(server: Server) -> Router {
         .route(protocol::SCHEDULES, get(cron::list))
         .route(protocol::HEARTBEAT, post(heartbeat))
         .route(protocol::NEXT, post(next))
-        .route("/api/v1/agents/jobs/{pipeline}/{job}/lines", post(lines))
-        .route("/api/v1/agents/jobs/{pipeline}/{job}/finish", post(finish))
+        // Of agents that proved who they are. A batch of lines is cut near 1 MB, but one
+        // line may be larger once written in JSON.
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/lines",
+            post(lines).layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
+        )
+        // The files of its artifacts, one by one: a site or a documentation has thousands.
+        .route(
+            "/api/v1/agents/jobs/{pipeline}/{job}/finish",
+            post(finish).layer(axum::extract::DefaultBodyLimit::max(128 << 20)),
+        )
         .route(
             "/api/v1/agents/jobs/{pipeline}/{job}/folders",
             get(folders::find).post(folders::keep),
@@ -1634,6 +1708,15 @@ fn refuse(code: StatusCode, message: impl Into<String>) -> Refusal {
     Refusal(code, message.into())
 }
 
+impl Config {
+    /// Whether it is, by its SHA-256, one of the tokens the server starts with.
+    fn starts_with(&self, given: &[u8; 32]) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| !t.is_empty() && same(&hash(t), given))
+    }
+}
+
 impl Server {
     fn token_ok(&self, token: &str) -> bool {
         self.identity(token).is_some()
@@ -1642,34 +1725,16 @@ impl Server {
     /// Who a token is: an owner for the tokens the server started with, the name and
     /// role of a named token that is neither revoked nor expired, or nobody.
     fn identity(&self, token: &str) -> Option<runix_auth::Identity> {
-        let given = hash(token);
-        if self
-            .config
-            .tokens
-            .iter()
-            .any(|t| !t.is_empty() && same(&hash(t), &given))
-        {
+        self.holder(&hash(token))
+    }
+
+    /// Who holds the token of that SHA-256, as [`Server::identity`] says.
+    fn holder(&self, given: &[u8; 32]) -> Option<runix_auth::Identity> {
+        if self.config.starts_with(given) {
             return Some(runix_auth::Identity::server());
         }
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let named = self.named.read().ok()?;
-        // Every token is compared, so the time taken says nothing of which matched.
-        let mut found = None;
-        for t in named.iter() {
-            if same(&t.hash, &given) {
-                found = Some(&t.info);
-            }
-        }
-        let info = found.filter(|info| info.active(now))?;
-        let (role, projects) = self.held(info)?;
-        Some(runix_auth::Identity {
-            name: info.name.clone(),
-            role,
-            projects,
-            team: info.team.clone(),
-        })
+        access::holder(&named, &self.teams.read().ok()?, given)
     }
 
     /// The role of a named token and the projects it holds for: those of its team, whatever
@@ -1678,16 +1743,7 @@ impl Server {
         &self,
         info: &runix_auth::TokenInfo,
     ) -> Option<(runix_auth::Role, Vec<String>)> {
-        match &info.team {
-            None => Some((info.role, info.projects.clone())),
-            Some(name) => self
-                .teams
-                .read()
-                .ok()?
-                .iter()
-                .find(|t| t.name == *name)
-                .map(|t| (t.role, t.projects.clone())),
-        }
+        access::held(&self.teams.read().ok()?, info)
     }
 
     /// A person or a tool with a token of the server.
@@ -1790,8 +1846,43 @@ impl Server {
         self.trace(inner);
         notify::notify(self, inner);
         let Some(db) = &self.db else { return };
+        let failed = self.write(db, inner).await;
+        // The database is away: what comes next is not kept either, and is not said to be.
+        inner.unwritten = failed.as_ref().is_some_and(runix_db::away) || self.retired();
+        if let Some(e) = failed {
+            tracing::error!("database write failed, retried at the next request: {e}");
+        }
+    }
+
+    /// Whether what memory says of a job is kept: written to the database, when there is
+    /// one that answers. An agent told that its report was received forgets it.
+    fn kept(&self, inner: &Inner, task: Task) -> bool {
+        if self.db.is_none() || !(inner.unwritten || self.retired()) {
+            return true;
+        }
+        inner
+            .pipelines
+            .iter()
+            .find(|p| p.id == task.pipeline)
+            .and_then(|p| p.jobs.get(task.job))
+            .is_some_and(|j| j.saved_lines == j.log.len() && j.saved.as_ref() == Some(&j.row()))
+    }
+
+    /// Another node may lead: this state is of the past, nothing of it is written, and
+    /// what it still had open ends.
+    fn retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Writes what changed; what the last write that failed said. The first one the
+    /// database does not answer ends it: the others would wait as long, one by one, and
+    /// every request with them.
+    async fn write(&self, db: &Db, inner: &mut Inner) -> Option<runix_db::Error> {
         let mut failed = None;
         for agent in &mut inner.agents {
+            if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
+                return failed;
+            }
             if !agent.stored {
                 match db.save_agent(&agent.row()).await {
                     Ok(()) => agent.stored = true,
@@ -1800,6 +1891,9 @@ impl Server {
             }
         }
         for pipeline in &mut inner.pipelines {
+            if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
+                return failed;
+            }
             if !pipeline.stored {
                 let rows: Vec<JobRow> = pipeline.jobs.iter().map(Job::row).collect();
                 match db.add_pipeline(&pipeline.row(), &rows).await {
@@ -1815,22 +1909,58 @@ impl Server {
                     }
                 }
             }
+            // The jobs that changed, and their lines: all written, or none.
+            let rows: Vec<(usize, Option<JobRow>)> = pipeline
+                .jobs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, job)| {
+                    let now = Some(job.row());
+                    let row = (job.saved != now).then_some(now).flatten();
+                    (row.is_some() || job.log.len() > job.saved_lines).then_some((index, row))
+                })
+                .collect();
+            let changes: Vec<runix_db::JobChange> = rows
+                .into_iter()
+                .map(|(index, row)| {
+                    let job = &pipeline.jobs[index];
+                    runix_db::JobChange {
+                        index,
+                        id: &pipeline.plan.jobs[index].id,
+                        row,
+                        first: job.saved_lines,
+                        lines: &job.log[job.saved_lines..],
+                    }
+                })
+                .collect();
+            let mut written = Vec::new();
+            if !changes.is_empty() {
+                match db.save_jobs(pipeline.id, &changes).await {
+                    Ok(()) => written = changes.into_iter().map(|c| (c.index, c.row)).collect(),
+                    Err(e) if runix_db::away(&e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                    // One of them is refused as it is: the others are written without it.
+                    Err(_) => {
+                        for change in changes {
+                            match db
+                                .save_jobs(pipeline.id, std::slice::from_ref(&change))
+                                .await
+                            {
+                                Ok(()) => written.push((change.index, change.row)),
+                                Err(e) => failed = Some(e),
+                            }
+                        }
+                    }
+                }
+            }
+            for (index, row) in written {
+                let job = &mut pipeline.jobs[index];
+                job.saved = row.or(job.saved.take());
+                job.saved_lines = job.log.len();
+            }
             for (index, job) in pipeline.jobs.iter_mut().enumerate() {
-                let now = job.row();
-                if job.saved.as_ref() != Some(&now) {
-                    let id = &pipeline.plan.jobs[index].id;
-                    match db.save_job(pipeline.id, index, id, &now).await {
-                        Ok(()) => job.saved = Some(now),
-                        Err(e) => failed = Some(e),
-                    }
-                }
-                if job.log.len() > job.saved_lines {
-                    let new = &job.log[job.saved_lines..];
-                    match db.add_lines(pipeline.id, index, job.saved_lines, new).await {
-                        Ok(()) => job.saved_lines = job.log.len(),
-                        Err(e) => failed = Some(e),
-                    }
-                }
                 // A job that ended, its lines all written: its log is kept compressed.
                 if matches!(job.state, JobState::Done(_))
                     && job.saved_lines == job.log.len()
@@ -1846,7 +1976,7 @@ impl Server {
                 }
             }
         }
-        if inner.deploys_changed {
+        if inner.deploys_changed && !failed.as_ref().is_some_and(runix_db::away) {
             let mut ok = true;
             for env in &inner.environments {
                 if let Err(e) = db.save_environment(env).await {
@@ -1868,9 +1998,7 @@ impl Server {
             }
             inner.deploys_changed = !ok;
         }
-        if let Some(e) = failed {
-            tracing::error!("database write failed, retried at the next request: {e}");
-        }
+        failed
     }
 }
 
@@ -1910,6 +2038,7 @@ impl Inner {
                 // A machine cut off by a fault of the lab: nothing it says is heard.
                 if !self.unheard(i) {
                     self.agents[i].last_seen = Instant::now();
+                    self.agents[i].stopped = false;
                     if !self.agents[i].online {
                         self.agents[i].note("back online");
                         self.agents[i].online_since = Some(epoch_millis(SystemTime::now()));
@@ -1946,7 +2075,27 @@ impl Inner {
 
     /// Agents that stopped answering are lost: their jobs go back to the queue when
     /// their retry allows it, and fail otherwise.
+    /// The time the server itself could not be asked (a database that does not answer, a
+    /// machine that slept) is not a silence of its agents, whose heartbeats waited: it is
+    /// taken off. `beats`: from now on, its pulse is taken every [`PULSE`].
+    fn pulse(&mut self, beats: bool) {
+        let now = Instant::now();
+        let Some(last) = self.pulse.replace(now) else {
+            if !beats {
+                self.pulse = None;
+            }
+            return;
+        };
+        let late = now.duration_since(last);
+        if late > 4 * PULSE {
+            for agent in self.agents.iter_mut().filter(|a| a.online) {
+                agent.last_seen = (agent.last_seen + late).min(now);
+            }
+        }
+    }
+
     fn sweep(&mut self, offline_after: Duration) {
+        self.pulse(false);
         let now = Instant::now();
         let mut lost = Vec::new();
         for agent in &mut self.agents {
@@ -2042,6 +2191,35 @@ impl Inner {
             orphans.len()
         ));
         for task in orphans {
+            // Neither a line nor a word of this attempt was ever received: the answer that gave it was
+            // lost on the way (a server killed as it answered). Not the fault of the job,
+            // which goes back to the queue whatever its retry; not for ever, were it to
+            // end its agent each time before a word.
+            if let Some(pipeline) = self.pipeline(task.pipeline) {
+                let most = pipeline.plan.jobs[task.job]
+                    .retry
+                    .as_ref()
+                    .map_or(0, |r| r.max);
+                let job = &mut pipeline.jobs[task.job];
+                if job.state == JobState::Running
+                    && job.received == 0
+                    && !job.taken
+                    && job.attempts <= most + UNHEARD_OF
+                {
+                    job.state = JobState::Queued;
+                    job.agent = None;
+                    job.agent_id = None;
+                    job.queued_at = Some(Instant::now());
+                    job.queued = Some(SystemTime::now());
+                    job.started = None;
+                    job.log.push(Line::now(
+                        Stream::Runix,
+                        format!("agent {name} never started it: the job goes back to the queue"),
+                    ));
+                    settle(pipeline);
+                    continue;
+                }
+            }
             self.give_back(
                 task,
                 &format!("agent {name} no longer runs it (it restarted, or lost it)"),
@@ -2068,7 +2246,7 @@ impl Inner {
                     (
                         Slot {
                             profile: &a.profile,
-                            online: a.online && !out,
+                            online: a.online && !a.stopped && !out,
                             running: a.running.len(),
                             capacity: a.capacity,
                         },
@@ -2386,7 +2564,7 @@ async fn register(
 ) -> Response {
     // Bound to the certificate it registers with, when it presents one.
     let certificate = tls::certificate(&headers);
-    match server.identity(&request.token) {
+    let who = match server.identity(&request.token) {
         None => {
             return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
         }
@@ -2400,8 +2578,8 @@ async fn register(
             )
             .into_response();
         }
-        Some(_) => {}
-    }
+        Some(who) => who,
+    };
     let mut organisations = Vec::new();
     for o in &request.organisations {
         let o = o.trim().to_ascii_lowercase();
@@ -2438,6 +2616,9 @@ async fn register(
         }
     }
     projects.sort();
+    if let Err(refusal) = access::may_reserve(&who, &organisations, &projects) {
+        return refusal.into_response();
+    }
     // Its tags, as its owner gave them: each once.
     let mut request = request;
     request.profile.tags = match runix_runner_agent::tags(&request.profile.tags) {
@@ -2464,6 +2645,7 @@ async fn register(
         running: Vec::new(),
         unseen: Default::default(),
         last_seen: Instant::now(),
+        stopped: false,
         online: true,
         stored: false,
         organisations,
@@ -2498,6 +2680,9 @@ async fn register(
 /// How many heartbeats in a row may leave out a job given to an agent before it is an
 /// orphan: one may cross the answer that gave it the job.
 const ORPHAN_AFTER: u32 = 3;
+
+/// How many times a job is given again though no agent ever said a word of it.
+const UNHEARD_OF: u32 = 3;
 
 /// Every how many seconds the agents renew their secret: 0 for never.
 fn renew_every(policy: &Policy) -> u64 {
@@ -2555,6 +2740,14 @@ async fn heartbeat(
                 at: line.at.or_else(|| Some(protocol::now_millis())),
                 ..line
             }));
+            inner.agents[me].stopped = beat.stopping;
+            for task in &beat.running {
+                if inner.agents[me].running.contains(task)
+                    && let Some(p) = inner.pipeline(task.pipeline)
+                {
+                    p.jobs[task.job].taken = true;
+                }
+            }
             // The jobs given to it that it no longer runs: orphans, given back.
             inner.orphans(me, &beat.running);
             server.persist(&mut inner).await;
@@ -2572,7 +2765,13 @@ async fn heartbeat(
                         .is_some_and(|j| matches!(j.state, JobState::Done(Status::Cancelled(_))))
                 })
                 .collect();
-            Json(protocol::Beat { cancel }).into_response()
+            let agent = &inner.agents[me];
+            let lost = beat
+                .running
+                .into_iter()
+                .filter(|t| !agent.running.contains(t))
+                .collect();
+            Json(protocol::Beat { cancel, lost }).into_response()
         }
         Err(refusal) => refusal.into_response(),
     }
@@ -2616,7 +2815,7 @@ async fn next(
             let a = &inner.agents[i];
             Slot {
                 profile: &a.profile,
-                online: a.online,
+                online: a.online && !a.stopped,
                 running: a.running.len(),
                 capacity: a.capacity,
             }
@@ -2774,6 +2973,7 @@ async fn next(
                     job.agent_id = Some(agent.id.clone());
                     job.attempts += 1;
                     job.received = 0;
+                    job.taken = false;
                     job.started = Some(SystemTime::now());
                     if let Ok(mut m) = server.metrics.lock() {
                         m.placements += 1;
@@ -2870,6 +3070,19 @@ async fn next(
                     );
                     let agent = agent.name.clone();
                     server.persist(inner).await;
+                    // Not written: another node, or this one started again, would hand it
+                    // out a second time. Nobody has it: it stays in the queue.
+                    if !server.kept(inner, task) {
+                        inner.agents[me].running.retain(|t| *t != task);
+                        let job = &mut inner.pipelines[p].jobs[i];
+                        job.state = JobState::Queued;
+                        job.agent = None;
+                        job.agent_id = None;
+                        job.attempts -= 1;
+                        job.started = None;
+                        job.queued_at = Some(Instant::now());
+                        return away();
+                    }
                     // The dynamic secrets: issued by Vault for it, without holding the
                     // server meanwhile.
                     let assignment = if issued.is_empty() {
@@ -3052,7 +3265,10 @@ async fn lines(
             return StatusCode::NO_CONTENT.into_response();
         }
         Ok(Report::Running(_)) => {}
-        Ok(Report::Again) => return StatusCode::NO_CONTENT.into_response(),
+        Ok(Report::Again) => {
+            server.persist(&mut inner).await;
+            return received(&server, &inner, task);
+        }
         Err(refusal) => return refusal.into_response(),
     }
     if let Some(p) = inner.pipeline(pipeline) {
@@ -3083,7 +3299,30 @@ async fn lines(
         }
     }
     server.persist(&mut inner).await;
-    StatusCode::NO_CONTENT.into_response()
+    received(&server, &inner, task)
+}
+
+/// The answer to a report received: `204` once it is kept, or else `503`: the agent keeps
+/// it, and sends it again (it counts once).
+fn received(server: &Server, inner: &Inner, task: Task) -> Response {
+    if server.kept(inner, task) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        away()
+    }
+}
+
+/// What is asked cannot be kept: the database does not answer.
+pub(crate) fn away() -> Response {
+    let mut response = refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the database does not answer: nothing can be kept now, to be asked again",
+    )
+    .into_response();
+    response
+        .headers_mut()
+        .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+    response
 }
 
 async fn finish(
@@ -3098,7 +3337,20 @@ async fn finish(
     }): Json<Finish>,
 ) -> Response {
     let task = Task { pipeline, job };
-    // The hashes the policy asks for, from the bytes the server holds: before the lock,
+    // Only for the job of the agent that says so: what follows reads the files it names.
+    {
+        let mut inner = server.inner.lock().await;
+        match running_on(&mut inner, &headers, task, attempt) {
+            Ok(Report::Running(_)) => {}
+            // Received already: its answer was lost on the way, or it was not written.
+            Ok(Report::Again) => {
+                server.persist(&mut inner).await;
+                return received(&server, &inner, task);
+            }
+            Err(refusal) => return refusal.into_response(),
+        }
+    }
+    // The hashes the policy asks for, from the bytes the server holds: without the lock,
     // a large file takes time.
     let hashed = artifacts::hash(&server, &artifacts).await;
     let mut inner = server.inner.lock().await;
@@ -3108,8 +3360,11 @@ async fn finish(
             return StatusCode::NO_CONTENT.into_response();
         }
         Ok(Report::Running(me)) => me,
-        // Received already: its answer was lost on the way.
-        Ok(Report::Again) => return StatusCode::NO_CONTENT.into_response(),
+        // Received meanwhile: sent twice at once.
+        Ok(Report::Again) => {
+            server.persist(&mut inner).await;
+            return received(&server, &inner, task);
+        }
         Err(refusal) => return refusal.into_response(),
     };
     inner.agents[me].running.retain(|t| *t != task);
@@ -3121,7 +3376,7 @@ async fn finish(
             .log
             .push(Line::now(Stream::Runix, "the agent stopped it"));
         server.persist(&mut inner).await;
-        return StatusCode::NO_CONTENT.into_response();
+        return received(&server, &inner, task);
     }
     // An agent ran the job: only a result of a job that ran is accepted from it. A
     // simulated agent never reports a real success: what it passes is simulated.
@@ -3293,7 +3548,7 @@ async fn finish(
         settle(p);
         if let Some(passed) = outcome {
             inner.history.record_outcome(key.clone(), passed);
-            if let Some(db) = &server.db {
+            if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
                 let row = runix_db::OutcomeRow {
                     repository: key.repository.clone(),
                     pipeline: key.pipeline.clone(),
@@ -3306,7 +3561,7 @@ async fn finish(
             }
         }
         if let (Some(entry), Some(key)) = (shared, shared_key) {
-            if let Some(db) = &server.db {
+            if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
                 let row = runix_db::SharedCacheRow {
                     repository: key.0.clone(),
                     job: key.1.clone(),
@@ -3337,7 +3592,7 @@ async fn finish(
             let machine = inner.agents[me].name.clone();
             let now = SystemTime::now();
             inner.history.record_cache(key.clone(), &machine, now);
-            if let Some(db) = &server.db {
+            if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
                 let row = runix_db::CacheRow {
                     repository: key.repository.clone(),
                     pipeline: key.pipeline.clone(),
@@ -3353,7 +3608,7 @@ async fn finish(
         if let Some(took) = took {
             let machine = inner.agents[me].name.clone();
             inner.history.record(key.clone(), &machine, took);
-            if let Some(db) = &server.db {
+            if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
                 let run = runix_db::DurationRow {
                     repository: key.repository,
                     pipeline: key.pipeline,
@@ -3370,7 +3625,7 @@ async fn finish(
     // A deployment whose pipeline ended: succeeded, or failed (and rolled back).
     deploys::progress(&mut inner);
     server.persist(&mut inner).await;
-    let mut response = StatusCode::NO_CONTENT.into_response();
+    let mut response = received(&server, &inner, task);
     response
         .extensions_mut()
         .insert(guard::AgentActions { agent, actions });
@@ -3877,7 +4132,7 @@ async fn notifications(
     inner.explain();
     server.persist(&mut inner).await;
     drop(inner);
-    Json(notify::noticed(&server, Some(&who), asked.event.as_deref())).into_response()
+    Json(notify::noticed(&server, &who, asked.event.as_deref())).into_response()
 }
 
 async fn pipelines(
@@ -4165,19 +4420,26 @@ impl LogText {
 const FOLLOW_EVERY: Duration = Duration::from_millis(200);
 
 /// The log of a job as it is written: its lines so far, then each new one, until the
-/// job is done (or its pipeline is no more, or the one who follows it goes away).
-fn follow(server: Shared, id: u64, job: usize, how: Rendering) -> Response {
+/// job is done (or its pipeline is no more, or the one who follows it goes away, or no
+/// longer has a valid token that reaches it).
+fn follow(
+    server: Shared,
+    mut holder: access::Holder,
+    id: u64,
+    job: usize,
+    how: Rendering,
+) -> Response {
     let (reader, mut writer) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut sent = 0;
-        loop {
+        while let Some(who) = holder.now(&server) {
             let (text, done) = {
                 let inner = server.inner.lock().await;
                 let Some(j) = inner
                     .pipelines
                     .iter()
-                    .find(|p| p.id == id)
+                    .find(|p| p.id == id && who.covers(&p.source.repository))
                     .and_then(|p| p.jobs.get(job))
                 else {
                     break;
@@ -4223,9 +4485,10 @@ async fn log(
     Path((id, job)): Path<(u64, usize)>,
     Query(asked): Query<LogText>,
 ) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
+    let holder = match access::Holder::of(&server, &headers) {
+        Ok(holder) => holder,
+        Err(refusal) => return refusal.into_response(),
+    };
     let mut inner = server.inner.lock().await;
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
@@ -4236,7 +4499,7 @@ async fn log(
     };
     if asked.follow {
         drop(inner);
-        return follow(server.clone(), id, job, how);
+        return follow(server.clone(), holder, id, job, how);
     }
     (
         [(axum::http::header::CONTENT_TYPE, log_type(how))],

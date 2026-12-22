@@ -19,8 +19,21 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
-/// An archive of folders as the server writes it down in `folders.json`.
-fn entry(repository: &str, branch: &str, job: &str, key: &str, size: u64, used: u64) -> Value {
+/// An archive of folders as the server writes it down in `folders.json`, the list of its
+/// pieces in its store.
+fn entry(
+    store: &runix_artifacts::Store,
+    repository: &str,
+    branch: &str,
+    job: &str,
+    key: &str,
+    size: u64,
+    used: u64,
+) -> Value {
+    let piece = runix_artifacts::sha256_of_bytes(key.as_bytes());
+    let list = json!([{ "name": key, "sha256": piece, "size": size }]).to_string();
+    let sha256 = runix_artifacts::sha256_of_bytes(list.as_bytes());
+    store.put(&sha256, list.as_bytes()).unwrap();
     json!({
         "repository": repository,
         "platform": "linux-x86_64",
@@ -30,13 +43,13 @@ fn entry(repository: &str, branch: &str, job: &str, key: &str, size: u64, used: 
             "key": key,
             "files": { "Cargo.lock": "absent" },
             "directories": ["target"],
-            "sha256": format!("{:0>64}", key),
+            "sha256": sha256,
             "size": size,
             "machine": "build-1",
         },
         "at": used,
         "used": used,
-        "encrypted": true,
+        "pieced": true,
     })
 }
 
@@ -46,8 +59,10 @@ fn server() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
+    let store = runix_artifacts::Store::new(data.join("artifacts"));
     let kept = json!([
         entry(
+            &store,
             ACME,
             "main",
             "build",
@@ -56,6 +71,7 @@ fn server() -> String {
             now - 60_000
         ),
         entry(
+            &store,
             ACME,
             "main",
             "test",
@@ -64,6 +80,7 @@ fn server() -> String {
             now - 120_000
         ),
         entry(
+            &store,
             ACME,
             "feature",
             "build",
@@ -71,7 +88,15 @@ fn server() -> String {
             40_000_000,
             now - 7_200_000
         ),
-        entry(OTHER, "main", "build", "4444444444444444", 512, now - 3_000),
+        entry(
+            &store,
+            OTHER,
+            "main",
+            "build",
+            "4444444444444444",
+            512,
+            now - 3_000
+        ),
     ]);
     std::fs::write(
         data.join("folders.json"),

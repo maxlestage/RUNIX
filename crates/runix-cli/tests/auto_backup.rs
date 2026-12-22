@@ -228,5 +228,38 @@ fn a_server_backs_itself_up_and_says_when_it_cannot() {
     get(&address, "/api/v1/health");
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(backups(&kept), names);
+    drop(_server);
+
+    // The newest dated in the future (made while the clock was ahead) postpones nothing:
+    // one is made now, and that one is left alone.
+    for name in &names {
+        std::fs::remove_dir_all(kept.join(name)).unwrap();
+    }
+    let ahead = "runix-20990101T000000Z";
+    std::fs::create_dir(kept.join(ahead)).unwrap();
+    let (_server, _) = start(
+        &first.url,
+        &data,
+        &[
+            "--backup-dir",
+            &kept_text,
+            "--backup-every",
+            "24h",
+            "--backup-keep",
+            "1",
+        ],
+    );
+    let made = until("no backup", || {
+        (backups(&kept).len() == 2).then(|| backups(&kept))
+    });
+    assert_eq!(made[1], ahead);
+    // Kept, though the other is dated after it: `--backup-keep 1` counts it alone.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(backups(&kept), made);
+    // Its checksums gone, it is a backup partly deleted, not one of an older RUNIX.
+    std::fs::remove_file(kept.join(&made[0]).join("SHA256SUMS")).unwrap();
+    let input = kept.join(&made[0]);
+    let (ok, said) = runix(&["restore", "--check", "--input", input.to_str().unwrap()]);
+    assert!(!ok && said.contains("SHA256SUMS: missing"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }

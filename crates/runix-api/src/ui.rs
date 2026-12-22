@@ -27,7 +27,10 @@ const COOKIE: &str = "runix_session";
 pub(crate) struct Session {
     secret: [u8; 32],
     until: Instant,
-    /// The token it was opened with.
+    /// The SHA-256 of the token it was opened with: it ends with it. None when it was
+    /// opened with an identity provider.
+    token: Option<[u8; 32]>,
+    /// Who opened it.
     who: runix_auth::Identity,
 }
 
@@ -159,20 +162,33 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Whether the request comes with a valid session.
-pub(crate) fn signed_in(inner: &mut Inner, headers: &HeaderMap) -> bool {
-    session(inner, headers).is_some()
+pub(crate) fn signed_in(server: &crate::Server, inner: &mut Inner, headers: &HeaderMap) -> bool {
+    session(server, inner, headers).is_some()
 }
 
-/// Who the session of the request was opened by, if it is open.
-pub(crate) fn session(inner: &mut Inner, headers: &HeaderMap) -> Option<runix_auth::Identity> {
+/// Who the session of the request was opened by, if it is open. The token it was opened
+/// with is asked again each time: revoked, expired or its team removed, the session ends
+/// with it.
+pub(crate) fn session(
+    server: &crate::Server,
+    inner: &mut Inner,
+    headers: &HeaderMap,
+) -> Option<runix_auth::Identity> {
     let now = Instant::now();
     inner.sessions.retain(|s| s.until > now);
     let given = hash(cookie(headers)?);
-    inner
+    let at = inner
         .sessions
         .iter()
-        .find(|s| same(&s.secret, &given))
-        .map(|s| s.who.clone())
+        .position(|s| same(&s.secret, &given))?;
+    let Some(token) = &inner.sessions[at].token else {
+        return Some(inner.sessions[at].who.clone());
+    };
+    let who = server.holder(token);
+    if who.is_none() {
+        inner.sessions.remove(at);
+    }
+    who
 }
 
 /// The sessions opened with a token that was revoked end.
@@ -216,14 +232,16 @@ pub(crate) struct Login {
     token: String,
 }
 
-/// A session opened for `who`, its cookie set on the way to the overview. Come back from
-/// an identity provider (`from_elsewhere`), on a page that goes on by itself rather
-/// than a redirection: the navigation began on another site, and the cookie
-/// (`SameSite=Strict`) is sent only from the next page on.
+/// A session opened for `who` (with `token`, by its SHA-256, if it was with one), its
+/// cookie set on the way to the overview. Come back from an identity provider
+/// (`from_elsewhere`), on a page that goes on by itself rather than a redirection: the
+/// navigation began on another site, and the cookie (`SameSite=Strict`) is sent only from
+/// the next page on.
 pub(crate) async fn open_session(
     server: &Shared,
     headers: &HeaderMap,
     who: runix_auth::Identity,
+    token: Option<[u8; 32]>,
     from_elsewhere: bool,
 ) -> Response {
     let name = who.name.clone();
@@ -237,6 +255,7 @@ pub(crate) async fn open_session(
     server.inner.lock().await.sessions.push(Session {
         secret: hash(&value),
         until: Instant::now() + SESSION,
+        token,
         who,
     });
     // Secure when the server is reached over HTTPS through a proxy.
@@ -284,7 +303,7 @@ pub(crate) async fn login(
             "This token is not valid here.",
         );
     };
-    open_session(&server, &headers, who, false).await
+    open_session(&server, &headers, who, Some(hash(&form.token)), false).await
 }
 
 pub(crate) async fn logout(State(server): State<Shared>, headers: HeaderMap) -> Response {
@@ -360,7 +379,7 @@ pub(crate) async fn download(
     headers: HeaderMap,
     Path((pipeline, job, name, path)): Path<(u64, usize, String, String)>,
 ) -> Response {
-    if !signed_in(&mut *server.inner.lock().await, &headers) {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
         return to_login();
     }
     crate::artifacts::download(&server, &headers, pipeline, job, &name, &path).await
@@ -396,10 +415,9 @@ pub(crate) async fn notifications(
     Query(asked): Query<crate::EventQuery>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
-    let who = session(&mut inner, &headers);
+    };
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist(&mut inner).await;
@@ -408,7 +426,7 @@ pub(crate) async fn notifications(
         .event
         .as_deref()
         .filter(|e| runix_notifications::EVENTS.contains(e));
-    let all = crate::notify::noticed(&server, who.as_ref(), None);
+    let all = crate::notify::noticed(&server, &who, None);
     let mut body = format!(
         "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Notifications</h1><p class=\"sub\">What the server noticed, the newest first (the last {} are kept): what it tells its channels, if it has any.</p>",
         crate::notify::NOTICES
@@ -469,7 +487,7 @@ pub(crate) async fn notifications(
 /// The releases, the latest first.
 pub(crate) async fn releases(State(server): State<Shared>, headers: HeaderMap) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let mut body = String::from(
@@ -507,7 +525,7 @@ pub(crate) async fn release(
     Path(version): Path<String>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let Some(r) = inner
@@ -624,7 +642,7 @@ pub(crate) async fn release_sums(
     Path(version): Path<String>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     match inner.releases.iter().find(|r| r.version == version) {
@@ -643,7 +661,7 @@ pub(crate) async fn release_change(
     headers: HeaderMap,
     Path((version, action)): Path<(String, String)>,
 ) -> Response {
-    if !signed_in(&mut *server.inner.lock().await, &headers) {
+    if !signed_in(&server, &mut *server.inner.lock().await, &headers) {
         return to_login();
     }
     let publish = match action.as_str() {
@@ -665,7 +683,7 @@ pub(crate) async fn release_change(
 pub(crate) async fn environments(State(server): State<Shared>, headers: HeaderMap) -> Response {
     use runix_deploy::{DeploymentState as S, Kind};
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let mut body = String::from(
@@ -781,7 +799,7 @@ pub(crate) async fn deployment_decide(
     Path((id, action)): Path<(u64, String)>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let approve = match action.as_str() {
@@ -808,7 +826,7 @@ pub(crate) async fn tests(
     axum::extract::Query(filter): axum::extract::Query<crate::tests::Filter>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let report = crate::tests::report(&inner, &filter, 8);
@@ -1109,23 +1127,23 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     // What is wrong now, by the rules of the alerts (they read the state themselves).
     let alerts = crate::observe::evaluate(&server).await;
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    // A session of a token limited to some projects sees their pipelines only. Who it is
+    // is asked once: the token may end while the page is made.
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
+    };
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist(&mut inner).await;
-    // A session of a token limited to some projects sees their pipelines only.
-    let who = session(&mut inner, &headers);
     let views: Vec<PipelineView> = inner
         .pipelines
         .iter()
         .rev()
-        .filter(|p| who.as_ref().is_none_or(|w| w.covers(&p.source.repository)))
+        .filter(|p| who.covers(&p.source.repository))
         .map(view)
         .collect();
     // The agents belong to every project: not shown to a token limited to some.
-    let everything = who.as_ref().is_none_or(|w| w.projects.is_empty());
+    let everything = who.projects.is_empty();
     let mut body = String::from("<h1>Pipelines</h1>");
     let agents = inner.agents.len();
     if everything {
@@ -1158,7 +1176,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     let times: Vec<Duration> = inner
         .pipelines
         .iter()
-        .filter(|p| who.as_ref().is_none_or(|w| w.covers(&p.source.repository)))
+        .filter(|p| who.covers(&p.source.repository))
         .filter(|p| {
             matches!(
                 view(p).outcome,
@@ -1343,10 +1361,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         body.push_str("</ul>");
     }
     // Its own log, for those who run it.
-    if who
-        .as_ref()
-        .is_none_or(|w| w.role.can(runix_auth::Permission::Admin))
-    {
+    if who.role.can(runix_auth::Permission::Admin) {
         body.push_str("<p class=\"sub\"><a href=\"/system\">The log of the server</a></p>");
     }
     let running = views.iter().any(|v| v.outcome.is_none());
@@ -1479,7 +1494,7 @@ pub(crate) async fn pipeline(
     Path(id): Path<u64>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     inner.sweep(server.config.offline_after);
@@ -1629,10 +1644,10 @@ pub(crate) async fn replay(
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> Response {
-    if !signed_in(&mut *server.inner.lock().await, &headers) {
+    let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
         return to_login();
-    }
-    match crate::replay::start(&server, id).await {
+    };
+    match crate::replay::start(&server, id, &who).await {
         Some((new, _)) => Redirect::to(&format!("/pipelines/{new}")).into_response(),
         None => not_found("No such pipeline"),
     }
@@ -1646,7 +1661,7 @@ pub(crate) async fn approve(
 ) -> Response {
     {
         let mut inner = server.inner.lock().await;
-        if !signed_in(&mut inner, &headers) {
+        if !signed_in(&server, &mut inner, &headers) {
             return to_login();
         }
     }
@@ -1663,7 +1678,7 @@ pub(crate) async fn retry(
     Path((id, index)): Path<(u64, usize)>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let Some(pipeline) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
@@ -1900,7 +1915,7 @@ pub(crate) async fn log_text(
     Query(asked): Query<crate::LogText>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let Some(job) = inner
@@ -1939,7 +1954,7 @@ pub(crate) async fn pipeline_log_text(
     Query(asked): Query<crate::LogText>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
@@ -1995,7 +2010,7 @@ fn numbered(body: &mut String, lines: &[runix_runner::protocol::Line]) {
 /// The log of the server itself: its own events, the newest last.
 pub(crate) async fn system(State(server): State<Shared>, headers: HeaderMap) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     drop(inner);
@@ -2034,7 +2049,7 @@ pub(crate) async fn agent(
     Path(name): Path<String>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let Some(a) = inner
@@ -2095,7 +2110,7 @@ pub(crate) async fn job(
     Query(query): Query<LogQuery>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    if !signed_in(&server, &mut inner, &headers) {
         return to_login();
     }
     let Some(p) = inner.pipelines.iter().find(|p| p.id == id) else {
@@ -2685,9 +2700,10 @@ pub(crate) async fn analytics(
     Query(asked): Query<Period>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&mut inner, &headers) {
+    // A session of a token limited to some projects counts their pipelines only.
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
+    };
     // The agents not heard from are offline from when they were last heard from.
     inner.sweep(server.config.offline_after);
     let days = match asked.since.as_deref().filter(|s| !s.is_empty()) {
@@ -2708,15 +2724,13 @@ pub(crate) async fn analytics(
             }
         },
     };
-    // A session of a token limited to some projects counts their pipelines only.
-    let who = session(&mut inner, &headers);
     let today = now_ms() / 86_400_000;
     let first = today + 1 - days;
     let mut by_day: Vec<Day> = (0..days).map(|_| Day::default()).collect();
     for p in inner
         .pipelines
         .iter()
-        .filter(|p| who.as_ref().is_none_or(|w| w.covers(&p.source.repository)))
+        .filter(|p| who.covers(&p.source.repository))
     {
         let started = p
             .jobs
@@ -2777,7 +2791,7 @@ pub(crate) async fn analytics(
         }
     }
     // The releases and deployments belong to every project: for whoever sees them all.
-    let everything = who.as_ref().is_none_or(|w| w.projects.is_empty());
+    let everything = who.projects.is_empty();
     if everything {
         let count = by_day.len();
         let on = |seconds: u64| {

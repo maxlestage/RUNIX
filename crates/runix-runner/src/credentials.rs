@@ -59,6 +59,9 @@ impl fmt::Debug for GitCredential {
 pub struct Prepared {
     environment: Vec<(String, String)>,
     dir: Option<PathBuf>,
+    /// What tells the next agent to remove the folder, if this one is killed meanwhile:
+    /// dropped after it.
+    _marker: Option<runix_executor::leftovers::Marker>,
 }
 
 impl Prepared {
@@ -112,6 +115,7 @@ impl GitCredential {
             return Ok(Prepared {
                 environment: self.environment(),
                 dir: None,
+                _marker: None,
             });
         };
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -119,11 +123,19 @@ impl GitCredential {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or_default();
-        let dir = std::env::temp_dir().join(format!(
+        let name = format!(
             "runix-ssh-{}-{nanos}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        );
+        let dir = std::env::temp_dir().join(&name);
+        // Before the key is there: a job that comes later could read it.
+        let marker = runix_executor::leftovers::Left {
+            temporary: vec![name],
+            ..Default::default()
+        }
+        .mark();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -134,6 +146,7 @@ impl GitCredential {
         let mut prepared = Prepared {
             environment: Vec::new(),
             dir: Some(dir.clone()),
+            _marker: marker,
         };
         let (key_file, hosts_file) = (dir.join("key"), dir.join("known_hosts"));
         private(&key_file, key).map_err(|e| format!("the SSH key: {e}"))?;

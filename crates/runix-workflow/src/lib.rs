@@ -282,6 +282,17 @@ pub const ACTIONS: [&str; 1] = ["checkout"];
 /// The largest number of jobs one matrix may produce.
 pub const MAX_MATRIX: usize = 256;
 
+/// The system a job runs on, when its `runner` or its `machine` names one.
+fn target_os(job: &model::Job) -> Option<String> {
+    let target = match (&job.runner, &job.machine) {
+        (Some(model::Runner::Label(label)), _) => label.as_str(),
+        (Some(model::Runner::Spec(spec)), _) => spec.os.as_str(),
+        (None, Some(machine)) => machine.os.as_str(),
+        _ => return None,
+    };
+    plan::os_of(target)
+}
+
 fn check(workflow: &Workflow, problems: &mut Vec<String>) {
     if workflow.jobs.is_empty() {
         problems.push("the workflow has no job".to_owned());
@@ -415,7 +426,7 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 }
                 bare.replace_range(start..end + 2, "x");
             }
-            if image.is_empty() || bare.contains(char::is_whitespace) {
+            if image.is_empty() || image.starts_with('-') || bare.contains(char::is_whitespace) {
                 say(format!("container: `{image}` is not an image name"));
             }
             let os = match (&job.runner, &job.machine) {
@@ -459,20 +470,13 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 say(format!(
                     "shell: a container runs `sh` or `bash`, not `{shell}`"
                 ));
-            } else if matches!(shell.as_str(), "cmd" | "powershell") {
-                let target = match (&job.runner, &job.machine) {
-                    (Some(model::Runner::Label(label)), _) => Some(label.as_str()),
-                    (Some(model::Runner::Spec(spec)), _) => Some(spec.os.as_str()),
-                    (None, Some(machine)) => Some(machine.os.as_str()),
-                    _ => None,
-                };
-                if let Some(os) = target.and_then(plan::os_of)
-                    && os != "windows"
-                {
-                    say(format!(
-                        "shell: `{shell}` is a shell of Windows, not of {os}"
-                    ));
-                }
+            } else if matches!(shell.as_str(), "cmd" | "powershell")
+                && let Some(os) = target_os(job)
+                && os != "windows"
+            {
+                say(format!(
+                    "shell: `{shell}` is a shell of Windows, not of {os}"
+                ));
             }
         }
         if !job.toolchains.is_empty() && job.container.is_some() {
@@ -480,6 +484,18 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 "toolchains: a container brings its own tools (use an image that has them)"
                     .to_owned(),
             );
+        }
+        // Its services are on a network, and its own is cut: a container cannot join
+        // theirs, and what they publish on the machine is out of its reach. But on a Mac,
+        // which leaves a job its loopback.
+        if !job.services.is_empty()
+            && (job.container.is_some() || target_os(job).as_deref() != Some("macos"))
+            && let Some(network) = job.resources.as_ref().and_then(|r| r.network)
+            && let Some(network) = network.cut()
+        {
+            say(format!(
+                "services: a job with `network: {network}` cannot reach them (leave out its `network`, or its `services`)"
+            ));
         }
         for (name, service) in &job.services {
             let mut say = |m: String| say(format!("service `{name}`: {m}"));
@@ -498,7 +514,9 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             let image = service.image.trim();
             if image.is_empty() {
                 say("its image is needed".into());
-            } else if !image.contains("${{") && image.contains(char::is_whitespace) {
+            } else if image.starts_with('-')
+                || !image.contains("${{") && image.contains(char::is_whitespace)
+            {
                 say(format!("`{image}` is not an image name"));
             }
             if service.ports.contains(&0) {
@@ -974,6 +992,54 @@ mod services {
     }
 
     #[test]
+    fn a_job_cut_from_the_network_has_no_services() {
+        let said = "job `test`: services: a job with `network: ";
+        for container in ["", "    container: alpine:3\n"] {
+            for (network, refused) in [
+                ("none", true),
+                ("restricted\n      hosts: { allow: [example.org] }", true),
+                ("full", false),
+            ] {
+                let text = OK.replace(
+                    "    services:\n",
+                    &format!(
+                        "{container}    resources:\n      network: {network}\n    services:\n"
+                    ),
+                );
+                match crate::parse(&text) {
+                    Ok(_) => assert!(!refused, "{text}"),
+                    Err(e) => {
+                        let e = e.to_string();
+                        assert!(refused && e.contains(said), "{e}");
+                    }
+                }
+            }
+        }
+        // On a Mac, a job cut from the network keeps the loopback, where its services are
+        // published; a container has only its own.
+        for (container, refused) in [("", false), ("    container: alpine:3\n", true)] {
+            for runner in ["macos", "{ os: macos, arch: arm64 }"] {
+                let text = OK
+                    .replace("runner: linux", &format!("runner: {runner}"))
+                    .replace(
+                        "    services:\n",
+                        &format!("{container}    resources: {{ network: none }}\n    services:\n"),
+                    );
+                assert!(text.contains(runner), "{text}");
+                match crate::parse(&text) {
+                    Ok(_) => assert!(!refused, "{text}"),
+                    Err(e) => assert!(refused && e.to_string().contains(said), "{e}"),
+                }
+            }
+        }
+        // Without services, cut as it asks.
+        crate::parse(
+            "jobs:\n  a:\n    runner: linux\n    resources: { network: none }\n    steps: [{ run: 'true' }]\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn a_wrong_service_is_said() {
         for (from, to, said) in [
             (
@@ -990,6 +1056,11 @@ mod services {
                 "image: redis:8-alpine",
                 "image: redis 8",
                 "`redis 8` is not an image name",
+            ),
+            (
+                "image: redis:8-alpine",
+                "image: --privileged",
+                "`--privileged` is not an image name",
             ),
             ("ports: [6379]", "ports: [0]", "a port from 1 to 65535"),
             ("POSTGRES_PASSWORD:", "'BAD-KEY':", "env `BAD-KEY`"),

@@ -1124,9 +1124,9 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
             summary: format!("{}: {}", check.service, check.detail),
         });
     }
-    if let Some(why) = server.backup_failed.lock().ok().and_then(|f| f.clone()) {
+    if let Some((name, why)) = crate::backups::alert(server) {
         alerts.push(Alert {
-            name: "backup-failed".into(),
+            name: name.into(),
             severity: "critical".into(),
             summary: why,
         });

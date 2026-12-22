@@ -203,8 +203,14 @@ pub(crate) fn pinned(original: &Pipeline) -> runix_workflow::Plan {
     plan
 }
 
-/// A new pipeline replaying `id`; its id.
-pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize)> {
+/// A new pipeline replaying `id`, for `who`; its id. Its manual jobs keep the approvals
+/// they had when `who` may approve; otherwise they wait again: a replay is no way to run
+/// what one may not approve.
+pub(crate) async fn start(
+    server: &crate::Server,
+    id: u64,
+    who: &runix_auth::Identity,
+) -> Option<(u64, usize)> {
     let approve_forks = server.rules().approve_forks;
     let mut inner = server.inner.lock().await;
     let original = inner.pipelines.iter().find(|p| p.id == id)?;
@@ -215,7 +221,11 @@ pub(crate) async fn start(server: &crate::Server, id: u64) -> Option<(u64, usize
         branch: original.branch.clone(),
         tag: original.tag.clone(),
         plan: pinned(original),
-        approve: original.approve.clone(),
+        approve: if who.role.can(runix_auth::Permission::Approve) {
+            original.approve.clone()
+        } else {
+            Vec::new()
+        },
         jobs: original.plan.jobs.iter().map(|_| Job::queued()).collect(),
         replay_of: Some(id),
         stored: false,
@@ -247,10 +257,11 @@ pub(crate) async fn replay(
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
-    match start(&server, id).await {
+    let who = match crate::access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match start(&server, id, &who).await {
         Some((pipeline, jobs)) => {
             (StatusCode::CREATED, Json(Submitted { pipeline, jobs })).into_response()
         }

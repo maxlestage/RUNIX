@@ -358,6 +358,7 @@ fn profile(platform: &str, arch: &str, caps: &[&'static str]) -> runix_runner_ag
     use runix_runner_agent::{Capability, Machine, Profile};
     Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: "box".into(),
@@ -913,7 +914,7 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     steps:
       - checkout
       - run: if [ -f deps/fetched ]; then echo "deps from the cache, $(cat deps/fetched)"; else mkdir -p deps && cp deps.lock deps/fetched && echo "deps fetched"; fi
-      - run: mkdir -p out/bin && echo built > out/bin/app
+      - run: mkdir -p out/bin && echo built > out/bin/app && echo "at $(pwd)"
   broken:
     runner: linux
     cache:
@@ -934,7 +935,11 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     // The first time: nothing to restore; kept once it passed, not when it failed.
     let (report, lines) = go(&dir, workflow, |_| {});
     assert_eq!(*status(&report, "build"), Status::Passed);
-    assert_eq!(said(&lines, "build"), ["deps fetched"]);
+    let first = said(&lines, "build");
+    assert_eq!(first[0], "deps fetched");
+    // Always in the same place on this machine: what a tool built may name it.
+    let at = first[1].clone();
+    assert!(at.contains("-build-1"), "{at}");
     let first = log(1, "build");
     assert!(
         first.contains("cache directories: none kept yet for this job (key "),
@@ -962,7 +967,10 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     // The next run: the same key, restored; its steps still run (no result reused).
     let (report, lines) = go(&dir, workflow, |_| {});
     assert_eq!(*status(&report, "build"), Status::Passed);
-    assert_eq!(said(&lines, "build"), ["deps from the cache, v1"]);
+    assert_eq!(
+        said(&lines, "build"),
+        ["deps from the cache, v1", at.as_str()]
+    );
     let second = log(2, "build");
     assert!(
         second.contains(&format!(
@@ -988,7 +996,10 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     std::fs::write(dir.join("deps.lock"), "v2\n").unwrap();
     let (report, lines) = go(&dir, workflow, |_| {});
     assert_eq!(*status(&report, "build"), Status::Passed);
-    assert_eq!(said(&lines, "build"), ["deps from the cache, v1"]);
+    assert_eq!(
+        said(&lines, "build"),
+        ["deps from the cache, v1", at.as_str()]
+    );
     let third = log(3, "build");
     assert!(
         third.contains(&format!(
@@ -1165,4 +1176,62 @@ fn the_test_reports_are_kept_as_an_artifact() {
         "{log}"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_links_of_a_repository_are_used_as_they_are() {
+    // A part of a repository, with links: to a folder of its own, to nothing, to a file
+    // of the rest of the repository.
+    let root = project("links");
+    let dir = root.join("app");
+    std::fs::create_dir_all(dir.join("assets/v2")).unwrap();
+    std::fs::create_dir_all(dir.join("packaging")).unwrap();
+    std::fs::write(root.join("common.mk"), "shared\n").unwrap();
+    std::fs::write(dir.join("LICENSE"), "free\n").unwrap();
+    std::fs::write(dir.join("assets/v2/style"), "blue\n").unwrap();
+    for (to, name) in [
+        ("../common.mk", "common.mk"),
+        ("v2", "assets/latest"),
+        ("nowhere", "dangling"),
+        ("../LICENSE", "packaging/LICENSE"),
+    ] {
+        std::os::unix::fs::symlink(to, dir.join(name)).unwrap();
+    }
+    for args in [&["init", "--quiet"][..], &["add", "."]] {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status();
+        assert!(done.unwrap().success());
+    }
+    let workflow = r#"jobs:
+  build:
+    runner: linux
+    cache:
+      directories: [assets/latest]
+    steps:
+      - checkout
+      - run: cat common.mk assets/latest/style packaging/LICENSE
+      - artifact: { upload: packaging, name: package }
+  reused:
+    runner: linux
+    cache: true
+    steps:
+      - checkout
+"#;
+    for run in 1..=2 {
+        let (report, lines) = go(&dir, workflow, |_| {});
+        assert_eq!(report.outcome, Outcome::Passed, "run {run}: {lines:?}");
+        let said: Vec<_> = lines.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(said, ["shared", "blue", "free"]);
+        let build = report.jobs.iter().find(|j| j.id == "build").unwrap();
+        let files: Vec<_> = build.artifacts[0].files.iter().map(|f| &f.0).collect();
+        assert_eq!(files, ["LICENSE"]);
+        let reused = notes(&report, "reused");
+        assert_eq!(
+            reused.contains("cache hit"),
+            run == 2,
+            "run {run}: {reused}"
+        );
+    }
 }

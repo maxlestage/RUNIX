@@ -566,6 +566,8 @@ pub struct AgentRun {
     pub tags: Vec<String>,
     /// Its jobs are kept apart from the machine.
     pub isolate: bool,
+    /// The most a job gets.
+    pub most: crate::JobMost,
     /// One job, then it leaves.
     pub ephemeral: bool,
 }
@@ -579,6 +581,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
     }
+    let shared = work.clone();
     // Ephemeral: a folder of its own, removed once it leaves; registered with the token.
     let (work, mine) = if options.ephemeral {
         let mine = work.join(format!("ephemeral-{}", std::process::id()));
@@ -590,6 +593,35 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     } else {
         (work, None)
     };
+    // If it is killed, the next agent removes that folder.
+    let _marker = mine.as_ref().filter(|_| !options.keep).and_then(|mine| {
+        let attempt = format!(
+            "ephemeral-{}{}",
+            std::process::id(),
+            runix_executor::leftovers::tag()
+        );
+        std::fs::write(mine.join(runix_executor::leftovers::OWN), &attempt).ok()?;
+        runix_executor::leftovers::Left {
+            attempt: Some(attempt),
+            work: Some(std::path::absolute(mine).ok()?),
+            ..Default::default()
+        }
+        .mark()
+    });
+    // What it has besides that folder, hidden from the jobs it keeps apart: the folder it
+    // shares with other agents, its key and its certificate.
+    let mut besides = vec![shared];
+    besides.extend(
+        [
+            runix_runner::tls::KEY,
+            runix_runner::tls::CERT,
+            runix_runner::tls::CA,
+        ]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from),
+    );
     // Its identity, kept in its folder: registered before, it needs no token.
     let identity = work.join(runix_runner::IDENTITY);
     let token = if !options.ephemeral
@@ -609,7 +641,10 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     runix_sandbox::hide(&["RUNIX_TOKEN"]);
     // Jobs kept apart: said now, not at the first job, when this machine cannot.
     if options.isolate
-        && let Err(why) = runix_sandbox::can_keep_apart()
+        && let Err(why) = std::fs::create_dir_all(&work)
+            .map_err(|e| format!("{}: {e}", work.display()))
+            .and_then(|()| runix_runner::private(&work, &besides))
+            .and_then(|view| runix_sandbox::can_keep_apart(&view))
     {
         eprintln!(
             "{} --isolate: this machine cannot keep a job apart: {why}",
@@ -625,6 +660,27 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    profile.most = match options.most.read() {
+        Ok(most) => most,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    // Resumed without a token, it still gives its jobs no more than its registration said.
+    // With one, what it is told now is all there is: a limit left out is lifted.
+    let mut kept = false;
+    if token.is_empty()
+        && let Some(registered) = runix_runner::Identity::load(&identity)
+    {
+        let told = profile.most;
+        profile.most = runix_runner_agent::Most {
+            cpus: told.cpus.or(registered.most.cpus),
+            memory: told.memory.or(registered.most.memory),
+            disk: told.disk.or(registered.most.disk),
+        };
+        kept = profile.most != told;
+    }
     let config = runix_runner::Config {
         server: options.server,
         token,
@@ -673,6 +729,16 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
     };
+    if let Some(most) = most_text(&profile.most) {
+        say(&format!(
+            "a job gets {most} at most{}",
+            if kept {
+                ", as this machine was registered"
+            } else {
+                ""
+            }
+        ));
+    }
     // What an agent stopped without warning left here: the processes of its jobs,
     // their containers, their folders. Nobody's; a job given again would run beside them.
     let left = runix_executor::leftovers::sweep(options.keep);
@@ -682,7 +748,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             left.processes, left.containers, left.folders
         ));
     }
-    let play = runix_runner::real(options.isolate);
+    let play = runix_runner::real(options.isolate.then_some(besides), profile.most);
     let served = if options.ephemeral {
         runix_runner::serve_once_with(&config, &profile, &stop, &say, play)
     } else {
@@ -703,6 +769,23 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     }
 }
 
+/// The limits its owner gives a job, in words: none when a job may use all the machine.
+fn most_text(most: &runix_runner_agent::Most) -> Option<String> {
+    let size = |what: &str, bytes: Option<u64>| {
+        bytes.map(|b| format!("{} of {what}", runix_workflow::units::size_text(b)))
+    };
+    let limits: Vec<String> = [
+        most.cpus
+            .map(|n| format!("{n} CPU{}", if n == 1 { "" } else { "s" })),
+        size("memory", most.memory),
+        size("disk", most.disk),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!limits.is_empty()).then(|| limits.join(", "))
+}
+
 /// `runix agent register`: this machine registered with a server, its identity kept in
 /// its working folder for `runix agent run`.
 pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
@@ -721,6 +804,13 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
         Ok(tags) => tags,
         Err(e) => {
             eprintln!("{} --tags: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
+    profile.most = match options.most.read() {
+        Ok(most) => most,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };
@@ -749,8 +839,12 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
                 config.capacity,
                 path.display()
             );
+            if let Some(most) = most_text(&identity.most) {
+                println!("  a job gets {most} at most");
+            }
             println!(
-                "  runix agent run --work {} needs no token now",
+                "  runix agent run --server {} --work {} needs no token now",
+                config.server,
                 work.display()
             );
             ExitCode::SUCCESS
@@ -798,16 +892,80 @@ fn http() -> ureq::Agent {
         .into()
 }
 
-fn view(server: &str, token: &str, id: u64) -> Result<PipelineView, String> {
-    let mut response = http()
-        .get(format!("{server}{}", protocol::pipeline(id)))
-        .header("Authorization", format!("Bearer {token}"))
-        .call()
-        .map_err(|e| e.to_string())?;
-    if response.status() != 200 {
-        return Err(response.body_mut().read_to_string().unwrap_or_default());
+/// What a server is asked again and again, by who waits for the end of something.
+struct Waiting<'a> {
+    server: &'a str,
+    auth: String,
+    /// Since when it does not answer: what is waited for goes on without it.
+    away: Option<std::time::Instant>,
+    paint: &'a Paint,
+}
+
+impl<'a> Waiting<'a> {
+    fn on(server: &'a str, auth: String, paint: &'a Paint) -> Self {
+        Waiting {
+            server,
+            auth,
+            away: None,
+            paint,
+        }
     }
-    response.body_mut().read_json().map_err(|e| e.to_string())
+
+    /// What it answers; none when it is to be asked again (it restarts, a node stands by:
+    /// a second was waited), for [`AWAY`]. Then the exit code is 4: how `what` ends is not
+    /// known here.
+    fn ask<T: serde::de::DeserializeOwned>(
+        &mut self,
+        path: &str,
+        what: &str,
+    ) -> Result<Option<T>, ExitCode> {
+        let paint = self.paint;
+        let asked = http()
+            .get(format!("{}{path}", self.server))
+            .header("Authorization", &self.auth)
+            .call();
+        let why = match asked {
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                match r.body_mut().with_config().limit(1 << 30).read_to_string() {
+                    Ok(body) if status == 200 => {
+                        if self.away.take().is_some() {
+                            eprintln!("{} the server answers again", paint.dim("…"));
+                        }
+                        return serde_json::from_str(&body).map(Some).map_err(|e| {
+                            eprintln!("{} an answer that is not read: {e}", paint.err("✗"));
+                            ExitCode::FAILURE
+                        });
+                    }
+                    Ok(body) if !matches!(status, 429 | 502..=504) => {
+                        eprintln!("{} refused ({status}): {body}", paint.err("✗"));
+                        return Err(ExitCode::FAILURE);
+                    }
+                    Ok(body) if body.is_empty() => format!("it answers {status}"),
+                    Ok(body) => body,
+                    Err(e) => e.to_string(),
+                }
+            }
+            Err(e) => e.to_string(),
+        };
+        let since = *self.away.get_or_insert_with(|| {
+            eprintln!(
+                "{} the server does not answer ({why}): asked again, for {} minutes",
+                paint.wrap("33", "!"),
+                AWAY.as_secs() / 60
+            );
+            std::time::Instant::now()
+        });
+        if since.elapsed() < AWAY {
+            std::thread::sleep(Duration::from_secs(1));
+            return Ok(None);
+        }
+        eprintln!(
+            "{} {why}: how {what} ends is not known here (it goes on without this command)",
+            paint.err("✗")
+        );
+        Err(ExitCode::from(4))
+    }
 }
 
 fn remote_log(server: &str, token: &str, task: Task) -> String {
@@ -918,6 +1076,12 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
             for line in text.lines() {
                 eprintln!("  - {line}");
             }
+            // Sent again to a server that stopped while it took it.
+            if status == 409 {
+                eprintln!(
+                    "  `runix pipeline list --server {server}` tells whether it is there; if not, submit it again"
+                );
+            }
             return ExitCode::FAILURE;
         }
         Err(e) => {
@@ -941,17 +1105,20 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
 /// reached: after 1 s, then 2 s.
 const SUBMIT_TRIES: u32 = 3;
 
+/// How long a server that does not answer is asked again, by who waits for a pipeline.
+const AWAY: Duration = Duration::from_secs(300);
+
 /// Prints each job as its state changes, until the pipeline ends.
 fn follow(server: &str, token: &str, id: u64, paint: &Paint) -> ExitCode {
     let mut seen: Vec<Option<(JobState, Option<String>)>> = Vec::new();
+    let mut waiting = Waiting::on(server, format!("Bearer {token}"), paint);
     loop {
-        let view = match view(server, token, id) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{} {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
-        };
+        let view: PipelineView =
+            match waiting.ask(&protocol::pipeline(id), &format!("pipeline #{id}")) {
+                Ok(Some(view)) => view,
+                Ok(None) => continue,
+                Err(code) => return code,
+            };
         seen.resize(view.jobs.len(), None);
         for (i, job) in view.jobs.iter().enumerate() {
             let now = Some((job.state.clone(), job.waiting.clone()));
@@ -1336,24 +1503,17 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
     if !wait {
         return ExitCode::SUCCESS;
     }
-    let comparison = loop {
-        let got = http()
-            .get(format!("{server}{}", protocol::compare(submitted.pipeline)))
-            .header("Authorization", &auth)
-            .call()
-            .map_err(|e| e.to_string())
-            .and_then(|mut r| {
-                r.body_mut()
-                    .read_json::<protocol::Comparison>()
-                    .map_err(|e| e.to_string())
-            });
-        match got {
-            Ok(c) if c.reproducible.is_some() => break c,
-            Ok(_) => std::thread::sleep(Duration::from_millis(500)),
-            Err(e) => {
-                eprintln!("{} {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
+    let mut waiting = Waiting::on(server, auth.clone(), paint);
+    let done = |c: &protocol::Comparison| c.reproducible.is_some();
+    let comparison: protocol::Comparison = loop {
+        match waiting.ask(
+            &protocol::compare(submitted.pipeline),
+            &format!("pipeline #{}", submitted.pipeline),
+        ) {
+            Ok(Some(c)) if done(&c) => break c,
+            Ok(Some(_)) => std::thread::sleep(Duration::from_millis(500)),
+            Ok(None) => {}
+            Err(code) => return code,
         }
     };
     for job in &comparison.jobs {
@@ -1926,7 +2086,15 @@ pub fn events(
     loop {
         let text = match socket.read() {
             Ok(tungstenite::Message::Text(text)) => text,
-            Ok(tungstenite::Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed) => {
+            Ok(tungstenite::Message::Close(why)) => {
+                let why = why
+                    .filter(|w| !w.reason.is_empty())
+                    .map(|w| format!(": {}", w.reason))
+                    .unwrap_or_default();
+                eprintln!("{} the server closed the connection{why}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            Err(tungstenite::Error::ConnectionClosed) => {
                 eprintln!("{} the server closed the connection", paint.err("✗"));
                 return ExitCode::FAILURE;
             }
@@ -2566,7 +2734,7 @@ pub fn check_store(server: &str, token: Option<String>, json: bool, paint: &Pain
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
     };
-    let answer = match calls.get(protocol::ARTIFACTS_CHECK) {
+    let answer = match calls.get_patiently(protocol::ARTIFACTS_CHECK) {
         Ok(text) => text,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -3537,6 +3705,21 @@ impl Calls {
         self.answer(
             http()
                 .get(format!("{}{path}", self.server))
+                .header("Authorization", &self.auth)
+                .call(),
+        )
+    }
+
+    /// [`Calls::get`] of what the server takes as long as it needs to answer: it only has
+    /// to be reached in time.
+    fn get_patiently(&self, path: &str) -> Result<String, String> {
+        self.answer(
+            http()
+                .get(format!("{}{path}", self.server))
+                .config()
+                .timeout_global(None)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .build()
                 .header("Authorization", &self.auth)
                 .call(),
         )
@@ -5322,17 +5505,16 @@ pub fn deploy(
     }
     use runix_deploy::DeploymentState as S;
     let mut last = view.deployment.state;
+    let mut waiting = Waiting::on(&api.server, api.auth.clone(), paint);
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let now = match api
-            .get(&protocol::deployment(view.deployment.id))
-            .and_then(parse::<runix_deploy::DeploymentView>)
-        {
-            Ok(v) => v.deployment,
-            Err(e) => {
-                eprintln!("{} {e}", paint.err("✗"));
-                return ExitCode::FAILURE;
-            }
+        let now = match waiting.ask::<runix_deploy::DeploymentView>(
+            &protocol::deployment(view.deployment.id),
+            &format!("deployment #{}", view.deployment.id),
+        ) {
+            Ok(Some(v)) => v.deployment,
+            Ok(None) => continue,
+            Err(code) => return code,
         };
         if now.state != last {
             println!("{}", deployment_line(&now, paint));

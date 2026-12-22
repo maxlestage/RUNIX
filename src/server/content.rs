@@ -2695,7 +2695,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Caché universal y almacenamiento distribuido",
         ),
         priority: "P1",
-        started: false,
+        started: true,
         goal: Some(L(
             "Turn the cache and the artifacts into a fast distributed system.",
             "Transformer le cache et les artefacts en système distribué performant.",

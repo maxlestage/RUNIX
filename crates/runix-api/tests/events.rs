@@ -480,6 +480,7 @@ pipeline:
 fn profile() -> Profile {
     Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: "elsewhere".into(),
@@ -779,4 +780,98 @@ fn the_same_events_are_sent_as_server_sent_events() {
         .call()
         .unwrap();
     assert_eq!(other.status(), 403);
+}
+
+#[test]
+fn a_stream_ends_with_the_token_it_was_opened_with() {
+    let server = start("revoked");
+    let id = submit(
+        &server,
+        "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+        "https://github.com/acme/app.git",
+        "abc123",
+    );
+    let token = |name: &str| {
+        post(
+            &server,
+            TOKEN,
+            protocol::TOKENS,
+            &json!({ "name": name, "role": "viewer" }),
+        )["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let leaked = token("leaked");
+    let mut socket = connect(&server, Some(&leaked), "?logs=true").unwrap();
+    let mut events = Vec::new();
+    read(&mut socket, &mut events, |e| !e.is_empty());
+    let sse = subscribe(&server, &leaked, "");
+    let mut heard = Vec::new();
+    until(&sse, &mut heard, |e| !e.is_empty());
+    let follow = http()
+        .get(format!(
+            "{server}/api/v1/pipelines/{id}/jobs/0/log?follow=true"
+        ))
+        .header("Authorization", format!("Bearer {leaked}"))
+        .call()
+        .unwrap();
+    assert_eq!(follow.status(), 200);
+    let (done, followed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(
+            follow
+                .into_body()
+                .read_to_string()
+                .map_err(|e| e.to_string()),
+        )
+    });
+    // Another token goes on hearing.
+    let kept = subscribe(&server, &token("kept"), "");
+
+    let revoked = http()
+        .delete(format!("{server}{}/leaked", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(revoked.status(), 200);
+    // The WebSocket is closed, and says why.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let why = loop {
+        assert!(Instant::now() < deadline, "still open");
+        match socket.read() {
+            Ok(Message::Close(why)) => break why.unwrap(),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(why.reason.as_str(), "the token is no longer valid");
+    // The server-sent events and the log followed end.
+    loop {
+        match sse.recv_timeout(Duration::from_secs(20)) {
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(e) => panic!("still open: {e}"),
+        }
+    }
+    followed
+        .recv_timeout(Duration::from_secs(20))
+        .expect("still followed")
+        .unwrap();
+    let theirs = submit(
+        &server,
+        "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+        "https://github.com/acme/app.git",
+        "def456",
+    );
+    let mut heard = Vec::new();
+    until(&kept, &mut heard, |e| {
+        e.iter()
+            .any(|e| matches!(e, Event::Pipeline { pipeline, .. } if *pipeline == theirs))
+    });
 }

@@ -195,12 +195,14 @@ pub fn artifact_file(task: Task, name: &str, path: &str) -> String {
 
 /// The folders a job keeps from one run to the next (`cache: { directories }`), as
 /// the server shares them between the machines of a system and an architecture: what
-/// its archive holds, and the file of that archive (a blob, by its SHA-256).
+/// its archive is of, and the file that lists its pieces (a blob, by its SHA-256:
+/// [`SealedPiece`]s, in JSON). Each piece is a blob of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderArchive {
     #[serde(flatten)]
     pub meta: runix_executor::folders::Meta,
     pub sha256: String,
+    /// What its pieces take, each once.
     pub size: u64,
     /// The machine that kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,6 +210,16 @@ pub struct FolderArchive {
     /// The branch of the pipeline that kept it, set by the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+}
+
+/// A piece of an archive of folders, encrypted with the key of its repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedPiece {
+    /// What the agents of the repository know it by (`runix_secrets::pieces`).
+    pub name: String,
+    /// The blob it is.
+    pub sha256: String,
+    pub size: u64,
 }
 
 /// The folders jobs keep (`cache: { directories }`) that the server holds: `GET` lists
@@ -398,6 +410,9 @@ pub struct Heartbeat {
     /// it took and how they ended, the server it could not reach…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<Line>,
+    /// It stops, its last heartbeat: no job is kept for it to come back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
 }
 
 /// What the machine of an agent uses now, measured on the machine by the agent.
@@ -436,6 +451,10 @@ pub struct Beat {
     /// Of the jobs it runs, those to stop: they were cancelled.
     #[serde(default)]
     pub cancel: Vec<Task>,
+    /// Those the server no longer expects of it (given to another agent while it did not
+    /// answer, or forgotten): their results would be refused.
+    #[serde(default)]
+    pub lost: Vec<Task>,
 }
 
 /// A job of a pipeline: the pipeline, and the index of the job in its plan.

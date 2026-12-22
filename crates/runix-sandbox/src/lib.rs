@@ -59,7 +59,7 @@ pub mod egress;
 pub mod seccomp;
 pub mod view;
 
-pub use view::View;
+pub use view::{AUTHORITIES, View, homes, remove};
 
 /// Hides what the agent holds from the jobs it runs as its own user: the variables
 /// named (its token) are wiped from its environment, where `/proc/PID/environ` shows
@@ -228,6 +228,7 @@ pub const LAUNCH: &str = "RUNIX_SANDBOX_LAUNCH";
 /// for the program to end with. Otherwise `None`: the program goes on as usual. The
 /// program of the agent calls it first thing.
 pub fn launched() -> Option<i32> {
+    LAUNCHER.store(true, Ordering::Relaxed);
     let spec = std::env::var(LAUNCH).ok()?;
     #[cfg(windows)]
     {
@@ -244,34 +245,28 @@ pub fn launched() -> Option<i32> {
     }
 }
 
-/// Whether this machine can keep a job apart from its files and its processes
-/// ([`view`]), tried now; why not, otherwise. The program that asks must be one that
-/// calls [`launched`] first: it is its own launcher.
-pub fn can_keep_apart() -> Result<(), String> {
-    let hidden = std::env::temp_dir().join(format!("runix-apart-probe-{}", std::process::id()));
-    std::fs::create_dir_all(&hidden).map_err(|e| format!("{}: {e}", hidden.display()))?;
+/// Whether this machine can keep a job apart from its files and its processes with
+/// `view` ([`view`]), tried now; why not, otherwise. The program that asks must be one
+/// that calls [`launched`] first: it is its own launcher.
+pub fn can_keep_apart(view: &View) -> Result<(), String> {
     let limits = Limits {
-        view: Some(View {
-            hide: vec![hidden.clone()],
-            show: Vec::new(),
-        }),
+        view: Some(view.clone()),
         ..Limits::default()
     };
     let sandbox = Sandbox::new(&format!("probe-{}", std::process::id()), &limits);
-    let found = if sandbox.apart() {
-        Ok(())
-    } else {
-        Err(sandbox
-            .missing
-            .iter()
-            .find_map(|m| m.strip_prefix("kept apart: "))
-            .unwrap_or("not on this system")
-            .to_owned())
-    };
-    drop(sandbox);
-    let _ = std::fs::remove_dir(&hidden);
-    found
+    if sandbox.apart() {
+        return Ok(());
+    }
+    Err(sandbox
+        .missing
+        .iter()
+        .find_map(|m| m.strip_prefix("kept apart: "))
+        .unwrap_or("not on this system")
+        .to_owned())
 }
+
+/// Whether this program is one that calls [`launched`]: run again, it is a launcher.
+static LAUNCHER: AtomicBool = AtomicBool::new(false);
 
 /// The Seatbelt profile of a command without network: everything else as usual, the
 /// loopback and the local sockets (name resolution included) still there.
@@ -432,6 +427,8 @@ impl Sandbox {
         }
         #[cfg(target_os = "linux")]
         match seccomp::probe() {
+            // Kept apart: it has the filter whoever its agent is, with its view.
+            _ if limits.view.is_some() => {}
             Ok(refused) => {
                 sandbox.syscalls = true;
                 sandbox.enforced.push(format!(
@@ -444,9 +441,11 @@ impl Sandbox {
         if let Some(view) = &limits.view {
             match sandbox.keep_apart(name, view) {
                 Ok(()) => sandbox.enforced.push(
-                    "kept apart (namespaces of its own): the folder of its agent, the \
-                     temporary folder and the credentials of its user are empty for it, \
-                     and it sees its own processes only"
+                    "kept apart (namespaces of its own): it only reads the machine, but its \
+                     workspace; the home of its user, /run, /dev and the temporary folders \
+                     are its own, empty; it sees its own processes only, those of a step \
+                     end with it, and it has no privilege (a seccomp filter, no sudo, no \
+                     capability but, as root, to give its own files to another user)"
                         .into(),
                 ),
                 Err(why) => sandbox.missing.push(format!("kept apart: {why}")),
@@ -503,6 +502,35 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Whether its commands are started by a launcher, only to cut their network through
+    /// a user namespace: where there is one. The process that makes that namespace must
+    /// be one its user may look into, and until it is another program it is a copy of
+    /// the agent, its token and its secrets in it.
+    fn cut(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.apart.is_none()
+            && self.network == Some(Isolation::UserNamespace)
+            && (self.launcher.is_some() || LAUNCHER.load(Ordering::Relaxed))
+    }
+
+    /// Waits, after a command, until nothing of it is left: a job kept apart changes
+    /// nothing in its workspace once its command is over, however it ended.
+    /// An error when it does not end.
+    pub fn settled(&self) -> Result<(), String> {
+        self.apart.as_ref().map_or(Ok(()), view::Apart::settled)
+    }
+
+    /// The name a variable of the job has on its commands: when a launcher starts them,
+    /// one it does not read ([`view::GIVEN`]), since it starts outside of what the job
+    /// is held to (`LD_PRELOAD` would run in it).
+    pub fn variable(&self, name: &str) -> String {
+        if self.apart.is_some() || self.cut() {
+            format!("{}{name}", view::GIVEN)
+        } else {
+            name.to_owned()
+        }
+    }
+
     /// Whether the job is kept apart from the files and the processes of its machine:
     /// asked ([`Limits::view`]) and enforced.
     pub fn apart(&self) -> bool {
@@ -512,6 +540,9 @@ impl Sandbox {
     /// Makes the view of the job ready, and tries it on `true`.
     #[cfg(target_os = "linux")]
     fn keep_apart(&mut self, name: &str, view: &View) -> Result<(), String> {
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            return Err("no seccomp filter for this architecture".into());
+        }
         self.apart = Some(view::Apart::new(name, view)?);
         let mut probe = self.command("true", &[]);
         let tried = probe
@@ -544,6 +575,25 @@ impl Sandbox {
         Err("only on Linux (namespaces): on this system, a container does it".into())
     }
 
+    /// The program that starts its commands in its namespaces.
+    #[cfg(target_os = "linux")]
+    fn launcher(&self) -> Command {
+        match &self.launcher {
+            Some((program, args)) => {
+                let mut command = Command::new(program);
+                command.args(args);
+                command
+            }
+            // This very program, even when the file was replaced by another version since.
+            None => {
+                use std::os::unix::process::CommandExt;
+                let mut command = Command::new("/proc/self/exe");
+                command.arg0("runix");
+                command
+            }
+        }
+    }
+
     /// A command of the job, `program` with `args`, that starts in the sandbox and
     /// leads a process group of its own (to [`Sandbox::track`] once spawned).
     pub fn command(&self, program: &str, args: &[&str]) -> Command {
@@ -571,29 +621,42 @@ impl Sandbox {
         }
         #[cfg(target_os = "linux")]
         if let Some(apart) = &self.apart {
-            let (launcher, first) = match &self.launcher {
-                Some((program, args)) => (program.clone(), args.clone()),
-                None => (
-                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("runix")),
-                    Vec::new(),
-                ),
-            };
             // Its launcher makes its namespaces, its network cut among them; a network
             // made for the whole job is joined before, as its group is.
             let net = matches!(
                 self.network,
                 Some(Isolation::Namespace | Isolation::UserNamespace)
             );
-            let mut command = Command::new(launcher);
-            command
-                .args(first)
-                .env(LAUNCH, apart.spec(net, self.syscalls, program, args));
+            let mut command = self.launcher();
+            // Of the variables of the agent, those that say nothing of it.
+            command.env_clear().envs(
+                std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(view::kept)),
+            );
+            // A user without one: its temporary folder, always its own.
+            command.env("HOME", apart.home.as_deref().unwrap_or("/tmp".as_ref()));
+            // As root, `tar` gives what it extracts to whom the archive says: the job could
+            // not write in it any more, without the privilege root usually has.
+            #[cfg(target_os = "linux")]
+            // SAFETY: geteuid only reads who this process is.
+            if unsafe { libc::geteuid() } == 0 {
+                command.env("TAR_OPTIONS", "--no-same-owner");
+            }
+            command.env(LAUNCH, apart.spec(net, true, program, args));
             imp::apply(
                 &mut command,
                 self.groups.as_ref(),
                 self.network.filter(|n| *n == Isolation::Joined),
                 self.namespace.as_ref(),
             );
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            return command;
+        }
+        #[cfg(target_os = "linux")]
+        if self.cut() {
+            let mut command = self.launcher();
+            command.env(LAUNCH, view::cut(program, args));
+            imp::apply(&mut command, self.groups.as_ref(), None, None);
             use std::os::unix::process::CommandExt;
             command.process_group(0);
             return command;

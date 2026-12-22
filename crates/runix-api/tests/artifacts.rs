@@ -515,6 +515,7 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
     let mut agent = runix_runner::Client::new(&server);
     let profile = runix_runner_agent::Profile {
         tags: Vec::new(),
+        most: Default::default(),
         machine: runix_runner_agent::Machine {
             gpus: 0,
             name: "a".into(),
@@ -1056,4 +1057,42 @@ fn the_newest_version_of_an_artifact_has_a_stable_address() {
     let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);
+}
+
+/// The files a report names are read only for the agent that runs the job: whoever has no
+/// secret of one is refused before.
+#[cfg(unix)]
+#[test]
+fn a_report_of_nobody_reads_no_file() {
+    let data = temp("unread");
+    // 100 GB of nothing (sparse): read, they take many seconds.
+    let sha256 = "ab".repeat(32);
+    let blob = data.join("artifacts/blobs/ab").join(&sha256);
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::File::create(&blob)
+        .unwrap()
+        .set_len(100_000_000_000)
+        .unwrap();
+    let server = start(data.clone(), vec![runix_artifacts::Hash::Sha512]);
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let r = http
+        .post(format!("{server}/api/v1/agents/jobs/1/0/finish"))
+        .header("Authorization", "Bearer not-an-agent")
+        .send_json(serde_json::json!({
+            "result": {
+                "id": "build", "status": "Passed", "attempts": 1,
+                "duration": { "secs": 1, "nanos": 0 }, "log": null, "artifacts": [],
+            },
+            "artifacts": [{
+                "name": "dist",
+                "files": [{ "path": "app", "sha256": sha256, "size": 100_000_000_000u64 }],
+            }],
+        }))
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    let _ = std::fs::remove_dir_all(&data);
 }

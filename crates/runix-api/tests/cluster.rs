@@ -258,3 +258,92 @@ fn a_standby_node_takes_over_when_the_leader_dies() {
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 }
+
+#[test]
+fn the_nodes_are_not_told_to_who_guesses_tokens() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let data = temp("guess-data");
+    let (a, _keep_a) = node("a", &postgres.url, &data);
+    wait("node a leads", || leader(&a).as_deref() == Some("a"));
+    assert_eq!(get(&a, protocol::AGENTS).0, 200);
+    let guess = || {
+        http()
+            .get(format!("{a}{}", protocol::NODES))
+            .header("Authorization", "Bearer guessed-token")
+            .call()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    for _ in 0..runix_api::Limits::default().auth_failures {
+        assert_eq!(guess(), 401);
+    }
+    assert_eq!(guess(), 429);
+    // Locked out of everything the node serves, not of this route alone.
+    assert_eq!(get(&a, protocol::NODES).0, 429);
+    assert_eq!(get(&a, protocol::AGENTS).0, 429);
+}
+
+#[test]
+fn a_named_token_is_told_the_nodes_by_each_of_them() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let data = temp("named-data");
+    let (a, _keep_a) = node("a", &postgres.url, &data);
+    wait("node a leads", || leader(&a).as_deref() == Some("a"));
+    let (b, _keep_b) = node("b", &postgres.url, &data);
+    wait("node b is there", || nodes(&a).len() == 2);
+    let make = |name: &str, projects: &[&str]| -> String {
+        let mut answer = http()
+            .post(format!("{a}{}", protocol::TOKENS))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send_json(serde_json::json!({
+                "name": name, "role": "viewer", "projects": projects,
+            }))
+            .unwrap();
+        assert_eq!(answer.status(), 201);
+        let body: serde_json::Value = answer.body_mut().read_json().unwrap();
+        body["token"].as_str().unwrap().to_owned()
+    };
+    let asks = |token: &str, node: &str, path: &str| {
+        http()
+            .get(format!("{node}{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let watcher = make("watcher", &[]);
+    let limited = make("web-watcher", &["acme/web"]);
+    // As often as a script that watches the nodes: it locks nobody out.
+    for _ in 0..=runix_api::Limits::default().auth_failures {
+        for node in [&a, &b] {
+            assert_eq!(asks(&watcher, node, protocol::NODES), 200);
+            // The nodes belong to every project.
+            assert_eq!(asks(&limited, node, protocol::NODES), 403);
+        }
+    }
+    assert_eq!(asks(&watcher, &a, protocol::AGENTS), 200);
+    // Revoked on the node that leads, it is nobody on either.
+    let revoked = http()
+        .delete(format!("{a}{}/watcher", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    assert_eq!(revoked.status(), 200);
+    for node in [&a, &b] {
+        assert_eq!(asks(&watcher, node, protocol::NODES), 401);
+    }
+}

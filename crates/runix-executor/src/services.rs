@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use runix_workflow::PlannedService;
 
 use crate::docker::{self, docker, reason};
-use crate::{Output, Stream};
+use crate::{Most, Output, Stream};
 
 /// The services of one attempt of a job, removed when dropped.
 pub(crate) struct Services {
@@ -81,19 +81,18 @@ impl Services {
         services: &[PlannedService],
         prefix: &str,
         in_container: bool,
+        most: &Most,
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Services, String> {
         let network = format!("{prefix}-net");
-        let created = docker()
-            .args(["network", "create", "--label", "runix=service", &network])
-            .output()
-            .map_err(|e| format!("the docker command is missing ({e})"))?;
-        if !created.status.success() {
-            return Err(format!(
-                "cannot create the network of the services: {}",
-                reason(&created)
-            ));
+        let mut options = vec!["--label".to_owned(), "runix=service".to_owned()];
+        options.extend(crate::leftovers::labels());
+        // A job in a container goes out through it too.
+        let note = docker::make_network(&network, &options, &docker::Usual::read())
+            .map_err(|e| format!("cannot create the network of the services: {e}"))?;
+        if let Some(note) = note {
+            output.line(Stream::Runix, &format!("note: {note}"));
         }
         let mut this = Services {
             network,
@@ -101,7 +100,7 @@ impl Services {
             env: Vec::new(),
         };
         for service in services {
-            this.start_one(service, prefix, in_container, output)?;
+            this.start_one(service, prefix, in_container, most, output)?;
         }
         for service in services {
             this.wait(service, prefix, in_container, deadline, output)?;
@@ -114,6 +113,7 @@ impl Services {
         service: &PlannedService,
         prefix: &str,
         in_container: bool,
+        most: &Most,
         output: &Output,
     ) -> Result<(), String> {
         docker::pull(&service.image, output)?;
@@ -121,6 +121,9 @@ impl Services {
         let mut run = docker();
         run.args(["run", "--detach", "--name", &name])
             .args(["--label", "runix=service"])
+            .args(docker::held(docker::SERVICE_PIDS_LIMIT))
+            .args(docker::given(most.cpus, most.memory))
+            .args(crate::leftovers::labels())
             .args(["--network", &self.network])
             .args(["--network-alias", &service.name]);
         // The names only: the values go through the environment of the docker command,

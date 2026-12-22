@@ -477,3 +477,74 @@ fn the_audit_trail_says_through_what_and_about_which_project() {
         "{csv}"
     );
 }
+
+#[test]
+fn a_credential_that_fails_counts_wherever_it_is_given() {
+    /// A server of its own, locked after three failures: whether three of these requests,
+    /// each refused, lock the address out.
+    fn locks(name: &'static str, ask: impl Fn(&str) -> u16) -> bool {
+        let limits = runix_api::Limits {
+            per_second: 0,
+            burst: 0,
+            auth_failures: 3,
+        };
+        let server = start(move || {
+            let mut config = config(name, limits);
+            config.webhook_secret = Some("the-webhook-secret".into());
+            runix_api::router(config)
+        });
+        for _ in 0..3 {
+            assert_eq!(ask(&server), 401, "{name}");
+        }
+        get(&server, protocol::AGENTS, TOKEN).status() == 429
+    }
+    let badge = |server: &str, query: &str| {
+        let r = http().get(format!("{server}/badge.svg{query}")).call();
+        r.unwrap().status().as_u16()
+    };
+    let hook = |server: &str, headers: &[(&str, &str)]| {
+        let mut request = http().post(format!("{server}/api/v1/hooks/git"));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send("{}").unwrap().status().as_u16()
+    };
+    assert!(locks("badge", |s| badge(s, "?branch=main&token=guess")));
+    // However it is written.
+    assert!(locks("badge-encoded", |s| badge(s, "?%74oken=guess")));
+    assert!(locks("register", |s| {
+        let profile = runix_runner_agent::detect(&std::env::temp_dir());
+        http()
+            .post(format!("{s}{}", protocol::REGISTER))
+            .send_json(serde_json::json!({
+                "token": "guess", "name": "x", "capacity": 1, "profile": profile,
+            }))
+            .unwrap()
+            .status()
+            .as_u16()
+    }));
+    assert!(locks("gitlab", |s| hook(
+        s,
+        &[("x-gitlab-event", "Push Hook"), ("x-gitlab-token", "guess")]
+    )));
+    assert!(locks("github", |s| hook(
+        s,
+        &[
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", "sha256=00")
+        ]
+    )));
+    assert!(locks("bitbucket", |s| hook(
+        s,
+        &[
+            ("x-event-key", "repo:push"),
+            ("x-hub-signature", "sha256=00")
+        ]
+    )));
+    // None given: asked for one, nothing counted.
+    assert!(!locks("no-token", |s| badge(s, "?branch=main")));
+    assert!(!locks("no-signature", |s| hook(
+        s,
+        &[("x-github-event", "push")]
+    )));
+}

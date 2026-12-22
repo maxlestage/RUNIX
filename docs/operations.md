@@ -26,40 +26,105 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
   makes new signatures, and the old releases then check only with the old public key.
   And `folders.json`: the archives of the folders jobs keep (`cache: { directories }`),
-  shared between the machines, the three newest of each job and branch; their files are
-  in the store with the artifacts, and are not collected while they are listed there.
+  shared between the machines, the three newest of each job and branch; their pieces,
+  and the list of them for each, are in the store with the artifacts, and are not
+  collected while an archive has them.
 - **Retention of the folders kept**: an archive of folders no job asked for or kept for
   `--cache-retention` (30 days by default; `never` keeps them) is forgotten. With
-  `--cache-quota 5GB`, the archives of a repository take at most that much (a file two
-  archives share counts once): beyond, the one unused the longest goes first, and the
+  `--cache-quota 5GB`, the archives of a repository take at most that much (a piece
+  several archives have counts once): beyond, the one unused the longest goes first, and the
   log of the job whose archive pushed it out says which (`the server forgot the folders
   of test on branch main (key 3f2a…, 41.2 MB), unused the longest, to keep … under its
   cache quota of 5.0 GB`); an archive larger than the quota by itself is refused (413),
-  and the job says it was not sent. Their files then go with the next collection.
+  and the job says it was not sent. Their pieces no other archive has then go with the next
+  collection.
 - **Retention of the artifacts**: an artifact expires after the `expire_in:` of its
   step, or `--artifact-retention` (30 days by default; `never` keeps them); with
   `--artifact-quota 50GB`, the oldest expire first beyond the quota. The artifacts of a
   release are kept as long as the release. Every ten minutes (or `runix artifacts
   collect`), the server expires what is due, writes it in the log of the job, and
   deletes the files no artifact references any more, except those received or asked
-  about in the last hour (an agent may be about to report them).
+  about in the last hour (an agent may be about to report them), and those half received
+  that nothing was written to for an hour (the server was killed as they came).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
+  An agent that stops as asked (its jobs done) says so: from then on no job is kept for it.
 - **Orphan jobs**: each heartbeat lists the jobs the agent runs, and those that ended
   whose result the server does not have yet. A job given to an agent that three
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
   orphan: it goes back to the queue as above, or ends unavailable (`agent box no longer
   runs it (it restarted, or lost it)`), and the log of the agent says so.
+- **Results on their way**: an agent delivers the results of its jobs (the files of
+  their artifacts first) while it goes on saying it is alive, taking jobs and running
+  them, up to four at a time. A file takes the time it takes: only a transfer where
+  nothing passes for a minute is given up, then tried again. Once the server has the
+  whole of a file, or a result, it is waited for a minute, and a second more for each
+  5 MB of files it goes through before it answers (it copies them to its bucket, reads
+  them again): a node whose machine died does not keep a small result from the next one.
+  When the delivery of a result fails while the server answers everything else, it is
+  tried ten times, less and less often (over some minutes); the others do not wait for
+  it. Then a job whose files do not pass ends as it did, without its artifacts, and its
+  log says so (`artifacts not sent, tried 10 times: …`); a result the server never takes
+  is set aside in the `queue`
+  folder of an agent that keeps its identity, delivered at its next start, and the
+  server gives the job back as an orphan. A result the server refuses as it is (4xx) is
+  dropped at once; the log of the agent says each of these. A result names up to some
+  hundred thousand files (128 MB of names).
+- **An agent out of touch** (its network cut, its machine asleep) for longer than
+  `--offline-after`: the server gives its jobs back, and those with `retry: { on:
+  [runner_lost] }` run again elsewhere. Back in touch, the agent learns that they are no
+  longer expected of it and stops them (`the server gave it to another agent, or forgot
+  it: stopping it here`); given one of them again, it ends its first attempt before it
+  starts the next.
+- **A database out of reach**: what cannot be written is not said to be done. The server
+  answers 503 (`the database does not answer`): an agent keeps the lines and the result it
+  reports and sends them again, no job is handed out, and an approval, a cancellation or a
+  pause is undone (ask again). The time the server waited for its database is not counted
+  as a silence of the agents. No file is deleted by a collection that could not write what
+  it expired.
+- **A server killed** as it gave a job, before its agent had it: the job goes back to the
+  queue whatever its `retry` (three times at most), as nobody ran it. What depended on a
+  job that failed just before is decided when the server starts again.
+- **Who waits** (`pipeline submit --wait`, `pipeline replay --wait`, `deploy --wait`) asks
+  a server that does not answer again for 5 minutes, then ends with exit code 4: how the
+  pipeline ends is not known there, which is not a failure (1).
+- **What a job writes**: a line is kept up to 256 kB, and says how long it was beyond; what
+  the server refuses of a log is dropped, said by the agent, and stops neither the job nor
+  the agent.
 - **What a killed agent leaves**: an agent stopped without warning (killed, its machine
   cut) leaves the processes its jobs started, their containers and their folders. The
-  next agent that starts on the machine cleans them before it runs anything, and says
-  so (`cleaned what an agent stopped here left: 2 process(es) of jobs, 1 container(s),
-  2 folder(s)`): everything a job has there is named after the process of its agent,
-  and what is named after a process no longer there is removed (never what belongs to
-  an agent still running; with `--keep`, the folders stay). So a job the server gives
-  again does not run beside its own first run. With `--isolate`, nothing is left to
-  clean: the processes of a job end at once with their agent. On Linux and macOS (the
-  processes of native jobs: Linux only); on Windows the Job Object of a job ends them.
+  next agent of the same user that starts on the machine cleans them before it runs
+  anything, and says so (`cleaned what an agent stopped here left: 2 process(es) of jobs,
+  1 container(s), 2 folder(s)`): their workspaces, the source and the logs of each in the
+  folder of the agent, the folder of an ephemeral agent. So a job the server gives again
+  does not run beside its own first run, nor does the clone of its source, and the SSH key
+  of a clone cut short does not stay.
+  - A name proves nothing: while a job runs, a marker on the disk
+    (`runix-jobs-UID/` in the temporary folder, readable by its user only) says which
+    process runs it (its number, when it started, the boot of the machine, the namespace
+    its number is counted in) and what it has there. That process also holds a lock on
+    it, which ends with it: so the agent of a container started again in place (a pod of
+    `runix kubernetes`, `docker restart`), or replaced by another one that has the same
+    temporary folder, is known to be gone too. Only what the marker of a process that is
+    gone lists is removed; a process is stopped when it is of the attempt of such a
+    marker (`RUNIX_ATTEMPT`), runs as its user and is counted in the same namespace.
+  - So what a job that ended left running on purpose (a daemon, a service it deployed)
+    is not stopped, a working folder kept with `--keep` stays (that of a run interrupted
+    or killed too), and nothing else named `runix-…` in the temporary folder is touched. A job that asks for `resources` or
+    runs with `--isolate` still leaves nothing running when it ends.
+  - The containers and the networks of the jobs have the same identity as a label
+    (`runix.owner`), with that of the machine (its `machine-id` and its name): agents
+    that share the Docker daemon of another machine, or run in containers beside each
+    other, never remove those of the others. What an agent in a container left there is
+    cleaned with its marker (above); replaced by a container that has a temporary folder
+    of its own, its marker is lost with the first: remove its containers by hand
+    (`docker ps --filter label=runix.owner`).
+  - An agent started with `--keep` leaves the working folders it finds, for good. Agents
+    with different temporary folders (`TMPDIR`) do not see the markers of each other.
+  - With `--isolate`, there is no process left to clean: those of a job end at once with
+    their agent. On Linux and macOS (the processes of native jobs: Linux only); on
+    Windows the Job Object of a job ends its processes, whatever ends the agent; nothing
+    removes there the working folders a killed agent left in the temporary folder.
 - **The secrets of the agents** are renewed every `--renew-agent-credentials` (24h by
   default; `never`): each agent asks for a new one between two jobs, keeps it, then uses
   it; the server keeps only their SHA-256 and refuses the one before as soon as the new
@@ -172,7 +237,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   that name only, `label=TEXT` replaces `build` on its left. It is never cached (an
   image a forge kept would go on saying an old result). It is read with a token that
   may read, in its address (`&token=`) since an image sends no header: better a
-  `viewer` token (`runix token create`), which can read and nothing else. With `--public-badges`, the
+  `viewer` token (`runix token create`), which can read and nothing else, limited to the
+  project (`--projects`): it then counts the pipelines of that project only. With `--public-badges`, the
   badges are served to everybody, without a token; the rest of the server is not.
 - **Preview environments**: an environment set with `--preview-url` and
   `--preview-destroy` (`runix env set`) deploys every pull request whose pipeline
@@ -301,7 +367,9 @@ against the rows its manifest announces, each artifact file against the SHA-256 
 named after; it says what it holds, or each problem, and fails. A restore checks the
 backup first and writes nothing from one that is not sound. A backup made before
 RUNIX wrote `SHA256SUMS` is still restored: its tables and artifact files are checked,
-and it says its files cannot be.
+and it says its files cannot be. One that had it and lost it is not whole, and is
+refused: its manifest says it had it, or its name is one the server gives its own
+backups, which always had it.
 
 ```sh
 runix server --backup-dir /mnt/backups --backup-every 24h --backup-keep 7
@@ -311,10 +379,12 @@ With `--backup-dir`, a server on a database backs itself up while it runs: every
 `--backup-every` (24h by default), into a folder named after its time
 (`runix-20261222T030000Z`). A backup is written aside, checked as `runix restore
 --check` does, then given its name: a folder of that name is always whole, even when
-the server is killed during a backup (what it left half written goes a day later). The
-`--backup-keep` newest are kept (7 by default); the older ones go only once a new one is
-there, and a folder of any other name is never touched. A server started again counts
-from its last backup. In a cluster, the leader makes them: give every node the same
+the server is killed during a backup (what it left half written goes a day later) or
+while it deletes one (it is renamed `.deleting-…` first, and what is left of it goes with
+the next backup). The `--backup-keep` newest are kept (7 by default); the older ones go
+only once a new one is there, and a folder of any other name is never touched. A server
+started again counts from its last backup; one dated in the future (the clock was wrong)
+is not counted, and is left for you to delete. In a cluster, the leader makes them: give every node the same
 folder.
 
 Each one is a full copy, keys included: the folder is made readable by its owner only,
@@ -323,6 +393,9 @@ elsewhere: on the disk of the server, it goes with it. The files kept in a bucke
 (`--bucket`) and no longer in `--data` are not in it. When a backup fails, the log of the
 server says why, `GET /api/v1/alerts` (and `runix status`) raises `backup-failed`, and
 it is tried again within 15 minutes; the alert goes with the next one that succeeds.
+Whatever the reason, `backup-late` is raised when the newest backup is older than
+`--backup-every` and a margin (as long again, an hour at most, and half an hour), or when
+there is still none that long after the server started.
 
 ## Upgrades
 
@@ -373,6 +446,23 @@ theirs (`linux-01: no tag gpu (it has none)`), and `runix pipeline inspect --her
 it of this machine. A machine with tags still takes the jobs that name none.
 `runix agent list` and `GET /api/v1/agents` (`tags`) say the tags of each agent; when
 they change, the agent registers again.
+
+`--job-cpus 2 --job-memory 4GB --job-disk 20GB` (same commands) say the most a job gets
+of the machine: one that names no limit has these, whatever its workflow leaves out, and
+each of its services the same CPUs and memory; one that asks for more in its `resources`
+goes to another machine, this one saying why (`linux-01: a job gets 4 GB of memory at most
+there, this one asks for 8 GB`). More CPUs than Docker has count as all it has, for a
+container and a service. The disk of a service is not limited: only that of its job is.
+Without these options, a job that limits nothing may use all the machine has: set them
+where the workflows are not all yours. They leave its processes as they are: 16,384 at
+once for a job on the machine that sets no `resources` itself.
+
+The agent says the limits in force as it starts (`a job gets 2 CPUs, 4GB of memory at
+most`). Those given to `runix agent register` are kept with its identity (`agent.json`):
+`runix agent run`, resumed without a token, holds its jobs to each of them its own command
+line leaves out, and says so (`as this machine was registered`). With a token, only those
+of its command line count: one left out is lifted, for the next times too. When they
+change, the agent registers again, as for its tags.
 
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
 `runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
@@ -503,7 +593,11 @@ answer it gave (`Idempotent-Replayed: true`), refuses the key for another reques
 (422), and keeps the answers that succeeded a day, in PostgreSQL over a restart (see
 [the API](api.md); not where a secret is given or taken). `runix pipeline submit`
 sends a key of its own and, when the server cannot be reached, sends the same request
-again after 1 s, then 2 s, with that key.
+again after 1 s, then 2 s, with that key. A client that goes away before its answer
+stops nothing: what it asked is done to its end. A server stopped in the middle of a
+request does not know, started again, whether it was done: it answers the same key with
+409 rather than do it twice, and `runix pipeline submit` says so; look at the pipelines,
+and submit it again if it is not there.
 
 What a job run on the machine itself (not in a container) can reach of its agent: it
 runs as the user of the agent, and reads the files that user reads. It is never given
@@ -520,30 +614,54 @@ apart from all that. Each command of a job that runs on the machine itself start
 namespaces of its own (mounts, processes, and a user namespace when the agent is not
 root), made by the program of the agent run again as its launcher:
 
-- the folder of the agent (its identity, the results it has not delivered, the sources
-  and logs of its other jobs) is empty for it;
-- so is where its user keeps credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`,
-  `~/.kube`, `~/.docker`, `~/.config/runix`, `~/.config/gcloud`, `~/.config/gh`,
-  `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, the credentials of Cargo,
-  Maven and RubyGems; and the socket of Docker, which is the machine;
-- it has a temporary folder of its own (`/tmp`), removed with it: it sees no file
-  another job left there, and leaves none;
+- the whole machine is read-only for it, but for its workspace;
+- what is there of others is empty for it, and its own to write in for as long as the
+  job lasts: the folder of the agent (its identity, the results it has not delivered,
+  the sources and logs of its other jobs), the home of its user (its keys, its tokens,
+  the configuration of its tools), `/etc/runix`, the key of the agent (`RUNIX_TLS_KEY`),
+  the temporary folders, `/run`, the data of Docker, containerd, LXD, Incus and libvirt,
+  and every socket something listens on at a path of the machine when the job starts
+  (Docker, LXD, systemd, the agents of keys, a database: each of them may be a way out. A
+  job reaches a database through the network, or declares it in `services:`);
+- its tools are still there, read-only: the folders of the `PATH` of the agent, the
+  toolchains and the plugins of the machine, `~/.rustup`. A tool that keeps the rest of
+  itself somewhere else in the home (`pipx`) is not: install it for the machine. As they
+  are read-only, what installs in them fails (`cargo install`, `rustup component add`,
+  a toolchain named by `rust-toolchain.toml` that is not there): install it beforehand,
+  use `toolchains:`, or say where in the job (`CARGO_INSTALL_ROOT`);
+- its `/dev` holds the usual devices only (and `kvm` or the graphics cards when there
+  are some): neither the disks nor the terminal the agent was started from;
 - it sees its own processes only, in a `/proc` of its own: not those of the machine,
-  through which (`/proc/PID/root`) the files hidden could be reached; what it leaves
-  running ends with it;
-- its workspace is there as it is, and its artifacts, caches and logs are handled by
-  the agent, outside.
+  through which (`/proc/PID/root`) the files hidden could be reached;
+- it has no privilege, even when its agent is root: no capability (as root, only those
+  to give its own files to another user, as `tar` or `cp -a` do), none to gain (`sudo`
+  does nothing), and a seccomp filter that refuses mounts and namespaces;
+- of the environment of its agent it gets `PATH`, `LANG`, the proxies and the like,
+  nothing else: `AWS_SECRET_ACCESS_KEY` set for the agent is not given to its jobs.
 
-It cannot undo it: a job of an agent that is not root has no privilege in its
-namespaces; a job of a root agent is held by the seccomp filter (no mount, no
-namespace). Its log says `kept apart (namespaces of its own)`. Where the machine cannot
-(another system than Linux, a kernel before 5.2, namespaces forbidden), the agent says
-why and does not start, and a job never runs unprotected on an agent that promised it. A
-job in a container (`container:`) is apart by its container. What a job kept apart
-still shares with the machine: the rest of the home of its user and what is installed
-there (it can write there), the network (see `network:`), and the kernel. For code that
-is not trusted at all, also run the agent as a user of its own, and keep the pipelines
-of forks apart (`--isolate-forks`).
+What it leaves in its home and in `/tmp` is there from one step to the next, and goes
+with the job. **What a step leaves running ends with that step**: a server a later step
+needs is started in the same `run`, or declared in `services:`. A job that sets no
+`resources` is held to 16,384 processes and threads at once.
+
+RUNIX itself, which reads its artifacts, its reports, its kept folders and its plugins,
+and checks out into its workspace, follows no link that leads out of it, for a job kept
+apart as for a job in a container: the step fails and says so. It reads them once
+nothing of the command before is left running.
+
+Its log says `kept apart (namespaces of its own)`. Where the machine cannot (another
+system than Linux, a kernel before 5.12, namespaces forbidden), the agent says why and
+does not start, and a job never runs unprotected on an agent that promised it. A job in
+a container (`container:`) is apart by its container, which has few of the privileges of
+root and reaches no other job (see [workflows](workflow.md#what-a-container-may-do)).
+
+What a job kept apart still shares with the machine: what its user may read outside of
+its home (as root: everything root owns outside, `/etc/shadow` included, though it changes
+nothing), the network (what listens on its loopback, a server of another job included,
+and the abstract sockets of Linux, which have no path to hide: `network: none` or
+`restricted` cuts both), and the kernel. For code that is not trusted at
+all, also run the agent as a user of its own that is not root, and keep the pipelines of
+forks apart (`--isolate-forks`).
 
 A job with `network: restricted` reaches only the hosts it names, and nothing inside:
 an address of a private network, of the loopback, link-local (the metadata of a cloud,
@@ -590,7 +708,11 @@ The node that holds an advisory lock of PostgreSQL leads and serves; the others 
 leader dies, its connection closes, PostgreSQL releases the lock, and a standby takes
 it, loads the state from the database and serves: within seconds, and the jobs that were
 running end at their first attempt. A leader whose lock connection stops answering
-stops serving. One node serves at a time (active/passive). The nodes share their
+stops serving: what it still had open (events, logs followed) ends, and it writes, backs
+up and deletes nothing more; the node that takes over waits until the other said it
+stopped, three seconds at most. One node serves at a time (active/passive). Every node, on standby too,
+answers `GET /api/v1/nodes` (who leads, who is there): a `viewer` token is enough to
+watch them. The nodes share their
 `--data` folder (the artifacts, the files of the registries and the keys), or only the
 keys when those files are kept in a bucket.
 
@@ -620,7 +742,9 @@ checked against its SHA-256 (a copy lost or damaged in the folder is fetched aga
 the bucket, when there is one). Those still missing or damaged are named with what uses
 them (`#12 build/dist: bin/app`, `release 1.0.0: dist/app`), and it fails; it also says
 how many files nothing references, which the next collection deletes. `--json` for a
-tool.
+tool. It reads the whole store, so it takes as long as that takes: the command waits for
+the answer, and the server does it once at a time (a second one is refused with 409
+meanwhile; it goes on when who asked for it is gone).
 
 The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
 `registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a
@@ -682,7 +806,7 @@ runix status --server http://127.0.0.1:7878
   the cache (what it reused and missed, the results shared), the registries (what each
   holds), the webhooks (enabled or not, the last delivery and its answer; down when the
   server could not handle it); 503 when a service is down.
-- `GET /api/v1/alerts`: a service down, the last automatic backup failed, jobs waiting with no agent online, jobs no
+- `GET /api/v1/alerts`: a service down, the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
   online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
   below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
@@ -857,6 +981,9 @@ RUNIX_ASSISTANT_KEY=… runix server --assistant-url https://models.example.org/
 runix job explain 12 test --server https://ci.example.org
 ```
 
+Asking needs the `run` permission: it sends lines of the log to the model of the server,
+and has it work.
+
 What it is sent is fenced by the policy of the server: the pipeline, the job, where it
 runs, its failed step and the last 60 lines of its log (`--assistant-lines`), with the
 values of the secrets given to the job masked; the whole log only with
@@ -982,7 +1109,8 @@ everyone and everything else, make a named token with the role it needs: `owner`
 `security-admin` (the audit trail, the secrets and the security policies); see [the API](api.md) for what each
 may do. An owner makes tokens of any role, an admin of the roles below admin. A token is
 shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
-restart), and refused once revoked or expired; revoking it ends its web sessions.
+restart), and refused once revoked or expired. What was opened with it ends with it: its
+web sessions at once, a stream of events or a log followed within seconds.
 
 A token can be limited to projects, the paths of their repositories as the sources of
 their pipelines name them (`https://github.com/acme/app.git` and
@@ -993,7 +1121,13 @@ submits pipelines of these projects only, and in the web interface sees theirs o
 the secrets, it lists those of its projects, and sets or removes them if its role allows
 (`security-admin --projects 'acme/*'` keeps the secrets of acme alone). What belongs to
 every project (agents, environments, releases, registries, tokens, the audit trail…) is
-refused to it whatever its role (403, naming its projects).
+refused to it whatever its role (403, naming its projects). With the role
+`runner-admin`, it registers only agents reserved to its projects (`runix agent run
+--projects acme/app`, some of its projects or all): another would take the jobs of
+everybody, with their code and their secrets.
+
+A replay is held to the role of whoever asks for it: the manual jobs approved in the
+original run again when they may `approve`, and wait for an approval otherwise.
 
 To give someone a token without ever holding it, invite them: `runix invite create --role
 developer --projects 'acme/*'` prints a code (`rnxi_…`), to hand over, that lasts 7 days
@@ -1246,8 +1380,11 @@ is told are insecure (`insecure-registries` in `daemon.json`).
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by
   default, twice as many at once): beyond, 429 with `Retry-After`, which agents wait out.
 - An address whose authentications fail 20 times in a minute (`--auth-failures`) gets
-  429 until the minute ends (a request without credentials, answered 401 so that its
-  client sends them, is not a failure).
+  429 until the minute ends, wherever the credential was given: the `Authorization`
+  header, `token=` in the address of a badge, the form to sign in, the registration of an
+  agent, an invitation, the token or the signature of a webhook (a request without
+  credentials, answered 401 so that its client sends them, is not a failure). In a
+  cluster, `/api/v1/nodes` counts with the rest, on each node.
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
   jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
   named token, a fingerprint for a token the server started with, never the token;
@@ -1260,7 +1397,9 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   there is one. Of the traffic of the agents, what they did is kept too, by
   `agent:NAME`: `job.start` (the job it took, and which attempt), `job.finish` (its
   result) and `artifact.publish` (each artifact kept: its files and bytes); their
-  heartbeats and the lines of their logs are not.
+  heartbeats and the lines of their logs are not. A request answered again by its
+  `Idempotency-Key` is kept as `ACTION.replayed` (`pipeline.create.replayed`): it was not
+  done a second time.
 - A change of the workflow of a repository is kept as `workflow.change`, by whoever
   submitted it or as `webhook`: the server keeps the SHA-256 of the text of the workflow
   each pipeline was made of (submitted, or read from its commit), and when it is not the

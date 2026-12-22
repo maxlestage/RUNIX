@@ -20,6 +20,7 @@ fn database() -> Option<Postgres> {
 fn profile() -> Profile {
     Profile {
         tags: vec!["gpu".into(), "eu-west".into()],
+        most: Default::default(),
         machine: Machine {
             gpus: 0,
             name: "mac-mini".into(),
@@ -953,4 +954,58 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         .unwrap();
     assert_eq!(stored[0].jobs[0].1, all);
     assert_eq!(stored[0].packed, [Some(again)]);
+}
+
+#[tokio::test]
+async fn an_idempotency_key_is_kept_begun_then_answered_then_forgotten() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    let begun = runix_db::IdempotentAnswer {
+        caller: "ci".into(),
+        key: "k-1".into(),
+        request: [7; 32],
+        status: None,
+        content_type: String::new(),
+        body: Vec::new(),
+        object: None,
+        created_at: 100,
+    };
+    db.save_idempotent_answer(&begun).await.unwrap();
+    assert_eq!(
+        db.idempotent_answers(0).await.unwrap(),
+        std::slice::from_ref(&begun)
+    );
+    let answered = runix_db::IdempotentAnswer {
+        status: Some(201),
+        content_type: "application/json".into(),
+        body: b"{}".to_vec(),
+        object: Some("pipeline 1".into()),
+        created_at: 101,
+        ..begun
+    };
+    db.save_idempotent_answer(&answered).await.unwrap();
+    let other = runix_db::IdempotentAnswer {
+        key: "k-0".into(),
+        created_at: 200,
+        ..answered.clone()
+    };
+    db.save_idempotent_answer(&other).await.unwrap();
+    // The oldest first, whatever their names.
+    assert_eq!(
+        db.idempotent_answers(0).await.unwrap(),
+        [answered.clone(), other.clone()]
+    );
+    db.expire_idempotent_answers(200).await.unwrap();
+    assert_eq!(
+        db.idempotent_answers(0).await.unwrap(),
+        std::slice::from_ref(&other)
+    );
+    // The keys of that caller only.
+    let keys = ["k-0".to_owned()];
+    db.forget_idempotent_keys("someone-else", &keys)
+        .await
+        .unwrap();
+    assert_eq!(db.idempotent_answers(0).await.unwrap(), [other]);
+    db.forget_idempotent_keys("ci", &keys).await.unwrap();
+    assert!(db.idempotent_answers(0).await.unwrap().is_empty());
 }

@@ -4,8 +4,8 @@
 //! - Every address has a bucket of requests (`Limits::per_second`, `Limits::burst`):
 //!   beyond, 429 with `Retry-After`.
 //! - An address whose authentications fail `Limits::auth_failures` times within a
-//!   minute gets 429 for every request until the minute ends: tokens and agent secrets
-//!   cannot be guessed at speed.
+//!   minute gets 429 for every request until the minute ends: tokens, agent secrets and
+//!   the secret of the webhooks cannot be guessed at speed, wherever they are given.
 //! - Every request that changes something (POST, PUT, PATCH, DELETE), except the
 //!   traffic of the agents about their jobs, goes into the audit trail: when, who (the
 //!   name of the token, or a fingerprint, never the token), from where (as the server
@@ -340,12 +340,41 @@ fn too_many(seconds: u64, why: &str) -> Response {
     response
 }
 
+/// Whether the request gives a credential, wherever it is given: refused, it is a
+/// failed authentication. One without any is asked for them (as Docker and Cargo are
+/// first): it guesses nothing.
+fn tries(request: &Request) -> bool {
+    let headers = request.headers();
+    headers.contains_key(header::AUTHORIZATION)
+        // In the body: a token, the code of an invitation.
+        || matches!(
+            request.uri().path(),
+            "/login" | protocol::ACCEPT | protocol::REGISTER
+        )
+        // The secret of the webhooks, or what it signed.
+        || ["x-gitlab-token", "x-hub-signature", "x-hub-signature-256"]
+            .iter()
+            .any(|name| headers.contains_key(*name))
+        // In the address (a badge), read as the handlers read it.
+        || Query::<HashMap<String, String>>::try_from_uri(request.uri())
+            .is_ok_and(|query| query.contains_key("token"))
+}
+
 /// The limits, around every request.
 pub(crate) async fn limit(State(server): State<Shared>, request: Request, next: Next) -> Response {
-    let limits = server.config.limits;
+    limited(&server.guard, server.config.limits, request, next).await
+}
+
+/// The limits of what `counts` remembers of each address, around a request.
+pub(crate) async fn limited(
+    counts: &std::sync::Mutex<Guard>,
+    limits: Limits,
+    request: Request,
+    next: Next,
+) -> Response {
     let ip = address(&request);
     let now = Instant::now();
-    if let Ok(mut guard) = server.guard.lock() {
+    if let Ok(mut guard) = counts.lock() {
         if guard.clients.len() > 100_000 {
             guard
                 .clients
@@ -379,14 +408,11 @@ pub(crate) async fn limit(State(server): State<Shared>, request: Request, next: 
             client.tokens -= 1.0;
         }
     }
-    // A failed authentication is one that tried credentials: a request without any is
-    // asked for them (as Docker and Cargo are first), not guessing.
-    let tried = request.headers().contains_key(header::AUTHORIZATION)
-        || matches!(request.uri().path(), "/login" | protocol::ACCEPT);
+    let tried = tries(&request);
     let mut response = next.run(request).await;
     if tried
         && response.status() == StatusCode::UNAUTHORIZED
-        && let Ok(mut guard) = server.guard.lock()
+        && let Ok(mut guard) = counts.lock()
         && let Some(client) = guard.clients.get_mut(&ip)
     {
         client.failures += 1;
@@ -406,6 +432,19 @@ pub(crate) async fn limit(State(server): State<Shared>, request: Request, next: 
 
 /// Who sent the request, without any secret.
 async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> String {
+    let session = || async {
+        let who = crate::ui::session(server, &mut *server.inner.lock().await, headers)?;
+        Some(if who.name == runix_auth::SERVER {
+            "web".to_owned()
+        } else {
+            format!("web:{}", who.name)
+        })
+    };
+    if crate::access::by_session(route)
+        && let Some(who) = session().await
+    {
+        return who;
+    }
     if let Some(token) = crate::bearer(headers) {
         return match server.identity(&token) {
             // A token the server started with: told apart by the start of its SHA-256.
@@ -421,14 +460,7 @@ async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> Stri
     if route == "/api/v1/hooks/git" {
         return "webhook".into();
     }
-    if let Some(who) = crate::ui::session(&mut *server.inner.lock().await, headers) {
-        return if who.name == runix_auth::SERVER {
-            "web".into()
-        } else {
-            format!("web:{}", who.name)
-        };
-    }
-    "anonymous".into()
+    session().await.unwrap_or_else(|| "anonymous".into())
 }
 
 /// Through what a request came: `webhook`, `web` (a session, or a page of the web
@@ -538,10 +570,41 @@ pub(crate) async fn audit(State(server): State<Shared>, request: Request, next: 
         }
         return response;
     }
+    // In a task of its own: begun, the action goes to its end, its answer is kept (with an
+    // `Idempotency-Key`) and it is written in the trail, even when its client goes away
+    // (what waits for it here is then dropped, never that task).
+    tokio::spawn(act(server, request, next, route, path, ip))
+        .await
+        .unwrap_or_else(|_| {
+            crate::refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the server failed while it did this: look at what was done",
+            )
+            .into_response()
+        })
+}
+
+/// An action, done then written in the trail.
+async fn act(
+    server: Shared,
+    request: Request,
+    next: Next,
+    route: String,
+    path: String,
+    ip: String,
+) -> Response {
+    let method = request.method().clone();
     let who = actor(&server, request.headers(), &route).await;
     let origin = origin(&who, &route, request.headers());
     let response = next.run(request).await;
-    let (action, mut object) = describe(&method, &route, &path);
+    let (mut action, mut object) = describe(&method, &route, &path);
+    // The answer of a request done before, given again: not done a second time.
+    if response
+        .headers()
+        .contains_key(crate::idempotency::REPLAYED)
+    {
+        action.push_str(".replayed");
+    }
     // What the handler found out (in the body) of what was acted on.
     if object.is_none() {
         object = response.extensions().get::<Object>().map(|o| o.0.clone());

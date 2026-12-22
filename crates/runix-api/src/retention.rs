@@ -14,13 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_executor::Stream;
 use runix_runner::protocol::{self, Collection, Line};
 use runix_workflow::Action;
 
-use crate::{Server, Shared};
+use crate::{Server, Shared, refuse};
 
 /// How long the server keeps the artifacts, and how much.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +90,8 @@ pub(crate) async fn collect(server: &Server) -> Collection {
     let retention = server.config.retention;
     let at = now();
     let mut expired = Vec::new();
-    let live: HashSet<String> = {
+    let written;
+    let mut live: HashSet<String> = {
         let mut guard = server.inner.lock().await;
         let inner = &mut *guard;
         // The artifacts of the releases, and their files, are kept with them.
@@ -184,6 +185,8 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             }
         }
         server.persist(inner).await;
+        // Not written: the database still says these files are used.
+        written = !inner.unwritten;
         inner
             .pipelines
             .iter()
@@ -191,27 +194,39 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             .flat_map(|j| j.artifacts.iter())
             .flat_map(|a| a.files.iter().map(|f| f.sha256.clone()))
             .chain(released)
-            .chain(
-                server
-                    .folders
-                    .lock()
-                    .map(|mut kept| {
-                        for (entry, why) in kept.evict(&retention, crate::folders::now()) {
-                            tracing::info!("folders forgotten: {entry}, {why}");
-                        }
-                        kept.files().collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-            )
             .collect()
     };
+    // The folders the jobs keep. Their lists may be in the bucket: not on this thread.
+    let folders = server.folders.clone();
+    let kept = tokio::task::spawn_blocking(move || {
+        let mut kept = folders.lock().ok()?;
+        for (entry, why) in kept.evict(&retention, crate::folders::now()) {
+            tracing::info!("folders forgotten: {entry}, {why}");
+        }
+        kept.files()
+    })
+    .await
+    .unwrap_or_default();
+    // Not known: nothing is deleted this time.
+    let collects = kept.is_some() && written;
+    live.extend(kept.unwrap_or_default());
     // The files nothing references any more.
     let store = server.store.clone();
+    let retired = server.retired.clone();
     let grace = retention.grace;
     let (deleted_files, freed_bytes) = tokio::task::spawn_blocking(move || {
-        let (mut files, mut bytes) = (0, 0);
+        let (mut files, mut bytes) = store.abandoned(grace);
         let recent = SystemTime::now() - grace;
-        for (sha, size, modified) in store.blobs().unwrap_or_default() {
+        let all = if collects {
+            store.blobs()
+        } else {
+            Ok(Vec::new())
+        };
+        for (sha, size, modified) in all.unwrap_or_default() {
+            // Another node leads: it may use what this one does not know.
+            if retired.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             if !live.contains(&sha) && modified <= recent && store.remove(&sha).is_ok() {
                 files += 1;
                 bytes += size;
@@ -241,7 +256,7 @@ pub(crate) fn schedule(server: Weak<Server>) {
     runtime.spawn(async move {
         loop {
             tokio::time::sleep(every).await;
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 break;
             };
             let done = collect(&server).await;
@@ -259,8 +274,16 @@ pub(crate) fn schedule(server: Weak<Server>) {
 
 /// `GET /api/v1/artifacts/check`: the store reconciled with the database: each file
 /// referenced read again and checked against its SHA-256, what uses those missing or
-/// damaged, and how many files nothing references.
+/// damaged, and how many files nothing references. One at a time: it reads the whole
+/// store, and goes on when who asked for it is gone.
 pub(crate) async fn check(State(server): State<Shared>) -> Response {
+    let Ok(alone) = server.checking.clone().try_lock_owned() else {
+        return refuse(
+            StatusCode::CONFLICT,
+            "the store is being checked already (it goes on when who asked for it is gone): again once that ends",
+        )
+        .into_response();
+    };
     // What uses each file, from the state as it is.
     let mut used: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     {
@@ -286,8 +309,8 @@ pub(crate) async fn check(State(server): State<Shared>) -> Response {
             }
         }
     }
-    if let Ok(kept) = server.folders.lock() {
-        for sha in kept.files() {
+    if let Ok(mut kept) = server.folders.lock() {
+        for sha in kept.files().unwrap_or_default() {
             used.entry(sha)
                 .or_default()
                 .push("a folder kept by the jobs".to_owned());
@@ -295,6 +318,7 @@ pub(crate) async fn check(State(server): State<Shared>) -> Response {
     }
     let store = server.store.clone();
     let answer = tokio::task::spawn_blocking(move || {
+        let _alone = alone;
         let mut answer = protocol::StoreCheck {
             files: used.len(),
             ..Default::default()

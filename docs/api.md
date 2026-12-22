@@ -4,7 +4,9 @@ The server speaks JSON over HTTP. A person or a tool sends a token of the server
 (`Authorization: Bearer TOKEN`); an agent registers with that token, then sends the
 secret the server gave it. The web interface signs in with the token, or with an
 identity provider (OpenID Connect), and keeps a session in an `HttpOnly`,
-`SameSite=Strict` cookie.
+`SameSite=Strict` cookie; it ends with the token it was opened with. On its pages, the
+session counts first: an `Authorization` header the browser sends for a proxy in front of
+the server changes nothing.
 
 Each token has a role, and each route asks for a permission; a token whose role does
 not give it is refused (403, saying which permission is missing). A request without
@@ -24,7 +26,8 @@ starts with are owner tokens; the others are named tokens (`/api/v1/tokens`):
 - `security-admin`: `read`, `audit`, `secrets`, `policies` (the security policies).
 
 Every `GET` needs `read` (the audit trail: `audit`; the tokens: `admin`); starting,
-replaying, cancelling, pausing and resuming pipelines need `run`; approving or cancelling
+replaying, cancelling, pausing and resuming pipelines need `run`, and so does having a
+failed job explained (it sends lines of its log to the model of the server); approving or cancelling
 a deployment, `approve`; environments and deployments, `deploy`; releases, `release`;
 setting and removing secrets, `secrets`; registering an agent, `runners`; debugging a
 job and typing in its shell, `debug`; anything else
@@ -40,15 +43,27 @@ second time, even sent twice at once: a pipeline submitted or replayed, a releas
 deployed, an agent revoked happen once. The same key with another request (another
 method, path or body) is refused (422). Only an answer that succeeded is kept: a
 request refused changed nothing, and is tried again. Answers are kept a day, in
-PostgreSQL over a restart, up to 1 MiB (a larger request is refused with its key, 413).
+PostgreSQL over a restart, up to 1 MiB (a larger request is refused with its key, 413);
+beyond 10 000 keys or 64 MiB, the oldest of that token go. A client that goes away
+before its answer changes nothing: the request is done to its end, and its answer waits
+for the same key. The key is written in PostgreSQL before the request is done: when that
+cannot be, nothing is done (503 with `Retry-After`). A server stopped in the middle of
+a request does not know, once started again, whether it was done: the same key gets 409,
+which says so, and it is for the caller to look before sending it again with a new key
+(so does the key of an answer larger than 1 MiB, which is not kept). An answer given
+again is in the audit trail as `ACTION.replayed` (`pipeline.create.replayed`), on the
+same object. A simulation and an explanation change nothing: they are done again, and
+nothing of them is kept.
 Where the answer is a secret shown once (a new token, an invitation) or the request
-holds one (a secret set), the server keeps neither and refuses the key (400).
+holds one (a secret set), the server keeps neither and refuses the key (400); removing
+a secret takes one.
 
 A token limited to projects (`projects`) holds its role only for the pipelines whose
 repository is one of them: `GET /api/v1/pipelines` lists theirs alone, a pipeline of
 another project is refused (403), `POST /api/v1/pipelines` takes a source of its
 projects only, `/api/v1/secrets` lists, sets and removes the secrets of its projects only
-(as its role allows), `/api/v1/caches` lists and forgets the folders of its projects only, and every route that belongs to all projects is refused to it.
+(as its role allows), `/api/v1/caches` lists and forgets the folders of its projects only, and every route that belongs to all projects is refused to it. It registers only an agent
+reserved to projects it covers.
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -59,7 +74,7 @@ everything but `/api/v1/nodes`.
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations and projects it is reserved to if any (`organisations`; `projects`, the paths of their repositories, `acme/api`, or groups of them, `acme/mobile/*`: refused with 400 when one is neither), its tags in its profile (`tags`: refused with 400 when one is not letters, digits, `.`, `_`, `-` or `:`); it gets its id and secret |
+| `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations and projects it is reserved to if any (`organisations`; `projects`, the paths of their repositories, `acme/api`, or groups of them, `acme/mobile/*`: refused with 400 when one is neither), its tags in its profile (`tags`: refused with 400 when one is not letters, digits, `.`, `_`, `-` or `:`); it gets its id and secret. With a token limited to projects, 403 unless it is reserved to projects the token covers (and to no organisation, unless the token covers all of it) |
 | `POST` | `/api/v1/agents/renew` | agent | The agent renews its secret (`--renew-agent-credentials`, every day by default): a new one, given once, and every how many seconds it renews it (`renew_every`); the one it used is still accepted until it uses the new one, then refused |
 | `POST` | `/api/v1/agents/leave` | agent | The agent leaves by itself (`runix runner run --ephemeral`, once it ran its job): it is no longer an agent, and its secret is refused from then on, told why (`left once it ran its job`), over a restart too; `409` while it runs a job |
 | `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs (and those that ended whose result it has not delivered yet: a job given to it that three heartbeats in a row leave out is an orphan, given back), what its machine uses and the lines of its own log written since the last; the answer names those of them cancelled, which it stops |
@@ -68,12 +83,12 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/input` | agent | What was typed in the shell of a job run to be debugged since the agent last asked, and whether its input ended (`{"lines": [...], "end": false}`) |
 | `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/finish` | agent | The result of a job, with its artifacts and tests; sent again with its attempt, it is received once |
 | `GET` | `/api/v1/agents/jobs/{pipeline}/{job}/folders` | agent | Of the folders the job keeps (`cache: { directories }`), the archive the server keeps for `?key=KEY` on this agent's system and architecture, or else the newest: of the branch of its pipeline, else of the branch a pull request targets or the default branch (`branch` says which); 404: none |
-| `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/folders` | agent | An archive of folders this agent kept once the job passed (its file sent first as a blob); kept for the branch of its pipeline; its file must be encrypted with the key of the repository the assignment gives (`folders_key`), or it is refused (400); refused for a pull request from a fork, and above `--cache-quota` (413). 204, or 200 with `forgotten`: the archives of the repository it pushed out of its quota |
-| `GET` | `/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}` | agent | The file of an archive of folders that job may restore |
+| `POST` | `/api/v1/agents/jobs/{pipeline}/{job}/folders` | agent | An archive of folders this agent kept once the job passed: `sha256` is the list of its pieces (`[{ name, sha256, size }]`, JSON), sent first as a blob, as each piece the server has not (409 when one is missing); kept for the branch of its pipeline; the pieces must be encrypted with the key of the repository the assignment gives (`folders_key`), or it is refused (400); refused for a pull request from a fork, and above `--cache-quota` (413). 204, or 200 with `forgotten`: the archives of the repository it pushed out of its quota |
+| `GET` | `/api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}` | agent | The list of the pieces of an archive of folders that job may restore, or one of these pieces |
 | `POST` | `/api/v1/agents/blobs/missing` | agent | Of these SHA-256, the files the server does not have |
 | `PUT` | `/api/v1/agents/blobs/{sha256}` | agent | A file, kept only if its content has that SHA-256; as it is, or compressed (`Content-Encoding: gzip`: inflated as it arrives, its SHA-256 and size limit checked on what it inflates to; 400 for a body that is not a whole gzip, 415 for another encoding). The agents send a file compressed when that makes it smaller |
 | `POST` | `/api/v1/artifacts/collect` | token (admin) | Collect the artifacts now: what expired, the files deleted, the bytes freed |
-| `GET` | `/api/v1/artifacts/check` | token (admin) | The artifact store reconciled with the database: each file the pipelines, the releases and the kept folders reference, read again and checked against its SHA-256 (`files`, `sound`); those `missing` or `damaged`, with what uses them (`problems[].used_by`: `#12 build/dist: bin/app`); the files nothing references (`unreferenced`, `unreferenced_bytes`) |
+| `GET` | `/api/v1/artifacts/check` | token (admin) | The artifact store reconciled with the database: each file the pipelines, the releases and the kept folders reference, read again and checked against its SHA-256 (`files`, `sound`); those `missing` or `damaged`, with what uses them (`problems[].used_by`: `#12 build/dist: bin/app`); the files nothing references (`unreferenced`, `unreferenced_bytes`). It answers once the whole store is read, however long that takes; 409 while another check runs |
 | `GET` | `/api/v1/agents/{agent}` | token (runners) | An agent (its id or its name) and its history: the agent as `GET /api/v1/agents` lists it, `totals` (the jobs it ran: `jobs`, `passed`, `failed`, `other`, `running`, and `busy`, the milliseconds they ran) and `jobs`, the last 100 it ran, the newest first (pipeline, job, state, attempts, `started_at`, `ended_at`) |
 | `POST` | `/api/v1/agents/{agent}/pause` | token (runners) | The agent (its id or its name) takes no new job, and finishes those it runs |
 | `POST` | `/api/v1/agents/{agent}/resume` | token (runners) | It takes jobs again |
@@ -88,7 +103,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/artifacts/latest/{name}/{*path}` | token | A file of that newest version, at an address that does not change, served and checked as any file of an artifact; the pipeline, job and commit it comes from in `X-Runix-Pipeline`, `X-Runix-Job` and `X-Runix-Commit` |
 | `POST` | `/api/v1/pipelines/simulate` | token | Simulate a pipeline before it runs (the body of a submission): its plan, where each job would go, its usual times, what would stop it; nothing is queued |
 | `GET` | `/api/v1/pipelines/{pipeline}` | token | A pipeline, its priority, its jobs and where each runs or why it waits; for each job that ran on its machine, what its steps consumed (`usage`: `cpu_ms`, `memory` in bytes, `disk` in bytes) and the toolchains it was given (`toolchains`: `language`, `wanted`, `version`) |
-| `POST` | `/api/v1/pipelines/{pipeline}/replay` | token | Replay it at the same commit with the same plan |
+| `POST` | `/api/v1/pipelines/{pipeline}/replay` | token | Replay it at the same commit with the same plan; its manual jobs keep their approvals when the token may `approve`, and wait for one again otherwise |
 | `GET` | `/api/v1/pipelines/{pipeline}/compare` | token | A replay against its original, job by job; an artifact that differs says where (its first line that differs, the entries of an archive that changed, or its first byte that differs) |
 | `POST` | `/api/v1/pipelines/{pipeline}/cancel` | token | Cancel it: its jobs that had not ended end cancelled, the running ones are stopped by their agents |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/cancel` | token | Cancel one job; what depends on it does not run |
@@ -103,7 +118,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/diagnosis` | token | Why a job did not pass, read from what the server knows of it (no assistant needed): a summary (`failed at step 2, exit code 127`), the step and its command, what its exit code most likely means (a command not found, named; killed, most often out of memory, with its limit and what it held; a segmentation fault…), its time limit when it ran out of time, and the lines of its log that show it (12 at most), numbered as in the whole log. 409 for a job that did not end badly |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/debug` | token (`debug`) | Run the job again, alone, to be debugged (`{"time": "30m"}`, 2h at most): a new pipeline (201), whose job opens a shell once its checkouts are done |
 | `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/input` | token (`debug`) | Lines typed in the shell of a job run to be debugged (`{"lines": ["ls"], "end": false}`; `end`: its input ends); 409 for any other job, or once it ended |
-| `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/explain` | token | Why a failed job failed, from the assistant of the server when it has one (404 otherwise): the explanation, the model, the lines of the log it was sent |
+| `POST` | `/api/v1/pipelines/{pipeline}/jobs/{job}/explain` | token (`run`) | Why a failed job failed, from the assistant of the server when it has one (404 otherwise): the explanation, the model, the lines of the log it was sent |
 | `GET` | `/api/v1/pipelines/{pipeline}/archive` | token | The artifacts of a pipeline as one archive, streamed: `?format=zip` (by default), `tar` or `tar.gz`, `job=` (its id) and `name=` (of the artifact) to narrow it; each file at `JOB/ARTIFACT/PATH` and a `SHA256SUMS` beside them, as `sha256sum --check` reads it (with `--artifact-hashes`, `SHA512SUMS`, `SHA3-256SUMS` and `B3SUMS` too). Every file is checked against its SHA-256 before the archive starts (500, and no archive, when one is damaged); 404 when no artifact is left, 400 for another format, 409 under `--require-signed-artifacts` when the signature of one no longer holds |
 | `GET` | `/api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{*path}` | token | A file of an artifact, checked against its SHA-256, given in `X-Checksum-Sha256` (of the file, whatever its encoding); compressed (`Content-Encoding: gzip`, `Vary: Accept-Encoding`) for a client that takes gzip when that makes it smaller (and with `--artifact-hashes`, its other hashes in `X-Checksum-Sha512`, `X-Checksum-Sha3-256`, `X-Checksum-Blake3`) (409 under `--require-signed-artifacts` when the signature of the artifact no longer holds) |
 | `GET` | `/api/v1/tests` | token | The tests of the pipelines: `?runs=N&branch=…&runner=…&platform=…`; with `flakiness`, how each flaky test evolved (its `test`, the `commits` it was flaky on, the latest first, the `runs` of those commits that ran it and its `failures` there, its `last_failure` and the runs it `passed_since`); with `coverage`, that of the last pipeline with a coverage report against the one before (`before`, the points it lost as `dropped`, the files that fell as `[path, before, now]`); with `first`, the tests to run first, the most likely to reveal a regression (each with its `test`, `name`, the runs it `failed` in, whether it is `new`, its usual `duration` and its `score`); with `unneeded`, the tests possibly useless (each with its `test` and `why`: `{"kind": "skipped", "runs", "since"}` or `{"kind": "duplicate", "times"}`); with `estimate`, what the tests of the last pipeline would take on the next one, each at its usual duration (`total`, `low` and `high`, from the `runs` looked at, the `new` tests timed once); with `parallelism`, the shards the tests of the last pipeline would split into at their usual durations (`options` as `[shards, longest]`, the suggested `shards`, and the `split`, each shard with its `duration` and `tests`) |
@@ -136,16 +151,16 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/lab/faults` | token | Inject a fault |
 | `DELETE` | `/api/v1/lab/faults` | token | Clear every fault |
 | `GET` | `/api/v1/health` | token | Every service checked: database, artifact store, disk, secrets, agents, queue, scheduler, cache, registry, webhooks (503 when one is down) |
-| `GET` | `/api/v1/alerts` | token | The built-in alerts in force |
+| `GET` | `/api/v1/alerts` | token | The built-in alerts in force, `backup-failed` and `backup-late` among them |
 | `GET` | `/api/v1/audit` | token | The audit trail, the newest first, each action with `origin` (`api`, `cli`, `web`, `webhook`, `agent`) and `project` (that of its pipeline, or the project made or removed): `?limit=N`, `since`, `until` (seconds since 1970), `actor`, `action`, `project` (whatever its case); `format=csv` or `jsonl`: an export, the oldest first |
 | `GET` | `/api/v1/whoami` | token | The name, role and permissions of the token |
 | `GET` | `/api/v1/openapi.json` | none | The API as an OpenAPI 3.1 document, made from this table: every route with its path parameters, what it does, who may call it (the schemes `token`, `agent`, `basic`, `raw`, `query`, `session`) and a tag; for Swagger UI, a client generator or another tool |
-| `GET` | `/api/v1/events` | token | A WebSocket (`ws://`, `wss://`): what changes on the server as it happens, each change once, a text message of JSON with its `type`: `pipeline` (made, its progress: `done` jobs of `jobs`, or its `outcome` once every job is done; sent after the last events of its jobs), `job` (`state`, `detail`, `agent`, `attempts`, why it waits), `line` (with `?logs=true`: a line of a job's log, its `number` from 1, `stream`, `text`, `at`), `runner` (an agent: `online`, `paused`, `running`, `capacity`, and `machine`: the memory, load and disk its machine measured at its last heartbeat), `notification` (an event the server noticed from then on, as `/api/v1/notifications` says it: `at`, `event`, `title`, `text`, `path`…). At first the pipelines not done and the agents; `?pipeline=ID`: that pipeline only, all of it, its log so far, no notification (404 if there is none). A token limited to projects hears of their pipelines and what was noticed of them only (403 for another's), and of no agent. The server is looked at every 200 ms: a state shorter than that may not be seen. With `Accept: text/event-stream` and no WebSocket asked for, the same events as server-sent events: each a `data:` line of its JSON then an empty line, a comment every 15 s while nothing changes; neither asked for: refused |
+| `GET` | `/api/v1/events` | token | A WebSocket (`ws://`, `wss://`): what changes on the server as it happens, each change once, a text message of JSON with its `type`: `pipeline` (made, its progress: `done` jobs of `jobs`, or its `outcome` once every job is done; sent after the last events of its jobs), `job` (`state`, `detail`, `agent`, `attempts`, why it waits), `line` (with `?logs=true`: a line of a job's log, its `number` from 1, `stream`, `text`, `at`), `runner` (an agent: `online`, `paused`, `running`, `capacity`, and `machine`: the memory, load and disk its machine measured at its last heartbeat), `notification` (an event the server noticed from then on, as `/api/v1/notifications` says it: `at`, `event`, `title`, `text`, `path`…). At first the pipelines not done and the agents; `?pipeline=ID`: that pipeline only, all of it, its log so far, no notification (404 if there is none). A token limited to projects hears of their pipelines and what was noticed of them only (403 for another's), and of no agent. The server is looked at every 200 ms: a state shorter than that may not be seen. With `Accept: text/event-stream` and no WebSocket asked for, the same events as server-sent events: each a `data:` line of its JSON then an empty line, a comment every 15 s while nothing changes; neither asked for: refused. It lasts as long as its token: revoked or expired, the stream is closed within seconds (a WebSocket with the code 1008 and the reason) |
 | `GET` | `/api/v1/schedules` | token | The schedules of `trigger: cron:` the server keeps, by repository and branch, from the workflow of the last push the webhook received: `repository`, `branch`, `cron` (the expressions), `commit`, `next` (the next minute one comes due, UTC), `last` (the last one), `pipeline` (what it started) or `skipped` (why none); `?repository=` (or its project). A token limited to projects sees theirs only. Kept in PostgreSQL when there is one |
 | `GET` | `/api/v1/notifications` | token | The events the server noticed, the newest first (the last 200), whether or not it has channels: `at` (milliseconds since 1970), `event`, `title`, `text`, `path` (where to look on the server), `pipeline`, `branch`, `environment`; `?event=failed` keeps one kind (400 for one that is not). A token limited to some projects sees the events of their pipelines only (no deployment, no runner) |
 | `GET` | `/api/v1/tokens` | token | The named tokens: name, role, maker, creation, expiry, revocation (never their values) |
 | `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in, projects }` (seconds; `projects`: `owner/name` or `owner/*`, every project when absent), or `{ name, team, expires_in }` for a member of a team; its value is in the answer, only there |
-| `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on, and its web sessions end |
+| `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on; its web sessions end, and within seconds the streams of events and the logs followed that it opened |
 | `GET` | `/api/v1/organisations` | token | The organisations (the owners of the projects of the pipelines): their projects, pipelines, jobs running, jobs held by their quota, and quota (`runix server --quota`) |
 | `GET` | `/api/v1/organisations/{name}/members` | token (admin) | Who reaches its projects: the tokens the server started with (`server`, `owner`), and each named token that works (neither revoked nor expired) whose projects, its own or its team's now, include some of the organisation's or are every project: `name`, `role`, `team`, `projects` (those of the organisation; none: every project), `expires_at`; never their values. 400 for a name that cannot be an organisation |
 | `PUT` | `/api/v1/organisations/{name}/quota` | token (admin) | `{"jobs": 6}`: the most of its jobs that run at once (`*` for every organisation without one of its own), `{"jobs": null}` for none of its own; kept over a restart, ahead of `--quota`. Answers `{"organisation", "jobs"}`, the quota it has then (that of `*` when none of its own) |
@@ -161,7 +176,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/api/v1/invitations` | token | Invite: `{ role, projects, expires_in }` or `{ team, expires_in }` (seconds, 7 days when absent); its code is in the answer, only there |
 | `DELETE` | `/api/v1/invitations/{id}` | token | Revoke one not taken yet |
 | `POST` | `/api/v1/invitations/accept` | its code | Take one, once: `{ code, name }`; a named token of its role and projects, its value in the answer, only there |
-| `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node) |
+| `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node, within the same limits per address; any token of the server, named or not; 403 for one limited to projects, as the nodes belong to every project) |
 | `GET` | `/metrics` | token | The metrics, in the Prometheus text format |
 | `GET` | `/registry/cargo/index/config.json` | token | The Cargo registry: where it downloads from and publishes to; `auth-required` |
 | `GET` | `/registry/cargo/index/{*path}` | token | The index file of a crate (`he/ll/hello-runix`): one line of JSON per version, the oldest first |
@@ -200,7 +215,7 @@ everything but `/api/v1/nodes`.
 | `PUT` | `/v2/{*rest}` | token | `NAME/blobs/uploads/ID?digest=`: the upload ends, checked against its digest; `NAME/manifests/REFERENCE`: a manifest (an image or an index, Docker's or OCI's), refused if a blob it needs was never pushed |
 | `DELETE` | `/v2/{*rest}` | token | `NAME/manifests/TAG`: the tag; `NAME/manifests/DIGEST`: the manifest and its tags; `NAME/blobs/uploads/ID`: an upload given up |
 | `GET` | `/health` | none | `ok`, for a load balancer |
-| `GET` | `/badge.svg` | token, or `token=` in the query (none with `--public-badges`) | The badge of a branch (`?branch=`, `pipeline=`, `label=`): an SVG image of its last pipeline that ended |
+| `GET` | `/badge.svg` | token, or `token=` in the query (none with `--public-badges`) | The badge of a branch (`?branch=`, `pipeline=`, `label=`): an SVG image of its last pipeline that ended, among those the token reaches |
 | `GET` | `/` | web session | The web interface: an overview (pipelines by state, success rate, mean time, agents, memory of their machines, alerts, latest deployments), the pipelines and the agents |
 | `GET` | `/ui.css` | none | Its style sheet |
 | `GET` | `/login` | none | The sign-in page; with an identity provider (`--oidc-issuer`), a link to sign in with it |

@@ -309,18 +309,44 @@ impl Store {
     /// Of these SHA-256, the ones the store does not have. The ones it has are marked
     /// as just used: about to be referenced again, they are not collected.
     pub fn missing<'a>(&self, wanted: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut away: Vec<&String> = Vec::new();
         for sha in wanted {
             if self.cached(sha) {
                 let _ = File::options()
                     .append(true)
                     .open(self.path(sha))
                     .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            } else if !self.has(sha) && !out.contains(sha) {
-                out.push(sha.clone());
+            } else if seen.insert(sha) {
+                away.push(sha);
             }
         }
-        out
+        if self.bucket.is_none() || away.is_empty() {
+            return away.into_iter().cloned().collect();
+        }
+        // The bucket is asked of each, several at once: the pieces of a cache are many.
+        let each = away.len().div_ceil(16);
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = away
+                .chunks(each)
+                .map(|some| {
+                    scope.spawn(move || {
+                        let missing = some.iter().filter(|sha| !self.has(sha));
+                        missing.map(|sha| (*sha).clone()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            asked
+                .into_iter()
+                .zip(away.chunks(each))
+                // Not known: sent again.
+                .flat_map(|(asked, some)| {
+                    asked
+                        .join()
+                        .unwrap_or_else(|_| some.iter().map(|sha| (*sha).clone()).collect())
+                })
+                .collect()
+        })
     }
 
     /// Every kept file, in the folder or in the bucket: its SHA-256, its size, and when
@@ -328,10 +354,12 @@ impl Store {
     pub fn blobs(&self) -> io::Result<Vec<(String, u64, std::time::SystemTime)>> {
         let mut out = self.cached_blobs()?;
         if let Some(bucket) = &self.bucket {
+            // Sorted by their SHA-256, as `cached_blobs` gives them.
+            let cached = out.len();
             for (sha, size, written) in bucket.list()? {
-                match out.iter_mut().find(|(s, _, _)| *s == sha) {
-                    Some(known) => known.2 = known.2.max(written),
-                    None => out.push((sha, size, written)),
+                match out[..cached].binary_search_by(|(s, _, _)| s.cmp(&sha)) {
+                    Ok(known) => out[known].2 = out[known].2.max(written),
+                    Err(_) => out.push((sha, size, written)),
                 }
             }
             out.sort();
@@ -356,6 +384,26 @@ impl Store {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// Deletes the files half received that nothing was written to for `grace` (the server
+    /// was killed as they came: their agent sent them again); how many, and their bytes.
+    pub fn abandoned(&self, grace: std::time::Duration) -> (usize, u64) {
+        let (mut files, mut bytes) = (0, 0);
+        let Ok(entries) = fs::read_dir(self.root.join("incoming")) else {
+            return (0, 0);
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let old = meta
+                .modified()
+                .is_ok_and(|at| at.elapsed().is_ok_and(|since| since > grace));
+            if meta.is_file() && old && fs::remove_file(entry.path()).is_ok() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+        (files, bytes)
     }
 
     /// Deletes a kept file.
@@ -522,6 +570,14 @@ mod tests {
         fs::write(store.path(&id), b"bad!").unwrap();
         let e = store.checked(&id).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        // A server killed as a file came: what it received goes once it is old enough.
+        let partial = store.root.join("incoming/half");
+        fs::write(&partial, b"half").unwrap();
+        assert_eq!(store.abandoned(std::time::Duration::from_secs(60)), (0, 0));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(store.abandoned(std::time::Duration::ZERO), (1, 4));
+        assert!(!partial.exists() && store.has(&id));
 
         store.max_size = 3;
         assert!(matches!(

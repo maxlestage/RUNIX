@@ -194,7 +194,7 @@ pub(crate) fn schedule(server: std::sync::Weak<crate::Server>) {
     runtime.spawn(async move {
         loop {
             tokio::time::sleep(SWEEP_EVERY).await;
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 break;
             };
             sweep(&server).await;

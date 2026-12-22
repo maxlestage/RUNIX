@@ -327,6 +327,32 @@ pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
             pool_requirement(pool)
         ));
     }
+    // What it asks, against the most its owner gives a job.
+    let most = &profile.most;
+    let beyond = |asked: Option<u64>, most: Option<u64>| match (asked, most) {
+        (Some(asked), Some(most)) if asked > most => Some((asked, most)),
+        _ => None,
+    };
+    if let Some((asked, most)) = beyond(need.cpu.map(u64::from), most.cpus.map(u64::from)) {
+        return Err(format!(
+            "{}: a job gets {most} CPU{} at most there, this one asks for {asked}",
+            m.name,
+            if most == 1 { "" } else { "s" }
+        ));
+    }
+    for (what, asked, most) in [
+        ("memory", need.memory, most.memory),
+        ("disk", need.disk, most.disk),
+    ] {
+        if let Some((asked, most)) = beyond(asked, most) {
+            return Err(format!(
+                "{}: a job gets {} of {what} at most there, this one asks for {}",
+                m.name,
+                size(most),
+                size(asked)
+            ));
+        }
+    }
     // What it asks of the machine, against what the machine has (0: it did not say).
     if let Some(cpu) = need.cpu
         && cpu as usize > m.cpus
@@ -505,6 +531,7 @@ mod tests {
         let pools = runix_runner_agent::pools(platform, |n| caps.contains(&n));
         Profile {
             tags: Vec::new(),
+            most: Default::default(),
             machine: Machine {
                 gpus: 0,
                 name: name.to_owned(),
@@ -919,6 +946,30 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
+        // The most its owner gives a job counts before what the machine has.
+        let mut held = machine("linux-05", "linux", "x86_64", &[]);
+        held.most = runix_runner_agent::Most {
+            cpus: Some(1),
+            memory: Some(2 << 30),
+            disk: None,
+        };
+        let mut asks = need(Some("linux"), None, None, false);
+        assert!(fits(&asks, &held).is_ok());
+        (asks.cpu, asks.memory) = (Some(1), Some(2 << 30));
+        assert!(fits(&asks, &held).is_ok());
+        asks.memory = Some(3 << 30);
+        assert_eq!(
+            fits(&asks, &held),
+            Err(
+                "linux-05: a job gets 2 GB of memory at most there, this one asks for 3 GB"
+                    .to_owned()
+            )
+        );
+        asks.cpu = Some(2);
+        assert_eq!(
+            fits(&asks, &held),
+            Err("linux-05: a job gets 1 CPU at most there, this one asks for 2".to_owned())
+        );
         // A machine that does not say its memory or its disk is not held to them.
         let mut unknown = machine("linux-04", "linux", "x86_64", &[]);
         unknown.machine.memory = 0;

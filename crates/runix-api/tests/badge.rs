@@ -277,6 +277,19 @@ fn the_badge_of_a_branch_follows_its_last_pipeline_that_ended() {
         lab.says("?branch=main&pipeline=docs&label=docs"),
         "docs: passing"
     );
+
+    // A token limited to projects says nothing of the others, not even their names.
+    let mut limited = http()
+        .post(format!("{}{}", lab.server, protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({
+            "name": "elsewhere", "role": "viewer", "projects": ["acme/app"],
+        }))
+        .unwrap();
+    let limited: serde_json::Value = limited.body_mut().read_json().unwrap();
+    let (code, _, svg) = lab.get("?branch=main", limited["token"].as_str());
+    assert_eq!(code, 200);
+    assert!(svg.contains("aria-label=\"build: unknown\""), "{svg}");
 }
 
 #[test]

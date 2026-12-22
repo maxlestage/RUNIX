@@ -5,10 +5,16 @@
 //! `--backup-dir` makes one of itself every `--backup-every`: written aside, checked,
 //! then given its name (`runix-20261222T030000Z`), so that a folder of that name is
 //! always a whole, sound backup; the oldest beyond `--backup-keep` are deleted once a
-//! new one is there, never otherwise. When one is due is read from the names: a server
-//! started again does not start over. A failure is said in the log of the server and is
-//! an alert until a backup succeeds. In a cluster, the leader makes them.
+//! new one is there, never otherwise, each under another name first
+//! (`.deleting-runix-…`), so that one half deleted is not taken for a backup either.
+//! When one is due is read from the names: a server started again does not start over. A
+//! name dated after now (made while the clock was ahead) says nothing of when, and is
+//! neither counted nor deleted. A failure is said in the log of the server and is an
+//! alert until a backup succeeds; so is a last backup too old, whatever the reason. In a
+//! cluster, the leader makes them.
 
+use std::collections::HashSet;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Weak;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -97,27 +103,70 @@ pub struct Checked {
     pub keys: Vec<&'static str>,
 }
 
+/// What a backup says of itself, in `database/manifest.json`.
+fn manifest(input: &Path) -> Result<serde_json::Value, String> {
+    let text =
+        std::fs::read_to_string(input.join("database/manifest.json")).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+/// Whether a folder has the name a server gives the backups it makes of itself.
+fn automatic(input: &Path) -> bool {
+    // By its whole path: given as `.`, it has a name too.
+    std::fs::canonicalize(input)
+        .ok()
+        .and_then(|path| made_at(&path.file_name()?.to_string_lossy()))
+        .is_some()
+}
+
+/// The rows of the dump of a table, each checked to be one, read a line at a time (a
+/// table may be larger than the memory).
+fn table_rows(path: &Path) -> Result<u64, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut rows = 0;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        rows += 1;
+        if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() {
+            return Err(format!("line {rows} is not a row"));
+        }
+    }
+    Ok(rows)
+}
+
 /// Checks a backup without restoring anything: each file against its `SHA256SUMS`
 /// (none missing, none damaged, none added), each table against the rows its manifest
 /// announces, each artifact file against the SHA-256 it is named after. Every problem
-/// found, when there is one.
+/// found, when there is one. A server checks its own as it runs: no file is read whole
+/// in memory.
 pub fn check(input: &Path) -> Result<Checked, Vec<String>> {
     let mut problems = Vec::new();
     let mut files = 0;
     let mut sums = true;
+    let manifest = manifest(input);
     match std::fs::read_to_string(input.join(SUMS)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && input.join("database").is_dir() => {
+            // An older RUNIX wrote none; it is missing from a backup that says it had
+            // them, or that a server made of itself (it always wrote them).
+            if manifest.as_ref().is_ok_and(|m| m["sums"] == true) || automatic(input) {
+                problems.push(format!(
+                    "{SUMS}: missing, though this backup was made with it: it is not whole (partly deleted?)"
+                ));
+            }
             sums = false;
         }
         Err(e) => problems.push(format!("{SUMS}: {e}")),
         Ok(text) => {
-            let mut listed = Vec::new();
+            let mut listed = HashSet::new();
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
                 let Some((sha256, path)) = line.split_once("  ") else {
                     problems.push(format!("{SUMS}: `{line}` is not a line of checksums"));
                     continue;
                 };
-                listed.push(path.to_owned());
+                listed.insert(path);
                 match runix_artifacts::sha256_of(&input.join(path)) {
                     Ok(found) if found == sha256 => files += 1,
                     Ok(found) => problems.push(format!(
@@ -130,18 +179,17 @@ pub fn check(input: &Path) -> Result<Checked, Vec<String>> {
             if let Err(e) = walk(input, input, &mut present) {
                 problems.push(format!("{}: {e}", input.display()));
             }
-            for path in present.iter().filter(|p| *p != SUMS && !listed.contains(p)) {
+            for path in present
+                .iter()
+                .filter(|p| *p != SUMS && !listed.contains(p.as_str()))
+            {
                 problems.push(format!("{path}: not in {SUMS}, added after the backup"));
             }
         }
     }
     // The tables and the rows the manifest announces.
     let (mut tables, mut rows) = (0, 0u64);
-    let manifest = input.join("database/manifest.json");
-    let announced: Vec<(String, u64)> = match std::fs::read_to_string(&manifest)
-        .map_err(|e| e.to_string())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()))
-    {
+    let announced: Vec<(String, u64)> = match manifest {
         Err(e) => {
             problems.push(format!("database/manifest.json: {e}"));
             Vec::new()
@@ -160,21 +208,14 @@ pub fn check(input: &Path) -> Result<Checked, Vec<String>> {
     };
     for (table, count) in &announced {
         let path = format!("database/{table}.jsonl");
-        match std::fs::read_to_string(input.join(&path)) {
+        match table_rows(&input.join(&path)) {
             Err(e) => problems.push(format!("{path}: {e}")),
-            Ok(text) => {
-                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-                if let Some(n) = lines
-                    .iter()
-                    .position(|l| serde_json::from_str::<serde_json::Value>(l).is_err())
-                {
-                    problems.push(format!("{path}: line {} is not a row", n + 1));
-                } else if lines.len() as u64 != *count {
-                    problems.push(format!("{path}: {} rows, {count} announced", lines.len()));
-                } else {
-                    tables += 1;
-                    rows += count;
-                }
+            Ok(found) if found != *count => {
+                problems.push(format!("{path}: {found} rows, {count} announced"));
+            }
+            Ok(_) => {
+                tables += 1;
+                rows += count;
             }
         }
     }
@@ -289,6 +330,7 @@ const LOOK: Duration = Duration::from_secs(30);
 const ROOM: u64 = 100_000_000;
 const NAME: &str = "runix-";
 const PARTIAL: &str = ".partial-";
+const DELETING: &str = ".deleting-";
 
 /// Days since 1970 of a date of the Gregorian calendar.
 fn days(year: i64, month: i64, day: i64) -> i64 {
@@ -351,29 +393,45 @@ fn kept(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
     Ok(out)
 }
 
-/// Deletes the oldest backups beyond the `keep` newest; those deleted.
-fn prune(dir: &Path, keep: usize) -> std::io::Result<Vec<PathBuf>> {
+/// The backups made by now, the oldest first: without those dated later, made while the
+/// clock was ahead.
+fn made_by(dir: &Path, now: u64) -> std::io::Result<Vec<(u64, PathBuf)>> {
     let mut all = kept(dir)?;
+    all.retain(|(at, _)| *at <= now);
+    Ok(all)
+}
+
+/// Deletes the oldest backups beyond the `keep` newest of those made by now; those
+/// deleted.
+fn prune(dir: &Path, keep: usize, now: u64) -> std::io::Result<Vec<PathBuf>> {
+    let mut all = made_by(dir, now)?;
     all.truncate(all.len().saturating_sub(keep.max(1)));
     let mut gone = Vec::new();
-    for (_, path) in all {
-        std::fs::remove_dir_all(&path)?;
+    for (at, path) in all {
+        // Under another name first: stopped on the way, what is left is no backup.
+        let deleting = dir.join(format!("{DELETING}{}", name(at)));
+        if deleting.exists() {
+            std::fs::remove_dir_all(&deleting)?;
+        }
+        std::fs::rename(&path, &deleting)?;
+        std::fs::remove_dir_all(&deleting)?;
         gone.push(path);
     }
     Ok(gone)
 }
 
 /// Deletes what a server killed during a backup left, a day after it began (another
-/// node may be writing a newer one).
+/// node may be writing a newer one), and what one killed during a deletion left.
 fn sweep(dir: &Path, now: u64) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let left = entry.file_name();
         let left = left.to_string_lossy();
-        if left
+        let half_written = left
             .strip_prefix(PARTIAL)
             .and_then(made_at)
-            .is_some_and(|at| at + 86_400 < now)
-        {
+            .is_some_and(|at| at + 86_400 < now);
+        let half_deleted = left.strip_prefix(DELETING).and_then(made_at).is_some();
+        if half_written || half_deleted {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -461,7 +519,7 @@ async fn once(
         }
     };
     let (dir, keep) = (backups.dir.clone(), backups.keep);
-    let gone = tokio::task::spawn_blocking(move || prune(&dir, keep))
+    let gone = tokio::task::spawn_blocking(move || prune(&dir, keep, now))
         .await
         .map_err(|e| e.to_string());
     match gone {
@@ -485,6 +543,61 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// What a server knows of the backups it makes of itself.
+#[derive(Default)]
+pub(crate) struct Known {
+    /// Why the last one failed, if it did.
+    failed: Option<String>,
+    /// When the newest there was made (seconds since 1970).
+    newest: Option<u64>,
+    /// Since when it makes them.
+    since: Option<u64>,
+}
+
+impl Known {
+    /// What is wrong with them, `every` how often one is due: the name of the alert, and
+    /// why.
+    pub(crate) fn alert(&self, every: Duration, now: u64) -> Option<(&'static str, String)> {
+        if let Some(why) = &self.failed {
+            return Some(("backup-failed", why.clone()));
+        }
+        let every = every.as_secs();
+        let last = self.newest.or(self.since)?;
+        // The time to make one, and to try again.
+        let margin = every.min(3600) + 2 * AGAIN.as_secs();
+        (now.saturating_sub(last) > every + margin).then(|| {
+            let last = match self.newest {
+                Some(at) => format!("the last backup is {}", name(at)),
+                None => format!("no backup {} s after the server started", now - last),
+            };
+            (
+                "backup-late",
+                format!("{last}: one is due every {every} s, and none was made"),
+            )
+        })
+    }
+}
+
+/// When the newest backup there was made, as `read` finds it, kept in `known`. The folder
+/// may be on a disk that stopped answering: it is read apart from the threads that answer
+/// requests, and `known` is not held meanwhile (the alerts and the overview read it).
+async fn look(
+    known: &std::sync::Mutex<Known>,
+    read: impl FnOnce() -> Option<u64> + Send + 'static,
+) -> Option<u64> {
+    let newest = tokio::task::spawn_blocking(read).await.ok().flatten();
+    if let Ok(mut known) = known.lock() {
+        known.newest = newest;
+    }
+    newest
+}
+
+/// What is wrong now with the backups a server makes of itself, if something is.
+pub(crate) fn alert(server: &Server) -> Option<(&'static str, String)> {
+    let every = server.config.policy.backups.as_ref()?.every;
+    server.backups.lock().ok()?.alert(every, now())
+}
+
 /// Backs the server up every `--backup-every`, as long as it is there.
 pub(crate) fn schedule(server: Weak<Server>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -498,39 +611,59 @@ pub(crate) fn schedule(server: Weak<Server>) {
     };
     let every = backups.every.as_secs().max(1);
     runtime.spawn(async move {
-        // The first one: when the last one there says, or now.
-        let mut due = kept(&backups.dir)
-            .ok()
-            .and_then(|all| all.last().map(|(at, _)| at + every))
-            .unwrap_or(0);
+        let newest = || {
+            let dir = backups.dir.clone();
+            move || {
+                made_by(&dir, now())
+                    .ok()
+                    .and_then(|all| all.last().map(|(at, _)| *at))
+            }
+        };
+        let mut due = {
+            let Some(server) = crate::there(&server) else {
+                return;
+            };
+            // Before the folder is read: were it never to answer, that is late too.
+            if let Ok(mut known) = server.backups.lock() {
+                known.since = Some(now());
+            }
+            // The first one: when the last one there says, or now.
+            look(&server.backups, newest())
+                .await
+                .map_or(0, |at| at + every)
+        };
         loop {
             let wait = Duration::from_secs(due.saturating_sub(now())).min(LOOK);
             tokio::time::sleep(wait).await;
-            let Some(server) = server.upgrade() else {
+            let Some(server) = crate::there(&server) else {
                 break;
             };
             let at = now();
+            // Worked out while the clock was ahead: never more than a period from now.
+            due = due.min(at + every);
             if at < due {
+                look(&server.backups, newest()).await;
                 continue;
             }
             let Some(db) = &server.db else { break };
             let failed = match once(db, &server.config.data, &backups, at).await {
                 Ok(_) => {
                     due = at + every;
+                    look(&server.backups, newest()).await;
                     None
                 }
                 Err(e) => {
                     due = at + every.min(AGAIN.as_secs());
                     tracing::error!("backup failed: {e}");
-                    let last = kept(&backups.dir)
-                        .ok()
-                        .and_then(|all| all.last().map(|(at, _)| name(*at)))
-                        .map_or_else(|| "none yet".to_owned(), |n| format!("the last is {n}"));
+                    let last = look(&server.backups, newest()).await.map_or_else(
+                        || "none yet".to_owned(),
+                        |at| format!("the last is {}", name(at)),
+                    );
                     Some(format!("the last backup failed ({last}): {e}"))
                 }
             };
-            if let Ok(mut said) = server.backup_failed.lock() {
-                *said = failed;
+            if let Ok(mut known) = server.backups.lock() {
+                known.failed = failed;
             }
         }
     });
@@ -572,10 +705,11 @@ mod tests {
         for other in ["runix-before-upgrade", ".partial-runix-19700105T000000Z"] {
             std::fs::create_dir_all(dir.join(other)).unwrap();
         }
-        assert_eq!(prune(&dir, 2).unwrap(), [dir.join(name(day))]);
+        let now = 4 * day;
+        assert_eq!(prune(&dir, 2, now).unwrap(), [dir.join(name(day))]);
         assert_eq!(kept(&dir).unwrap().len(), 2);
         // The newest always stays.
-        assert_eq!(prune(&dir, 0).unwrap(), [dir.join(name(2 * day))]);
+        assert_eq!(prune(&dir, 0, now).unwrap(), [dir.join(name(2 * day))]);
         assert_eq!(kept(&dir).unwrap(), [(3 * day, dir.join(name(3 * day)))]);
         // One left half written goes a day later.
         sweep(&dir, 5 * day);
@@ -585,5 +719,166 @@ mod tests {
         assert!(dir.join("runix-before-upgrade").exists());
         assert!(kept(&dir.join("missing")).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("runix-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_backup_dated_in_the_future_neither_counts_nor_goes() {
+        let dir = folder("future-backup");
+        let day = 86_400;
+        for at in [day, 2 * day, 90 * day] {
+            std::fs::create_dir_all(dir.join(name(at))).unwrap();
+        }
+        // The newest made by now is that of the second day: the next is due after it.
+        assert_eq!(made_by(&dir, 3 * day).unwrap().last().unwrap().0, 2 * day);
+        // One kept: that one, not the one of the clock that was ahead.
+        assert_eq!(prune(&dir, 1, 3 * day).unwrap(), [dir.join(name(day))]);
+        let left: Vec<u64> = kept(&dir).unwrap().into_iter().map(|(at, _)| at).collect();
+        assert_eq!(left, [2 * day, 90 * day]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_half_deleted_is_not_one_any_more_and_goes_with_the_next() {
+        let dir = folder("half-deleted");
+        let left = dir.join(format!("{DELETING}{}", name(86_400)));
+        std::fs::create_dir_all(left.join("database")).unwrap();
+        std::fs::create_dir_all(dir.join(".deleting-notes")).unwrap();
+        assert!(kept(&dir).unwrap().is_empty());
+        sweep(&dir, 86_400);
+        assert!(!left.exists());
+        assert!(dir.join(".deleting-notes").exists(), "not its own");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup in `dir`, of one table of two rows, whose manifest says `sums` or not.
+    fn write_backup(dir: &Path, sums: Option<bool>) {
+        std::fs::create_dir_all(dir.join("database")).unwrap();
+        let mut manifest = serde_json::json!({
+            "format": 1, "migrations": [1], "tables": [["things", 2]],
+        });
+        if let Some(sums) = sums {
+            manifest["sums"] = sums.into();
+        }
+        std::fs::write(dir.join("database/manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(
+            dir.join("database/things.jsonl"),
+            "{\"id\":1}\n{\"id\":2}\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_backup_without_its_checksums_is_of_an_older_runix_only_when_nothing_says_otherwise() {
+        let dir = folder("no-sums");
+        let missing = |input: &Path| {
+            let problems = check(input).err().unwrap();
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(
+                problems[0].starts_with("SHA256SUMS: missing"),
+                "{problems:?}"
+            );
+        };
+        // Made by hand by an older RUNIX: sound, its files not checked.
+        let older = dir.join("before-upgrade");
+        write_backup(&older, None);
+        let checked = check(&older).unwrap_or_else(|p| panic!("{p:?}"));
+        assert_eq!((checked.sums, checked.tables, checked.rows), (false, 1, 2));
+        // Its manifest says it had them.
+        let partly = dir.join("partly-deleted");
+        write_backup(&partly, Some(true));
+        missing(&partly);
+        // Made by a server of itself: it always had them, whatever its manifest says.
+        let automatic = dir.join(name(86_400));
+        write_backup(&automatic, None);
+        missing(&automatic);
+        // Whole, it is sound.
+        write_sums(&partly).unwrap();
+        assert!(check(&partly).is_ok_and(|c| c.sums && c.files == 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_rows_of_a_table_are_counted_and_the_first_that_is_not_one_is_named() {
+        let dir = folder("rows");
+        write_backup(&dir, None);
+        let things = dir.join("database/things.jsonl");
+        std::fs::write(&things, "{\"id\":1}\n\n").unwrap();
+        assert_eq!(
+            check(&dir).err().unwrap(),
+            ["database/things.jsonl: 1 rows, 2 announced"]
+        );
+        std::fs::write(&things, "{\"id\":1}\n{\"id\":\n{\n").unwrap();
+        assert_eq!(
+            check(&dir).err().unwrap(),
+            ["database/things.jsonl: line 2 is not a row"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_alerts_are_read_while_the_folder_of_the_backups_is() {
+        let known = std::sync::Arc::new(std::sync::Mutex::new(Known::default()));
+        let read = {
+            let known = known.clone();
+            // An alert asked for while the folder does not answer.
+            move || known.try_lock().is_ok().then_some(86_400)
+        };
+        assert_eq!(look(&known, read).await, Some(86_400));
+        assert_eq!(known.lock().unwrap().newest, Some(86_400));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_table_larger_than_the_memory_is_read_a_line_at_a_time() {
+        let dir = folder("large-table");
+        write_backup(&dir, None);
+        let things = dir.join("database/things.jsonl");
+        std::fs::write(&things, "{\"id\":1}\nnot a row\n").unwrap();
+        // 4 TB of nothing after them: read whole, it would not fit.
+        std::fs::File::options()
+            .write(true)
+            .open(&things)
+            .unwrap()
+            .set_len(4 << 40)
+            .unwrap();
+        assert_eq!(
+            check(&dir).err().unwrap(),
+            ["database/things.jsonl: line 2 is not a row"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_last_backup_too_old_is_an_alert() {
+        let day = Duration::from_secs(86_400);
+        let started = 1_796_341_200;
+        let mut known = Known {
+            since: Some(started),
+            ..Known::default()
+        };
+        assert_eq!(Known::default().alert(day, started), None);
+        // Awaited since the server started; then since the newest there.
+        assert_eq!(known.alert(day, started + 86_400), None);
+        let (alert, why) = known.alert(day, started + 2 * 86_400).unwrap();
+        assert_eq!(alert, "backup-late");
+        assert!(why.starts_with("no backup 172800 s after"), "{why}");
+        known.newest = Some(started + 86_400);
+        assert_eq!(known.alert(day, started + 2 * 86_400), None);
+        let (alert, why) = known.alert(day, started + 3 * 86_400).unwrap();
+        assert_eq!(alert, "backup-late");
+        assert!(why.contains("runix-20261204T234000Z"), "{why}");
+        // A failure says more.
+        known.failed = Some("the last backup failed".into());
+        assert_eq!(
+            known.alert(day, started + 3 * 86_400).unwrap().0,
+            "backup-failed"
+        );
     }
 }
