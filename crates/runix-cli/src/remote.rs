@@ -673,6 +673,15 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
     };
+    // What an agent stopped without warning left here: the processes of its jobs,
+    // their containers, their folders. Nobody's; a job given again would run beside them.
+    let left = runix_executor::leftovers::sweep(options.keep);
+    if !left.nothing() {
+        say(&format!(
+            "cleaned what an agent stopped here left: {} process(es) of jobs, {} container(s), {} folder(s)",
+            left.processes, left.containers, left.folders
+        ));
+    }
     let play = runix_runner::real(options.isolate);
     let served = if options.ephemeral {
         runix_runner::serve_once_with(&config, &profile, &stop, &say, play)

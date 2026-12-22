@@ -176,6 +176,7 @@ fn prepare(
         }
     };
     own_variables(&mut cmd);
+    with_its_runner(&mut cmd);
     Ok((cmd, script))
 }
 
@@ -193,6 +194,26 @@ fn own_variables(cmd: &mut Command) {
         cmd.env_remove(name);
     }
 }
+
+/// A command of a job ends with what runs it (Linux): when the agent is killed, the
+/// command gets `SIGKILL` at once. For a job kept apart, that is the whole job: its
+/// launcher ends, and its namespace of processes with it. Otherwise only the command
+/// itself: what it started runs on, until the next agent that starts on the machine
+/// finds it ([`crate::leftovers`]).
+#[cfg(target_os = "linux")]
+fn with_its_runner(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: prctl is async-signal-safe and only sets a flag of the process to be.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn with_its_runner(_: &mut Command) {}
 
 /// Sends every line of `reader` to the output.
 fn forward(reader: impl Read, stream: Stream, output: &Output) {
