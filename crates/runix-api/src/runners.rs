@@ -50,21 +50,38 @@ fn seconds_now() -> u64 {
 }
 
 async fn set_paused(server: Shared, headers: HeaderMap, agent: String, paused: bool) -> Response {
-    let who = match crate::access::caller(&server, &headers) {
-        Ok(who) => who,
-        Err(refusal) => return refusal.into_response(),
+    let turned = async {
+        let who = crate::access::caller(&server, &headers)?;
+        let mut inner = server.inner.lock().await;
+        let i = turn(&server, &mut inner, &who, &agent, paused).await?;
+        let taken = crate::room::taken_by(&inner.agents[i], &inner.pipelines);
+        Ok::<_, Refusal>(crate::agent_view(
+            &inner.agents[i],
+            taken,
+            std::time::Instant::now(),
+        ))
     };
-    let mut inner = server.inner.lock().await;
-    let i = match find(&inner, &who, &agent) {
-        Ok(i) => i,
-        Err(r) => return r.into_response(),
-    };
+    match turned.await {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Pauses or resumes an agent `who` manages: where it is.
+pub(crate) async fn turn(
+    server: &Shared,
+    inner: &mut Inner,
+    who: &Identity,
+    agent: &str,
+    paused: bool,
+) -> Result<usize, Refusal> {
+    let i = find(inner, who, agent)?;
     if let Some(db) = &server.db {
         let mut row = inner.agents[i].row();
         row.paused = paused;
-        if let Err(e) = db.save_agent(&row).await {
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-        }
+        db.save_agent(&row)
+            .await
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
     if inner.agents[i].paused != paused {
         inner.agents[i].note(if paused {
@@ -76,9 +93,7 @@ async fn set_paused(server: Shared, headers: HeaderMap, agent: String, paused: b
     inner.agents[i].paused = paused;
     // The jobs waiting say so at once.
     inner.explain();
-    let taken = crate::room::taken_by(&inner.agents[i], &inner.pipelines);
-    let view = crate::agent_view(&inner.agents[i], taken, std::time::Instant::now());
-    Json(view).into_response()
+    Ok(i)
 }
 
 /// `POST /api/v1/agents/{agent}/pause`: it takes no new job; it finishes those it runs.

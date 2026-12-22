@@ -79,6 +79,8 @@ fn manages(route: &str) -> bool {
             | "/api/v1/agents/{agent}/resume"
             | "/api/v1/agents/{agent}/log"
             | "/agents/{agent}"
+            | "/agents/{agent}/pause"
+            | "/agents/{agent}/resume"
             | protocol::RUNNER_GROUPS
             | "/api/v1/runner-groups/{name}"
             | "/api/v1/runner-groups/{name}/pause"
@@ -349,9 +351,12 @@ async fn beyond(
             )
         });
     }
-    // The lists, a new pipeline and the secrets of a repository are checked where they
-    // are handled.
+    // The lists, a new pipeline, the secrets of a repository and the machines are checked
+    // where they are handled.
     let reached = match route {
+        // The machines and the groups reserved to its projects, for who manages runners.
+        _ if manages(route) => true,
+        protocol::AGENTS => who.role.can(Permission::Runners),
         protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS | protocol::CACHES => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // The analytics count the pipelines of its projects only.
@@ -362,6 +367,8 @@ async fn beyond(
         | protocol::LATEST_ARTIFACT
         | protocol::LATEST_ARTIFACT_FILE
         | protocol::SCHEDULES
+        // The organisations it reaches whole only.
+        | protocol::ORGANISATIONS
         | "/"
         | "/analytics"
         | "/notifications"

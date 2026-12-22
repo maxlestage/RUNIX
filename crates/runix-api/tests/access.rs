@@ -1220,6 +1220,214 @@ fn a_token_limited_to_projects_registers_agents_of_its_projects_only() {
 }
 
 #[test]
+fn an_organisation_manages_its_own_machines_and_no_other() {
+    let api = Api(serve(runix_api::router(plain("own-machines"))));
+    let profile = runix_runner_agent::detect(&temp("own-machines-agent"));
+    // Two machines of acme, one of other, one everybody shares.
+    for (name, organisations, projects) in [
+        ("acme-box", &["acme"][..], &[][..]),
+        ("acme-web", &[], &["acme/web"]),
+        ("other-box", &["other"], &[]),
+        ("shared", &[], &[]),
+    ] {
+        let (code, body) = api.send(
+            "POST",
+            "",
+            protocol::REGISTER,
+            &json!({
+                "token": OWNER, "name": name, "capacity": 2, "profile": profile,
+                "organisations": organisations, "projects": projects,
+            }),
+        );
+        assert_eq!(code, 200, "{body}");
+    }
+    let acme = api.limited("acme-runners", "runner-admin", &["acme/*"]);
+    let web = api.limited("web-runners", "runner-admin", &["acme/web"]);
+    let dev = api.limited("acme-dev", "developer", &["acme/*"]);
+    let names = |token: &str, path: &str| -> Vec<String> {
+        let (code, body) = api.get(token, path);
+        assert_eq!(code, 200, "{path}: {body}");
+        let list: Vec<Value> = serde_json::from_str(&body).unwrap();
+        list.iter()
+            .map(|a| a["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let named = |name: &str| format!("{}/{name}", protocol::AGENTS);
+    let group = |name: &str| format!("{}/{name}", protocol::RUNNER_GROUPS);
+
+    // It sees its own; a shared one is nobody's.
+    assert_eq!(names(&acme, protocol::AGENTS), ["acme-box", "acme-web"]);
+    assert_eq!(names(&web, protocol::AGENTS), ["acme-web"]);
+    assert_eq!(names(OWNER, protocol::AGENTS).len(), 4);
+    // Whoever does not manage runners sees none.
+    for path in [
+        protocol::AGENTS.to_owned(),
+        named("acme-box"),
+        protocol::RUNNER_GROUPS.to_owned(),
+    ] {
+        assert_eq!(api.get(&dev, &path).0, 403, "{path}");
+    }
+
+    // Those of others are not there, whatever is asked of them, by name or by id.
+    for (token, theirs) in [
+        (&acme, &["other-box", "shared", "agent-3", "agent-4"][..]),
+        (&web, &["acme-box", "other-box", "agent-1"]),
+    ] {
+        for name in theirs {
+            let path = named(name);
+            for (method, path) in [
+                ("GET", path.clone()),
+                ("GET", format!("{path}/log")),
+                ("POST", format!("{path}/pause")),
+                ("POST", format!("{path}/resume")),
+                ("PUT", path.clone()),
+                ("DELETE", path.clone()),
+            ] {
+                let body = if method == "PUT" {
+                    json!({ "tags": ["mine"] })
+                } else {
+                    json!({})
+                };
+                let (code, said) = api.send(method, token, &path, &body);
+                assert_eq!(code, 404, "{method} {path}: {said}");
+                assert!(!said.contains("reserved"), "{said}");
+            }
+        }
+    }
+
+    // Its own it pauses, resumes, reads and sets, but never opens to others.
+    let ours = named("acme-box");
+    assert_eq!(api.get(&acme, &ours).0, 200);
+    assert_eq!(api.get(&acme, &format!("{ours}/log")).0, 200);
+    for turn in ["pause", "resume"] {
+        let (code, body) = api.send("POST", &acme, &format!("{ours}/{turn}"), &json!({}));
+        assert_eq!(code, 200, "{body}");
+    }
+    let (code, body) = api.send(
+        "PUT",
+        &acme,
+        &ours,
+        &json!({ "tags": ["gpu"], "projects": ["acme/api"] }),
+    );
+    assert_eq!(code, 200, "{body}");
+    for opened in [
+        json!({ "organisations": [], "projects": [] }),
+        json!({ "organisations": ["other"] }),
+        json!({ "projects": ["other/app"] }),
+        json!({ "organisations": ["acme", "other"] }),
+    ] {
+        let (code, body) = api.send("PUT", &acme, &ours, &opened);
+        assert_eq!(code, 403, "{opened}: {body}");
+        assert!(
+            body.contains("only machines and groups reserved to its projects"),
+            "{body}"
+        );
+    }
+    // One limited to a project does not take in the rest of the organisation.
+    let (code, body) = api.send(
+        "PUT",
+        &web,
+        &named("acme-web"),
+        &json!({ "projects": ["acme/*"] }),
+    );
+    assert_eq!(code, 403, "{body}");
+
+    // Its groups: reserved to its projects only; those of others are not there, nor may
+    // it take their name or put a machine in them.
+    assert_eq!(
+        api.send("PUT", &acme, &group("macs"), &json!({})).0,
+        403,
+        "a group of everybody"
+    );
+    let theirs = json!({ "organisations": ["other"] });
+    assert_eq!(api.send("PUT", &acme, &group("macs"), &theirs).0, 403);
+    assert_eq!(api.send("PUT", OWNER, &group("theirs"), &theirs).0, 201);
+    let mine = json!({ "organisations": ["acme"] });
+    let (code, body) = api.send("PUT", &acme, &group("macs"), &mine);
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(names(&acme, protocol::RUNNER_GROUPS), ["macs"]);
+    assert_eq!(names(OWNER, protocol::RUNNER_GROUPS), ["macs", "theirs"]);
+    assert_eq!(api.send("PUT", &acme, &group("theirs"), &mine).0, 409);
+    for (method, path) in [
+        ("POST", format!("{}/pause", group("theirs"))),
+        ("POST", format!("{}/resume", group("theirs"))),
+        ("DELETE", group("theirs")),
+    ] {
+        assert_eq!(api.send(method, &acme, &path, &json!({})).0, 404, "{path}");
+    }
+    let (code, body) = api.send("PUT", &acme, &ours, &json!({ "group": "theirs" }));
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("no runner group theirs"), "{body}");
+    let into = json!({ "group": "macs", "organisations": [], "projects": [] });
+    let (code, body) = api.send("PUT", &acme, &ours, &into);
+    assert_eq!(code, 200, "its group keeps it for acme: {body}");
+    // Out of the group, it would be everybody's.
+    let (code, body) = api.send("PUT", &acme, &ours, &json!({ "group": null }));
+    assert_eq!(code, 403, "{body}");
+
+    // The organisations: its own, with its machines.
+    let organisations = |token: &str| -> Value {
+        let (code, body) = api.get(token, protocol::ORGANISATIONS);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    for (project, name) in [("acme/web", "a"), ("other/app", "b")] {
+        let (code, body) = api.send(
+            "POST",
+            OWNER,
+            protocol::PIPELINES,
+            &json!({
+                "workflow": "jobs:\n  t:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+                "source": { "repository": format!("https://github.com/{project}.git"), "revision": name },
+            }),
+        );
+        assert_eq!(code, 200, "{body}");
+    }
+    let seen = organisations(&acme);
+    assert_eq!(seen.as_array().unwrap().len(), 1, "{seen}");
+    assert_eq!(seen[0]["name"], "acme");
+    assert_eq!(seen[0]["agents"], json!(["acme-box", "acme-web"]));
+    assert_eq!(organisations(&dev)[0]["agents"], json!([]));
+    assert_eq!(organisations(&web), json!([]));
+    assert_eq!(organisations(OWNER)[1]["agents"], json!(["other-box"]));
+
+    // In the web interface alike.
+    let cookie = api.sign_in(&acme);
+    let html = |cookie: &str| {
+        let mut answer = Api::http()
+            .get(format!("{}/", api.0))
+            .header("Cookie", cookie)
+            .call()
+            .unwrap();
+        answer.body_mut().read_to_string().unwrap()
+    };
+    let home = html(&cookie);
+    assert!(home.contains(">acme-box</a>") && home.contains(">acme-web</a>"));
+    assert!(!home.contains("other-box") && !home.contains(">shared</a>"));
+    assert_eq!(api.page(&cookie, "/agents/agent-1", None).0, 200);
+    for theirs in ["/agents/agent-3", "/agents/other-box", "/agents/shared"] {
+        assert_eq!(api.page(&cookie, theirs, None).0, 404, "{theirs}");
+        assert_eq!(api.web_post(&cookie, &format!("{theirs}/pause")), 404);
+    }
+    assert_eq!(api.web_post(&cookie, "/agents/agent-1/pause"), 303);
+    let (_, body) = api.get(OWNER, protocol::AGENTS);
+    let agents: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let paused: Vec<bool> = agents
+        .iter()
+        .map(|a| a["paused"].as_bool().unwrap())
+        .collect();
+    assert_eq!(paused, [true, false, false, false]);
+    // Whoever may not manage runners pauses nothing there either.
+    let cookie = api.sign_in(&dev);
+    assert!(!html(&cookie).contains("acme-box"));
+    assert_eq!(api.web_post(&cookie, "/agents/agent-1/resume"), 403);
+
+    // At last, it revokes its own.
+    assert_eq!(api.send("DELETE", &acme, &ours, &json!({})).0, 200);
+    assert_eq!(names(&acme, protocol::AGENTS), ["acme-web"]);
+}
+
+#[test]
 fn a_replay_keeps_the_approvals_only_for_who_may_approve() {
     let api = Api(serve(runix_api::router(plain("replay-approvals"))));
     let dev = api.token(OWNER, "dev", "developer", None);

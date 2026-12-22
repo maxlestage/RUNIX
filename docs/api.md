@@ -63,8 +63,12 @@ A token limited to projects (`projects`) holds its role only for the pipelines w
 repository is one of them: `GET /api/v1/pipelines` lists theirs alone, a pipeline of
 another project is refused (403), `POST /api/v1/pipelines` takes a source of its
 projects only, `/api/v1/secrets` lists, sets and removes the secrets of its projects only
-(as its role allows), `/api/v1/caches` lists and forgets the folders of its projects only, and every route that belongs to all projects is refused to it. It registers only an agent
-reserved to projects it covers.
+(as its role allows), `/api/v1/caches` lists and forgets the folders of its projects only,
+`/api/v1/organisations` lists the organisations it reaches whole (`acme/*`), and every route that belongs to all projects is refused to it. It registers only an agent
+reserved to projects it covers. With `runners`, it lists, reads, sets, pauses, resumes and
+revokes the agents reserved to projects it covers, and keeps the runner groups reserved to
+them: an agent or a group of others, or shared, is not there for it (404), and it opens
+none to others (403).
 
 Every client address has a budget of requests and is locked out after repeated failed
 authentications (429 with `Retry-After`); every action is written to the audit trail
@@ -169,7 +173,7 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/tokens` | token | The named tokens: name, role, maker, creation, expiry, revocation (never their values) |
 | `POST` | `/api/v1/tokens` | token | Make one: `{ name, role, expires_in, projects }` (seconds; `projects`: `owner/name` or `owner/*`, every project when absent), or `{ name, team, expires_in }` for a member of a team; its value is in the answer, only there |
 | `DELETE` | `/api/v1/tokens/{name}` | token | Revoke one: refused from then on; its web sessions end, and within seconds the streams of events and the logs followed that it opened |
-| `GET` | `/api/v1/organisations` | token | The organisations (the owners of the projects of the pipelines): their projects, pipelines, jobs running, jobs held by their quota, and quota (`runix server --quota`) |
+| `GET` | `/api/v1/organisations` | token | The organisations (the owners of the projects of the pipelines): their projects, pipelines, jobs running, jobs held by their quota, quota (`runix server --quota`), and the names of the machines reserved to them or to projects of theirs (`agents`) |
 | `GET` | `/api/v1/organisations/{name}/members` | token (admin) | Who reaches its projects: the tokens the server started with (`server`, `owner`), and each named token that works (neither revoked nor expired) whose projects, its own or its team's now, include some of the organisation's or are every project: `name`, `role`, `team`, `projects` (those of the organisation; none: every project), `expires_at`; never their values. 400 for a name that cannot be an organisation |
 | `PUT` | `/api/v1/organisations/{name}/quota` | token (admin) | `{"jobs": 6}`: the most of its jobs that run at once (`*` for every organisation without one of its own), `{"jobs": null}` for none of its own; kept over a restart, ahead of `--quota`. Answers `{"organisation", "jobs"}`, the quota it has then (that of `*` when none of its own) |
 | `GET` | `/api/v1/policies` | token | The security policies as they are now: `require_sbom`, `block_vulnerabilities` (a level, or null), `block_leaks`, `require_signed_artifacts`, `isolate_forks`, `approve_forks`, `public_badges`, `allow_licenses` and `deny_licenses` (lists of SPDX ids, left out when empty), `min_tests` and `min_coverage` (a percentage; left out when off), `runner_capabilities` and `min_agent_version` (what a runner needs to be given jobs), `offline_jobs` (the patterns of the jobs that get no network) |
@@ -235,6 +239,7 @@ everything but `/api/v1/nodes`.
 | `POST` | `/logout` | web session | Sign out |
 | `GET` | `/system` | web session (admin) | The server's own log, its last 1000 events, each line dated and of its level, errors and warnings counted |
 | `GET` | `/agents/{agent}` | web session (runners) | An agent and its log, each line dated and of its level |
+| `POST` | `/agents/{agent}/pause`, `/agents/{agent}/resume` | web session (runners) | Pause or resume it, then show it |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}` | web session | A job and its log: `?q=` searches it (any case), `?stream=out`, `err` or `runix` narrows it, `?level=error`, `warning` or `info` keeps its lines of that level or worse (each error and warning marked, how many of each counted; a line that is a JSON object shown as its message and its fields), `?page=` (500 lines each, the last by default); for a job that did not pass, its diagnosis (each line linked to its place in the log); what its steps consumed (CPU time, CPUs busy on average, peak memory, workspace); its variables and the names of its secrets; its history, when it ran before; on a server with a database, how much its log weighs and how small it is kept once the job ended |
 | `GET` | `/pipelines/{pipeline}/log.txt` | web session | The log of a pipeline, all its jobs together as they wrote, as a file to save; `?timestamps=`, `?level=`, `?format=jsonl` |
 | `GET` | `/pipelines/{pipeline}/jobs/{job}/log.txt` | web session | The whole log of a job, as a file to save; `?timestamps=true` with when each line was written, `?level=` only the lines of that level or worse, `?format=jsonl` as JSON Lines |

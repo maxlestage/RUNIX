@@ -1304,17 +1304,24 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         }
         body.push_str("</ul>");
     }
+    // The machines: all of them, or those reserved to the projects of who manages them.
+    let mine = !everything
+        && who.role.can(runix_auth::Permission::Runners)
+        && inner.agents.iter().any(|a| a.managed_by(&who));
     if everything && inner.agents.is_empty() {
         body.push_str("<h2>Agents</h2>");
         body.push_str(
             "<p class=\"empty\">No agent yet: <code>runix agent run --server …</code></p>",
         );
-    } else if everything {
+    } else if everything || mine {
         body.push_str("<h2>Agents</h2>");
         body.push_str("<ul class=\"list two\">");
         let now = Instant::now();
         let taken = crate::room::taken(&inner.agents, &inner.pipelines);
         for (a, taken) in inner.agents.iter().zip(taken) {
+            if !a.managed_by(&who) {
+                continue;
+            }
             let _ = write!(
                 body,
                 "<li class=\"card\"><div class=\"row\"><a class=\"name\" href=\"/agents/{}\">{}</a>",
@@ -1329,7 +1336,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
                     ("off", "offline")
                 },
             );
-            if a.paused {
+            if a.on_pause() {
                 badge(&mut body, ("off", "paused"));
             }
             if a.profile.machine.execution == "simulated" {
@@ -2064,14 +2071,16 @@ pub(crate) async fn agent(
     Path(name): Path<String>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
-    let Some(a) = inner
-        .agents
-        .iter()
+    };
+    inner.sweep(server.config.offline_after);
+    // One reserved to others is not there for who is limited to some projects.
+    let mut managed = inner.agents.iter().filter(|a| a.managed_by(&who));
+    let Some(a) = managed
+        .clone()
         .find(|a| a.id == name)
-        .or_else(|| inner.agents.iter().find(|a| a.name == name))
+        .or_else(|| managed.find(|a| a.name == name))
     else {
         return not_found("No such agent");
     };
@@ -2087,13 +2096,13 @@ pub(crate) async fn agent(
             ("off", "offline")
         },
     );
-    if a.paused {
+    if a.on_pause() {
         badge(&mut body, ("off", "paused"));
     }
     let m = &a.profile.machine;
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running{} · seen {}s ago</p><h2>Log</h2>",
+        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running{} · seen {}s ago</p>",
         esc(&a.id),
         esc(&m.platform),
         esc(&m.architecture),
@@ -2103,6 +2112,32 @@ pub(crate) async fn agent(
         held(a, crate::room::taken_by(a, &inner.pipelines)),
         Instant::now().duration_since(a.last_seen).as_secs()
     );
+    let (action, label, then) = if a.paused {
+        (
+            "resume",
+            "Resume",
+            "It takes no new job until it is resumed.",
+        )
+    } else {
+        (
+            "pause",
+            "Pause",
+            "It finishes the jobs it runs and takes no new one, until it is resumed.",
+        )
+    };
+    let _ = write!(
+        body,
+        "<form class=\"actions\" method=\"post\" action=\"/agents/{}/{action}\"><button>{label}</button><p class=\"meta\">{then}</p></form>",
+        esc(&a.id)
+    );
+    if let Some(group) = a.paused_group() {
+        let _ = write!(
+            body,
+            "<p class=\"meta\">Its group {} is paused: it takes no new job until the group is resumed (<code>runix agent group resume {0}</code>).</p>",
+            esc(group)
+        );
+    }
+    body.push_str("<h2>Log</h2>");
     if a.log.is_empty() {
         body.push_str("<p class=\"empty\">Nothing said yet.</p>");
     } else {
@@ -2117,6 +2152,36 @@ pub(crate) async fn agent(
         body.push_str("</pre>");
     }
     page(StatusCode::OK, &a.name, a.online, true, &body)
+}
+
+/// Pauses an agent, for a signed-in person who manages it, then shows it.
+pub(crate) async fn agent_pause(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    agent_turned(&server, &headers, &agent, true).await
+}
+
+/// Resumes it.
+pub(crate) async fn agent_resume(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    agent_turned(&server, &headers, &agent, false).await
+}
+
+async fn agent_turned(server: &Shared, headers: &HeaderMap, agent: &str, paused: bool) -> Response {
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(server, &mut inner, headers) else {
+        return to_login();
+    };
+    match crate::runners::turn(server, &mut inner, &who, agent, paused).await {
+        Ok(i) => Redirect::to(&format!("/agents/{}", inner.agents[i].id)).into_response(),
+        Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such agent"),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 pub(crate) async fn job(

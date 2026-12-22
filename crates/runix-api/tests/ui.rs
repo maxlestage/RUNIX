@@ -1527,6 +1527,30 @@ fn an_agent_has_a_page_with_its_log() {
         "{html}"
     );
     assert!(html.contains("error: cannot reach &lt;the cache&gt;</span>"));
+    // Paused from there, then resumed; what it says follows.
+    let post = |path: &str| {
+        browser()
+            .post(format!("{server}{path}"))
+            .header("Cookie", &session)
+            .send_empty()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    for (action, label, said) in [
+        ("pause", "Resume", "paused: it takes no new job"),
+        ("resume", "Pause", "resumed: it takes jobs again"),
+    ] {
+        assert_eq!(post(&format!("/agents/agent-1/{action}")), 303);
+        let (_, html, _) = get(&format!("{server}/agents/agent-1"), Some(&session));
+        assert!(
+            html.contains(&format!("<button>{label}</button>")),
+            "{html}"
+        );
+        assert!(html.contains(said), "{html}");
+        assert_eq!(html.contains(">paused</span>"), action == "pause", "{html}");
+    }
+    assert_eq!(post("/agents/nobody/pause"), 404);
     // By its name too; an agent it does not know.
     assert_eq!(get(&format!("{server}/agents/box"), Some(&session)).0, 200);
     assert_eq!(

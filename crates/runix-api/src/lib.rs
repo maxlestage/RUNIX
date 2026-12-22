@@ -1491,6 +1491,8 @@ fn routes(server: Server) -> Router {
         .route("/releases/{version}/{action}", post(ui::release_change))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route("/agents/{agent}", get(ui::agent))
+        .route("/agents/{agent}/pause", post(ui::agent_pause))
+        .route("/agents/{agent}/resume", post(ui::agent_resume))
         .route("/system", get(ui::system))
         .route("/notifications", get(ui::notifications))
         .route(protocol::NOTIFICATIONS, get(notifications))
@@ -4147,11 +4149,15 @@ fn view(p: &Pipeline) -> PipelineView {
 }
 
 /// `GET /api/v1/organisations`: the owners of the projects of the pipelines, their
-/// projects, their jobs running now and those waiting for their quota.
+/// projects, their jobs running now, those waiting for their quota and the machines
+/// reserved to them. A token limited to some projects sees the organisations it reaches
+/// whole, and their machines when it manages runners.
 async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = access::caller(&server, &headers) {
-        return refusal.into_response();
-    }
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let machines = who.projects.is_empty() || who.role.can(runix_auth::Permission::Runners);
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
@@ -4167,6 +4173,7 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
                 running: 0,
                 held: 0,
                 quota: None,
+                agents: Vec::new(),
             });
     }
     // Those of the projects made, even without a pipeline yet.
@@ -4181,6 +4188,7 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
                 running: 0,
                 held: 0,
                 quota: None,
+                agents: Vec::new(),
             });
         if !view.projects.contains(&project.name) {
             view.projects.push(project.name);
@@ -4197,6 +4205,7 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
                 running: 0,
                 held: 0,
                 quota: None,
+                agents: Vec::new(),
             });
         let project = runix_auth::project_of(&p.source.repository);
         if !view.projects.contains(&project) {
@@ -4217,7 +4226,16 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
     let running = running_by_organisation(&inner.pipelines);
     let views: Vec<protocol::OrganisationView> = all
         .into_values()
+        .filter(|v| runix_auth::covers_organisation(&who.projects, &v.name))
         .map(|mut v| {
+            if machines {
+                v.agents = inner
+                    .agents
+                    .iter()
+                    .filter(|a| a.reserved_to(&v.name) && a.managed_by(&who))
+                    .map(|a| a.name.clone())
+                    .collect();
+            }
             v.running = running.get(&v.name).copied().unwrap_or(0);
             v.projects.sort();
             v.quota = quota_of(&inner.quotas, &v.name).map(|q| q.jobs);
@@ -4894,9 +4912,10 @@ pub(crate) fn instant(ms: u64) -> String {
 }
 
 async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
@@ -4908,6 +4927,7 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
             .agents
             .iter()
             .zip(taken)
+            .filter(|(a, _)| a.managed_by(&who))
             .map(|(a, taken)| agent_view(a, taken, now))
             .collect::<Vec<_>>(),
     )

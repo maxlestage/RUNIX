@@ -178,9 +178,13 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("DELETE", "/api/v1/secrets/{name}") => ("secret.delete".to_owned(), on("secret")),
         ("POST", protocol::TOKENS) => ("token.create".to_owned(), None),
         ("PUT", protocol::POLICIES) => ("policy.set".to_owned(), None),
-        ("POST", "/api/v1/agents/{agent}/pause" | "/api/v1/agents/{agent}/resume") => {
-            (format!("agent.{last}"), on("agent"))
-        }
+        (
+            "POST",
+            "/api/v1/agents/{agent}/pause"
+            | "/api/v1/agents/{agent}/resume"
+            | "/agents/{agent}/pause"
+            | "/agents/{agent}/resume",
+        ) => (format!("agent.{last}"), on("agent")),
         ("PUT", "/api/v1/agents/{agent}") => ("agent.set".to_owned(), on("agent")),
         ("DELETE", "/api/v1/agents/{agent}") => ("agent.revoke".to_owned(), on("agent")),
         ("PUT", "/api/v1/runner-groups/{name}") => ("group.set".to_owned(), on("runner group")),

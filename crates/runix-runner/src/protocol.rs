@@ -1376,6 +1376,9 @@ pub struct OrganisationView {
     /// The most of its jobs that run at once, if it has a quota.
     #[serde(default)]
     pub quota: Option<usize>,
+    /// The machines reserved to it, or to projects of it.
+    #[serde(default)]
+    pub agents: Vec<String>,
 }
 
 /// The API described as an OpenAPI 3.1 document (JSON); anyone may read it.

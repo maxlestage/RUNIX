@@ -4347,8 +4347,13 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
                 } else {
                     String::new()
                 };
+                let machines = if o.agents.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · its machines: {}", o.agents.join(", "))
+                };
                 println!(
-                    "{} · {} pipeline{} · {quota}{held} · {}",
+                    "{} · {} pipeline{} · {quota}{held} · {}{machines}",
                     o.name,
                     o.pipelines,
                     if o.pipelines == 1 { "" } else { "s" },

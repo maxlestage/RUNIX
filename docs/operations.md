@@ -1396,11 +1396,19 @@ projects: it lists them alone, reads, cancels, replays or debugs them as its rol
 submits pipelines of these projects only, and in the web interface sees theirs only. Of
 the secrets, it lists those of its projects, and sets or removes them if its role allows
 (`security-admin --projects 'acme/*'` keeps the secrets of acme alone). What belongs to
-every project (agents, environments, releases, registries, tokens, the audit trail…) is
+every project (environments, releases, registries, tokens, the audit trail…) is
 refused to it whatever its role (403, naming its projects). With the role
 `runner-admin` or `runner`, it registers only agents reserved to its projects (`runix agent run
 --projects acme/app`, some of its projects or all): another would take the jobs of
 everybody, with their code and their secrets.
+
+An organisation so manages its own machines: `runix token create acme-machines --role
+runner-admin --projects 'acme/*'` makes a token that lists the machines reserved to acme,
+reads their log, sets them, puts them in its own groups, pauses, resumes and revokes them,
+from the command line and the web interface. The machines and the groups of others, and the
+shared machines, are not there for it, and it can neither open a machine of its own to
+others nor take it out of its reservation. `runix org list` tells it of its organisation
+alone, with its machines and its quota.
 
 A replay is held to the role of whoever asks for it: the manual jobs approved in the
 original run again when they may `approve`, and wait for an approval otherwise.

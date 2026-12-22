@@ -127,6 +127,15 @@ impl Agent {
             .all(|(o, p)| accepts(o, p, project))
     }
 
+    /// It is reserved to `organisation`, or to projects of it.
+    pub(crate) fn reserved_to(&self, organisation: &str) -> bool {
+        self.reservations().iter().any(|(o, p)| {
+            o.iter().any(|o| o == organisation)
+                || p.iter()
+                    .any(|p| runix_auth::organisation_of(p) == organisation)
+        })
+    }
+
     /// Its group, when it is paused.
     pub(crate) fn paused_group(&self) -> Option<&str> {
         self.group

@@ -421,3 +421,58 @@ fn what_was_set_is_still_there_after_a_restart_of_the_server() {
     };
     machines_are_managed_together("restart", Some(&postgres.url));
 }
+
+/// Two organisations on one server, each with its machine: the one who keeps the machines
+/// of acme sees and pauses its own, and those of the other work on.
+#[test]
+fn an_organisation_keeps_its_own_machines() {
+    let mut fleet = Fleet::new("organisations", None);
+    let said = fleet.does(&[
+        "token",
+        "create",
+        "acme-machines",
+        "--role",
+        "runner-admin",
+        "--projects",
+        "acme/*",
+    ]);
+    let acme = said
+        .split_whitespace()
+        .find(|w| w.len() >= 32 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_owned();
+    // Its machine registers with its own token, reserved to its projects.
+    let _ours = fleet.agent("acme-box", &acme, &["--organisations", "acme"], None);
+    let _theirs = fleet.agent("other-box", TOKEN, &["--organisations", "other"], None);
+    let as_acme = |args: &[&str]| fleet.runix(&acme, args);
+
+    let (done, said) = as_acme(&["agent", "list"]);
+    assert!(
+        done && said.contains("acme-box") && !said.contains("other"),
+        "{said}"
+    );
+    let (done, said) = as_acme(&["agent", "pause", "other-box"]);
+    assert!(!done && said.contains("no agent other-box"), "{said}");
+
+    // Paused by them, its jobs wait; those of the other pass meanwhile.
+    let (done, said) = as_acme(&["agent", "pause", "acme-box"]);
+    assert!(done, "{said}");
+    let waiting = fleet.submit("any", "acme");
+    fleet.waits(waiting, "acme-box: paused");
+    let theirs = fleet.submit("any", "other");
+    assert_eq!(fleet.passed(theirs), "other-box");
+    let (done, said) = as_acme(&["agent", "resume", "acme-box"]);
+    assert!(done, "{said}");
+    assert_eq!(fleet.passed(waiting), "acme-box");
+
+    // Its organisation alone, with its machine.
+    let (done, said) = as_acme(&["org", "list"]);
+    assert!(done, "{said}");
+    assert!(
+        said.contains("acme") && said.contains("its machines: acme-box"),
+        "{said}"
+    );
+    assert!(!said.contains("other"), "{said}");
+    let (done, said) = as_acme(&["agent", "set", "acme-box", "--organisations", "other"]);
+    assert!(!done && said.contains("limited to the projects"), "{said}");
+}
