@@ -522,7 +522,7 @@ fn default_work(system: bool) -> Result<PathBuf, String> {
     }
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
-        // From somewhere else, it would be another folder: not one, as its standard says.
+        // A relative one is ignored, as its standard asks: the service starts elsewhere.
         .filter(|d| d.is_absolute())
         .map(|d| d.join("runix/agent"))
         .map_or_else(|| home().map(|h| h.join(".local/state/runix/agent")), Ok)
