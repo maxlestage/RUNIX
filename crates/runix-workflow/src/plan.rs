@@ -382,6 +382,29 @@ fn target(job: &Job, values: &IndexMap<String, String>) -> (String, Execution) {
     }
 }
 
+/// The tags the machine of a job must have. A name that is no operating system is one of
+/// them (`runner: gpu`): a job never runs on a machine it did not ask for, were it for a
+/// word mistyped.
+fn labels(job: &Job, values: &IndexMap<String, String>) -> Vec<String> {
+    let (system, tags) = match (&job.runner, &job.machine) {
+        (Some(Runner::Label(name)), _) => (name, &[][..]),
+        (Some(Runner::Spec(spec)), _) => (&spec.os, spec.labels.as_slice()),
+        (None, Some(machine)) => (&machine.os, &[][..]),
+        (None, None) => return Vec::new(),
+    };
+    let system = fill(system, values).trim().to_owned();
+    let mut labels: Vec<String> = Vec::new();
+    if !system.is_empty() && os_of(&system).is_none() {
+        labels.push(system);
+    }
+    for tag in tags.iter().map(|t| fill(t, values)) {
+        if !labels.contains(&tag) {
+            labels.push(tag);
+        }
+    }
+    labels
+}
+
 fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
     Some(match step {
         Step::Action(name) => Action::Builtin { name: name.clone() },
@@ -588,18 +611,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     .as_ref()
                     .and_then(|m| m.pool.as_ref())
                     .map(|p| fill(p, &values)),
-                labels: match &job.runner {
-                    Some(Runner::Spec(spec)) => {
-                        let mut labels: Vec<String> = Vec::new();
-                        for label in spec.labels.iter().map(|l| fill(l, &values)) {
-                            if !labels.contains(&label) {
-                                labels.push(label);
-                            }
-                        }
-                        labels
-                    }
-                    _ => Vec::new(),
-                },
+                labels: labels(job, &values),
                 timeout: timeout_of(job),
                 retry: job.retry.as_ref().map(|r| RetryPolicy {
                     max: r.max,
@@ -878,6 +890,30 @@ mod tests {
         assert_eq!(train.os.as_deref(), Some("linux"));
         let lint = planned.jobs.iter().find(|j| j.job == "lint").unwrap();
         assert!(lint.labels.is_empty());
+        // No operating system: a tag.
+        for (runner, os, labels) in [
+            ("runner: gpu", None, &["gpu"][..]),
+            ("runner: ubuntu-24.04", Some("linux"), &[]),
+            (
+                "runner: { os: freebsd, labels: [big] }",
+                None,
+                &["freebsd", "big"],
+            ),
+            ("machine: { os: linux, pool: macs }", Some("linux"), &[]),
+        ] {
+            let text = format!("jobs:\n  a:\n    {runner}\n    steps:\n      - run: make\n");
+            let job = plan(&crate::parse(&text).unwrap(), &Context::default())
+                .jobs
+                .remove(0);
+            assert_eq!(
+                (job.os.as_deref(), &job.labels[..]),
+                (
+                    os,
+                    &labels.iter().map(|l| l.to_string()).collect::<Vec<_>>()[..]
+                ),
+                "{runner}"
+            );
+        }
         // Kept as JSON without them when there are none, and read back.
         let json = serde_json::to_value(lint).unwrap();
         assert!(json.get("labels").is_none(), "{json}");
