@@ -65,9 +65,11 @@ impl Diagnostic {
     fn line(&self) -> String {
         let mut text = self.message.clone();
         if let Some(note) = self.notes.first() {
-            // Its lines are aligned after their colon.
+            // Its lines are aligned after their colon; one may point at the difference of
+            // those above it (`^ …`), which says nothing on a single line.
             let values: Vec<String> = note
                 .lines()
+                .filter(|line| !line.trim_start().starts_with('^'))
                 .map(|line| match line.split_once(": ") {
                     Some((name, value)) => format!("{}: {}", name.trim(), value.trim()),
                     None => line.trim().to_owned(),
@@ -220,6 +222,26 @@ mod tests {
                     "expected an expression, found the end of the code [E001 tests/broken_test.ry:2:1]"
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn the_values_of_a_failure_are_on_one_line() {
+        let error = Diagnostic {
+            code: None,
+            severity: "error".into(),
+            message: "the values are different".into(),
+            file: Some("a.ry".into()),
+            range: None,
+            notes: vec![
+                "got:      \"Hello\"\nexpected: \"Good\"\n           ^ first difference: character 1"
+                    .into(),
+                "another".into(),
+            ],
+        };
+        assert_eq!(
+            error.line(),
+            "the values are different; got: \"Hello\", expected: \"Good\" [a.ry]"
         );
     }
 
