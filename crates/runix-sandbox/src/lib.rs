@@ -58,6 +58,42 @@ pub mod egress;
 #[cfg(target_os = "linux")]
 pub mod seccomp;
 
+/// Hides what the agent holds from the jobs it runs as its own user: the variables
+/// named (its token) are wiped from its environment, where `/proc/PID/environ` shows
+/// them, and removed; and, on Linux, the process is made one that no other process of
+/// its user may read or trace (its memory, its environment, its files open). A job a
+/// root agent runs as root is held by neither: that takes another user, or a container.
+///
+/// To call before the agent starts any thread: it changes the environment.
+pub fn hide(variables: &[&str]) {
+    #[cfg(unix)]
+    for name in variables {
+        let Ok(c_name) = std::ffi::CString::new(*name) else {
+            continue;
+        };
+        // SAFETY: getenv gives the value in the environment of this process, a C
+        // string this process owns; its bytes are overwritten in place, up to its
+        // end, before any thread exists that could read it.
+        unsafe {
+            let value = libc::getenv(c_name.as_ptr());
+            if !value.is_null() {
+                std::ptr::write_bytes(value, b'x', libc::strlen(value));
+            }
+            std::env::remove_var(name);
+        }
+    }
+    #[cfg(not(unix))]
+    for name in variables {
+        // SAFETY: no thread exists yet that could read the environment.
+        unsafe { std::env::remove_var(name) };
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl only changes a flag of this process.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    }
+}
+
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
@@ -1272,6 +1308,10 @@ mod imp {
                 }
             }
             Some(Isolation::UserNamespace) => {
+                // An agent that hid itself ([`super::hide`]) may not write its own
+                // maps: this process, about to be the command, is not the agent.
+                // SAFETY: prctl only changes a flag of this process.
+                unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1) };
                 // SAFETY: as above.
                 if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
                     return Err(std::io::Error::last_os_error());

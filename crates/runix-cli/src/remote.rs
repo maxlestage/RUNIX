@@ -602,6 +602,9 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             None => return ExitCode::FAILURE,
         }
     };
+    // The token is the agent's: no job it runs finds it in its environment, nor reads
+    // it from the agent. Before any thread starts.
+    runix_sandbox::hide(&["RUNIX_TOKEN"]);
     let mut profile = runix_runner_agent::detect(&work);
     profile.tags = match runix_runner_agent::tags(&options.tags) {
         Ok(tags) => tags,

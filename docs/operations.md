@@ -495,6 +495,20 @@ answer it gave (`Idempotent-Replayed: true`), refuses the key for another reques
 sends a key of its own and, when the server cannot be reached, sends the same request
 again after 1 s, then 2 s, with that key.
 
+What a job run on the machine itself (not in a container) can reach of its agent: it
+runs as the user of the agent, and reads the files that user reads. It is never given
+the variables of RUNIX of the agent (`RUNIX_TOKEN` first: a job has `RUNIX_JOB`,
+`RUNIX_WORKSPACE` and the like, those the executor sets); the agent wipes its token
+from its own environment as it starts, and, on Linux, no other process of its user may
+read its memory, its environment or its open files (`/proc/PID/…` refuses), nor trace
+it. What stays within the reach of such a job are the files of that user: the identity
+of the agent (`agent.json` in its working folder), the file of the token of an
+installed service, the workspaces of the other jobs of the machine. So, for code that
+is not trusted: run the agent as a user of its own, registered once (`runix agent
+register`, then `runix agent run` without a token), give the jobs a container
+(`container:`), and keep the pipelines of forks apart (`--isolate-forks`). An agent
+that is root protects nothing from a job it runs as root on its machine.
+
 A job with `network: restricted` reaches only the hosts it names, and nothing inside:
 an address of a private network, of the loopback, link-local (the metadata of a cloud,
 `169.254.169.254`) is refused, even when a name it allows resolves to it. The agent, not
