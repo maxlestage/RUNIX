@@ -125,7 +125,8 @@ those whose manifest is wrong (exit code 1). `runix plugin check DIR` checks the
 manifest of a plugin (see [workflows](workflow.md#plugins)).
 
 `runix sbom` writes the software bill of materials of the project, from the lockfiles at
-its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`), which it names, as it
+its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
+`yarn.lock`, `uv.lock`, `poetry.lock`, `go.mod`), which it names, as it
 names on the error output those it does not hold (in sub-folders, or of tools it does not
 read): every third-party package, its exact version,
 package URL, checksum and dependencies, as CycloneDX 1.6 (by default) or SPDX 2.3, in
@@ -142,11 +143,18 @@ default, or `high`, `medium`, `low`, `never`). A package known to be malicious (
 id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability
 nobody rated fails at `low`; a crate said to be unmaintained is a notice, and fails at
 none. What it cannot answer about is never passed over: a lockfile it does not read
-(`yarn.lock`, `pnpm-lock.yaml`, `uv.lock`, `poetry.lock`, `go.mod`, `Gemfile.lock`…) is
+(`bun.lock`, `pdm.lock`, `Gemfile.lock`, `composer.lock`…) is
 named and fails too, unless `--allow-unread` is given, and the packages OSV does not cover
 (of a kind it does not know, or without a version) are counted and named. An npm package
 installed under another name is asked about by its own, and by the address it is
-downloaded from. With `--sbom FILE`, it reads the packages
+downloaded from. The packages whose lockfile holds no checksum, nor the commit they are
+at, are counted and named too: what is downloaded under their name may change unseen.
+The lockfiles read are those of Cargo, npm (version 2 and later), pnpm (8 and later), yarn
+(1, and 2 to 4), uv, Poetry (1 and 2) and Go: a `go.mod` of before Go 1.17, which names
+only a part of its modules, counts as one that is not read. A version of a format that is
+not known is an error that gives its number. RUNIX does not check that what is installed
+is what the lockfile says: their tools do, asked for what is locked (`cargo --locked`,
+`npm ci`, `pnpm install --frozen-lockfile`). With `--sbom FILE`, it reads the packages
 of an SBOM in JSON, whatever wrote it (CycloneDX, or SPDX without the subject the
 document describes), by their package URLs, so of any ecosystem OSV knows (npm, crates,
 PyPI, Maven, Go…). With `--image`, it reads the packages

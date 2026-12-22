@@ -363,6 +363,7 @@ fn inventory(layers: &[Layer], tags: Vec<String>) -> Result<Image, String> {
             hash: None,
             source: None,
             depends_on: Vec::new(),
+            unpinned: false,
         })
         .collect();
     Ok(Image {

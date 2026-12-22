@@ -5,24 +5,27 @@
 use std::path::{Path, PathBuf};
 
 /// Those that are read ([`crate::read`]).
-pub const READ: [&str; 3] = ["Cargo.lock", "package-lock.json", "npm-shrinkwrap.json"];
+pub const READ: [&str; 8] = [
+    "Cargo.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+    "go.mod",
+];
 
 /// Those other tools write, which nothing here reads.
-const UNREAD: [&str; 27] = [
+const UNREAD: [&str; 22] = [
     // JavaScript.
-    "yarn.lock",
-    "pnpm-lock.yaml",
     "bun.lock",
     "bun.lockb",
     "deno.lock",
     // Python.
-    "uv.lock",
-    "poetry.lock",
     "pdm.lock",
     "pylock.toml",
     "Pipfile.lock",
-    // Go, whose go.mod says the versions.
-    "go.mod",
     // Ruby.
     "Gemfile.lock",
     "gems.locked",
@@ -83,6 +86,13 @@ fn pinned(path: &Path) -> bool {
     std::fs::read(path).is_ok_and(|text| text.windows(2).any(|two| two == b"=="))
 }
 
+/// Whether a lockfile names every package: a `go.mod` of before Go 1.17 names a part of
+/// them, and counts as one that is not read.
+pub(crate) fn whole(path: &Path) -> bool {
+    path.file_name().is_none_or(|name| name != "go.mod")
+        || std::fs::read_to_string(path).is_ok_and(|text| crate::formats::go_mod_is_whole(&text))
+}
+
 /// Looks for them in the whole project. A folder that cannot be read is an error: what it
 /// holds would be passed over.
 pub fn find(project: &Path) -> Result<Lockfiles, String> {
@@ -109,9 +119,11 @@ pub fn find(project: &Path) -> Result<Lockfiles, String> {
             if kind.is_symlink() && !folder.as_os_str().is_empty() {
                 continue;
             }
-            let list = if READ.contains(&&*name) {
+            let partial = !whole(&project.join(&path));
+            let list = if READ.contains(&&*name) && !partial {
                 &mut found.read
-            } else if UNREAD.contains(&&*name)
+            } else if partial
+                || UNREAD.contains(&&*name)
                 || (name.starts_with("requirements") && name.ends_with(".txt"))
                     && pinned(&project.join(&path))
             {

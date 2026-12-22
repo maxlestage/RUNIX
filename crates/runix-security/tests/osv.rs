@@ -31,6 +31,7 @@ fn component(ecosystem: &'static str, name: &str, version: &str) -> Component {
         hash: None,
         source: None,
         depends_on: Vec::new(),
+        unpinned: false,
     }
 }
 

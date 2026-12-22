@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod dast;
+pub mod formats;
 pub mod iac;
 pub mod image;
 pub mod leaks;
@@ -39,6 +40,9 @@ pub struct Component {
     pub source: Option<String>,
     /// The package URLs of what it depends on.
     pub depends_on: Vec<String>,
+    /// Its lockfile says neither a checksum nor a commit: what is downloaded under this
+    /// name and this version may change without it being seen.
+    pub unpinned: bool,
 }
 
 impl Component {
@@ -51,6 +55,10 @@ impl Component {
             "cargo" => {
                 source.ends_with("//github.com/rust-lang/crates.io-index")
                     || source.ends_with("//index.crates.io/")
+            }
+            "pypi" => {
+                source.starts_with("https://pypi.org/")
+                    || source.starts_with("https://files.pythonhosted.org/")
             }
             "npm" => [
                 "https://registry.npmjs.org/",
@@ -145,6 +153,7 @@ pub fn cargo_lock(text: &str) -> Result<Vec<Component>, String> {
             hash: checksum.clone().map(|c| ("SHA-256", c)),
             source: Some(source.clone()),
             depends_on: deps.iter().filter_map(|d| resolve(d)).collect(),
+            unpinned: checksum.is_none() && !source.starts_with("git+"),
         });
     }
     out.sort();
@@ -199,20 +208,7 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
         let (Some(name), Some(version)) = (name_of(path, p), p["version"].as_str()) else {
             continue;
         };
-        let hash = p["integrity"].as_str().and_then(|integrity| {
-            let (algorithm, digest) = integrity.split_whitespace().next()?.split_once('-')?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(digest)
-                .ok()?;
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            match algorithm {
-                "sha512" => Some(("SHA-512", hex)),
-                "sha384" => Some(("SHA-384", hex)),
-                "sha256" => Some(("SHA-256", hex)),
-                "sha1" => Some(("SHA-1", hex)),
-                _ => None,
-            }
-        });
+        let hash = p["integrity"].as_str().and_then(integrity);
         let mut depends_on: Vec<String> =
             ["dependencies", "optionalDependencies", "peerDependencies"]
                 .iter()
@@ -222,34 +218,37 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
                 .collect();
         depends_on.sort();
         depends_on.dedup();
-        // What npm downloads is at that address, whatever the entry calls it: when it says
-        // another package, that one is listed too.
-        if let Some((other, at)) = p["resolved"].as_str().and_then(npm_address)
-            && (other != name || at != version)
-        {
-            out.push(Component {
-                ecosystem: "npm",
-                purl: purl_npm(&other, &at),
-                name: other,
-                version: at,
-                hash: hash.clone(),
-                source: p["resolved"].as_str().map(str::to_owned),
-                depends_on: Vec::new(),
-            });
-        }
-        out.push(Component {
-            ecosystem: "npm",
-            purl: purl_npm(&name, version),
+        let address = p["resolved"].as_str();
+        let unpinned = hash.is_none() && !address.is_some_and(formats::at_commit);
+        out.extend(formats::npm(
             name,
-            version: version.to_owned(),
+            version.to_owned(),
             hash,
-            source: p["resolved"].as_str().map(str::to_owned),
+            address.map(str::to_owned),
             depends_on,
-        });
+            unpinned,
+        ));
     }
     out.sort();
     out.dedup_by(|a, b| a.purl == b.purl);
     Ok(out)
+}
+
+/// The algorithm and the digest, in hexadecimal, of an integrity as npm writes it
+/// (`sha512-` and base64).
+fn integrity(text: &str) -> Option<(&'static str, String)> {
+    let (algorithm, digest) = text.split_whitespace().next()?.split_once('-')?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(digest)
+        .ok()?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    match algorithm {
+        "sha512" => Some(("SHA-512", hex)),
+        "sha384" => Some(("SHA-384", hex)),
+        "sha256" => Some(("SHA-256", hex)),
+        "sha1" => Some(("SHA-1", hex)),
+        _ => None,
+    }
 }
 
 /// The package and the version an address of an npm registry is that of
@@ -277,17 +276,31 @@ fn npm_address(address: &str) -> Option<(String, String)> {
         .then(|| (name, version.to_owned()))
 }
 
-/// The packages of a lockfile, by its name; its path is said with what is wrong in it.
+/// The packages of a lockfile, from its name and its text; `sum` is the `go.sum` beside a
+/// `go.mod`.
+pub fn parse(name: &str, text: &str, sum: Option<&str>) -> Result<Vec<Component>, String> {
+    match name {
+        "Cargo.lock" => cargo_lock(text),
+        "pnpm-lock.yaml" => formats::pnpm_lock(text),
+        "yarn.lock" => formats::yarn_lock(text),
+        "uv.lock" => formats::uv_lock(text),
+        "poetry.lock" => formats::poetry_lock(text),
+        "go.mod" => formats::go_mod(text, sum),
+        "package-lock.json" | "npm-shrinkwrap.json" => npm_lock(text),
+        _ => Err(format!("{name}: not a lockfile that is read")),
+    }
+}
+
+/// The packages of a lockfile of a project; its path is said with what is wrong in it.
 pub fn read(project: &Path, lockfile: &str) -> Result<Vec<Component>, String> {
     let text =
         std::fs::read_to_string(project.join(lockfile)).map_err(|e| format!("{lockfile}: {e}"))?;
     let name = lockfile.rsplit('/').next().unwrap_or(lockfile);
-    let packages = if name == "Cargo.lock" {
-        cargo_lock(&text)
-    } else {
-        npm_lock(&text)
-    };
     let folder = lockfile.strip_suffix(name).unwrap_or_default();
+    let sum = (name == "go.mod")
+        .then(|| std::fs::read_to_string(project.join(folder).join("go.sum")).ok())
+        .flatten();
+    let packages = parse(name, &text, sum.as_deref());
     packages.map_err(|e| format!("{folder}{e}"))
 }
 
@@ -330,20 +343,32 @@ pub fn inventory(project: &Path) -> Result<Inventory, String> {
         }
     }
     // npm reads its shrinkwrap first, when there is one.
-    for lockfile in ["npm-shrinkwrap.json", "package-lock.json"] {
-        if let Ok(text) = std::fs::read_to_string(project.join(lockfile)) {
-            components.extend(npm_lock(&text)?);
+    let npm = ["npm-shrinkwrap.json", "package-lock.json"]
+        .into_iter()
+        .find(|l| project.join(l).is_file());
+    let others = [
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "uv.lock",
+        "poetry.lock",
+        "go.mod",
+    ];
+    for lockfile in npm.into_iter().chain(others) {
+        if project.join(lockfile).is_file() && lockfiles::whole(&project.join(lockfile)) {
+            components.extend(read(project, lockfile)?);
             lockfiles.push(lockfile.to_owned());
-            break;
         }
     }
     if lockfiles.is_empty() {
         return Err(format!(
-            "{}: no lockfile (Cargo.lock, package-lock.json, npm-shrinkwrap.json) to read",
-            project.display()
+            "{}: no lockfile ({}) to read",
+            project.display(),
+            lockfiles::READ.join(", ")
         ));
     }
     components.sort();
+    // The same package, from the lockfiles of two tools.
+    components.dedup_by(|a, b| a.purl == b.purl);
     Ok(Inventory {
         name,
         version,
@@ -706,6 +731,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 hash: None,
                 source: Some(source.into()),
                 depends_on: Vec::new(),
+                unpinned: false,
             };
             component.from_elsewhere().is_some()
         };
@@ -836,6 +862,7 @@ fn from_purl(purl: &str) -> Option<Component> {
         hash: None,
         source: None,
         depends_on: Vec::new(),
+        unpinned: false,
     })
 }
 

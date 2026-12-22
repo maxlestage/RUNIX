@@ -7833,15 +7833,15 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("api")).unwrap();
-    std::fs::write(dir.join("api/uv.lock"), "version = 1\n").unwrap();
+    std::fs::write(dir.join("api/pdm.lock"), "").unwrap();
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert_eq!(
         text(&out.stdout),
-        "not read: api/uv.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
+        "not read: api/pdm.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
     );
     assert!(
-        text(&out.stderr).contains("nothing is known of the packages of api/uv.lock"),
+        text(&out.stderr).contains("nothing is known of the packages of api/pdm.lock"),
         "{}",
         text(&out.stderr)
     );
@@ -7850,14 +7850,14 @@ fn a_project_read_in_part_is_not_a_clean_one() {
         let args = [["vulns", "--osv", &osv].as_slice(), accepted].concat();
         let out = runix(&dir, &args);
         assert!(out.status.success(), "{}", text(&out.stderr));
-        assert!(text(&out.stdout).starts_with("not read: api/uv.lock\n✓"));
+        assert!(text(&out.stdout).starts_with("not read: api/pdm.lock\n✓"));
     }
     // The SBOM of the project does not hold them, and says so beside it.
     let out = runix(&dir, &["sbom"]);
     assert!(out.status.success());
     assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok());
     assert!(
-        text(&out.stderr).contains("not in this SBOM: the packages of api/uv.lock"),
+        text(&out.stderr).contains("not in this SBOM: the packages of api/pdm.lock"),
         "{}",
         text(&out.stderr)
     );
@@ -7866,7 +7866,7 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     let out = runix(&dir, &["vulns", "--osv", &osv]);
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("no lockfile it reads (Cargo.lock, package-lock.json, npm-shrinkwrap.json), but api/uv.lock"),
+        text(&out.stderr).contains("no lockfile it reads (Cargo.lock, package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock, uv.lock, poetry.lock, go.mod), but api/pdm.lock"),
         "{}",
         text(&out.stderr)
     );

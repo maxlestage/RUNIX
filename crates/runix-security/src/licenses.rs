@@ -413,7 +413,7 @@ pub fn licenses(
             "npm" => npm
                 .get(&c.purl)
                 .map(|l| (l.clone(), "package-lock.json".to_owned()))
-                .ok_or_else(|| "not in package-lock.json".to_owned()),
+                .ok_or_else(|| "its lockfile does not say it".to_owned()),
             "cargo" => {
                 let source = c.source.as_deref().unwrap_or_default();
                 let local = home.as_deref().and_then(|home| {
