@@ -13,9 +13,11 @@ use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use runix_auth::Identity;
 use runix_db::{Db, Leadership};
 use runix_runner::protocol::{self, NodeView};
 use tower::ServiceExt;
@@ -37,6 +39,9 @@ struct Cluster {
     db: Db,
     /// The routes of the server, while this node leads.
     active: RwLock<Option<Router>>,
+    /// The limits per address, of the routes of this node and of those of the server
+    /// while it leads.
+    guard: Arc<std::sync::Mutex<crate::guard::Guard>>,
 }
 
 /// How often a node says it is there, checks its lock, or tries to take it.
@@ -52,12 +57,21 @@ pub async fn node(config: Config, url: &str, node: Node) -> Result<Router, runix
         url: url.to_owned(),
         db,
         active: RwLock::new(None),
+        guard: Default::default(),
     });
     tokio::spawn(elect(cluster.clone()));
     Ok(Router::new()
-        .route(protocol::NODES, get(nodes))
+        .route(
+            protocol::NODES,
+            get(nodes).layer(axum::middleware::from_fn_with_state(cluster.clone(), limit)),
+        )
         .fallback(dispatch)
         .with_state(cluster))
+}
+
+/// The limits of the server, around what a node answers itself with a token.
+async fn limit(State(cluster): State<Arc<Cluster>>, request: Request, next: Next) -> Response {
+    crate::guard::limited(&cluster.guard, cluster.config.limits, request, next).await
 }
 
 fn leads(cluster: &Cluster) -> bool {
@@ -91,7 +105,13 @@ async fn elect(cluster: Arc<Cluster>) {
                         .await
                 {
                     // The state as the previous leader left it.
-                    match crate::open(cluster.config.clone(), cluster.db.clone()).await {
+                    match crate::open_with(
+                        cluster.config.clone(),
+                        cluster.db.clone(),
+                        cluster.guard.clone(),
+                    )
+                    .await
+                    {
                         Ok(router) => {
                             set(&cluster, Some(router));
                             leadership = Some(taken);
@@ -134,21 +154,42 @@ async fn views(cluster: &Cluster) -> Vec<NodeView> {
         .collect()
 }
 
+/// Who sent the request: a token the nodes start with, or a named one, as the database has
+/// it (a node on standby holds nothing else). A valid token is never a failed
+/// authentication: those lock the address out of the whole node.
+async fn caller(cluster: &Cluster, headers: &HeaderMap) -> Result<Identity, crate::Refusal> {
+    let nobody = || crate::refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed");
+    let given = crate::hash(&crate::bearer(headers).ok_or_else(nobody)?);
+    if cluster.config.starts_with(&given) {
+        return Ok(Identity::server());
+    }
+    let unknown = |e: runix_db::Error| {
+        crate::refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the database does not say whose token it is: {e}"),
+        )
+    };
+    let named = crate::access::loaded(cluster.db.tokens().await.map_err(unknown)?);
+    let teams = cluster.db.teams().await.map_err(unknown)?;
+    crate::access::holder(&named, &teams, &given).ok_or_else(nobody)
+}
+
 /// `GET /api/v1/nodes`: answered by any node, leader or not.
 async fn nodes(State(cluster): State<Arc<Cluster>>, headers: HeaderMap) -> Response {
-    let token_ok = crate::bearer(&headers).is_some_and(|given| {
-        let given = crate::hash(&given);
-        cluster
-            .config
-            .tokens
-            .iter()
-            .any(|t| !t.is_empty() && crate::same(&crate::hash(t), &given))
-    });
-    if !token_ok {
-        return crate::refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed")
-            .into_response();
+    match caller(&cluster, &headers).await {
+        Err(refusal) => refusal.into_response(),
+        // The nodes belong to every project, as the agents do.
+        Ok(who) if !who.projects.is_empty() => crate::refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` is limited to the projects {}: it reaches only their pipelines",
+                who.name,
+                who.projects.join(", ")
+            ),
+        )
+        .into_response(),
+        Ok(_) => Json(views(&cluster).await).into_response(),
     }
-    Json(views(&cluster).await).into_response()
 }
 
 /// Everything else: served while this node leads; on standby, 503 and who leads.

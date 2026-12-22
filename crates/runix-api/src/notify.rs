@@ -356,7 +356,7 @@ pub(crate) struct Notice {
 /// first.
 pub(crate) fn noticed(
     server: &Server,
-    who: Option<&runix_auth::Identity>,
+    who: &runix_auth::Identity,
     event: Option<&str>,
 ) -> Vec<runix_runner::protocol::NoticeView> {
     let Ok(notices) = server.notices.lock() else {
@@ -365,7 +365,7 @@ pub(crate) fn noticed(
     notices
         .iter()
         .rev()
-        .filter(|n| who.is_none_or(|w| may_see(w, n)))
+        .filter(|n| may_see(who, n))
         .filter(|n| event.is_none_or(|e| n.notification.event == e))
         .map(notice_view)
         .collect()

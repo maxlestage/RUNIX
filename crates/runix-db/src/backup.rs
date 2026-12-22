@@ -23,6 +23,10 @@ pub struct Manifest {
     pub migrations: Vec<i64>,
     /// Each table, in the order it is restored, and its rows.
     pub tables: Vec<(String, u64)>,
+    /// The backup it is part of has the SHA-256 of its files beside it: without them, it
+    /// is not whole. A backup made by an older RUNIX does not say.
+    #[serde(default)]
+    pub sums: bool,
 }
 
 /// Rows read at a time.
@@ -159,6 +163,7 @@ impl Db {
             format: 1,
             migrations: self.migrations().await?,
             tables,
+            sums: true,
         };
         std::fs::write(
             dir.join("manifest.json"),

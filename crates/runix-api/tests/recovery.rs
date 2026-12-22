@@ -887,3 +887,249 @@ fn a_key_holds_for_every_request_that_changes_something() {
     );
     assert_eq!(pipelines(&server), 2);
 }
+
+/// The request [`submit_with_key`] sends, as bytes.
+fn a_pipeline() -> Vec<u8> {
+    serde_json::to_vec(&Submit {
+        workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: echo built\n"
+            .into(),
+        source: Source {
+            repository: "https://github.com/acme/app.git".into(),
+            revision: "main".into(),
+        },
+        branch: Some("main".into()),
+        tag: None,
+        event: None,
+        approve: Vec::new(),
+    })
+    .unwrap()
+}
+
+/// Sends [`a_pipeline`] with a key: the status, the body, whether it is given again; why
+/// not, when no answer came within `patience`.
+fn send_with_key(
+    server: &str,
+    key: &str,
+    patience: Duration,
+) -> Result<(u16, String, bool), ureq::Error> {
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(patience))
+        .build()
+        .into();
+    let mut answer = http
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", key)
+        .send(&a_pipeline()[..])?;
+    let replayed = answer.headers().contains_key("idempotent-replayed");
+    Ok((
+        answer.status().as_u16(),
+        answer.body_mut().read_to_string()?,
+        replayed,
+    ))
+}
+
+/// The actions of the audit trail, the oldest first, with their objects and projects.
+fn trail(server: &str) -> Vec<(String, u16, Option<String>, Option<String>)> {
+    let mut entries: Vec<protocol::AuditEntry> = http()
+        .get(format!("{server}{}?limit=50", protocol::AUDIT))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    entries.reverse();
+    entries
+        .into_iter()
+        .map(|e| (e.action, e.status, e.object, e.project))
+        .collect()
+}
+
+const PATIENT: Duration = Duration::from_secs(60);
+
+#[test]
+fn a_client_that_goes_away_meanwhile_finds_its_request_done_once() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let (address, _server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let server = format!("http://{address}");
+    // The database holds the pipeline back: it is made, not written, when the client has
+    // waited long enough.
+    let held = postgres.hold("pipelines").unwrap();
+    let gone = send_with_key(&server, "slow-1", Duration::from_secs(1));
+    assert!(gone.is_err(), "{gone:?}");
+    std::thread::scope(|scope| {
+        // Sent again while the first is still being done: it waits for its answer.
+        let again = scope.spawn(|| send_with_key(&server, "slow-1", PATIENT).unwrap());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!again.is_finished(), "{:?}", again.join());
+        drop(held);
+        let (status, body, replayed) = again.join().unwrap();
+        assert_eq!((status, replayed), (200, true), "{body}");
+    });
+    assert_eq!(pipelines(&server), 1);
+    // The trail has the one nobody waited for, and the answer given again, on the same
+    // pipeline: made once. Each is written after its answer is kept, whichever comes first.
+    let started = Instant::now();
+    let mut trail_now = trail(&server);
+    while trail_now.len() < 2 && started.elapsed() < PATIENT {
+        std::thread::sleep(Duration::from_millis(50));
+        trail_now = trail(&server);
+    }
+    trail_now.sort();
+    let on = Some("pipeline 1".to_owned());
+    let project = Some("acme/app".to_owned());
+    assert_eq!(
+        trail_now,
+        [
+            (
+                "pipeline.create".to_owned(),
+                200,
+                on.clone(),
+                project.clone()
+            ),
+            ("pipeline.create.replayed".to_owned(), 200, on, project),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_begun_before_the_server_stopped_is_not_done_again() {
+    use sha2::{Digest, Sha256};
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let db = runix_db::Db::connect(&postgres.url).await.unwrap();
+    // What a server killed in the middle of the request left.
+    let mut request = Sha256::new();
+    request.update(format!("POST {}\n", protocol::PIPELINES));
+    request.update(a_pipeline());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    db.save_idempotent_answer(&runix_db::IdempotentAnswer {
+        caller: "server".into(),
+        key: "cut-1".into(),
+        request: request.finalize().into(),
+        status: None,
+        content_type: String::new(),
+        body: Vec::new(),
+        object: None,
+        created_at: now,
+    })
+    .await
+    .unwrap();
+
+    let (address, server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    let (status, body, replayed) = send_with_key(&url, "cut-1", PATIENT).unwrap();
+    assert_eq!((status, replayed), (409, false), "{body}");
+    assert!(
+        body.contains("begun with the Idempotency-Key `cut-1` before the server stopped")
+            && body.contains("whether it was done is not known"),
+        "{body}"
+    );
+    assert_eq!(pipelines(&url), 0);
+    // Another request with that key is still another request.
+    assert_eq!(submit_with_key(&url, "cut-1", Some("other")).0, 422);
+    // Looked at, sent again with a new key: done.
+    let (status, body, _) = send_with_key(&url, "cut-2", PATIENT).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(pipelines(&url), 1);
+    // A request refused leaves nothing of its key.
+    let (status, body, _) = keyed(
+        &url,
+        "post",
+        protocol::PIPELINES,
+        "refused-1",
+        serde_json::json!({ "workflow": "nothing", "source": { "repository": "x", "revision": "y" } }),
+    );
+    assert!((400..500).contains(&status), "{status} {body}");
+    // One that changes nothing neither.
+    let simulated: serde_json::Value = serde_json::from_slice(&a_pipeline()).unwrap();
+    let (status, body, _) = keyed(
+        &url,
+        "post",
+        protocol::SIMULATE,
+        "look-1",
+        simulated.clone(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, replayed) = keyed(&url, "post", protocol::SIMULATE, "look-1", simulated);
+    assert_eq!((status, replayed), (200, false));
+    let kept: Vec<_> = db
+        .idempotent_answers(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.key, a.status, a.object))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("cut-1".to_owned(), None, None),
+            ("cut-2".to_owned(), Some(200), Some("pipeline 1".to_owned())),
+        ]
+    );
+
+    // The answer given again over a restart still says what it was on.
+    drop(server);
+    let (address, _server) = start_at("127.0.0.1:0", Some(&postgres.url));
+    let url = format!("http://{address}");
+    let (status, _, replayed) = send_with_key(&url, "cut-2", PATIENT).unwrap();
+    assert_eq!((status, replayed), (200, true));
+    let last = trail(&url).pop().unwrap();
+    assert_eq!(
+        last,
+        (
+            "pipeline.create.replayed".to_owned(),
+            200,
+            Some("pipeline 1".to_owned()),
+            Some("acme/app".to_owned())
+        )
+    );
+}
+
+#[test]
+fn a_secret_is_removed_once_with_a_key() {
+    let (address, _server) = start_at("127.0.0.1:0", None);
+    let server = format!("http://{address}");
+    let secret = protocol::secret("DEPLOY_KEY");
+    let set = http()
+        .put(format!("{server}{secret}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "repository": "https://github.com/acme/app.git", "value": "s3cret" }))
+        .unwrap();
+    assert!(set.status().is_success(), "{}", set.status());
+    let remove = || {
+        let answer = http()
+            .delete(format!(
+                "{server}{secret}?repository={}",
+                protocol::encode("https://github.com/acme/app.git")
+            ))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Idempotency-Key", "remove-1")
+            .call()
+            .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.headers().contains_key("idempotent-replayed"),
+        )
+    };
+    assert_eq!(remove(), (204, false));
+    // Sent again, it is the answer it had, not a 404.
+    assert_eq!(remove(), (204, true));
+}

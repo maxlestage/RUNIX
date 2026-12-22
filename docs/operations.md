@@ -172,7 +172,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   that name only, `label=TEXT` replaces `build` on its left. It is never cached (an
   image a forge kept would go on saying an old result). It is read with a token that
   may read, in its address (`&token=`) since an image sends no header: better a
-  `viewer` token (`runix token create`), which can read and nothing else. With `--public-badges`, the
+  `viewer` token (`runix token create`), which can read and nothing else, limited to the
+  project (`--projects`): it then counts the pipelines of that project only. With `--public-badges`, the
   badges are served to everybody, without a token; the rest of the server is not.
 - **Preview environments**: an environment set with `--preview-url` and
   `--preview-destroy` (`runix env set`) deploys every pull request whose pipeline
@@ -301,7 +302,9 @@ against the rows its manifest announces, each artifact file against the SHA-256 
 named after; it says what it holds, or each problem, and fails. A restore checks the
 backup first and writes nothing from one that is not sound. A backup made before
 RUNIX wrote `SHA256SUMS` is still restored: its tables and artifact files are checked,
-and it says its files cannot be.
+and it says its files cannot be. One that had it and lost it is not whole, and is
+refused: its manifest says it had it, or its name is one the server gives its own
+backups, which always had it.
 
 ```sh
 runix server --backup-dir /mnt/backups --backup-every 24h --backup-keep 7
@@ -311,10 +314,12 @@ With `--backup-dir`, a server on a database backs itself up while it runs: every
 `--backup-every` (24h by default), into a folder named after its time
 (`runix-20261222T030000Z`). A backup is written aside, checked as `runix restore
 --check` does, then given its name: a folder of that name is always whole, even when
-the server is killed during a backup (what it left half written goes a day later). The
-`--backup-keep` newest are kept (7 by default); the older ones go only once a new one is
-there, and a folder of any other name is never touched. A server started again counts
-from its last backup. In a cluster, the leader makes them: give every node the same
+the server is killed during a backup (what it left half written goes a day later) or
+while it deletes one (it is renamed `.deleting-…` first, and what is left of it goes with
+the next backup). The `--backup-keep` newest are kept (7 by default); the older ones go
+only once a new one is there, and a folder of any other name is never touched. A server
+started again counts from its last backup; one dated in the future (the clock was wrong)
+is not counted, and is left for you to delete. In a cluster, the leader makes them: give every node the same
 folder.
 
 Each one is a full copy, keys included: the folder is made readable by its owner only,
@@ -323,6 +328,9 @@ elsewhere: on the disk of the server, it goes with it. The files kept in a bucke
 (`--bucket`) and no longer in `--data` are not in it. When a backup fails, the log of the
 server says why, `GET /api/v1/alerts` (and `runix status`) raises `backup-failed`, and
 it is tried again within 15 minutes; the alert goes with the next one that succeeds.
+Whatever the reason, `backup-late` is raised when the newest backup is older than
+`--backup-every` and a margin (as long again, an hour at most, and half an hour), or when
+there is still none that long after the server started.
 
 ## Upgrades
 
@@ -511,7 +519,11 @@ answer it gave (`Idempotent-Replayed: true`), refuses the key for another reques
 (422), and keeps the answers that succeeded a day, in PostgreSQL over a restart (see
 [the API](api.md); not where a secret is given or taken). `runix pipeline submit`
 sends a key of its own and, when the server cannot be reached, sends the same request
-again after 1 s, then 2 s, with that key.
+again after 1 s, then 2 s, with that key. A client that goes away before its answer
+stops nothing: what it asked is done to its end. A server stopped in the middle of a
+request does not know, started again, whether it was done: it answers the same key with
+409 rather than do it twice, and `runix pipeline submit` says so; look at the pipelines,
+and submit it again if it is not there.
 
 What a job run on the machine itself (not in a container) can reach of its agent: it
 runs as the user of the agent, and reads the files that user reads. It is never given
@@ -620,7 +632,9 @@ The node that holds an advisory lock of PostgreSQL leads and serves; the others 
 leader dies, its connection closes, PostgreSQL releases the lock, and a standby takes
 it, loads the state from the database and serves: within seconds, and the jobs that were
 running end at their first attempt. A leader whose lock connection stops answering
-stops serving. One node serves at a time (active/passive). The nodes share their
+stops serving. One node serves at a time (active/passive). Every node, on standby too,
+answers `GET /api/v1/nodes` (who leads, who is there): a `viewer` token is enough to
+watch them. The nodes share their
 `--data` folder (the artifacts, the files of the registries and the keys), or only the
 keys when those files are kept in a bucket.
 
@@ -712,7 +726,7 @@ runix status --server http://127.0.0.1:7878
   the cache (what it reused and missed, the results shared), the registries (what each
   holds), the webhooks (enabled or not, the last delivery and its answer; down when the
   server could not handle it); 503 when a service is down.
-- `GET /api/v1/alerts`: a service down, the last automatic backup failed, jobs waiting with no agent online, jobs no
+- `GET /api/v1/alerts`: a service down, the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
   online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
   below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
@@ -887,6 +901,9 @@ RUNIX_ASSISTANT_KEY=… runix server --assistant-url https://models.example.org/
 runix job explain 12 test --server https://ci.example.org
 ```
 
+Asking needs the `run` permission: it sends lines of the log to the model of the server,
+and has it work.
+
 What it is sent is fenced by the policy of the server: the pipeline, the job, where it
 runs, its failed step and the last 60 lines of its log (`--assistant-lines`), with the
 values of the secrets given to the job masked; the whole log only with
@@ -1012,7 +1029,8 @@ everyone and everything else, make a named token with the role it needs: `owner`
 `security-admin` (the audit trail, the secrets and the security policies); see [the API](api.md) for what each
 may do. An owner makes tokens of any role, an admin of the roles below admin. A token is
 shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
-restart), and refused once revoked or expired; revoking it ends its web sessions.
+restart), and refused once revoked or expired. What was opened with it ends with it: its
+web sessions at once, a stream of events or a log followed within seconds.
 
 A token can be limited to projects, the paths of their repositories as the sources of
 their pipelines name them (`https://github.com/acme/app.git` and
@@ -1023,7 +1041,13 @@ submits pipelines of these projects only, and in the web interface sees theirs o
 the secrets, it lists those of its projects, and sets or removes them if its role allows
 (`security-admin --projects 'acme/*'` keeps the secrets of acme alone). What belongs to
 every project (agents, environments, releases, registries, tokens, the audit trail…) is
-refused to it whatever its role (403, naming its projects).
+refused to it whatever its role (403, naming its projects). With the role
+`runner-admin`, it registers only agents reserved to its projects (`runix agent run
+--projects acme/app`, some of its projects or all): another would take the jobs of
+everybody, with their code and their secrets.
+
+A replay is held to the role of whoever asks for it: the manual jobs approved in the
+original run again when they may `approve`, and wait for an approval otherwise.
 
 To give someone a token without ever holding it, invite them: `runix invite create --role
 developer --projects 'acme/*'` prints a code (`rnxi_…`), to hand over, that lasts 7 days
@@ -1276,8 +1300,11 @@ is told are insecure (`insecure-registries` in `daemon.json`).
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by
   default, twice as many at once): beyond, 429 with `Retry-After`, which agents wait out.
 - An address whose authentications fail 20 times in a minute (`--auth-failures`) gets
-  429 until the minute ends (a request without credentials, answered 401 so that its
-  client sends them, is not a failure).
+  429 until the minute ends, wherever the credential was given: the `Authorization`
+  header, `token=` in the address of a badge, the form to sign in, the registration of an
+  agent, an invitation, the token or the signature of a webhook (a request without
+  credentials, answered 401 so that its client sends them, is not a failure). In a
+  cluster, `/api/v1/nodes` counts with the rest, on each node.
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
   jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
   named token, a fingerprint for a token the server started with, never the token;
@@ -1290,7 +1317,9 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   there is one. Of the traffic of the agents, what they did is kept too, by
   `agent:NAME`: `job.start` (the job it took, and which attempt), `job.finish` (its
   result) and `artifact.publish` (each artifact kept: its files and bytes); their
-  heartbeats and the lines of their logs are not.
+  heartbeats and the lines of their logs are not. A request answered again by its
+  `Idempotency-Key` is kept as `ACTION.replayed` (`pipeline.create.replayed`): it was not
+  done a second time.
 - A change of the workflow of a repository is kept as `workflow.change`, by whoever
   submitted it or as `webhook`: the server keeps the SHA-256 of the text of the workflow
   each pipeline was made of (submitted, or read from its commit), and when it is not the

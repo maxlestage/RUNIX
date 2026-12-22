@@ -28,12 +28,8 @@ fn now() -> u64 {
 
 /// Who asks: a token, or a session of the web interface.
 async fn who(server: &Shared, headers: &HeaderMap) -> Result<runix_auth::Identity, Refusal> {
-    if let Some(token) = crate::bearer(headers) {
-        return server
-            .identity(&token)
-            .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed"));
-    }
-    crate::ui::session(&mut *server.inner.lock().await, headers)
+    crate::access::who(server, headers, "/registry/releases/")
+        .await
         .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed"))
 }
 

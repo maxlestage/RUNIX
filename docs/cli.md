@@ -532,6 +532,7 @@ queued, running on its agent, then done, the agents online or not, paused, their
 and what their machine uses (memory, disk, load average), and what the server notices
 (a pipeline failed or passed, an approval waits, a runner gone…); `--logs` adds the
 lines of the logs as they are written.
+It ends when its token is revoked or expires, and says so.
 With `--pipeline` it follows that one pipeline from its start (its log so far) and ends
 with it: exit code 0 when it passed, 1 when it failed or was cancelled, 3 when it waits
 for an approval. `--json` prints each event as the server sends it, a line of JSON each
@@ -567,7 +568,8 @@ Machines offline and jobs never run on the server are said.
 compares it with the original, job by job: the result, every artifact by its SHA-256,
 the tools of the machine. The toolchains of its jobs are installed at the versions the
 original was given (`node: "22"` that got 22.12.0 is replayed with 22.12.0, whatever is
-newest by then); another version is said. An artifact that differs says where, read
+newest by then); another version is said. The manual jobs approved in the original run
+again when the token may `approve`; otherwise they wait for an approval. An artifact that differs says where, read
 from the files the server keeps (each up to 16 MB): a text, its first line that differs
 and how many do; an archive (tar, tar.gz, zip), the entries changed, new or gone, those
 whose content is the same but not their date or mode (a build that stamps its time), and

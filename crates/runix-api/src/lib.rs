@@ -775,8 +775,9 @@ struct Server {
     folders: std::sync::Mutex<folders::Kept>,
     /// What is counted as it happens, for `/metrics`.
     metrics: Arc<std::sync::Mutex<observe::Metrics>>,
-    /// The limits per address, and the audit trail when there is no database.
-    guard: std::sync::Mutex<guard::Guard>,
+    /// The limits per address, and the audit trail when there is no database. A node of a
+    /// cluster holds the routes it serves itself to the same ones.
+    guard: Arc<std::sync::Mutex<guard::Guard>>,
     /// Sends the notifications.
     notifier: runix_notifications::Notifier,
     /// The events already told.
@@ -800,9 +801,9 @@ struct Server {
     /// The sign-ins begun at GitHub.
     github: std::sync::Mutex<Vec<github::Pending>>,
     /// The answers of the requests sent with an `Idempotency-Key`.
-    idempotent: std::sync::Mutex<idempotency::Keys>,
-    /// Why the last backup it made of itself failed, if it did.
-    backup_failed: std::sync::Mutex<Option<String>>,
+    idempotent: Arc<std::sync::Mutex<idempotency::Keys>>,
+    /// What it knows of the backups it makes of itself.
+    backups: std::sync::Mutex<backups::Known>,
 }
 
 type Shared = Arc<Server>;
@@ -878,7 +879,7 @@ pub fn router(config: Config) -> Router {
         oidc: Default::default(),
         github: Default::default(),
         idempotent: Default::default(),
-        backup_failed: Default::default(),
+        backups: Default::default(),
         config,
     })
 }
@@ -886,6 +887,15 @@ pub fn router(config: Config) -> Router {
 /// The routes of the API, with the state written through to the database, and reloaded
 /// from it first.
 pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
+    open_with(config, db, Default::default()).await
+}
+
+/// [`open`], with what is remembered already of the addresses of the clients.
+async fn open_with(
+    config: Config,
+    db: Db,
+    guard: Arc<std::sync::Mutex<guard::Guard>>,
+) -> Result<Router, runix_db::Error> {
     let mut inner = Inner {
         quotas: config.policy.quotas.clone(),
         ..Inner::default()
@@ -994,12 +1004,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     inner.incidents = db.incidents().await?;
-    let mut named = Vec::new();
-    for (info, stored) in db.tokens().await? {
-        if let Ok(hash) = <[u8; 32]>::try_from(stored.as_slice()) {
-            named.push(access::Named { info, hash });
-        }
-    }
+    let named = access::loaded(db.tokens().await?);
     let teams = db.teams().await?;
     let projects = db.projects().await?;
     let idempotent = idempotency::loaded(db.idempotent_answers(idempotency::since()).await?);
@@ -1145,7 +1150,7 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         inner: Mutex::new(inner),
         db: Some(db),
         metrics: Default::default(),
-        guard: Default::default(),
+        guard,
         named: std::sync::RwLock::new(named),
         invitations: std::sync::RwLock::new(invited),
         teams: std::sync::RwLock::new(teams),
@@ -1153,8 +1158,8 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         rules: std::sync::RwLock::new(rules),
         oidc: Default::default(),
         github: Default::default(),
-        idempotent: std::sync::Mutex::new(idempotent),
-        backup_failed: Default::default(),
+        idempotent: Arc::new(std::sync::Mutex::new(idempotent)),
+        backups: Default::default(),
     }))
 }
 
@@ -1634,6 +1639,15 @@ fn refuse(code: StatusCode, message: impl Into<String>) -> Refusal {
     Refusal(code, message.into())
 }
 
+impl Config {
+    /// Whether it is, by its SHA-256, one of the tokens the server starts with.
+    fn starts_with(&self, given: &[u8; 32]) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| !t.is_empty() && same(&hash(t), given))
+    }
+}
+
 impl Server {
     fn token_ok(&self, token: &str) -> bool {
         self.identity(token).is_some()
@@ -1642,34 +1656,16 @@ impl Server {
     /// Who a token is: an owner for the tokens the server started with, the name and
     /// role of a named token that is neither revoked nor expired, or nobody.
     fn identity(&self, token: &str) -> Option<runix_auth::Identity> {
-        let given = hash(token);
-        if self
-            .config
-            .tokens
-            .iter()
-            .any(|t| !t.is_empty() && same(&hash(t), &given))
-        {
+        self.holder(&hash(token))
+    }
+
+    /// Who holds the token of that SHA-256, as [`Server::identity`] says.
+    fn holder(&self, given: &[u8; 32]) -> Option<runix_auth::Identity> {
+        if self.config.starts_with(given) {
             return Some(runix_auth::Identity::server());
         }
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let named = self.named.read().ok()?;
-        // Every token is compared, so the time taken says nothing of which matched.
-        let mut found = None;
-        for t in named.iter() {
-            if same(&t.hash, &given) {
-                found = Some(&t.info);
-            }
-        }
-        let info = found.filter(|info| info.active(now))?;
-        let (role, projects) = self.held(info)?;
-        Some(runix_auth::Identity {
-            name: info.name.clone(),
-            role,
-            projects,
-            team: info.team.clone(),
-        })
+        access::holder(&named, &self.teams.read().ok()?, given)
     }
 
     /// The role of a named token and the projects it holds for: those of its team, whatever
@@ -1678,16 +1674,7 @@ impl Server {
         &self,
         info: &runix_auth::TokenInfo,
     ) -> Option<(runix_auth::Role, Vec<String>)> {
-        match &info.team {
-            None => Some((info.role, info.projects.clone())),
-            Some(name) => self
-                .teams
-                .read()
-                .ok()?
-                .iter()
-                .find(|t| t.name == *name)
-                .map(|t| (t.role, t.projects.clone())),
-        }
+        access::held(&self.teams.read().ok()?, info)
     }
 
     /// A person or a tool with a token of the server.
@@ -2386,7 +2373,7 @@ async fn register(
 ) -> Response {
     // Bound to the certificate it registers with, when it presents one.
     let certificate = tls::certificate(&headers);
-    match server.identity(&request.token) {
+    let who = match server.identity(&request.token) {
         None => {
             return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
         }
@@ -2400,8 +2387,8 @@ async fn register(
             )
             .into_response();
         }
-        Some(_) => {}
-    }
+        Some(who) => who,
+    };
     let mut organisations = Vec::new();
     for o in &request.organisations {
         let o = o.trim().to_ascii_lowercase();
@@ -2438,6 +2425,9 @@ async fn register(
         }
     }
     projects.sort();
+    if let Err(refusal) = access::may_reserve(&who, &organisations, &projects) {
+        return refusal.into_response();
+    }
     // Its tags, as its owner gave them: each once.
     let mut request = request;
     request.profile.tags = match runix_runner_agent::tags(&request.profile.tags) {
@@ -3098,7 +3088,14 @@ async fn finish(
     }): Json<Finish>,
 ) -> Response {
     let task = Task { pipeline, job };
-    // The hashes the policy asks for, from the bytes the server holds: before the lock,
+    // Only for the job of the agent that says so: what follows reads the files it names.
+    match running_on(&mut *server.inner.lock().await, &headers, task, attempt) {
+        Ok(Report::Running(_)) => {}
+        // Received already: its answer was lost on the way.
+        Ok(Report::Again) => return StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => return refusal.into_response(),
+    }
+    // The hashes the policy asks for, from the bytes the server holds: without the lock,
     // a large file takes time.
     let hashed = artifacts::hash(&server, &artifacts).await;
     let mut inner = server.inner.lock().await;
@@ -3108,7 +3105,7 @@ async fn finish(
             return StatusCode::NO_CONTENT.into_response();
         }
         Ok(Report::Running(me)) => me,
-        // Received already: its answer was lost on the way.
+        // Received meanwhile: sent twice at once.
         Ok(Report::Again) => return StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => return refusal.into_response(),
     };
@@ -3877,7 +3874,7 @@ async fn notifications(
     inner.explain();
     server.persist(&mut inner).await;
     drop(inner);
-    Json(notify::noticed(&server, Some(&who), asked.event.as_deref())).into_response()
+    Json(notify::noticed(&server, &who, asked.event.as_deref())).into_response()
 }
 
 async fn pipelines(
@@ -4165,19 +4162,26 @@ impl LogText {
 const FOLLOW_EVERY: Duration = Duration::from_millis(200);
 
 /// The log of a job as it is written: its lines so far, then each new one, until the
-/// job is done (or its pipeline is no more, or the one who follows it goes away).
-fn follow(server: Shared, id: u64, job: usize, how: Rendering) -> Response {
+/// job is done (or its pipeline is no more, or the one who follows it goes away, or no
+/// longer has a valid token that reaches it).
+fn follow(
+    server: Shared,
+    mut holder: access::Holder,
+    id: u64,
+    job: usize,
+    how: Rendering,
+) -> Response {
     let (reader, mut writer) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut sent = 0;
-        loop {
+        while let Some(who) = holder.now(&server) {
             let (text, done) = {
                 let inner = server.inner.lock().await;
                 let Some(j) = inner
                     .pipelines
                     .iter()
-                    .find(|p| p.id == id)
+                    .find(|p| p.id == id && who.covers(&p.source.repository))
                     .and_then(|p| p.jobs.get(job))
                 else {
                     break;
@@ -4223,9 +4227,10 @@ async fn log(
     Path((id, job)): Path<(u64, usize)>,
     Query(asked): Query<LogText>,
 ) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
+    let holder = match access::Holder::of(&server, &headers) {
+        Ok(holder) => holder,
+        Err(refusal) => return refusal.into_response(),
+    };
     let mut inner = server.inner.lock().await;
     let Some(p) = inner.pipeline(id).filter(|p| job < p.jobs.len()) else {
         return refuse(StatusCode::NOT_FOUND, "no such job").into_response();
@@ -4236,7 +4241,7 @@ async fn log(
     };
     if asked.follow {
         drop(inner);
-        return follow(server.clone(), id, job, how);
+        return follow(server.clone(), holder, id, job, how);
     }
     (
         [(axum::http::header::CONTENT_TYPE, log_type(how))],

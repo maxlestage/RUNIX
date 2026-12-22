@@ -1109,3 +1109,309 @@ fn the_members_of_an_organisation_are_who_reaches_its_projects() {
     let (code, body) = api.get(OWNER, "/api/v1/organisations/bad!name/members");
     assert_eq!(code, 400, "{body}");
 }
+
+fn plain(name: &str) -> runix_api::Config {
+    runix_api::Config {
+        tokens: vec![OWNER.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp(name),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        notify: runix_notifications::Settings::default(),
+        oidc: None,
+        github: None,
+        bucket: None,
+    }
+}
+
+impl Api {
+    fn limited(&self, name: &str, role: &str, projects: &[&str]) -> String {
+        let (code, body) = self.send(
+            "POST",
+            OWNER,
+            protocol::TOKENS,
+            &json!({ "name": name, "role": role, "projects": projects }),
+        );
+        assert_eq!(code, 201, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// The status of a page, and where it sends, as a browser with a session asks for it.
+    fn page(&self, cookie: &str, path: &str, authorization: Option<&str>) -> (u16, String) {
+        let mut request = Api::http()
+            .get(format!("{}{path}", self.0))
+            .header("Cookie", cookie);
+        if let Some(value) = authorization {
+            request = request.header("Authorization", value);
+        }
+        let r = request.call().unwrap();
+        let to = r
+            .headers()
+            .get("location")
+            .map(|l| l.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        (r.status().as_u16(), to)
+    }
+}
+
+#[test]
+fn a_token_limited_to_projects_registers_agents_of_its_projects_only() {
+    let api = Api(serve(runix_api::router(plain("limited-agents"))));
+    let profile = runix_runner_agent::detect(&temp("limited-agent"));
+    let register = |token: &str, organisations: &[&str], projects: &[&str]| {
+        api.send(
+            "POST",
+            "",
+            protocol::REGISTER,
+            &json!({
+                "token": token, "name": "machine-x", "capacity": 1, "profile": profile,
+                "organisations": organisations, "projects": projects,
+            }),
+        )
+    };
+    let web = api.limited(
+        "web-runners",
+        "runner-admin",
+        &["acme/web", "acme/mobile/*"],
+    );
+    // Not reserved, it would take the jobs of everybody.
+    let (code, body) = register(&web, &[], &[]);
+    assert_eq!(code, 403, "{body}");
+    assert!(
+        body.contains("the token `web-runners` is limited to the projects acme/web, acme/mobile/*")
+            && body.contains("add --projects 'acme/web,acme/mobile/*'"),
+        "{body}"
+    );
+    // Reserved to more than its projects.
+    for (organisations, projects) in [
+        (&[][..], &["acme/api"][..]),
+        (&[], &["acme/web", "other/app"]),
+        (&[], &["acme/*"]),
+        (&["acme"], &["acme/web"]),
+        (&["acme"], &[]),
+    ] {
+        let (code, body) = register(&web, organisations, projects);
+        assert_eq!(code, 403, "{organisations:?} {projects:?}: {body}");
+    }
+    assert_eq!(api.get(OWNER, protocol::AGENTS), (200, "[]".to_owned()));
+    // To its projects, or some of them.
+    assert_eq!(register(&web, &[], &["acme/web"]).0, 200);
+    let (code, body) = register(&web, &[], &["acme/mobile/ios", "acme/mobile/*"]);
+    assert_eq!(code, 200, "{body}");
+    // A token of a whole organisation reserves one to it.
+    let acme = api.limited("acme-runners", "runner-admin", &["acme/*"]);
+    let (code, body) = register(&acme, &["acme"], &["acme/web"]);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(register(&acme, &["other"], &["acme/web"]).0, 403);
+    // One limited to nothing registers any.
+    assert_eq!(register(OWNER, &[], &[]).0, 200);
+}
+
+#[test]
+fn a_replay_keeps_the_approvals_only_for_who_may_approve() {
+    let api = Api(serve(runix_api::router(plain("replay-approvals"))));
+    let dev = api.token(OWNER, "dev", "developer", None);
+    let maintainer = api.token(OWNER, "lead", "maintainer", None);
+    let (code, body) = api.send(
+        "POST",
+        &maintainer,
+        protocol::PIPELINES,
+        &json!({
+            "workflow": "jobs:\n  deploy:\n    runner: linux\n    manual: true\n    steps: [{ run: 'true' }]\n",
+            "source": { "repository": "https://git.example.org/app.git", "revision": "abc123" },
+            "approve": ["deploy"],
+        }),
+    );
+    assert_eq!(code, 200, "{body}");
+    let state = |id: u64| {
+        let (_, body) = api.get(OWNER, &format!("/api/v1/pipelines/{id}"));
+        let state = &serde_json::from_str::<Value>(&body).unwrap()["jobs"][0]["state"];
+        state.to_string()
+    };
+    assert!(state(1).contains("queued"), "{}", state(1));
+    let replay = |token: &str| {
+        let (code, body) = api.send("POST", token, "/api/v1/pipelines/1/replay", &json!(null));
+        assert_eq!(code, 201, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["pipeline"]
+            .as_u64()
+            .unwrap()
+    };
+    // Who may run but not approve: the manual job waits again.
+    let waits = replay(&dev);
+    assert!(state(waits).contains("WaitingApproval"), "{}", state(waits));
+    let kept = replay(&maintainer);
+    assert!(state(kept).contains("queued"), "{}", state(kept));
+    // From the web interface alike.
+    let form = |token: &str| api.web_post(&api.sign_in(token), "/pipelines/1/replay");
+    assert_eq!(form(&dev), 303);
+    assert!(
+        state(kept + 1).contains("WaitingApproval"),
+        "{}",
+        state(kept + 1)
+    );
+    assert_eq!(form(&maintainer), 303);
+    assert!(state(kept + 2).contains("queued"), "{}", state(kept + 2));
+}
+
+#[test]
+fn a_web_session_ends_with_its_token() {
+    let api = Api(serve(runix_api::router(plain("session-expiry"))));
+    let brief = api.token(OWNER, "brief", "admin", Some(3));
+    let cookie = api.sign_in(&brief);
+    assert_eq!(api.page(&cookie, "/", None).0, 200);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(api.get(&brief, protocol::WHOAMI).0, 401);
+    let to_login = (303, "/login".to_owned());
+    assert_eq!(api.page(&cookie, "/", None), to_login);
+    assert_eq!(api.page(&cookie, "/system", None), to_login);
+    // One of a token that lasts goes on.
+    let cookie = api.sign_in(OWNER);
+    assert_eq!(api.page(&cookie, "/system", None).0, 200);
+}
+
+#[test]
+fn a_token_that_ends_while_the_overview_is_made_sees_no_more_than_it_could() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let offline_after = Duration::from_secs(2);
+    let config = runix_api::Config {
+        offline_after,
+        ..plain("overview-race")
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let app = runtime.block_on(async {
+        let db = runix_db::Db::connect(&postgres.url).await.unwrap();
+        runix_api::open(config, db).await.unwrap()
+    });
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = Api(format!("http://{}", listener.local_addr().unwrap()));
+    runtime.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        axum::serve(listener, app).await
+    });
+
+    // A pipeline of another project than that of the token, and an agent.
+    let (code, body) = api.submit(OWNER);
+    assert_eq!(code, 200, "{body}");
+    let cookie = api.sign_in(&api.limited("web-watcher", "viewer", &["acme/web"]));
+    let (code, body) = api.send(
+        "POST",
+        "",
+        protocol::REGISTER,
+        &json!({
+            "token": OWNER, "name": "machine-x", "capacity": 1,
+            "profile": runix_runner_agent::detect(&temp("overview-agent")),
+            "organisations": [], "projects": [],
+        }),
+    );
+    assert_eq!(code, 200, "{body}");
+    // The agent goes silent: the next page writes that it is offline, and the database
+    // makes it wait.
+    let held = postgres.hold("agents").unwrap();
+    std::thread::sleep(offline_after + Duration::from_millis(500));
+    std::thread::scope(|scope| {
+        let page = scope.spawn(|| {
+            Api::answer(
+                Api::http()
+                    .get(format!("{}/", api.0))
+                    .header("Cookie", &cookie)
+                    .call(),
+            )
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!page.is_finished(), "the page did not wait");
+        let revoked = scope.spawn(|| {
+            let path = format!("{}/web-watcher", protocol::TOKENS);
+            api.send("DELETE", OWNER, &path, &json!(null))
+        });
+        // The token is revoked by now: only its sessions are still to end.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while api
+            .get(OWNER, protocol::TOKENS)
+            .1
+            .contains("\"revoked_at\":null")
+        {
+            assert!(std::time::Instant::now() < deadline, "never revoked");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(held);
+        let (code, body) = page.join().unwrap();
+        assert_eq!(code, 200);
+        for hidden in ["app.git", "machine-x", "Alerts", "/system"] {
+            assert!(!body.contains(hidden), "{hidden}: {body}");
+        }
+        assert_eq!(revoked.join().unwrap().0, 200);
+    });
+    assert_eq!(
+        api.page(&cookie, "/", None),
+        (303, "/login".to_owned()),
+        "its session ended"
+    );
+}
+
+#[test]
+fn a_session_counts_whatever_the_proxy_in_front_sends() {
+    let api = Api(serve(runix_api::router(plain("proxy-header"))));
+    let viewer = api.token(OWNER, "watcher", "viewer", None);
+    let cookie = api.sign_in(OWNER);
+    // What a proxy that asks for a password of its own has the browser send: `x:y`.
+    let of_proxy = Some("Basic eDp5");
+    assert_eq!(api.page(&cookie, "/", of_proxy).0, 200);
+    assert_eq!(api.page(&cookie, "/system", of_proxy).0, 200);
+    assert_eq!(api.page(&cookie, "/registry/releases/", of_proxy).0, 200);
+    // The permission is still that of the session.
+    let watching = api.sign_in(&viewer);
+    assert_eq!(api.page(&watching, "/", of_proxy).0, 200);
+    assert_eq!(api.page(&watching, "/system", of_proxy).0, 403);
+    // Without a session, or on the API, such a header is no credential.
+    let to_login = (303, "/login".to_owned());
+    assert_eq!(api.page("runix_session=none", "/", of_proxy), to_login);
+    assert_eq!(api.page(&cookie, protocol::PIPELINES, of_proxy).0, 401);
+    // The trail names who it was.
+    let r = Api::http()
+        .post(format!("{}/pipelines/7/replay", api.0))
+        .header("Cookie", &watching)
+        .header("Authorization", "Basic eDp5")
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let (_, trail) = api.get(OWNER, protocol::AUDIT);
+    let last = &serde_json::from_str::<Value>(&trail).unwrap()[0];
+    assert_eq!(last["actor"], "web:watcher", "{last}");
+}
+
+#[test]
+fn explaining_a_failed_job_needs_run() {
+    let api = Api(serve(runix_api::router(plain("explain"))));
+    let viewer = api.token(OWNER, "watcher", "viewer", None);
+    let dev = api.token(OWNER, "dev", "developer", None);
+    assert_eq!(api.submit(&dev).0, 200);
+    let explain = |token: &str| {
+        api.send(
+            "POST",
+            token,
+            "/api/v1/pipelines/1/jobs/0/explain",
+            &json!(null),
+        )
+    };
+    let (code, body) = explain(&viewer);
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("needs the `run` permission"), "{body}");
+    // This server has no assistant: it says so.
+    let (code, body) = explain(&dev);
+    assert_eq!(code, 404, "{body}");
+}

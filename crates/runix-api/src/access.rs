@@ -11,7 +11,7 @@ use axum::extract::{FromRequestParts, MatchedPath, Path, RawPathParams, Request,
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use runix_auth::{Created, Identity, NewToken, Permission, Role, TokenInfo, WhoAmI};
+use runix_auth::{Created, Identity, NewToken, Permission, Role, Team, TokenInfo, WhoAmI};
 use runix_runner::protocol;
 
 use crate::{Shared, refuse};
@@ -20,6 +20,47 @@ use crate::{Shared, refuse};
 pub(crate) struct Named {
     pub(crate) info: TokenInfo,
     pub(crate) hash: [u8; 32],
+}
+
+/// The named tokens, as the database keeps them.
+pub(crate) fn loaded(rows: Vec<(TokenInfo, Vec<u8>)>) -> Vec<Named> {
+    rows.into_iter()
+        .filter_map(|(info, stored)| {
+            let hash = stored.as_slice().try_into().ok()?;
+            Some(Named { info, hash })
+        })
+        .collect()
+}
+
+/// The role of a named token and the projects it holds for: those of its team, whatever
+/// they are now; none when its team no longer exists.
+pub(crate) fn held(teams: &[Team], info: &TokenInfo) -> Option<(Role, Vec<String>)> {
+    match &info.team {
+        None => Some((info.role, info.projects.clone())),
+        Some(name) => teams
+            .iter()
+            .find(|t| t.name == *name)
+            .map(|t| (t.role, t.projects.clone())),
+    }
+}
+
+/// Who holds the named token of that SHA-256, when it is neither revoked nor expired.
+pub(crate) fn holder(named: &[Named], teams: &[Team], given: &[u8; 32]) -> Option<Identity> {
+    // Every token is compared, so the time taken says nothing of which matched.
+    let mut found = None;
+    for t in named {
+        if crate::same(&t.hash, given) {
+            found = Some(&t.info);
+        }
+    }
+    let info = found.filter(|info| info.active(now()))?;
+    let (role, projects) = held(teams, info)?;
+    Some(Identity {
+        name: info.name.clone(),
+        role,
+        projects,
+        team: info.team.clone(),
+    })
 }
 
 fn now() -> u64 {
@@ -85,6 +126,9 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     Some(match route {
         // A simulation changes nothing.
         protocol::SIMULATE => Read,
+        // It changes nothing either, but it sends lines of the log to the model of the
+        // server, and has it work: more than reading.
+        "/api/v1/pipelines/{pipeline}/jobs/{job}/explain" => Run,
         protocol::PIPELINES
         | "/api/v1/pipelines/{pipeline}/replay"
         | "/api/v1/pipelines/{pipeline}/cancel"
@@ -137,6 +181,61 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
     })
 }
 
+/// The routes a session of the web interface opens: its pages, and the files of the
+/// releases. The API, the metrics and the other registries take a token alone.
+pub(crate) fn by_session(route: &str) -> bool {
+    let token_only = ["/api/", "/v2/", "/registry/"]
+        .iter()
+        .any(|p| route.starts_with(p))
+        || route == protocol::METRICS;
+    !token_only || route.starts_with("/registry/releases/")
+}
+
+/// Who sends a request: whoever opened its session, on the routes one opens; or its
+/// token. The session first: the pages know nobody else, and the `Authorization` header
+/// a browser sends there may be meant for a proxy in front of the server.
+pub(crate) async fn who(server: &Shared, headers: &HeaderMap, route: &str) -> Option<Identity> {
+    if by_session(route)
+        && let Some(who) = crate::ui::session(server, &mut *server.inner.lock().await, headers)
+    {
+        return Some(who);
+    }
+    crate::bearer(headers).and_then(|t| server.identity(&t))
+}
+
+/// Who holds a token, asked again as long as what was opened with it lasts (a stream of
+/// events, a log followed).
+pub(crate) struct Holder {
+    token: String,
+    who: Identity,
+    asked: std::time::Instant,
+}
+
+impl Holder {
+    /// How long an answer holds.
+    const ASKED_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Whoever sent the request, when its token is valid.
+    pub(crate) fn of(server: &Shared, headers: &HeaderMap) -> Result<Holder, crate::Refusal> {
+        let who = caller(server, headers)?;
+        Ok(Holder {
+            token: crate::bearer(headers).unwrap_or_default().into_owned(),
+            who,
+            asked: std::time::Instant::now(),
+        })
+    }
+
+    /// Who it is now, with the role and projects its team has now; none once the token
+    /// is revoked or expired.
+    pub(crate) fn now(&mut self, server: &crate::Server) -> Option<&Identity> {
+        if self.asked.elapsed() >= Self::ASKED_EVERY {
+            self.who = server.identity(&self.token)?;
+            self.asked = std::time::Instant::now();
+        }
+        Some(&self.who)
+    }
+}
+
 /// Every request: refused when its token (or its session) may not do what its route
 /// asks, and refused here too when it has no credentials the server knows: what needs a
 /// permission needs someone, whatever its handler checks. On the API (and `/metrics`)
@@ -151,13 +250,7 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
     let Some(need) = required(request.method(), &route) else {
         return next.run(request).await;
     };
-    let who = match crate::bearer(request.headers()) {
-        Some(token) => server.identity(&token),
-        None if !route.starts_with("/api/") && route != protocol::METRICS => {
-            crate::ui::session(&mut *server.inner.lock().await, request.headers())
-        }
-        None => None,
-    };
+    let who = who(&server, request.headers(), &route).await;
     let registry = route.starts_with("/v2/") || route.starts_with("/registry/");
     if who.is_none() && !registry {
         return if route.starts_with("/api/") || route == protocol::METRICS {
@@ -522,6 +615,41 @@ pub(crate) fn may_register(role: Role) -> bool {
     role.can(Permission::Runners)
 }
 
+/// Refused (403) when `who` is limited to projects and the agent it registers is not
+/// reserved to them: it would take the jobs of others, with their code and their
+/// secrets.
+pub(crate) fn may_reserve(
+    who: &Identity,
+    organisations: &[String],
+    projects: &[String],
+) -> Result<(), crate::Refusal> {
+    if who.projects.is_empty() {
+        return Ok(());
+    }
+    let wrong = if projects.is_empty() {
+        Some("the agent is not reserved to projects".to_owned())
+    } else if let Some(p) = projects.iter().find(|p| !who.covers(p)) {
+        Some(format!("{p} is not one of them"))
+    } else {
+        organisations
+            .iter()
+            .find(|o| !runix_auth::covers_organisation(&who.projects, o))
+            .map(|o| format!("it does not reach the whole organisation {o}"))
+    };
+    match wrong {
+        None => Ok(()),
+        Some(wrong) => Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` is limited to the projects {}: {wrong}. It registers only an agent reserved to its projects: add --projects '{}', or some of them",
+                who.name,
+                who.projects.join(", "),
+                who.projects.join(","),
+            ),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +660,11 @@ mod tests {
         let post = Method::POST;
         assert_eq!(required(&Method::GET, protocol::PIPELINES), Some(Read));
         assert_eq!(required(&post, protocol::PIPELINES), Some(Run));
+        assert_eq!(required(&post, protocol::SIMULATE), Some(Read));
+        assert_eq!(
+            required(&post, "/api/v1/pipelines/{pipeline}/jobs/{job}/explain"),
+            Some(Run)
+        );
         assert_eq!(required(&Method::GET, protocol::AUDIT), Some(Audit));
         assert_eq!(required(&Method::GET, protocol::TOKENS), Some(Admin));
         assert_eq!(required(&post, protocol::TOKENS), Some(Admin));

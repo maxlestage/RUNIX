@@ -9,7 +9,8 @@
 //!
 //! A badge says only that; still, it is read with a token of the server that may read
 //! (in the header, or `token=` in its address, for an image), unless the server serves
-//! them to everybody (`--public-badges`).
+//! them to everybody (`--public-badges`). With a token limited to projects, the badge
+//! is of their pipelines only.
 
 use std::collections::HashMap;
 
@@ -38,14 +39,16 @@ pub(crate) async fn badge(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    // Served to everybody, it is of any project; otherwise of those of the token.
+    let mut reader = None;
     if !server.rules().public_badges {
         let token = crate::bearer(&headers)
             .map(|t| t.into_owned())
             .or_else(|| query.get("token").cloned());
-        let reader = token
+        reader = token
             .and_then(|t| server.identity(&t))
-            .is_some_and(|who| who.role.can(Permission::Read));
-        if !reader {
+            .filter(|who| who.role.can(Permission::Read));
+        if reader.is_none() {
             return refuse(
                 StatusCode::UNAUTHORIZED,
                 "a token of the server is needed (or `token=` in the address of the badge)",
@@ -62,6 +65,11 @@ pub(crate) async fn badge(
             .iter()
             .rev()
             .filter(|p| p.pull_request.is_none())
+            .filter(|p| {
+                reader
+                    .as_ref()
+                    .is_none_or(|who| who.covers(&p.source.repository))
+            })
             // A job run to be debugged says nothing of its branch.
             .filter(|p| !p.plan.jobs.iter().any(|j| j.debug))
             .filter(|p| branch.is_none_or(|b| p.branch.as_ref() == Some(b)))

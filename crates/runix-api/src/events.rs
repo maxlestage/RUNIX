@@ -16,11 +16,14 @@
 //! is seen. At first it sends the pipelines that are not done (all of one pipeline when
 //! `?pipeline=` names it, with its log so far), and every agent; then what is noticed
 //! from then on (not with `?pipeline=`).
+//!
+//! It lasts as long as the token it was opened with: revoked, expired or its team
+//! removed, the stream is closed within seconds; its role and projects are followed.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{self, KeepAlive, Sse};
@@ -30,6 +33,7 @@ use runix_runner::protocol::{Event, JobState};
 use serde::Deserialize;
 
 use crate::Shared;
+use crate::access::Holder;
 
 /// How often the server is looked at.
 const EVERY: Duration = Duration::from_millis(200);
@@ -63,8 +67,8 @@ pub(crate) async fn events(
     Query(asked): Query<Asked>,
     upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
-    let who = match crate::access::caller(&server, &headers) {
-        Ok(who) => who,
+    let mut holder = match Holder::of(&server, &headers) {
+        Ok(holder) => holder,
         Err(refusal) => return refusal.into_response(),
     };
     // The pipeline asked for: one there is, of the projects of the token.
@@ -78,14 +82,16 @@ pub(crate) async fn events(
         let Some(repository) = repository else {
             return crate::refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
         };
-        if let Err(refusal) = crate::access::within(&who, &repository) {
+        if let Some(who) = holder.now(&server)
+            && let Err(refusal) = crate::access::within(who, &repository)
+        {
             return refusal.into_response();
         }
     }
     match upgrade {
-        Ok(upgrade) => upgrade.on_upgrade(move |socket| stream(server, who, asked, socket)),
+        Ok(upgrade) => upgrade.on_upgrade(move |socket| stream(server, holder, asked, socket)),
         Err(rejection) if !wants_sse(&headers) => rejection.into_response(),
-        Err(_) => sse_stream(server, who, asked).await,
+        Err(_) => sse_stream(server, holder, asked).await,
     }
 }
 
@@ -121,12 +127,13 @@ async fn first(server: &Shared, asked: &Asked) -> Sent {
 }
 
 /// The events as server-sent events, until the other side goes away (the body is then
-/// dropped); a comment every 15 seconds keeps the connection open while nothing changes.
-async fn sse_stream(server: Shared, who: Identity, asked: Asked) -> Response {
+/// dropped) or its token is no longer valid; a comment every 15 seconds keeps the
+/// connection open while nothing changes.
+async fn sse_stream(server: Shared, holder: Holder, asked: Asked) -> Response {
     let sent = first(&server, &asked).await;
     let state = (
         server,
-        who,
+        holder,
         asked,
         sent,
         std::collections::VecDeque::new(),
@@ -134,21 +141,22 @@ async fn sse_stream(server: Shared, who: Identity, asked: Asked) -> Response {
     );
     let events = futures_util::stream::unfold(
         state,
-        |(server, who, asked, mut sent, mut queued, mut now)| async move {
+        |(server, mut holder, asked, mut sent, mut queued, mut now)| async move {
             loop {
                 if let Some(event) = queued.pop_front() {
                     let data = serde_json::to_string(&event).unwrap_or_default();
                     let event = sse::Event::default().data(data);
                     return Some((
                         Ok::<_, std::convert::Infallible>(event),
-                        (server, who, asked, sent, queued, now),
+                        (server, holder, asked, sent, queued, now),
                     ));
                 }
                 if !now {
                     tokio::time::sleep(EVERY).await;
                 }
                 now = false;
-                queued.extend(changes(&server, &who, &asked, &mut sent).await);
+                let who = holder.now(&server)?;
+                queued.extend(changes(&server, who, &asked, &mut sent).await);
             }
         },
     );
@@ -157,10 +165,18 @@ async fn sse_stream(server: Shared, who: Identity, asked: Asked) -> Response {
         .into_response()
 }
 
-async fn stream(server: Shared, who: Identity, asked: Asked, mut socket: WebSocket) {
+async fn stream(server: Shared, mut holder: Holder, asked: Asked, mut socket: WebSocket) {
     let mut sent = first(&server, &asked).await;
     loop {
-        let news = changes(&server, &who, &asked, &mut sent).await;
+        let Some(who) = holder.now(&server) else {
+            let why = CloseFrame {
+                code: axum::extract::ws::close_code::POLICY,
+                reason: "the token is no longer valid".into(),
+            };
+            let _ = socket.send(Message::Close(Some(why))).await;
+            return;
+        };
+        let news = changes(&server, who, &asked, &mut sent).await;
         for event in news {
             let Ok(text) = serde_json::to_string(&event) else {
                 continue;

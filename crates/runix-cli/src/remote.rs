@@ -952,6 +952,12 @@ pub fn submit(options: SubmitOptions, paint: &Paint) -> ExitCode {
             for line in text.lines() {
                 eprintln!("  - {line}");
             }
+            // Sent again to a server that stopped while it took it.
+            if status == 409 {
+                eprintln!(
+                    "  `runix pipeline list --server {server}` tells whether it is there; if not, submit it again"
+                );
+            }
             return ExitCode::FAILURE;
         }
         Err(e) => {
@@ -1960,7 +1966,15 @@ pub fn events(
     loop {
         let text = match socket.read() {
             Ok(tungstenite::Message::Text(text)) => text,
-            Ok(tungstenite::Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed) => {
+            Ok(tungstenite::Message::Close(why)) => {
+                let why = why
+                    .filter(|w| !w.reason.is_empty())
+                    .map(|w| format!(": {}", w.reason))
+                    .unwrap_or_default();
+                eprintln!("{} the server closed the connection{why}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+            Err(tungstenite::Error::ConnectionClosed) => {
                 eprintln!("{} the server closed the connection", paint.err("✗"));
                 return ExitCode::FAILURE;
             }
