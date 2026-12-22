@@ -16,11 +16,13 @@ pub mod federation;
 pub mod folders;
 mod inside;
 pub mod leftovers;
+pub mod pieces;
 mod process;
 
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
 mod services;
+mod sources;
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
@@ -840,6 +842,14 @@ impl RunContext {
             .map(|(name, value)| (name.clone(), value.0.clone()))
             .collect()
     }
+
+    /// Its project, by the same name on every machine: its repository, or its folder.
+    fn identity(&self) -> String {
+        match &self.source {
+            Some((repository, _)) => repository.clone(),
+            None => self.project.display().to_string(),
+        }
+    }
 }
 
 /// Writes to the log of a job and tells the caller, secrets masked.
@@ -1250,6 +1260,70 @@ fn sandbox_limits(
 /// own, even when two agents of one process run jobs of the same name and number.
 pub(crate) static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Where an attempt works, and what is said of it on the disk while it runs, for the
+/// next agent to clean if this one is killed.
+struct Place<'a> {
+    attempt: &'a str,
+    apart: String,
+    containers: &'a str,
+    private: bool,
+    keep: bool,
+}
+
+/// The attempts of one job that work at once in folders of the same name but its number.
+const TOGETHER: u32 = 64;
+
+impl Place<'_> {
+    /// The folder `name` of the temporary folder, new: never one someone else made there
+    /// first. Kept apart, entered by its user only; otherwise as its user makes any (a
+    /// container it starts may read it).
+    fn make(&self, name: &str) -> std::io::Result<(PathBuf, Option<leftovers::Marker>)> {
+        // Said before it is there.
+        let marker = leftovers::Left {
+            attempt: Some(self.attempt.to_owned()),
+            // To be looked at, however this ends: an interrupted run keeps it too.
+            folders: if self.keep {
+                vec![]
+            } else {
+                vec![name.to_owned()]
+            },
+            temporary: vec![self.apart.clone()],
+            containers: Some(self.containers.to_owned()),
+        }
+        .mark();
+        let path = std::env::temp_dir().join(name);
+        new_folder(&path, self.private)?;
+        Ok((path, marker))
+    }
+
+    /// The same folder from one run of `job` of `project` to the next, and from one
+    /// machine to another: what a tool built names where it was built, and Cargo builds
+    /// again what moved. Another of its attempts there has the next number.
+    fn same(
+        &self,
+        project: &str,
+        job: &str,
+    ) -> std::io::Result<(PathBuf, Option<leftovers::Marker>)> {
+        use sha2::Digest;
+        let project: String = sha2::Sha256::digest(project.as_bytes())[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        for number in 1..=TOGETHER {
+            let name = format!("runix-{project}-{}-{number}", slug(job));
+            // One a killed agent left is not taken before it is cleaned.
+            if leftovers::listed(&name) {
+                continue;
+            }
+            match self.make(&name) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => return made,
+            }
+        }
+        self.make(self.attempt)
+    }
+}
+
 /// Runs an attempt of `job`. When it does not pass, `diagnostics` gets the artifacts
 /// it kept all the same (those of its steps `when: failure` or `always`).
 fn run_attempt(
@@ -1268,13 +1342,12 @@ fn run_attempt(
     }
     let unique = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tag = leftovers::tag();
-    let folder = format!(
+    let name = format!(
         "runix-{}-{unique}-run{}-{}-{attempt}{tag}",
         std::process::id(),
         context.run,
         slug(&job.id)
     );
-    let workdir = std::env::temp_dir().join(&folder);
     // The name of its container, and how those of its services begin.
     let boxed = format!(
         "runix-{}-{unique}-{}-{}-{attempt}{tag}",
@@ -1282,37 +1355,40 @@ fn run_attempt(
         context.run,
         slug(&job.id)
     );
-    // Said on the disk while it runs, for the next agent to clean if this one is killed.
-    // Declared first, so removed last: once nothing it lists is there any more.
-    let _marker = leftovers::Left {
-        workspace: Some(workdir.clone()),
-        // To be looked at, however this ends: an interrupted run keeps it too.
-        folders: if context.keep { vec![] } else { vec![folder] },
-        temporary: vec![format!("runix-apart-runix-{}-{unique}", std::process::id())],
-        containers: Some(boxed.clone()),
-    }
-    .mark();
-    let _ = fs::remove_dir_all(&workdir);
-    // New: never a folder someone else made there first. Kept apart, entered by its user
-    // only; otherwise as its user makes any (a container it starts may read it).
-    if let Err(e) = fs::create_dir_all(std::env::temp_dir())
-        .and_then(|()| new_folder(&workdir, context.private.is_some()))
-    {
-        output.line(
-            Stream::Runix,
-            &format!("cannot create the working directory: {e}"),
-        );
-        return Attempt::Failed {
-            step: 0,
-            code: None,
-        };
-    }
+    let place = Place {
+        attempt: &name,
+        apart: format!("runix-apart-runix-{}-{unique}", std::process::id()),
+        containers: &boxed,
+        private: context.private.is_some(),
+        keep: context.keep,
+    };
+    // Its marker is removed last, once nothing it lists is there any more.
+    let made = fs::create_dir_all(std::env::temp_dir()).and_then(|()| {
+        if job.folders.is_some() && job.container.is_none() && !context.keep {
+            place.same(&context.identity(), &job.id)
+        } else {
+            place.make(&name)
+        }
+    });
+    let (workdir, _marker) = match made {
+        Ok(made) => made,
+        Err(e) => {
+            output.line(
+                Stream::Runix,
+                &format!("cannot create the working directory: {e}"),
+            );
+            return Attempt::Failed {
+                step: 0,
+                code: None,
+            };
+        }
+    };
     // What the server changed in it, by its policy.
     for note in &job.policy {
         output.line(Stream::Runix, &format!("policy: {note}"));
     }
     // The folders it keeps from one run to the next, back in its workspace.
-    let kept = job
+    let mut kept = job
         .folders
         .as_ref()
         .filter(|_| job.container.is_none())
@@ -1338,7 +1414,7 @@ fn run_attempt(
             Ok(s) => Some(s),
             Err(e) => {
                 output.line(Stream::Runix, &e);
-                let _ = fs::remove_dir_all(&workdir);
+                let _ = runix_sandbox::remove(&workdir);
                 return Attempt::Failed {
                     step: 0,
                     code: None,
@@ -1359,7 +1435,7 @@ fn run_attempt(
                 Ok(container) => Some(container),
                 Err(e) => {
                     output.line(Stream::Runix, &e);
-                    let _ = fs::remove_dir_all(&workdir);
+                    let _ = runix_sandbox::remove(&workdir);
                     return Attempt::Failed {
                         step: 0,
                         code: None,
@@ -1410,7 +1486,7 @@ fn run_attempt(
             Stream::Runix,
             "its agent keeps its jobs apart (--isolate), and this one cannot be: it does not run",
         );
-        let _ = fs::remove_dir_all(&workdir);
+        let _ = runix_sandbox::remove(&workdir);
         return Attempt::Failed {
             step: 0,
             code: None,
@@ -1420,7 +1496,7 @@ fn run_attempt(
         && let Err(e) = s.connect(&c.name)
     {
         output.line(Stream::Runix, &e);
-        let _ = fs::remove_dir_all(&workdir);
+        let _ = runix_sandbox::remove(&workdir);
         return Attempt::Failed {
             step: 0,
             code: None,
@@ -1437,6 +1513,7 @@ fn run_attempt(
         ("RUNIX_PIPELINE".into(), context.pipeline.clone()),
         ("RUNIX_JOB".into(), job.id.clone()),
         ("RUNIX_WORKSPACE".into(), workspace),
+        (leftovers::ATTEMPT.into(), name),
     ];
     // The variables of its workflow.
     env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1475,7 +1552,7 @@ fn run_attempt(
                     if let Some(sandbox) = sandbox.take() {
                         sandbox.stop_all();
                     }
-                    let _ = fs::remove_dir_all(&workdir);
+                    let _ = runix_sandbox::remove(&workdir);
                     return Attempt::Failed {
                         step: 0,
                         code: None,
@@ -1502,7 +1579,7 @@ fn run_attempt(
                 if let Some(sandbox) = sandbox.take() {
                     sandbox.stop_all();
                 }
-                let _ = fs::remove_dir_all(&workdir);
+                let _ = runix_sandbox::remove(&workdir);
                 return Attempt::Failed {
                     step: 0,
                     code: None,
@@ -1562,12 +1639,19 @@ fn run_attempt(
                 output.line(Stream::Runix, "$ checkout");
                 let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
-                    .and_then(|count| match &container {
-                        Some(c) => c.copy_in(&workdir).map(|()| count),
-                        None => Ok(count),
+                    .and_then(|files| match &container {
+                        Some(c) => c.copy_in(&workdir).map(|()| files),
+                        None => Ok(files),
                     });
                 match copied {
-                    Ok(count) => output.line(Stream::Runix, &format!("{count} files copied")),
+                    Ok(files) => {
+                        output.line(Stream::Runix, &format!("{} files copied", files.len()));
+                        if let Some((_, restored)) = &mut kept
+                            && let Some(line) = restored.checked_out(&files, &workdir, held)
+                        {
+                            output.line(Stream::Runix, &line);
+                        }
+                    }
                     Err(e) => {
                         output.line(Stream::Runix, &format!("checkout failed: {e}"));
                         result = Some(Attempt::Failed { step, code: None });
@@ -1976,7 +2060,7 @@ fn run_attempt(
             &format!("working directory kept: {}", workdir.display()),
         );
     } else {
-        let _ = fs::remove_dir_all(&workdir);
+        let _ = runix_sandbox::remove(&workdir);
     }
     match result {
         None => Attempt::Passed(artifacts.into_iter().map(|(a, _)| a).collect()),

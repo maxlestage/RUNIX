@@ -189,26 +189,46 @@ Six jobs: `test (linux, stable)`, `test (linux, beta)`, `test (linux, nightly)`,
 
 `cache: { directories: [...] }` keeps folders of the workspace of a job (dependencies,
 build output) on its machine, as Travis CI's `cache: directories:`: restored before its
-steps, kept once it passed (not when it failed), in one compressed archive. Its key is
-made of the job, the system and architecture of the machine, the folders, and the
-content of the files under `key:` (a lockfile): when no archive has that key, the newest
-one of the job is restored, and its log says which key file changed since; the new key
-is kept once the job passed. The three newest archives of a job stay. A path is relative
-to the workspace, without `..`; a job in a `container:` cannot keep folders. Its steps
-still run: with `directories` alone, its result is not reused (add `inputs` for that).
+steps, kept once it passed (not when it failed). Its key is made of the job, the system
+and architecture of the machine, the folders, and the content of the files under `key:`
+(a lockfile): when no archive has that key, the newest one of the job is restored, and
+its log says which key file changed since; the new key is kept once the job passed. With
+`key:`, an archive is kept once for each key: name the files that say all there is in the
+folders. Without it, the folders are kept again after each run that changed them (build
+output). The three newest archives of a job stay. A path is relative to the workspace,
+without `..`; a job in a `container:` cannot keep folders. Its steps still run: with
+`directories` alone, its result is not reused (add `inputs` for that).
+
+Only what changed is kept: an archive is cut in pieces by its content, around 1 MB each,
+and a piece is kept once on a machine for all the jobs and branches of a repository,
+compressed unless that gains nothing. A change makes the pieces around it new, and no
+other, even when all that follows moves. A piece damaged on the disk is told before
+anything is restored, and fetched again from the server.
+
+What Cargo, Make or Gradle built is not built again for having moved, nor for a new
+checkout:
+
+- a job that keeps folders always works in the same place, on every machine whose
+  temporary folder is the same (`/tmp/runix-386fb286-build-1`; the next number when
+  another of its runs is there at the same time);
+- after `checkout`, the files of the project whose content is the one the folders were
+  made from get their date of then; those that changed are new. The log says how many
+  (`212 of 214 files of the project as when they were kept: their dates too`).
 
 On a server, the folders are shared between its machines of the same system and
-architecture: an agent sends the archive it kept once the job passed (unless the server
-has that key already), and an agent that runs the job without that archive fetches the
-server's (of that key, or else its newest) before the steps. The server keeps the three
-newest of each job and branch, by repository, in its store (`folders.json` in its data folder says
-which). On the server they are encrypted: the agent encrypts an archive before it sends
-it, with AES-256-GCM a chunk at a time, under a key of the repository that the server
-derives from its secrets key and gives only with the jobs of that repository; it opens
-what it fetches with the same key. The server refuses an archive that is not encrypted,
-so the store and the bucket never hold one in clear. The jobs of a pull request from a
-fork read the folders of their repository and never write them, on their machine or on
-the server.
+architecture: once the job passed, an agent sends the pieces the server has not of the
+archive it kept; before the steps, an agent fetches the pieces it has not of the
+server's (of that key, or else its newest). The server keeps the three newest of each job
+and branch, by repository, in its store (`folders.json` in its data folder says which).
+On the server the pieces are encrypted: the agent encrypts them before it sends them,
+with AES-256-GCM, under a key of the repository that the server derives from its secrets
+key and gives only with the jobs of that repository; it opens what it fetches with the
+same key, and checks that it is the piece it asked for. The same piece of a repository is
+encrypted the same, for the server to hold it once: whoever reads the store sees that two
+archives share pieces and how large they are, nothing of what they hold. The server
+refuses a piece that is not encrypted, so the store and the bucket never hold one in
+clear. The jobs of a pull request from a fork read the folders of their repository and
+never write them, on their machine or on the server.
 
 Each branch keeps its own folders, as in Travis CI: a job restores those of the branch
 of its pipeline, and when that branch has none of its key, those of its fallback branch
@@ -231,7 +251,6 @@ jobs:
       CARGO_HOME: .cargo
     cache:
       directories: [.cargo/registry, target]
-      key: [Cargo.lock]
     steps:
       - checkout
       - run: cargo build --locked
@@ -239,7 +258,8 @@ jobs:
 
 The log of each run says what happened: `none kept yet for this job`, `restored (key
 3f2a…)`, `no archive of key 9c01…; restored from the newest, of key 3f2a… (changed since:
-Cargo.lock)`, `kept (key 9c01…, 41.2 MB)`.
+Cargo.lock)`, `kept (key 9c01…, 41.2 MB, 1.3 MB of it new)`; and on a server `fetched and
+decrypted, 1.3 MB of it: the rest was here`.
 
 ### Variables
 

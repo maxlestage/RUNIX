@@ -309,18 +309,44 @@ impl Store {
     /// Of these SHA-256, the ones the store does not have. The ones it has are marked
     /// as just used: about to be referenced again, they are not collected.
     pub fn missing<'a>(&self, wanted: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut away: Vec<&String> = Vec::new();
         for sha in wanted {
             if self.cached(sha) {
                 let _ = File::options()
                     .append(true)
                     .open(self.path(sha))
                     .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-            } else if !self.has(sha) && !out.contains(sha) {
-                out.push(sha.clone());
+            } else if seen.insert(sha) {
+                away.push(sha);
             }
         }
-        out
+        if self.bucket.is_none() || away.is_empty() {
+            return away.into_iter().cloned().collect();
+        }
+        // The bucket is asked of each, several at once: the pieces of a cache are many.
+        let each = away.len().div_ceil(16);
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = away
+                .chunks(each)
+                .map(|some| {
+                    scope.spawn(move || {
+                        let missing = some.iter().filter(|sha| !self.has(sha));
+                        missing.map(|sha| (*sha).clone()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            asked
+                .into_iter()
+                .zip(away.chunks(each))
+                // Not known: sent again.
+                .flat_map(|(asked, some)| {
+                    asked
+                        .join()
+                        .unwrap_or_else(|_| some.iter().map(|sha| (*sha).clone()).collect())
+                })
+                .collect()
+        })
     }
 
     /// Every kept file, in the folder or in the bucket: its SHA-256, its size, and when
@@ -328,10 +354,12 @@ impl Store {
     pub fn blobs(&self) -> io::Result<Vec<(String, u64, std::time::SystemTime)>> {
         let mut out = self.cached_blobs()?;
         if let Some(bucket) = &self.bucket {
+            // Sorted by their SHA-256, as `cached_blobs` gives them.
+            let cached = out.len();
             for (sha, size, written) in bucket.list()? {
-                match out.iter_mut().find(|(s, _, _)| *s == sha) {
-                    Some(known) => known.2 = known.2.max(written),
-                    None => out.push((sha, size, written)),
+                match out[..cached].binary_search_by(|(s, _, _)| s.cmp(&sha)) {
+                    Ok(known) => out[known].2 = out[known].2.max(written),
+                    Err(_) => out.push((sha, size, written)),
                 }
             }
             out.sort();

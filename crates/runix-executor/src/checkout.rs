@@ -92,7 +92,7 @@ pub fn files(project: &Path) -> Vec<PathBuf> {
     })
 }
 
-/// Copies the project into `workdir`; returns the number of files copied. Through no
+/// Copies the project into `workdir`; the files copied, from there. Through no
 /// link: neither one a step made in the workspace, that would have it write elsewhere on
 /// the machine, nor one of the project, that is copied as the link it is.
 ///
@@ -100,18 +100,20 @@ pub fn files(project: &Path) -> Vec<PathBuf> {
 /// is the folder of who runs it (`runix pipeline run` in a part of a repository); it
 /// stays a link when it was `cloned` by an agent: whoever wrote it is not to have the
 /// files of the agent read.
-pub fn copy_project(project: &Path, workdir: &Path, cloned: bool) -> std::io::Result<usize> {
+pub fn copy_project(project: &Path, workdir: &Path, cloned: bool) -> std::io::Result<Vec<PathBuf>> {
     let files = files(project);
-    let mut copied = 0;
+    let mut copied = Vec::with_capacity(files.len());
     for file in &files {
         let relative = file.strip_prefix(project).map_err(std::io::Error::other)?;
         if file.symlink_metadata()?.file_type().is_symlink() {
             let target = inside::place_of_link(workdir, relative)?;
-            copied += usize::from(link(file, &target, project, cloned)?);
+            if !link(file, &target, project, cloned)? {
+                continue;
+            }
         } else {
             inside::copy(file, &inside::place(workdir, relative)?)?;
-            copied += 1;
         }
+        copied.push(relative.to_path_buf());
     }
     Ok(copied)
 }

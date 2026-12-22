@@ -1,26 +1,29 @@
 //! The folders jobs keep from one run to the next (`cache: { directories }`), shared
 //! between the machines of the server: an agent sends the archive it kept once a job
-//! passed (its file as a blob of the store, deduplicated by its SHA-256), and the next
-//! machine of the same system and architecture that runs the job, without that archive,
-//! gets it. Kept by repository, system, architecture, job and branch: the three newest,
-//! in `folders.json` of the data folder. A job gets those of the branch of its pipeline,
+//! passed (its pieces, each a blob of the store, kept once whatever the archives that
+//! have it, and their list, another blob), and the next machine of the same system and
+//! architecture that runs the job gets the pieces it has not. Kept by repository,
+//! system, architecture, job and branch: the three newest, in `folders.json` of the data
+//! folder. A job gets those of the branch of its pipeline,
 //! else those of its fallback branch (the branch a pull request targets, or the default
 //! branch of the repository), never those of another branch. Never written by a pull
-//! request from a fork. Their files are encrypted by the agents with the key of their
+//! request from a fork. Their pieces are encrypted by the agents with the key of their
 //! repository (derived from the secrets key, given with the jobs): one in clear is
 //! refused. An archive no job used for the retention of the server
 //! (`--cache-retention`, 30 days) is forgotten, and beyond the quota of a repository
 //! (`--cache-quota`), the one unused the longest goes first.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use runix_runner::protocol::{CacheView, CachesForgotten, FolderArchive, Task};
+use runix_artifacts::Store;
+use runix_runner::protocol::{CacheView, CachesForgotten, FolderArchive, SealedPiece, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::{Refusal, Report, Shared, refuse, running_on};
@@ -66,15 +69,27 @@ pub(crate) struct Entry {
     /// When a job last asked for it, or kept it.
     #[serde(default)]
     used: u64,
-    /// Its file is encrypted with the key of the repository: those kept before were not,
-    /// and are forgotten.
+    /// It is a list of pieces: those kept before were one file, and are forgotten.
     #[serde(default)]
-    encrypted: bool,
+    pieced: bool,
+    /// Its pieces, read from their list; not known while its bucket does not answer.
+    #[serde(skip)]
+    pieces: Option<Arc<Vec<SealedPiece>>>,
 }
 
 impl Entry {
     fn used(&self) -> u64 {
         self.used.max(self.at)
+    }
+
+    /// Its pieces, each once, with their size.
+    fn each(&self) -> impl Iterator<Item = (&str, u64)> {
+        let mut seen = HashSet::new();
+        self.pieces
+            .iter()
+            .flat_map(|pieces| pieces.iter())
+            .filter(move |p| seen.insert(p.sha256.as_str()))
+            .map(|p| (p.sha256.as_str(), p.size))
     }
 }
 
@@ -94,38 +109,86 @@ impl std::fmt::Display for Entry {
 }
 
 /// The archives the server keeps, and where it writes them down.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Kept {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    store: Store,
     entries: Vec<Entry>,
 }
 
+/// The most bytes of a list of pieces.
+const LIST: u64 = 64 << 20;
+
+/// The pieces of the list `sha256` of the store. None when there is no such list any
+/// more; an error when that cannot be known now.
+fn listed(store: &Store, sha256: &str) -> std::io::Result<Option<Vec<SealedPiece>>> {
+    let path = match store.checked(sha256) {
+        Ok(path) => path,
+        Err(e) => {
+            return match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => Ok(None),
+                _ => Err(e),
+            };
+        }
+    };
+    if std::fs::metadata(&path)?.len() > LIST {
+        return Ok(None);
+    }
+    let pieces: Option<Vec<SealedPiece>> = serde_json::from_slice(&std::fs::read(path)?).ok();
+    Ok(pieces.filter(|pieces| pieces.iter().all(|p| runix_artifacts::valid(&p.sha256))))
+}
+
 impl Kept {
-    pub(crate) fn open(path: PathBuf) -> Kept {
+    pub(crate) fn open(path: PathBuf, store: Store) -> Kept {
         let entries: Vec<Entry> = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        // Only encrypted archives are kept: the others are forgotten.
-        let entries = entries.into_iter().filter(|e| e.encrypted).collect();
-        Kept {
-            path: Some(path),
+        // Those of a version before the pieces are forgotten.
+        let entries = entries.into_iter().filter(|e| e.pieced).collect();
+        let mut kept = Kept {
+            path,
+            store,
             entries,
-        }
+        };
+        kept.read();
+        kept
+    }
+
+    /// Reads the lists not read yet; an archive whose list is gone is forgotten.
+    fn read(&mut self) {
+        let store = &self.store;
+        self.entries.retain_mut(|e| {
+            if e.pieces.is_none() {
+                match listed(store, &e.archive.sha256) {
+                    Ok(Some(pieces)) => e.pieces = Some(Arc::new(pieces)),
+                    Ok(None) => return false,
+                    Err(why) => tracing::warn!("the pieces of {e} are not known: {why}"),
+                }
+            }
+            true
+        });
     }
 
     fn save(&self) {
-        if let (Some(path), Ok(json)) = (&self.path, serde_json::to_vec_pretty(&self.entries)) {
-            let partial = path.with_extension("json.part");
+        if let Ok(json) = serde_json::to_vec_pretty(&self.entries) {
+            let partial = self.path.with_extension("json.part");
             if std::fs::write(&partial, json).is_ok() {
-                let _ = std::fs::rename(&partial, path);
+                let _ = std::fs::rename(&partial, &self.path);
             }
         }
     }
 
-    /// The files of the archives kept: not collected with the artifacts.
-    pub(crate) fn files(&self) -> impl Iterator<Item = String> + '_ {
-        self.entries.iter().map(|e| e.archive.sha256.clone())
+    /// The files of the archives kept: not collected with the artifacts. None when those
+    /// of one are not known: nothing is to be collected then.
+    pub(crate) fn files(&mut self) -> Option<Vec<String>> {
+        self.read();
+        let mut files = Vec::new();
+        for entry in &self.entries {
+            files.push(entry.archive.sha256.clone());
+            files.extend(entry.pieces.as_ref()?.iter().map(|p| p.sha256.clone()));
+        }
+        Some(files)
     }
 
     fn of<'a>(
@@ -156,17 +219,17 @@ impl Kept {
             let repositories: BTreeSet<String> =
                 self.entries.iter().map(|e| e.repository.clone()).collect();
             for repository in repositories {
-                loop {
-                    // A file shared by two archives counts once.
-                    let sizes: HashMap<&str, u64> = self
-                        .entries
-                        .iter()
-                        .filter(|e| e.repository == repository)
-                        .map(|e| (e.archive.sha256.as_str(), e.archive.size))
-                        .collect();
-                    if sizes.values().sum::<u64>() <= quota {
-                        break;
+                // A piece of several archives counts once: how many have each.
+                let mut shared: HashMap<String, usize> = HashMap::new();
+                let mut used = 0;
+                for entry in self.entries.iter().filter(|e| e.repository == repository) {
+                    for (sha256, size) in entry.each() {
+                        let count = shared.entry(sha256.to_owned()).or_default();
+                        *count += 1;
+                        used += if *count == 1 { size } else { 0 };
                     }
+                }
+                while used > quota {
                     let Some(oldest) = self
                         .entries
                         .iter()
@@ -178,6 +241,12 @@ impl Kept {
                         break;
                     };
                     let entry = self.entries.remove(oldest);
+                    for (sha256, size) in entry.each() {
+                        if let Some(count) = shared.get_mut(sha256) {
+                            *count -= 1;
+                            used -= if *count == 0 { size } else { 0 };
+                        }
+                    }
                     gone.push((
                         entry,
                         format!(
@@ -311,8 +380,8 @@ pub(crate) async fn find(
     Json(archive).into_response()
 }
 
-/// `GET /api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}`: only the file of an
-/// archive that job may restore, on that platform.
+/// `GET /api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}`: only the list, or a
+/// piece, of an archive that job may restore, on that platform.
 pub(crate) async fn file(
     State(server): State<Shared>,
     headers: HeaderMap,
@@ -329,12 +398,14 @@ pub(crate) async fn file(
         let Ok(kept) = server.folders.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        match kept
-            .for_scope(&scope)
-            .into_iter()
-            .find(|e| e.archive.sha256 == sha256)
-        {
-            Some(e) => e.archive.size,
+        match kept.for_scope(&scope).into_iter().find_map(|e| {
+            if e.archive.sha256 == sha256 {
+                return Some(None);
+            }
+            let mut pieces = e.pieces.iter().flat_map(|pieces| pieces.iter());
+            pieces.find(|p| p.sha256 == sha256).map(|p| Some(p.size))
+        }) {
+            Some(size) => size,
             None => return refuse(StatusCode::NOT_FOUND, "no such archive").into_response(),
         }
     };
@@ -353,10 +424,61 @@ pub(crate) async fn file(
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/gzip"),
+        HeaderValue::from_static("application/octet-stream"),
     );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    if let Some(size) = size {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    }
     response
+}
+
+/// The pieces of the list `sha256`, once each is here, of the size it says, and
+/// encrypted: whatever the agent says, the store holds none in clear.
+fn pieces_sent(
+    store: &Store,
+    sha256: &str,
+    known: &HashSet<String>,
+) -> Result<Vec<SealedPiece>, Refusal> {
+    use std::io::Read;
+    const MAGIC: &[u8] = runix_secrets::pieces::MAGIC;
+    let not_sent =
+        |what: String| refuse(StatusCode::CONFLICT, format!("{what} was not sent first"));
+    if store.size(sha256).is_none() {
+        return Err(not_sent("the list of its pieces".into()));
+    }
+    let pieces = listed(store, sha256)
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "the folders are kept in pieces: this file is not the list of them (an agent of an older version?)",
+            )
+        })?;
+    let mut seen = HashSet::new();
+    for piece in pieces.iter().filter(|p| seen.insert(p.sha256.as_str())) {
+        if store.size(&piece.sha256) != Some(piece.size) {
+            return Err(not_sent(format!("a piece, {},", piece.sha256)));
+        }
+        if known.contains(&piece.sha256) {
+            continue;
+        }
+        let mut head = [0; MAGIC.len()];
+        let encrypted = store
+            .checked(&piece.sha256)
+            .and_then(std::fs::File::open)
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok_and(|()| head == MAGIC);
+        if !encrypted {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "the folders are kept encrypted with the key of their repository: the piece {} is not",
+                    piece.sha256
+                ),
+            ));
+        }
+    }
+    Ok(pieces)
 }
 
 /// `POST /api/v1/agents/jobs/{pipeline}/{job}/folders`.
@@ -400,34 +522,36 @@ pub(crate) async fn keep(
     if !runix_artifacts::valid(&archive.sha256) {
         return refuse(StatusCode::BAD_REQUEST, "not a SHA-256").into_response();
     }
-    match server.store.size(&archive.sha256) {
-        Some(size) => archive.size = size,
-        None => {
-            return refuse(StatusCode::CONFLICT, "its file was not sent first").into_response();
-        }
-    }
-    // Kept encrypted, with the key of the repository, whatever the agent says.
+    // Those the archives of the repository have were looked at when they were kept.
+    let known: HashSet<String> = match server.folders.lock() {
+        Ok(kept) => kept
+            .entries
+            .iter()
+            .filter(|e| e.repository == repository)
+            .flat_map(|e| e.each().map(|(sha256, _)| sha256.to_owned()))
+            .collect(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     let store = server.store.clone();
-    let sha = archive.sha256.clone();
-    let encrypted = tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let mut head = [0u8; 9];
-        store
-            .checked(&sha)
-            .ok()
-            .and_then(|path| std::fs::File::open(path).ok())
-            .and_then(|mut f| f.read_exact(&mut head).ok())
-            .is_some_and(|()| &head == b"RUNIXENC1")
-    })
-    .await
-    .unwrap_or(false);
-    if !encrypted {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "the folders are kept encrypted with the key of their repository: this file is not (an agent of an older version?)",
-        )
-        .into_response();
-    }
+    let sha256 = archive.sha256.clone();
+    let looked = tokio::task::spawn_blocking(move || pieces_sent(&store, &sha256, &known)).await;
+    let pieces = match looked {
+        Ok(Ok(pieces)) => pieces,
+        Ok(Err(refusal)) => return refusal.into_response(),
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let mut entry = Entry {
+        repository: repository.clone(),
+        platform: platform.clone(),
+        job: job.clone(),
+        branch: branch.clone(),
+        archive: archive.clone(),
+        at: now(),
+        used: now(),
+        pieced: true,
+        pieces: Some(Arc::new(pieces)),
+    };
+    archive.size = entry.each().map(|(_, size)| size).sum();
     let retention = server.config.retention;
     if let Some(quota) = retention.cache_quota.filter(|q| archive.size > *q) {
         return refuse(
@@ -450,16 +574,8 @@ pub(crate) async fn keep(
     };
     kept.entries
         .retain(|e| !(same(e) && e.archive.meta.key == archive.meta.key));
-    kept.entries.push(Entry {
-        repository: repository.clone(),
-        platform: platform.clone(),
-        job: job.clone(),
-        branch: branch.clone(),
-        archive,
-        at: now(),
-        used: now(),
-        encrypted: true,
-    });
+    entry.archive = archive;
+    kept.entries.push(entry);
     // Only the newest of each job and branch stay.
     let mut of: Vec<u64> = kept
         .entries

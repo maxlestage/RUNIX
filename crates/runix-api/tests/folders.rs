@@ -163,6 +163,13 @@ fn hook(server: &str, event: &str, body: serde_json::Value) -> u64 {
 /// returns the log of its job.
 fn run(server: &str, id: u64, name: &str) -> String {
     let work = temp(name);
+    let log = run_in(server, id, name, &work);
+    let _ = std::fs::remove_dir_all(work);
+    log
+}
+
+/// The same, in a work folder that stays: what the agent keeps there, it finds again.
+fn run_in(server: &str, id: u64, name: &str, work: &std::path::Path) -> String {
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {
         let config = runix_runner::Config {
@@ -171,12 +178,12 @@ fn run(server: &str, id: u64, name: &str) -> String {
             token: TOKEN.into(),
             name: name.into(),
             capacity: 1,
-            work: work.clone(),
+            work: work.to_path_buf(),
             poll: Duration::from_millis(50),
             keep: false,
             organisations: Vec::new(),
         };
-        let profile = runix_runner_agent::detect(&work);
+        let profile = runix_runner_agent::detect(work);
         let stop = stop.clone();
         std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
     };
@@ -193,7 +200,6 @@ fn run(server: &str, id: u64, name: &str) -> String {
         Some(runix_executor::Outcome::Passed),
         "{log}"
     );
-    let _ = std::fs::remove_dir_all(work);
     log
 }
 
@@ -264,7 +270,7 @@ fn folders_kept_by_one_machine_are_fetched_by_another() {
         first.contains("encrypted with the key of the repository"),
         "{first}"
     );
-    // On the server, its file is encrypted: not the gzip the machine keeps.
+    // On the server, its pieces are encrypted: not as the machine keeps them.
     let held: Vec<protocol::CacheView> = http()
         .get(format!("{server}{}", protocol::CACHES))
         .header("Authorization", format!("Bearer {TOKEN}"))
@@ -274,10 +280,12 @@ fn folders_kept_by_one_machine_are_fetched_by_another() {
         .read_json()
         .unwrap();
     assert_eq!(held.len(), 1);
-    let sha = &held[0].sha256;
-    let blob = std::fs::read(data.join("artifacts/blobs").join(&sha[..2]).join(sha)).unwrap();
-    assert!(blob.starts_with(b"RUNIXENC1"), "{:?}", &blob[..16]);
-    assert!(!blob[..64].windows(2).any(|w| w == [0x1f, 0x8b]));
+    let blob =
+        |sha: &str| std::fs::read(data.join("artifacts/blobs").join(&sha[..2]).join(sha)).unwrap();
+    let list: Vec<protocol::SealedPiece> = serde_json::from_slice(&blob(&held[0].sha256)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].size, held[0].size);
+    assert!(blob(&list[0].sha256).starts_with(runix_secrets::pieces::MAGIC));
 
     // Another machine, which never ran the job: the server's archive, restored.
     let second = run_on(&server, &repo, &commit, "beta");
@@ -689,7 +697,6 @@ fn folders_unused_for_longer_than_the_retention_are_forgotten() {
 
 #[test]
 fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
-    use sha2::Digest;
     let server = start(temp("sealed-data"));
     let (repo, commit) = quota_repo("sealed-repo");
     let id = submit_text(&server, &repo, &commit, "main", workflow(&[("a", 1_000)]));
@@ -712,58 +719,261 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
         .clone()
         .expect("a key for its folders");
     assert_eq!(key.0.len(), 64);
-    let digest = |path: &std::path::Path| -> String {
-        sha2::Sha256::digest(std::fs::read(path).unwrap())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+    let sealer = runix_secrets::pieces::Sealer::new(&key.0).unwrap();
+    // A list of one piece, `bytes`, and what the server answers to it.
+    let keep = |bytes: &[u8], sent: bool| {
+        let sha256 = runix_artifacts::sha256_of_bytes(bytes);
+        if sent {
+            agent.upload_bytes(&sha256, bytes.to_vec()).unwrap();
+        }
+        let list = serde_json::to_vec(&[protocol::SealedPiece {
+            name: sealer.name("ab"),
+            sha256: sha256.clone(),
+            size: bytes.len() as u64,
+        }])
+        .unwrap();
+        let archive = protocol::FolderArchive {
+            meta: runix_executor::folders::Meta {
+                key: "0123456789abcdef".into(),
+                files: Default::default(),
+                directories: vec!["deps".into()],
+            },
+            sha256: runix_artifacts::sha256_of_bytes(&list),
+            // What the agent says is not what counts.
+            size: 1,
+            machine: None,
+            branch: None,
+        };
+        agent.upload_bytes(&archive.sha256, list).unwrap();
+        (
+            sha256,
+            archive.clone(),
+            agent.keep_folders(assignment.task, &archive),
+        )
     };
-    let archive = |file: &std::path::Path| protocol::FolderArchive {
-        meta: runix_executor::folders::Meta {
-            key: "0123456789abcdef".into(),
-            files: Default::default(),
-            directories: vec!["deps".into()],
-        },
-        sha256: digest(file),
-        size: 0,
-        machine: None,
-        branch: None,
-    };
-    // A gzip as it is on the machine: refused.
-    let clear = work.join("clear.tar.gz");
-    std::fs::write(&clear, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3]).unwrap();
-    agent.upload(&digest(&clear), &clear).unwrap();
-    let refused = agent
-        .keep_folders(assignment.task, &archive(&clear))
-        .unwrap_err()
-        .to_string();
+    // A piece as it is on the machine: refused.
+    let (clear, archive, refused) = keep(b"in clear, whatever it is", true);
+    let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("refused (400)"), "{refused}");
     assert!(
         refused.contains("the folders are kept encrypted with the key of their repository"),
         "{refused}"
     );
+    // One that was not sent; a file that is no list.
+    let (.., refused) = keep(b"never sent", false);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("refused (409)"), "{refused}");
+    let refused = agent
+        .keep_folders(
+            assignment.task,
+            &protocol::FolderArchive {
+                sha256: clear.clone(),
+                ..archive
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("not the list of them"), "{refused}");
     // Encrypted with the key of its repository: kept, and found again.
-    let sealed = work.join("sealed");
-    runix_secrets::files::encrypt(&key.0, &clear, &sealed).unwrap();
-    agent.upload(&digest(&sealed), &sealed).unwrap();
-    agent
-        .keep_folders(assignment.task, &archive(&sealed))
-        .unwrap();
+    let sealed = sealer.seal(b"the content").unwrap();
+    let (sha256, archive, kept) = keep(&sealed, true);
+    kept.unwrap();
     let found = agent
         .folders(assignment.task, "0123456789abcdef")
         .unwrap()
         .expect("kept");
-    assert_eq!(found.sha256, digest(&sealed));
-    // What the server gives back opens only with that key.
-    let back = work.join("back");
-    agent.folder_file(assignment.task, &found, &back).unwrap();
-    let opened = work.join("opened");
-    runix_secrets::files::decrypt(&key.0, &back, &opened).unwrap();
-    assert_eq!(
-        std::fs::read(&opened).unwrap(),
-        std::fs::read(&clear).unwrap()
-    );
-    assert!(runix_secrets::files::decrypt(&"00".repeat(32), &back, &opened).is_err());
+    assert_eq!(found.sha256, archive.sha256);
+    assert_eq!(found.size, sealed.len() as u64);
+    // The server gives its list and its pieces, and no other file of the store.
+    agent
+        .folder_file(assignment.task, &found.sha256, 1_000)
+        .unwrap();
+    let back = agent
+        .folder_file(assignment.task, &sha256, found.size)
+        .unwrap();
+    assert_eq!(sealer.open(&back).unwrap(), b"the content");
+    let refused = agent
+        .folder_file(assignment.task, &clear, 1_000)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("refused (404)"), "{refused}");
     let _ = std::fs::remove_dir_all(work);
     let _ = std::fs::remove_dir_all(repo);
+}
+
+/// What the roadmap asks of the cache: a project compiled on one machine, and what it
+/// made used again by others, that never ran it.
+#[test]
+fn what_cargo_built_on_one_machine_is_not_built_again_on_another() {
+    let data = temp("cargo-data");
+    let server = start(data.clone());
+    let repo = temp("cargo-repo");
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("dep/src")).unwrap();
+    let write = |file: &str, text: &str| std::fs::write(repo.join(file), text).unwrap();
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"dep\" }\n",
+    );
+    write(
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write("dep/src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+    write(
+        "src/main.rs",
+        "fn main() { println!(\"the answer is {}\", dep::answer()); }\n",
+    );
+    write(".gitignore", "target\n");
+    let os = std::env::consts::OS;
+    write(
+        ".runix/pipeline.yml",
+        &format!(
+            r#"pipeline:
+  name: build
+  jobs:
+    build:
+      runner: {os}
+      cache:
+        directories: [target]
+      steps:
+        - checkout
+        - run: cargo run --offline
+"#
+        ),
+    );
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let commit = |message: &str| {
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", message]);
+        git(&["rev-parse", "HEAD"])
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    let one = commit("one");
+
+    let first = run_on(&server, &repo, &one, "c-alpha");
+    assert!(first.contains("Compiling dep v0.1.0"), "{first}");
+    assert!(first.contains("the answer is 42"), "{first}");
+    assert!(first.contains("sent to the server"), "{first}");
+
+    // Another machine, the same commit: nothing is compiled, and nothing sent again but
+    // what the run itself wrote.
+    let second = run_on(&server, &repo, &one, "c-beta");
+    assert!(second.contains("): fetched and decrypted"), "{second}");
+    assert!(
+        second.contains("files of the project as when they were kept: their dates too"),
+        "{second}"
+    );
+    assert!(!second.contains("Compiling"), "{second}");
+    assert!(second.contains("the answer is 42"), "{second}");
+
+    // A change in the program: its dependency is not compiled again, what depends on
+    // what changed is; and only the pieces that changed travel.
+    write(
+        "src/main.rs",
+        "fn main() { println!(\"now the answer is {}\", dep::answer()); }\n",
+    );
+    let two = commit("two");
+    let third = run_on(&server, &repo, &two, "c-gamma");
+    assert!(!third.contains("Compiling dep"), "{third}");
+    assert!(third.contains("Compiling app"), "{third}");
+    assert!(third.contains("now the answer is 42"), "{third}");
+    assert!(third.contains("sent to the server"), "{third}");
+
+    // One in the dependency: both.
+    write("dep/src/lib.rs", "pub fn answer() -> u32 { 43 }\n");
+    let three = commit("three");
+    let fourth = run_on(&server, &repo, &three, "c-delta");
+    assert!(fourth.contains("Compiling dep"), "{fourth}");
+    assert!(fourth.contains("now the answer is 43"), "{fourth}");
+    let _ = std::fs::remove_dir_all(repo);
+}
+
+/// Only what changed travels, both ways; a piece damaged on a machine comes again.
+#[test]
+fn only_the_pieces_that_changed_travel_and_a_damaged_one_comes_back() {
+    let server = start(temp("pieces-data"));
+    let (repo, commit) = quota_repo("pieces-repo");
+    let os = std::env::consts::OS;
+    let submit = |stamp: &str| {
+        let text = format!(
+            "pipeline:\n  name: build\n  jobs:\n    build:\n      runner: {os}\n      cache:\n        directories: [deps]\n      steps:\n        - run: mkdir -p deps && if [ ! -f deps/blob ]; then head -c 12000000 /dev/urandom > deps/blob; fi && cksum deps/blob && echo {stamp} > deps/stamp\n"
+        );
+        submit_text(&server, &repo, &commit, "main", text)
+    };
+    let (one, two) = (temp("pieces-one"), temp("pieces-two"));
+    let line = |log: &str, what: &str| {
+        log.lines()
+            .find(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no `{what}`: {log}"))
+            .to_owned()
+    };
+    let sum = |log: &str| line(log, " 12000000 deps/blob");
+
+    // All of it goes, then all of it comes.
+    let first = run_in(&server, submit("1"), "p-one", &one);
+    let sent = line(&first, "sent to the server");
+    assert!(sent.contains("(12.0 MB, encrypted"), "{sent}");
+    let second = run_in(&server, submit("2"), "p-two", &two);
+    let came = line(&second, "fetched and decrypted");
+    assert!(came.ends_with("12.0 MB): fetched and decrypted"), "{came}");
+    assert_eq!(sum(&first), sum(&second));
+    // It changed a few bytes: the last piece.
+    let part = |text: &str| -> f64 {
+        let (_, rest) = text.split_once("12.0 MB").unwrap();
+        let (_, rest) = rest.split_once(", ").unwrap();
+        let mut words = rest.split_whitespace();
+        let size: f64 = words.next().unwrap().parse().unwrap();
+        size * if words.next() == Some("MB") { 1e6 } else { 1e3 }
+    };
+    let kept = line(&second, "cache directories: deps kept");
+    assert!(part(&kept) <= 4_200_000.0, "{kept}");
+    let sent = line(&second, "sent to the server");
+    assert!(sent.contains(" of it: it had the rest"), "{sent}");
+    assert!(part(&sent) <= 4_200_000.0, "{sent}");
+
+    // The first machine gets that piece only.
+    let third = run_in(&server, submit("3"), "p-one", &one);
+    let came = line(&third, "fetched and decrypted");
+    assert!(came.contains(" of it: the rest was here"), "{came}");
+    assert!(part(&came) <= 4_200_000.0, "{came}");
+    assert_eq!(sum(&first), sum(&third));
+
+    // Every piece of the second machine cut short: all of them come again.
+    let mut folders = vec![two.clone()];
+    let mut damaged = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.to_string_lossy().contains("/pieces/") {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(1_000)
+                    .unwrap();
+                damaged += 1;
+            }
+        }
+    }
+    assert!(damaged > 3, "{damaged}");
+    let fourth = run_in(&server, submit("4"), "p-two", &two);
+    let came = line(&fourth, "fetched and decrypted");
+    assert!(came.ends_with("12.0 MB): fetched and decrypted"), "{came}");
+    assert_eq!(sum(&first), sum(&fourth));
+    for folder in [repo, one, two] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }

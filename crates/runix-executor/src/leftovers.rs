@@ -34,12 +34,15 @@ impl Swept {
     }
 }
 
+/// The variable that tells the processes of an attempt of a job from any other.
+pub const ATTEMPT: &str = "RUNIX_ATTEMPT";
+
 /// What something that runs has on this machine, to clean if its process is killed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Left {
-    /// The `RUNIX_WORKSPACE` of its processes, which are found by it.
+    /// The [`ATTEMPT`] of its processes, which are found by it.
     #[serde(default)]
-    pub workspace: Option<PathBuf>,
+    pub attempt: Option<String>,
     /// The names, in the temporary folder, of its working folders: they stay when the
     /// next agent keeps folders (`--keep`).
     #[serde(default)]
@@ -68,6 +71,8 @@ impl Drop for Marker {
     }
 }
 
+#[cfg(unix)]
+pub(crate) use here::listed;
 #[cfg(unix)]
 pub use here::sweep;
 #[cfg(unix)]
@@ -98,6 +103,11 @@ pub fn sweep(_keep: bool) -> Swept {
 }
 
 #[cfg(not(unix))]
+pub(crate) fn listed(_: &str) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
 pub(crate) fn labels() -> Vec<String> {
     Vec::new()
 }
@@ -119,7 +129,7 @@ mod here {
 
     use serde::{Deserialize, Serialize};
 
-    use super::{Left, Marker, Swept};
+    use super::{ATTEMPT, Left, Marker, Swept};
 
     /// The label of what Docker holds for a job: the [`Owner`] that runs it.
     const LABEL: &str = "runix.owner";
@@ -398,9 +408,23 @@ mod here {
         left: Left,
     }
 
-    /// The markers of this user in `temp`: those whose owner is gone, and the process
-    /// numbers of the others.
-    fn markers(temp: &Path, me: &Owner) -> (Vec<Stale>, Vec<u32>) {
+    /// Whether a marker in the temporary folder lists this folder: something works there,
+    /// or it is still to be cleaned.
+    pub(crate) fn listed(name: &str) -> bool {
+        fs::read_dir(folder(&std::env::temp_dir()))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| marker(&entry.path()))
+            .any(|(_, _, marked)| marked.left.folders.iter().any(|f| f == name))
+    }
+
+    /// What runs: the number of its process, and the folders it works in.
+    type Live = (u32, Vec<String>);
+
+    /// The markers of this user in `temp`: those whose owner is gone, and what the
+    /// others say.
+    fn markers(temp: &Path, me: &Owner) -> (Vec<Stale>, Vec<Live>) {
         let dir = folder(temp);
         let (mut stale, mut live) = (Vec::new(), Vec::new());
         if !mine(&dir) {
@@ -424,7 +448,7 @@ mod here {
                     left,
                 });
             } else {
-                live.push(owner.pid);
+                live.push((owner.pid, left.folders));
             }
         }
         (stale, live)
@@ -461,19 +485,19 @@ mod here {
         Some((file, meta.uid(), serde_json::from_str(&text).ok()?))
     }
 
-    /// The processes of the jobs of `stale`: those whose `RUNIX_WORKSPACE` is the
-    /// workspace of one, of the user that ran it, in the namespace it ran in (the agents
-    /// of two containers may clone in folders of the same name). Stopped; how many.
+    /// The processes of the jobs of `stale`: those whose [`ATTEMPT`] is the one of one,
+    /// of the user that ran it, in the namespace it ran in (the agents of two containers
+    /// may clone in folders of the same name). Stopped; how many.
     #[cfg(target_os = "linux")]
     fn processes(stale: &[Stale], me: &Owner) -> usize {
-        use std::os::unix::ffi::OsStrExt;
+        let variable = format!("{ATTEMPT}=");
         // Those of a boot before ended with it.
         let jobs: Vec<(&[u8], u32, &str)> = stale
             .iter()
             .filter(|s| s.owner.boot == me.boot)
             .filter_map(|s| {
-                let workspace = s.left.workspace.as_ref()?.as_os_str().as_bytes();
-                (!workspace.is_empty()).then_some((workspace, s.user, &s.owner.namespace[..]))
+                let attempt = s.left.attempt.as_ref()?.as_bytes();
+                (!attempt.is_empty()).then_some((attempt, s.user, &s.owner.namespace[..]))
             })
             .collect();
         if jobs.is_empty() {
@@ -494,9 +518,9 @@ mod here {
             let Ok(environ) = fs::read(entry.path().join("environ")) else {
                 continue;
             };
-            let Some(workspace) = environ
+            let Some(attempt) = environ
                 .split(|b| *b == 0)
-                .find_map(|var| var.strip_prefix(b"RUNIX_WORKSPACE=".as_slice()))
+                .find_map(|var| var.strip_prefix(variable.as_bytes()))
             else {
                 continue;
             };
@@ -506,7 +530,7 @@ mod here {
             let Some(namespace) = namespace(&entry.path()) else {
                 continue;
             };
-            if !jobs.contains(&(workspace, user, &namespace)) {
+            if !jobs.contains(&(attempt, user, &namespace)) {
                 continue;
             }
             if let Ok(number) = libc::pid_t::try_from(pid) {
@@ -640,14 +664,17 @@ mod here {
             ..Swept::default()
         };
         for (name, pid) in scripts {
-            if stale.iter().any(|s| s.owner.pid == pid) && !live.contains(&pid) {
+            if stale.iter().any(|s| s.owner.pid == pid) && !live.iter().any(|(p, _)| *p == pid) {
                 swept.folders += usize::from(remove(temp, &name, user()));
             }
         }
         for job in &stale {
             let kept = if keep { &[][..] } else { &job.left.folders[..] };
             let mut left = false;
-            for name in kept.iter().chain(&job.left.temporary) {
+            // Never where another job works: the name of a folder may serve again.
+            let taken = |name: &&String| live.iter().any(|(_, folders)| folders.contains(name));
+            let kept = kept.iter().filter(|name| !taken(name));
+            for name in kept.chain(&job.left.temporary) {
                 swept.folders += usize::from(remove(temp, name, job.user));
                 left |= fs::symlink_metadata(temp.join(name)).is_ok_and(|m| m.uid() == job.user);
             }
@@ -715,7 +742,7 @@ mod here {
                 temp,
                 owner,
                 &Left {
-                    workspace: Some(temp.join(folder)),
+                    attempt: Some(folder.into()),
                     folders: vec![folder.into()],
                     temporary: vec![key.into()],
                     containers: None,
@@ -990,7 +1017,21 @@ mod here {
             let _ = fs::remove_dir_all(&temp);
         }
 
-        /// A process with the workspace of a job killed is stopped; one of a job that
+        /// The folder of a job that keeps folders has the same name each time.
+        #[test]
+        fn a_folder_another_job_works_in_is_not_removed_with_the_one_before() {
+            let me = me().unwrap();
+            let temp = temp("again");
+            killed(&temp, &ended(), "runix-0123abcd-build-1", "runix-ssh-1-1");
+            let _mine = running(&temp, me, "runix-0123abcd-build-1", "runix-ssh-2-2");
+            sweep_in(&temp, me, false);
+            assert!(temp.join("runix-0123abcd-build-1/inside/file").exists());
+            assert!(temp.join("runix-ssh-2-2").exists());
+            assert!(!temp.join("runix-ssh-1-1").exists());
+            let _ = fs::remove_dir_all(&temp);
+        }
+
+        /// A process of the attempt of a job killed is stopped; one of a job that
         /// ended (no marker) is not, nor one of a job that runs.
         #[cfg(target_os = "linux")]
         #[test]
@@ -1000,7 +1041,7 @@ mod here {
             let run = |workspace: &str| {
                 std::process::Command::new("sleep")
                     .arg("60")
-                    .env("RUNIX_WORKSPACE", temp.join(workspace))
+                    .env(ATTEMPT, workspace)
                     .spawn()
                     .unwrap()
             };

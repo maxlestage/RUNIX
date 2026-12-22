@@ -774,7 +774,7 @@ struct Server {
     /// The schedules of `trigger: cron:`, by repository and branch.
     schedules: std::sync::Mutex<cron::Schedules>,
     /// The folders jobs keep, shared between the machines.
-    folders: std::sync::Mutex<folders::Kept>,
+    folders: Arc<std::sync::Mutex<folders::Kept>>,
     /// What is counted as it happens, for `/metrics`.
     metrics: Arc<std::sync::Mutex<observe::Metrics>>,
     /// The limits per address, and the audit trail when there is no database. A node of a
@@ -864,7 +864,10 @@ pub fn router(config: Config) -> Router {
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         external: external::Vault::from_env(),
         schedules: Default::default(),
-        folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
+        folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
+            config.data.join("folders.json"),
+            store(&config),
+        ))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
@@ -1144,7 +1147,10 @@ async fn open_with(
         vault,
         external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),
-        folders: std::sync::Mutex::new(folders::Kept::open(config.data.join("folders.json"))),
+        folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
+            config.data.join("folders.json"),
+            store(&config),
+        ))),
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notify::seed(&inner, &config.notify)),

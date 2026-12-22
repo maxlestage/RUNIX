@@ -1,29 +1,44 @@
 //! The folders a job keeps (`cache: { directories }`), shared through the server: before
 //! the job, the archive of its key the server keeps (or else its newest), of its branch
-//! or else of its fallback branch, is fetched when this machine has not that key; once it passed, the archive it kept is sent to
-//! the server, unless the server had that key already. Never sent for a pull request
-//! from a fork, whose jobs only read them. On the server they are encrypted with the key
-//! of their repository the server gives with the job (AES-256-GCM, a chunk at a time):
-//! encrypted here before they are sent, opened here once fetched; without that key they
-//! are not shared.
+//! or else of its fallback branch, is fetched, only the pieces this machine has not;
+//! once it passed, the pieces the server has not of the archive it kept are sent, unless
+//! the server had that archive already. Never sent for a pull request from a fork, whose
+//! jobs only read them. On the server they are encrypted with the key of their
+//! repository the server gives with the job (AES-256-GCM): encrypted here before they
+//! are sent, opened here once fetched; without that key they are not shared.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use runix_executor::folders::{self, Meta};
+use runix_executor::folders::{self, Archive, Meta};
+use runix_executor::pieces::{Piece, Pieces};
+use runix_secrets::pieces::Sealer;
 use runix_workflow::Folders;
 
-use crate::Client;
-use crate::protocol::{Assignment, FolderArchive, Task};
+use crate::protocol::{Assignment, FolderArchive, SealedPiece, Task};
+use crate::{Client, Error};
+
+/// Pieces that travel at once.
+const TOGETHER: usize = 8;
+/// One of them starts a piece that often at most: with the others, half the requests a
+/// second the server takes from an address, which the agent has other uses for.
+const PACE: Duration = Duration::from_millis(80);
+/// The longest list of pieces.
+const LIST: u64 = 64 << 20;
 
 /// What was learned before the job, for after it.
 pub(crate) struct Shared {
     place: PathBuf,
     meta: Meta,
-    /// The server keeps the archive of this very key.
-    on_server: bool,
-    read_only: bool,
-    /// The key of the folders of its repository on the server.
-    key: Option<runix_secrets::Value>,
+    /// What the server keeps for the job, and whether it is of this very key and branch.
+    on_server: Vec<SealedPiece>,
+    same: bool,
+    folders: Folders,
+    /// With the key of the folders of its repository on the server.
+    sealer: Option<Sealer>,
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -34,6 +49,135 @@ fn megabytes(bytes: u64) -> String {
     }
 }
 
+/// What `of` tells for each item, in their order, several at once; the first error. With
+/// `pace`, for requests to the server: not too many a second, and one more try, later,
+/// of what a server that restarts or has too much to do did not answer.
+fn each<I: Sync, T: Send>(
+    items: &[I],
+    pace: bool,
+    of: impl Fn(&I) -> Result<T, Error> + Sync,
+) -> Result<Vec<T>, Error> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new((Vec::new(), None));
+    std::thread::scope(|scope| {
+        for _ in 0..TOGETHER.min(items.len()) {
+            scope.spawn(|| {
+                loop {
+                    let began = Instant::now();
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(at) else { return };
+                    let mut result = of(item);
+                    for wait in [1, 4] {
+                        if pace && matches!(result, Err(Error::Unreachable(_))) {
+                            std::thread::sleep(Duration::from_secs(wait));
+                            result = of(item);
+                        }
+                    }
+                    let Ok(mut done) = done.lock() else { return };
+                    match result {
+                        Ok(made) => done.0.push((at, made)),
+                        Err(e) => {
+                            // The others stop there.
+                            next.store(items.len(), Ordering::Relaxed);
+                            done.1.get_or_insert(e);
+                            return;
+                        }
+                    }
+                    drop(done);
+                    if pace {
+                        std::thread::sleep(PACE.saturating_sub(began.elapsed()));
+                    }
+                }
+            });
+        }
+    });
+    let (mut made, failed) = done
+        .into_inner()
+        .map_err(|_| Error::Refused(0, "a thread stopped".into()))?;
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    made.sort_by_key(|(at, _)| *at);
+    Ok(made.into_iter().map(|(_, made)| made).collect())
+}
+
+fn refused(why: String) -> Error {
+    Error::Refused(0, why)
+}
+
+/// The pieces of an archive the server keeps.
+fn list(client: &Client, task: Task, archive: &FolderArchive) -> Result<Vec<SealedPiece>, Error> {
+    let bytes = client.folder_file(task, &archive.sha256, LIST)?;
+    serde_json::from_slice(&bytes).map_err(|e| refused(format!("the list of its pieces: {e}")))
+}
+
+/// The archive `of` the server keeps, in `cache`: the pieces that are not there fetched.
+/// It, and the bytes that came.
+fn fetch(
+    client: &Client,
+    task: Task,
+    sealer: &Sealer,
+    cache: &Path,
+    meta: &Meta,
+    of: &[SealedPiece],
+) -> Result<(Archive, u64), Error> {
+    let here = Pieces::of(cache);
+    let known: HashMap<String, String> = here
+        .ids()
+        .into_iter()
+        .map(|id| (sealer.name(&id), id))
+        .collect();
+    let damaged: HashSet<&str> = here
+        .missing(
+            of.iter()
+                .filter_map(|p| known.get(&p.name))
+                .map(String::as_str),
+        )
+        .into_iter()
+        .collect();
+    let mut have: HashMap<&str, Piece> = HashMap::new();
+    let mut wanted: Vec<&SealedPiece> = Vec::new();
+    let mut seen = HashSet::new();
+    for piece in of.iter().filter(|p| seen.insert(p.name.as_str())) {
+        match known
+            .get(&piece.name)
+            .filter(|id| !damaged.contains(id.as_str()))
+        {
+            Some(id) => {
+                let kept = here.kept(id).map_err(refused)?;
+                have.insert(&piece.name, kept);
+            }
+            None => wanted.push(piece),
+        }
+    }
+    let came = each(&wanted, true, |piece| {
+        let sealed = client.folder_file(task, &piece.sha256, piece.size)?;
+        let made = sealer
+            .open(&sealed)
+            .and_then(|bytes| here.adopt(&bytes))
+            .map_err(refused)?;
+        if sealer.name(&made.id) != piece.name {
+            return Err(refused(format!(
+                "a piece is not the one named {}",
+                piece.name
+            )));
+        }
+        Ok((made, sealed.len() as u64))
+    })?;
+    let size = came.iter().map(|(_, size)| size).sum();
+    for (piece, (made, _)) in wanted.iter().zip(came) {
+        have.insert(&piece.name, made);
+    }
+    let pieces = of.iter().filter_map(|p| have.get(p.name.as_str()).cloned());
+    Ok((
+        Archive {
+            meta: meta.clone(),
+            pieces: pieces.collect(),
+        },
+        size,
+    ))
+}
+
 pub(crate) fn before(
     client: &Client,
     assignment: &Assignment,
@@ -42,21 +186,23 @@ pub(crate) fn before(
     cache: &Path,
     say: &dyn Fn(String),
 ) -> Shared {
-    let job = &assignment.job.id;
-    let place = folders::place(cache, job, folders.branch.as_deref());
-    let meta = folders::key(folders, job, project);
+    let (job, task) = (&assignment.job.id, assignment.task);
     let mut shared = Shared {
-        place,
-        meta,
-        on_server: false,
-        read_only: folders.read_only,
-        key: assignment.folders_key.clone(),
+        place: folders::place(cache, job, folders.branch.as_deref()),
+        meta: folders::key(folders, job, project),
+        on_server: Vec::new(),
+        same: false,
+        folders: folders.clone(),
+        sealer: assignment
+            .folders_key
+            .as_ref()
+            .and_then(|key| Sealer::new(&key.0).ok()),
     };
-    let Some(key) = shared.key.clone() else {
+    let Some(sealer) = &shared.sealer else {
         say("shared cache: the server gave no key for the folders of this repository: they are not shared".into());
         return shared;
     };
-    let found = match client.folders(assignment.task, &shared.meta.key) {
+    let found = match client.folders(task, &shared.meta.key) {
         Ok(Some(found)) => found,
         Ok(None) => return shared,
         Err(e) => {
@@ -65,90 +211,77 @@ pub(crate) fn before(
         }
     };
     // Of another branch (the fallback), it is kept again for this one.
-    shared.on_server = found.meta.key == shared.meta.key && found.branch == folders.branch;
+    let own = found.branch == folders.branch;
     let into = folders::place(cache, job, found.branch.as_deref());
-    // This machine has it already, or has the very key.
-    if folders::archive(&into, &found.meta.key).is_file()
-        || folders::archive(&shared.place, &shared.meta.key).is_file()
-    {
-        return shared;
-    }
     let mut from = found.machine.clone().unwrap_or("another machine".into());
-    if let Some(branch) = found
-        .branch
-        .as_deref()
-        .filter(|_| found.branch != folders.branch)
-    {
+    if let Some(branch) = found.branch.as_deref().filter(|_| !own) {
         from.push_str(&format!(" for branch {branch}"));
     }
-    let fetched = (|| -> Result<(), String> {
-        let sealed = folders::partial(&into, &found.meta.key)?;
-        let clear = folders::partial(&into, &found.meta.key)?;
-        let opened = client
-            .folder_file(assignment.task, &found, &sealed)
-            .map_err(|e| e.to_string())
-            .and_then(|_| runix_secrets::files::decrypt(&key.0, &sealed, &clear));
-        let _ = std::fs::remove_file(&sealed);
-        opened
-            .and_then(|()| folders::adopt(&into, &found.meta, &clear))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&clear);
-            })
-    })();
-    say(match fetched {
-        Ok(()) => format!(
-            "shared cache: the server keeps the folders of this job (key {}, kept by {from}, {}): fetched and decrypted",
-            found.meta.key,
-            megabytes(found.size)
-        ),
-        Err(e) => format!("shared cache: the folders were not fetched: {e}"),
+    let fetched = list(client, task, &found).and_then(|of| {
+        shared.same = found.meta.key == shared.meta.key && own;
+        shared.on_server = of;
+        // This machine has the very key, and the server another one.
+        if found.meta.key != shared.meta.key
+            && folders::archive(&shared.place, &shared.meta.key).is_some()
+        {
+            return Ok(None);
+        }
+        let (archive, came) = fetch(client, task, sealer, cache, &found.meta, &shared.on_server)?;
+        // This machine has it already.
+        if came == 0 && folders::archive(&into, &found.meta.key).as_ref() == Some(&archive) {
+            return Ok(None);
+        }
+        folders::adopt(&into, &archive).map_err(refused)?;
+        Ok(Some(came))
     });
+    match fetched {
+        Ok(None) => {}
+        Ok(Some(came)) => say(format!(
+            "shared cache: the server keeps the folders of this job (key {}, kept by {from}, {}): fetched and decrypted{}",
+            found.meta.key,
+            megabytes(found.size),
+            if came < found.size {
+                format!(", {} of it: the rest was here", megabytes(came))
+            } else {
+                String::new()
+            }
+        )),
+        Err(e) => say(format!("shared cache: the folders were not fetched: {e}")),
+    }
     shared
 }
 
 /// Once the job passed: the archive it kept, sent to the server.
-pub(crate) fn after(client: &Client, task: Task, shared: &Shared, say: &dyn Fn(String)) {
-    let archive = folders::archive(&shared.place, &shared.meta.key);
-    let Some(key) = &shared.key else { return };
-    if shared.read_only || shared.on_server || !archive.is_file() {
+pub(crate) fn after(
+    client: &Client,
+    task: Task,
+    shared: &Shared,
+    cache: &Path,
+    say: &dyn Fn(String),
+) {
+    let Some(sealer) = &shared.sealer else { return };
+    // The files of a key say all there is in the folders: kept once.
+    if shared.folders.read_only || (shared.same && !shared.folders.key.is_empty()) {
         return;
     }
-    // Encrypted with the key of its repository, then sent.
-    let sealed = match folders::partial(&shared.place, &shared.meta.key) {
-        Ok(sealed) => sealed,
-        Err(e) => return say(format!("shared cache: the folders were not sent: {e}")),
+    let Some(archive) = folders::archive(&shared.place, &shared.meta.key) else {
+        return;
     };
-    let sent = (|| -> Result<(u64, Vec<String>), String> {
-        runix_secrets::files::encrypt(&key.0, &archive, &sealed)?;
-        let archive = &sealed;
-        let (sha256, size) = digest(archive)?;
-        let missing = client
-            .missing(std::slice::from_ref(&sha256))
-            .map_err(|e| e.to_string())?;
-        if !missing.is_empty() {
-            client.upload(&sha256, archive).map_err(|e| e.to_string())?;
-        }
-        let forgotten = client
-            .keep_folders(
-                task,
-                &FolderArchive {
-                    meta: shared.meta.clone(),
-                    sha256,
-                    size,
-                    machine: None,
-                    branch: None,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        Ok((size, forgotten))
-    })();
-    let _ = std::fs::remove_file(&sealed);
-    match sent {
-        Ok((size, forgotten)) => {
+    let names: Vec<String> = archive.pieces.iter().map(|p| sealer.name(&p.id)).collect();
+    if shared.same && names.iter().eq(shared.on_server.iter().map(|p| &p.name)) {
+        return;
+    }
+    match send(client, task, shared, sealer, cache, &archive, &names) {
+        Ok((size, sent, forgotten)) => {
             say(format!(
-                "shared cache: the folders of key {} sent to the server ({}, encrypted with the key of the repository), for the other machines",
+                "shared cache: the folders of key {} sent to the server ({}{}, encrypted with the key of the repository), for the other machines",
                 shared.meta.key,
-                megabytes(size)
+                megabytes(size),
+                if sent < size {
+                    format!(", {} of it: it had the rest", megabytes(sent))
+                } else {
+                    String::new()
+                }
             ));
             for gone in forgotten {
                 say(format!("shared cache: the server forgot {gone}"));
@@ -158,23 +291,118 @@ pub(crate) fn after(client: &Client, task: Task, shared: &Shared, say: &dyn Fn(S
     }
 }
 
-fn digest(path: &Path) -> Result<(String, u64), String> {
-    use sha2::Digest;
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut hash = sha2::Sha256::new();
-    let mut buffer = vec![0; 1 << 16];
-    let mut size = 0u64;
-    loop {
-        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+/// Sends the pieces of `archive` the server has not, then their list; what they take
+/// there, the bytes that went, and what the server forgot for them.
+fn send(
+    client: &Client,
+    task: Task,
+    shared: &Shared,
+    sealer: &Sealer,
+    cache: &Path,
+    archive: &Archive,
+    names: &[String],
+) -> Result<(u64, u64, Vec<String>), Error> {
+    let here = Pieces::of(cache);
+    let seal = |id: &str| {
+        here.read(id)
+            .and_then(|bytes| sealer.seal(&bytes))
+            .map_err(refused)
+    };
+    // What the server said it has needs no encryption to be named.
+    let known: HashMap<&str, &SealedPiece> = shared
+        .on_server
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    let all: Vec<(&Piece, &String)> = archive.pieces.iter().zip(names).collect();
+    let sealed: Vec<SealedPiece> = each(&all, false, |(piece, name)| {
+        if let Some(known) = known.get(name.as_str()) {
+            return Ok((*known).clone());
         }
-        hash.update(&buffer[..n]);
-        size += n as u64;
+        let bytes = seal(&piece.id)?;
+        Ok(SealedPiece {
+            name: (*name).clone(),
+            sha256: runix_artifacts::sha256_of_bytes(&bytes),
+            size: bytes.len() as u64,
+        })
+    })?;
+    let ids: HashMap<&str, &str> = sealed
+        .iter()
+        .zip(&archive.pieces)
+        .map(|(sealed, piece)| (sealed.sha256.as_str(), piece.id.as_str()))
+        .collect();
+    let size = {
+        let mut seen = HashSet::new();
+        let each = sealed.iter().filter(|p| seen.insert(p.sha256.as_str()));
+        each.map(|p| p.size).sum()
+    };
+    let list = serde_json::to_vec(&sealed).map_err(|e| refused(e.to_string()))?;
+    let sha256 = runix_artifacts::sha256_of_bytes(&list);
+    let mut asked: Vec<String> = ids.keys().map(|sha| (*sha).to_owned()).collect();
+    asked.push(sha256.clone());
+    let mut sent = 0;
+    let mut again = true;
+    loop {
+        let missing = client.missing(&asked)?;
+        sent += each(&missing, true, |sha| match ids.get(sha.as_str()) {
+            Some(id) => client.upload_bytes(sha, seal(id)?),
+            None if *sha == sha256 => client.upload_bytes(sha, list.clone()).map(|_| 0),
+            None => Err(refused(format!(
+                "the server asked for an unknown file {sha}"
+            ))),
+        })?
+        .iter()
+        .sum::<u64>();
+        let kept = client.keep_folders(
+            task,
+            &FolderArchive {
+                meta: shared.meta.clone(),
+                sha256: sha256.clone(),
+                size,
+                machine: None,
+                branch: None,
+            },
+        );
+        match kept {
+            // One it had went meanwhile: asked again, once.
+            Err(Error::Refused(409, _)) if again => again = false,
+            kept => return Ok((size, sent, kept?)),
+        }
     }
-    Ok((
-        hash.finalize().iter().map(|b| format!("{b:02x}")).collect(),
-        size,
-    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_at_once_come_in_order_and_an_error_stops_the_others() {
+        let items: Vec<usize> = (0..100).collect();
+        assert_eq!(each(&items, false, |i| Ok(*i)).unwrap(), items);
+        assert!(each(&[], true, |_: &usize| Ok(())).unwrap().is_empty());
+        let begun = AtomicUsize::new(0);
+        let failed = each(&items, false, |i| {
+            begun.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+            if *i == 3 {
+                Err(refused("no".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(failed, Err(Error::Refused(0, _))));
+        assert!(begun.load(Ordering::Relaxed) < 50);
+    }
+
+    #[test]
+    fn what_a_server_does_not_answer_is_asked_again() {
+        let tries = AtomicUsize::new(0);
+        let got = each(&[1], true, |i| {
+            match tries.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(Error::Unreachable("429".into())),
+                _ => Ok(*i),
+            }
+        });
+        assert_eq!(got.unwrap(), [1]);
+    }
 }

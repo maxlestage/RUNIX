@@ -59,6 +59,7 @@ impl Mess {
     }
 
     /// The `sleep` that lasts longer than any other of the machine.
+    /// `millions`: another for each of this file, whose tests run at once in one process.
     fn sleep(&mut self, millions: u32) -> String {
         let command = format!("sleep {}", millions * 1_000_000 + std::process::id());
         self.processes.push(command.clone());
@@ -643,7 +644,7 @@ fn what_a_job_kept_apart_had_goes_with_its_killed_agent() {
     }
     mess.isolate = true;
     let (_server, address) = server(&mess.dir, &[], &[]);
-    let held = mess.sleep(6);
+    let held = mess.sleep(7);
     let app = project(
         mess.dir.join("app"),
         &format!(

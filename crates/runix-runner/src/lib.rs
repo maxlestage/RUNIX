@@ -349,13 +349,30 @@ impl Client {
     pub fn upload(&self, sha256: &str, path: &Path) -> Result<u64, Error> {
         let unreadable = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", path.display()));
         let gzip = runix_artifacts::transfer::compressible(path).map_err(unreadable)?;
-        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let body: Box<dyn std::io::Read + Send> = if gzip {
             Box::new(runix_artifacts::transfer::gzip(path).map_err(unreadable)?)
         } else {
             Box::new(std::fs::File::open(path).map_err(unreadable)?)
         };
         let size = std::fs::metadata(path).map_err(unreadable)?.len();
+        self.blob(sha256, body, size, gzip)
+    }
+
+    /// Sends a blob held in memory, as it is.
+    pub fn upload_bytes(&self, sha256: &str, bytes: Vec<u8>) -> Result<u64, Error> {
+        let size = bytes.len() as u64;
+        self.blob(sha256, Box::new(std::io::Cursor::new(bytes)), size, false)
+    }
+
+    /// Sends the blob of `size` bytes `body` reads, compressed when `gzip`.
+    fn blob(
+        &self,
+        sha256: &str,
+        body: Box<dyn std::io::Read + Send>,
+        size: u64,
+        gzip: bool,
+    ) -> Result<u64, Error> {
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.ready()?;
         // Once the server has the whole file, it puts it in its bucket, then answers.
         let mut request = self
@@ -419,20 +436,14 @@ impl Client {
         }
     }
 
-    /// Writes the file of an archive [`Client::folders`] gave to `target`, checked
-    /// against its SHA-256. It takes the time it takes, as long as bytes come.
-    pub fn folder_file(
-        &self,
-        task: Task,
-        archive: &protocol::FolderArchive,
-        target: &Path,
-    ) -> Result<u64, Error> {
-        use sha2::Digest;
-        let sha256 = &archive.sha256;
-        // The first byte comes once the server has got the whole archive from its bucket
-        // and checked it. One limit for each read: the client has no other for the body
-        // than its whole time.
-        let patience = self.patience(archive.size);
+    /// The file of an archive [`Client::folders`] gave, or one of its pieces, of `size`
+    /// bytes at most, checked against its SHA-256.
+    pub fn folder_file(&self, task: Task, sha256: &str, size: u64) -> Result<Vec<u8>, Error> {
+        use std::io::Read;
+        // The first byte comes once the server has got the whole file from its bucket and
+        // checked it. One limit for each read: the client has no other for the body than
+        // its whole time.
+        let patience = self.patience(size);
         self.ready()?;
         let mut request = self
             .transfers
@@ -452,37 +463,37 @@ impl Client {
         let mut response = request
             .call()
             .map_err(|e| Error::Unreachable(e.to_string()))?;
-        if response.status().as_u16() != 200 {
-            return Err(Error::Refused(
-                response.status().as_u16(),
-                response.body_mut().read_to_string().unwrap_or_default(),
-            ));
-        }
-        let failed = |e: std::io::Error| Error::Refused(0, format!("{}: {e}", target.display()));
-        let mut file = std::fs::File::create(target).map_err(failed)?;
-        let mut reader = response.body_mut().as_reader();
-        let mut hash = sha2::Sha256::new();
-        let mut buffer = vec![0; 1 << 16];
-        let mut size = 0u64;
-        loop {
-            let n = std::io::Read::read(&mut reader, &mut buffer)
-                .map_err(|e| Error::Unreachable(e.to_string()))?;
-            if n == 0 {
-                break;
+        match response.status().as_u16() {
+            200 => {}
+            // Too many requests, a server that restarts: later.
+            code @ (429 | 502..=504) => {
+                return Err(Error::Unreachable(format!("{} answers {code}", self.base)));
             }
-            hash.update(&buffer[..n]);
-            std::io::Write::write_all(&mut file, &buffer[..n]).map_err(failed)?;
-            size += n as u64;
+            code => {
+                return Err(Error::Refused(
+                    code,
+                    response.body_mut().read_to_string().unwrap_or_default(),
+                ));
+            }
         }
-        let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if got != *sha256 {
-            let _ = std::fs::remove_file(target);
+        let mut bytes = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(size.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error::Unreachable(e.to_string()))?;
+        if bytes.len() as u64 > size {
+            return Err(Error::Refused(0, format!("more than its {size} bytes")));
+        }
+        let got = runix_artifacts::sha256_of_bytes(&bytes);
+        if got != sha256 {
             return Err(Error::Refused(
                 0,
-                format!("the archive received has the SHA-256 {got}, not {sha256}"),
+                format!("what was received has the SHA-256 {got}, not {sha256}"),
             ));
         }
-        Ok(size)
+        Ok(bytes)
     }
 
     /// Tells the server of the archive of folders this agent kept for the job of
@@ -1989,7 +2000,9 @@ fn execute(
     if let Some(shared) = shared
         && result.status == Status::Passed
     {
-        folders::after(client, task, &shared, &|text| say(Stream::Runix, text));
+        folders::after(client, task, &shared, &cache, &|text| {
+            say(Stream::Runix, text);
+        });
     }
     result
 }
@@ -2017,7 +2030,7 @@ fn clone(
     // would write on in the folder where the job given again is cloned.
     let at = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let _marker = runix_executor::leftovers::Left {
-        workspace: Some(at.clone()),
+        attempt: Some(at.display().to_string()),
         ..Default::default()
     }
     .mark();
@@ -2029,7 +2042,7 @@ fn clone(
         let mut cmd = Command::new("git");
         cmd.args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("RUNIX_WORKSPACE", &at);
+            .env(runix_executor::leftovers::ATTEMPT, &at);
         if let Some(prepared) = &prepared {
             cmd.envs(prepared.environment().iter().map(|(k, v)| (k, v)));
         }
@@ -2311,25 +2324,15 @@ mod transfer_tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\narchive",
         );
         let client = Client::limited(&server, limit, limit);
-        let mut archive = protocol::FolderArchive {
-            meta: runix_executor::folders::Meta {
-                key: "0123456789abcdef".into(),
-                files: Default::default(),
-                directories: vec!["deps".into()],
-            },
-            sha256: runix_artifacts::sha256_of_bytes(b"archive"),
-            size: 10 * HANDLED,
-            machine: None,
-            branch: None,
-        };
-        let target = std::env::temp_dir().join(format!("runix-archive-{}", std::process::id()));
-        assert_eq!(client.folder_file(TASK, &archive, &target).unwrap(), 7);
+        let sha256 = runix_artifacts::sha256_of_bytes(b"archive");
+        assert_eq!(
+            client.folder_file(TASK, &sha256, 10 * HANDLED).unwrap(),
+            b"archive"
+        );
         // A small one is not.
-        archive.size = 7;
         assert!(matches!(
-            client.folder_file(TASK, &archive, &target),
+            client.folder_file(TASK, &sha256, 7),
             Err(Error::Unreachable(_))
         ));
-        let _ = std::fs::remove_file(&target);
     }
 }

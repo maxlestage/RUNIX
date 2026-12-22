@@ -914,7 +914,7 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     steps:
       - checkout
       - run: if [ -f deps/fetched ]; then echo "deps from the cache, $(cat deps/fetched)"; else mkdir -p deps && cp deps.lock deps/fetched && echo "deps fetched"; fi
-      - run: mkdir -p out/bin && echo built > out/bin/app
+      - run: mkdir -p out/bin && echo built > out/bin/app && echo "at $(pwd)"
   broken:
     runner: linux
     cache:
@@ -935,7 +935,11 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     // The first time: nothing to restore; kept once it passed, not when it failed.
     let (report, lines) = go(&dir, workflow, |_| {});
     assert_eq!(*status(&report, "build"), Status::Passed);
-    assert_eq!(said(&lines, "build"), ["deps fetched"]);
+    let first = said(&lines, "build");
+    assert_eq!(first[0], "deps fetched");
+    // Always in the same place on this machine: what a tool built may name it.
+    let at = first[1].clone();
+    assert!(at.contains("-build-1"), "{at}");
     let first = log(1, "build");
     assert!(
         first.contains("cache directories: none kept yet for this job (key "),
@@ -963,7 +967,10 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     // The next run: the same key, restored; its steps still run (no result reused).
     let (report, lines) = go(&dir, workflow, |_| {});
     assert_eq!(*status(&report, "build"), Status::Passed);
-    assert_eq!(said(&lines, "build"), ["deps from the cache, v1"]);
+    assert_eq!(
+        said(&lines, "build"),
+        ["deps from the cache, v1", at.as_str()]
+    );
     let second = log(2, "build");
     assert!(
         second.contains(&format!(
@@ -989,7 +996,10 @@ fn the_folders_of_a_job_are_kept_from_one_run_to_the_next() {
     std::fs::write(dir.join("deps.lock"), "v2\n").unwrap();
     let (report, lines) = go(&dir, workflow, |_| {});
     assert_eq!(*status(&report, "build"), Status::Passed);
-    assert_eq!(said(&lines, "build"), ["deps from the cache, v1"]);
+    assert_eq!(
+        said(&lines, "build"),
+        ["deps from the cache, v1", at.as_str()]
+    );
     let third = log(3, "build");
     assert!(
         third.contains(&format!(

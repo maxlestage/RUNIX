@@ -9,9 +9,9 @@
 //! - **Masked** in the logs: every line a job writes has their values replaced.
 //!
 //! The same key derives the key of the folders a repository keeps on the server
-//! ([`Vault::folders_key`]), which [`files`] encrypts them with.
+//! ([`Vault::folders_key`]), which [`pieces`] encrypts them with.
 
-pub mod files;
+pub mod pieces;
 
 use std::path::Path;
 
