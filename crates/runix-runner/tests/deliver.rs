@@ -430,9 +430,13 @@ fn a_server_that_does_not_make_requests_wait_is_not_asked_without_end() {
     let dir = folder("before");
     let jobs = Mutex::new(vec!["ok"]);
     let server = serve(Arc::new(move |path: &str, _: &[u8]| usual(path, &jobs)));
-    let began = Instant::now();
-    let (ended, said) = work(&server, &dir, |_| began.elapsed() > Duration::from_secs(3));
-    let turns = began.elapsed().as_millis() as usize / 20;
+    // From its first request: a Mac takes seconds to say what it has, before that.
+    let (ended, said) = work(&server, &dir, |_| {
+        let first = server.when(protocol::NEXT).first().copied();
+        first.is_some_and(|t| t.elapsed() > Duration::from_secs(3))
+    });
+    let first = server.when(protocol::NEXT)[0];
+    let turns = first.elapsed().as_millis() as usize / 20;
     ended.unwrap();
     assert_eq!(server.when(&finished("ok")).len(), 1, "{said:?}");
     let asked = server.when(protocol::NEXT).len();
