@@ -337,6 +337,9 @@ struct Agent {
     /// row: an orphan at [`ORPHAN_AFTER`].
     unseen: std::collections::HashMap<Task, u32>,
     last_seen: Instant,
+    /// It said it stops: no job is placed on it, nor waits for it, though it is not
+    /// counted as lost before the usual delay (it may only restart).
+    stopped: bool,
     online: bool,
     /// Written to the database.
     stored: bool,
@@ -942,6 +945,7 @@ async fn open_with(
             unseen: Default::default(),
             // Seen now: an agent that does not come back is lost after the usual delay.
             last_seen: now,
+            stopped: false,
             online: true,
             stored: true,
             organisations: row.organisations,
@@ -2034,6 +2038,7 @@ impl Inner {
                 // A machine cut off by a fault of the lab: nothing it says is heard.
                 if !self.unheard(i) {
                     self.agents[i].last_seen = Instant::now();
+                    self.agents[i].stopped = false;
                     if !self.agents[i].online {
                         self.agents[i].note("back online");
                         self.agents[i].online_since = Some(epoch_millis(SystemTime::now()));
@@ -2241,7 +2246,7 @@ impl Inner {
                     (
                         Slot {
                             profile: &a.profile,
-                            online: a.online && !out,
+                            online: a.online && !a.stopped && !out,
                             running: a.running.len(),
                             capacity: a.capacity,
                         },
@@ -2640,6 +2645,7 @@ async fn register(
         running: Vec::new(),
         unseen: Default::default(),
         last_seen: Instant::now(),
+        stopped: false,
         online: true,
         stored: false,
         organisations,
@@ -2734,6 +2740,7 @@ async fn heartbeat(
                 at: line.at.or_else(|| Some(protocol::now_millis())),
                 ..line
             }));
+            inner.agents[me].stopped = beat.stopping;
             for task in &beat.running {
                 if inner.agents[me].running.contains(task)
                     && let Some(p) = inner.pipeline(task.pipeline)
@@ -2808,7 +2815,7 @@ async fn next(
             let a = &inner.agents[i];
             Slot {
                 profile: &a.profile,
-                online: a.online,
+                online: a.online && !a.stopped,
                 running: a.running.len(),
                 capacity: a.capacity,
             }

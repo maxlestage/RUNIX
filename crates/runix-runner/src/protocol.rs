@@ -410,6 +410,9 @@ pub struct Heartbeat {
     /// it took and how they ended, the server it could not reach…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<Line>,
+    /// It stops, its last heartbeat: no job is kept for it to come back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
 }
 
 /// What the machine of an agent uses now, measured on the machine by the agent.

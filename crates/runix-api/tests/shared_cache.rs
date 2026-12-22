@@ -25,7 +25,7 @@ fn temp(name: &str) -> PathBuf {
 fn start(address: &str, database: &str, data: &Path) -> (String, std::sync::mpsc::Sender<()>) {
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
-        offline_after: Duration::from_secs(1),
+        offline_after: Duration::from_secs(30),
         webhook_secret: None,
         data: data.to_owned(),
         lab: false,

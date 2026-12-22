@@ -34,7 +34,7 @@ fn start_with(data: PathBuf, retention: runix_api::Retention) -> String {
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
         // A machine stopped is soon offline: the next job goes to the next machine.
-        offline_after: Duration::from_secs(1),
+        offline_after: Duration::from_secs(30),
         webhook_secret: Some(HOOK.into()),
         data,
         lab: false,

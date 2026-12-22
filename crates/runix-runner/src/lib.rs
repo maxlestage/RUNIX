@@ -235,9 +235,23 @@ impl Client {
                 running,
                 machine,
                 log,
+                stopping: false,
             },
         )
         .map(Option::unwrap_or_default)
+    }
+
+    /// The last word of an agent that stops, its jobs done: the others need not wait for
+    /// the server to see that it says nothing any more.
+    pub fn stopping(&self) -> Result<(), Error> {
+        self.post::<_, protocol::Beat>(
+            protocol::HEARTBEAT,
+            &Heartbeat {
+                stopping: true,
+                ..Heartbeat::default()
+            },
+        )
+        .map(|_| ())
     }
 
     /// The next job for this machine, if there is one.
@@ -1744,6 +1758,9 @@ fn serve_agent(
                             "{} left the server: ephemeral, its secret is refused from now on",
                             registered.agent
                         ));
+                    } else {
+                        // Not heard, it is only counted as lost a little later.
+                        let _ = client.stopping();
                     }
                     return Ok(());
                 }

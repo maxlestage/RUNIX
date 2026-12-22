@@ -48,6 +48,7 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   that nothing was written to for an hour (the server was killed as they came).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
+  An agent that stops as asked (its jobs done) says so: from then on no job is kept for it.
 - **Orphan jobs**: each heartbeat lists the jobs the agent runs, and those that ended
   whose result the server does not have yet. A job given to an agent that three
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
