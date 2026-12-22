@@ -47,16 +47,17 @@ pub struct AgentRow {
     pub presence: Vec<(u64, u64)>,
 }
 
-/// The `Idempotency-Key` of a request that created a pipeline, as it is kept.
+/// The answer of a request sent with an `Idempotency-Key`, as it is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IdempotencyKey {
+pub struct IdempotentAnswer {
     /// Who sent it: the name of its token.
     pub caller: String,
     pub key: String,
-    /// SHA-256 of the request.
+    /// SHA-256 of the request: its method, its path and its body.
     pub request: [u8; 32],
-    pub pipeline: u64,
-    pub jobs: usize,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
     /// Seconds since 1970.
     pub created_at: u64,
 }
@@ -1303,40 +1304,40 @@ impl Db {
         Ok(())
     }
 
-    /// Keeps the key of a request that created a pipeline, and forgets those made
-    /// before `forget_before` (seconds since 1970).
-    pub async fn save_idempotency_key(
+    /// Keeps the answer of a request sent with an `Idempotency-Key`, and forgets those
+    /// made before `forget_before` (seconds since 1970).
+    pub async fn save_idempotent_answer(
         &self,
-        key: &IdempotencyKey,
+        answer: &IdempotentAnswer,
         forget_before: u64,
     ) -> Result<(), Error> {
-        sqlx::query("DELETE FROM idempotency_keys WHERE created_at < $1")
+        sqlx::query("DELETE FROM idempotent_answers WHERE created_at < $1")
             .bind(int(forget_before))
             .execute(&self.pool)
             .await?;
         sqlx::query(
-            "INSERT INTO idempotency_keys
-                 (caller, key, request_sha256, pipeline, jobs, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
+            "INSERT INTO idempotent_answers
+                 (caller, key, request_sha256, status, content_type, body, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (caller, key) DO NOTHING",
         )
-        .bind(&key.caller)
-        .bind(&key.key)
-        .bind(key.request.as_slice())
-        .bind(int(key.pipeline))
-        .bind(int32(key.jobs))
-        .bind(int(key.created_at))
+        .bind(&answer.caller)
+        .bind(&answer.key)
+        .bind(answer.request.as_slice())
+        .bind(i32::from(answer.status))
+        .bind(&answer.content_type)
+        .bind(answer.body.as_slice())
+        .bind(int(answer.created_at))
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// The keys of the requests that created a pipeline since `since` (seconds since
-    /// 1970).
-    pub async fn idempotency_keys(&self, since: u64) -> Result<Vec<IdempotencyKey>, Error> {
+    /// The answers kept since `since` (seconds since 1970).
+    pub async fn idempotent_answers(&self, since: u64) -> Result<Vec<IdempotentAnswer>, Error> {
         let rows = sqlx::query(
-            "SELECT caller, key, request_sha256, pipeline, jobs, created_at
-             FROM idempotency_keys WHERE created_at >= $1",
+            "SELECT caller, key, request_sha256, status, content_type, body, created_at
+             FROM idempotent_answers WHERE created_at >= $1",
         )
         .bind(int(since))
         .fetch_all(&self.pool)
@@ -1344,14 +1345,15 @@ impl Db {
         rows.into_iter()
             .map(|row| {
                 let request: Vec<u8> = row.try_get("request_sha256")?;
-                Ok(IdempotencyKey {
+                Ok(IdempotentAnswer {
                     caller: row.try_get("caller")?,
                     key: row.try_get("key")?,
                     request: request
                         .try_into()
                         .map_err(|_| Error::Decode("request_sha256: not 32 bytes".into()))?,
-                    pipeline: u64::try_from(row.try_get::<i64, _>("pipeline")?).unwrap_or(0),
-                    jobs: usize::try_from(row.try_get::<i32, _>("jobs")?).unwrap_or(0),
+                    status: u16::try_from(row.try_get::<i32, _>("status")?).unwrap_or(200),
+                    content_type: row.try_get("content_type")?,
+                    body: row.try_get("body")?,
                     created_at: u64::try_from(row.try_get::<i64, _>("created_at")?).unwrap_or(0),
                 })
             })
