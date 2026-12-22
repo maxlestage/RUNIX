@@ -138,7 +138,10 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
 }
 
 /// Every request: refused when its token (or its session) may not do what its route
-/// asks. A request without credentials goes on, to be refused where it is handled.
+/// asks, and refused here too when it has no credentials the server knows: what needs a
+/// permission needs someone, whatever its handler checks. On the API (and `/metrics`)
+/// that is a 401; in the web interface, the way to sign in. Only a registry answers
+/// such a request itself, as its clients expect to be asked for their credentials.
 pub(crate) async fn check(State(server): State<Shared>, request: Request, next: Next) -> Response {
     let route = request
         .extensions()
@@ -155,6 +158,14 @@ pub(crate) async fn check(State(server): State<Shared>, request: Request, next: 
         }
         None => None,
     };
+    let registry = route.starts_with("/v2/") || route.starts_with("/registry/");
+    if who.is_none() && !registry {
+        return if route.starts_with("/api/") || route == protocol::METRICS {
+            refuse(StatusCode::UNAUTHORIZED, "a token of the server is needed").into_response()
+        } else {
+            axum::response::Redirect::to("/login").into_response()
+        };
+    }
     match who {
         Some(who) if !who.role.can(need) => {
             let why = format!(

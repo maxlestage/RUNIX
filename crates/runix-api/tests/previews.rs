@@ -562,10 +562,12 @@ fn a_preview_keeps_its_services_until_it_is_destroyed() {
         eprintln!("skipped: no Docker here");
         return;
     }
-    // Pulled first, so the preview does not wait for it; a registry can fail once.
+    // Pulled first, so the preview does not wait for it; a registry can fail once, or
+    // refuse for a while (its rate limit): the image already here is then the one used.
     assert!(
-        (0..3).any(|_| docker(&["pull", "-q", "redis:7-alpine"]).is_some()),
-        "redis:7-alpine could not be pulled"
+        (0..3).any(|_| docker(&["pull", "-q", "redis:7-alpine"]).is_some())
+            || docker(&["image", "inspect", "--format", "{{.Id}}", "redis:7-alpine"]).is_some(),
+        "redis:7-alpine could not be pulled, and is not here"
     );
     let number = 1000 + u64::from(std::process::id() % 100_000);
     let _containers = Containers(format!("preview-pr-{number}"));

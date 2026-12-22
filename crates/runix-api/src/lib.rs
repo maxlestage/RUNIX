@@ -1488,12 +1488,14 @@ fn routes(server: Server) -> Router {
                 .delete(oci::any)
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .route(protocol::COLLECT, post(retention::collect_now))
+        .route(protocol::ARTIFACTS_CHECK, get(retention::check))
+        // Every route is declared above: one declared below would be held to no
+        // permission.
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
             access::check,
         ))
-        .route(protocol::COLLECT, post(retention::collect_now))
-        .route(protocol::ARTIFACTS_CHECK, get(retention::check))
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
             guard::audit,
