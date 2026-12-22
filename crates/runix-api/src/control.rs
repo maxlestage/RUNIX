@@ -166,6 +166,7 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
         j.ended = None;
         j.queued = Some(std::time::SystemTime::now());
         j.queued_at = Some(std::time::Instant::now());
+        j.no_room_since = None;
         // What the attempt before kept is not this one's.
         j.artifacts.clear();
         j.tests.clear();

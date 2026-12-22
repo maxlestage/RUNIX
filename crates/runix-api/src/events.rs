@@ -284,7 +284,8 @@ async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent
     if asked.pipeline.is_none() && who.projects.is_empty() {
         let now = Instant::now();
         for a in &inner.agents {
-            let view = crate::agent_view(a, now);
+            // What its jobs hold is not in this event.
+            let view = crate::agent_view(a, Default::default(), now);
             let event = Event::Runner {
                 agent: view.id.clone(),
                 name: view.name,

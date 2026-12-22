@@ -147,6 +147,8 @@ fn scheduler(size: &Size) -> Report {
             online: true,
             running: i % 3,
             capacity: 4,
+            taken: Default::default(),
+            measured: None,
         })
         .collect();
     let workflow = runix_workflow::parse(

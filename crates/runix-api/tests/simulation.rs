@@ -23,14 +23,18 @@ fn temp(name: &str) -> std::path::PathBuf {
 }
 
 fn start() -> String {
+    start_with("data", Duration::from_secs(2))
+}
+
+fn start_with(name: &str, offline_after: Duration) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
-        offline_after: Duration::from_secs(2),
+        offline_after,
         webhook_secret: None,
-        data: temp("data"),
+        data: temp(name),
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
@@ -289,4 +293,81 @@ fn a_pipeline_is_simulated_on_the_server_before_it_runs() {
     let list: Vec<PipelineView> =
         serde_json::from_str(&get(&format!("{server}{}", protocol::PIPELINES))).unwrap();
     assert_eq!(list.len(), 1);
+}
+
+/// The machines a job would not be given to are not where a simulation sends it: paused,
+/// or reserved to others, they are said.
+#[test]
+fn a_simulation_leaves_out_the_machines_the_server_would() {
+    let server = start_with("left-out", Duration::from_secs(30));
+    let machine = |name: &str, organisations: &[&str]| {
+        let mut client = runix_runner::Client::new(&server);
+        client
+            .register(&protocol::Register {
+                token: TOKEN.into(),
+                name: name.into(),
+                capacity: 1,
+                organisations: organisations.iter().map(|o| (*o).to_owned()).collect(),
+                projects: Vec::new(),
+                profile: runix_runner_agent::detect(&std::env::temp_dir()),
+            })
+            .unwrap();
+        client
+    };
+    let simulate = |owner: &str| -> Simulation {
+        let (code, body) = post(
+            &format!("{server}{}", protocol::SIMULATE),
+            &Submit {
+                workflow: format!(
+                    "jobs:\n  build:\n    runner: {}\n    steps: [{{ run: 'true' }}]\n",
+                    std::env::consts::OS
+                ),
+                source: Source {
+                    repository: format!("https://github.com/{owner}/app.git"),
+                    revision: "abc123".into(),
+                },
+                branch: Some("main".into()),
+                tag: None,
+                event: None,
+                approve: Vec::new(),
+            },
+        );
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let _own = machine("theirs", &["acme"]);
+    let s = simulate("acme");
+    assert_eq!(s.jobs[0].placement.as_deref(), Some("theirs"), "{s:#?}");
+    assert_eq!(s.problems, Vec::<String>::new());
+    let s = simulate("other");
+    assert_eq!(s.jobs[0].placement, None, "{s:#?}");
+    assert!(s.jobs[0].machines.is_empty(), "{s:#?}");
+    assert_eq!(
+        s.problems,
+        ["build: no machine of the server can run it (theirs: reserved to acme)"]
+    );
+
+    // One for all, paused: the same, until it is resumed.
+    let _shared = machine("shared", &[]);
+    assert_eq!(
+        simulate("other").jobs[0].placement.as_deref(),
+        Some("shared")
+    );
+    let turn = |to: &str| {
+        let (code, body) = post(
+            &format!("{server}{}/shared/{to}", protocol::AGENTS),
+            &serde_json::json!({}),
+        );
+        assert_eq!(code, 200, "{body}");
+    };
+    turn("pause");
+    assert_eq!(
+        simulate("other").problems,
+        ["build: no machine of the server can run it (theirs: reserved to acme; shared: paused)"]
+    );
+    turn("resume");
+    assert_eq!(
+        simulate("other").jobs[0].placement.as_deref(),
+        Some("shared")
+    );
 }

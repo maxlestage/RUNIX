@@ -58,6 +58,7 @@ mod registry;
 mod releases;
 mod replay;
 mod retention;
+mod room;
 mod rubygems;
 mod runners;
 mod teams;
@@ -75,6 +76,7 @@ pub use cluster::{Node, node};
 pub use forge::Forge;
 pub use guard::{Addresses, Limits};
 pub use retention::Retention;
+pub use room::MAKE_ROOM_AFTER;
 pub use system::{SYSTEM_LOG, SystemLog};
 
 use std::sync::Arc;
@@ -197,6 +199,9 @@ pub struct Policy {
     /// How often each agent renews its secret (`--renew-agent-credentials`), between
     /// two jobs; none: it keeps the one of its registration.
     pub renew_agent_credentials: Option<Duration>,
+    /// How long a job waits for the CPUs, the memory, the disk or the GPUs it asks for
+    /// before a machine is left to empty itself for it ([`MAKE_ROOM_AFTER`]).
+    pub make_room_after: Duration,
     /// The backups the server makes of itself (`--backup-dir`), with a database.
     pub backups: Option<backups::Backups>,
 }
@@ -248,14 +253,18 @@ fn quota_of<'a>(quotas: &'a [Quota], organisation: &str) -> Option<&'a Quota> {
         .or_else(|| quotas.iter().find(|q| q.organisation == "*"))
 }
 
-/// The jobs running now, by organisation.
+/// The real jobs running now, by organisation: a simulated one uses no machine, and no
+/// quota.
 fn running_by_organisation(pipelines: &[Pipeline]) -> std::collections::HashMap<String, usize> {
     let mut running = std::collections::HashMap::new();
     for p in pipelines {
         let n = p
             .jobs
             .iter()
-            .filter(|j| j.state == JobState::Running)
+            .zip(&p.plan.jobs)
+            .filter(|(j, planned)| {
+                j.state == JobState::Running && planned.execution == Execution::Real
+            })
             .count();
         if n > 0 {
             *running
@@ -312,6 +321,7 @@ impl Default for Policy {
             quotas: Vec::new(),
             artifact_hashes: Vec::new(),
             renew_agent_credentials: Some(RENEW_AGENT_CREDENTIALS),
+            make_room_after: MAKE_ROOM_AFTER,
             backups: None,
         }
     }
@@ -357,6 +367,8 @@ struct Agent {
     noncompliant: Option<String>,
     /// What its machine used at its last heartbeat.
     machine: Option<protocol::MachineLoad>,
+    /// Until when that measure counts for where the jobs go.
+    measured_until: Option<Instant>,
     /// Its own log: what it said (sent with its heartbeats) and what the server noted
     /// about it, the last [`AGENT_LOG`] lines.
     log: std::collections::VecDeque<Line>,
@@ -526,6 +538,9 @@ struct Job {
     packed_upto: usize,
     /// Since when it waits in the queue (to measure the wait).
     queued_at: Option<std::time::Instant>,
+    /// Since when it waits for room: machines that can run it have a place for a job,
+    /// and none has free what this one asks for.
+    no_room_since: Option<std::time::Instant>,
     /// Lines received from the agent of the current attempt.
     received: u64,
     /// Its agent said it runs it (this attempt): it has it, whatever it printed.
@@ -547,6 +562,18 @@ impl Job {
             queued_at: Some(std::time::Instant::now()),
             queued: Some(SystemTime::now()),
             ..Job::default()
+        }
+    }
+
+    /// Notes since when it waits for room. Every place taken for a while, or a machine
+    /// that has room and did not ask yet, changes nothing of that wait.
+    fn waits_for_room(&mut self, placement: &Placement) {
+        match placement {
+            Placement::NoRoom(_) => {
+                self.no_room_since.get_or_insert_with(Instant::now);
+            }
+            Placement::Nowhere(_) => self.no_room_since = None,
+            Placement::On(_) | Placement::Wait(_) => {}
         }
     }
 
@@ -686,6 +713,8 @@ struct Lease {
 #[derive(Default)]
 struct Inner {
     agents: Vec<Agent>,
+    /// [`Policy::make_room_after`].
+    make_room_after: Duration,
     /// The leases of the dynamic secrets given to the running jobs.
     leases: Vec<Lease>,
     /// The agents revoked.
@@ -862,6 +891,7 @@ fn store(config: &Config) -> runix_artifacts::Store {
 pub fn router(config: Config) -> Router {
     let inner = Inner {
         quotas: config.policy.quotas.clone(),
+        make_room_after: config.policy.make_room_after,
         offline_jobs: config.policy.offline_jobs.clone(),
         ..Inner::default()
     };
@@ -918,6 +948,7 @@ async fn open_with(
 ) -> Result<Router, runix_db::Error> {
     let mut inner = Inner {
         quotas: config.policy.quotas.clone(),
+        make_room_after: config.policy.make_room_after,
         ..Inner::default()
     };
     let now = Instant::now();
@@ -954,6 +985,7 @@ async fn open_with(
             paused: row.paused,
             noncompliant: None,
             machine: None,
+            measured_until: None,
             log: std::collections::VecDeque::new(),
             // Online from now, as it is taken to be.
             online_since: Some(epoch_millis(SystemTime::now())),
@@ -1117,6 +1149,7 @@ async fn open_with(
                 usage: row.usage,
                 toolchains: row.toolchains.clone(),
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
+                no_room_since: None,
                 received: row.received,
                 taken: false,
                 queued: row.queued_at.map(from_millis),
@@ -2237,30 +2270,23 @@ impl Inner {
     /// explained alone). A need is placed once: the jobs alike share its answer.
     fn explain_from(&mut self, first: usize) {
         let sidelined: Vec<bool> = (0..self.agents.len()).map(|i| self.sidelined(i)).collect();
+        let running = running_by_organisation(&self.pipelines);
+        let taken = room::taken(&self.agents, &self.pipelines);
+        let claims = room::claims(self, &sidelined, &taken, &running);
         let slots = |simulated: bool| -> (Vec<Slot>, Vec<&Agent>) {
             self.agents
                 .iter()
-                .zip(&sidelined)
-                .filter(|(a, _)| is_simulated(a) == simulated)
-                .map(|(a, out)| {
-                    (
-                        Slot {
-                            profile: &a.profile,
-                            online: a.online && !a.stopped && !out,
-                            running: a.running.len(),
-                            capacity: a.capacity,
-                        },
-                        a,
-                    )
-                })
+                .enumerate()
+                .filter(|(_, a)| is_simulated(a) == simulated)
+                .map(|(i, a)| (a.slot(sidelined[i], taken[i]), a))
                 .unzip()
         };
         let (real, simulated) = (slots(false), slots(true));
         // With a machine reserved to some organisations or projects, a need is placed
         // once for each project.
         let reserved = self.agents.iter().any(Agent::restricted);
-        let mut placed: Vec<(bool, Need, String, (Placement, bool))> = Vec::new();
-        let running = running_by_organisation(&self.pipelines);
+        type Placed = (bool, Need, String, usize, (Placement, bool));
+        let mut placed: Vec<Placed> = Vec::new();
         for pipeline in self.pipelines.iter_mut().skip(first) {
             if pipeline.done {
                 continue;
@@ -2279,6 +2305,7 @@ impl Inner {
                 for i in 0..pipeline.jobs.len() {
                     if ready(pipeline, i) {
                         pipeline.jobs[i].waiting = Some(why.into());
+                        pipeline.jobs[i].no_room_since = None;
                     }
                 }
                 continue;
@@ -2298,23 +2325,36 @@ impl Inner {
                             over_quota(&self.quotas, &running, &pipeline.source.repository)
                     {
                         pipeline.jobs[i].waiting = Some(why);
+                        pipeline.jobs[i].no_room_since = None;
                         continue;
                     }
                     let need = Need::of(planned);
-                    let (placement, held) = match placed.iter().find(|(sim, n, o, _)| {
-                        *sim == simulation && *n == need && *o == organisation
+                    let task = Task {
+                        pipeline: pipeline.id,
+                        job: i,
+                    };
+                    let before = room::before(&claims, task, pipeline.plan.priority);
+                    let (placement, held) = match placed.iter().find(|(sim, n, o, b, _)| {
+                        *sim == simulation && *n == need && *o == organisation && *b == before.len()
                     }) {
-                        Some((_, _, _, p)) => p.clone(),
+                        Some((_, _, _, _, p)) => p.clone(),
                         None => {
                             let (slots, agents) = if simulation { &simulated } else { &real };
-                            let p = place_for(&need, slots, agents, &organisation);
-                            placed.push((simulation, need, organisation.clone(), p.clone()));
+                            let p = place_for(&need, slots, agents, &organisation, before);
+                            placed.push((
+                                simulation,
+                                need,
+                                organisation.clone(),
+                                before.len(),
+                                p.clone(),
+                            ));
                             p
                         }
                     };
+                    pipeline.jobs[i].waits_for_room(&placement);
                     pipeline.jobs[i].waiting = match placement {
                         Placement::On(_) => None,
-                        Placement::Wait(reason) => Some(reason),
+                        Placement::Wait(reason) | Placement::NoRoom(reason) => Some(reason),
                         // No simulated machine of this kind: the job is marked simulated
                         // without being played, as it always was (not when one is
                         // reserved to other organisations).
@@ -2337,20 +2377,22 @@ impl Inner {
 }
 
 /// [`runix_scheduler::place`] among the machines that may run the jobs of
-/// `organisation` (the slots of `agents`, one each): those paused, or reserved to other
-/// organisations, are left out, and named among the reasons a job cannot be placed;
-/// whether one was.
+/// `organisation` (the slots of `agents`, one each) and are not claimed by a job that goes
+/// `before`: those paused, or reserved to other organisations, are left out, and named
+/// among the reasons a job cannot be placed; whether one was.
 fn place_for(
     need: &Need,
     slots: &[Slot],
     agents: &[&Agent],
     organisation: &str,
+    before: &[room::Claim],
 ) -> (Placement, bool) {
+    let known = runix_scheduler::Known::default();
     if agents.iter().all(|a| a.serves(organisation)) {
-        return (runix_scheduler::place(need, slots), false);
+        return (room::place(need, slots, agents, &known, before), false);
     }
-    let (kept, others) = among(slots, agents, organisation);
-    match runix_scheduler::place(need, &kept) {
+    let (kept, serving, others) = among(slots, agents, organisation);
+    match room::place(need, &kept, &serving, &known, before) {
         Placement::Nowhere(reasons) => (
             Placement::Nowhere(with_reserved(reasons, &kept, others)),
             true,
@@ -2359,22 +2401,26 @@ fn place_for(
     }
 }
 
-/// The slots of the machines that may run the jobs of `organisation`, and why the others
-/// may not.
-fn among<'a>(
+/// The slots of the machines that may run the jobs of `organisation`, their agents, and
+/// why the others may not.
+fn among<'a, 'b>(
     slots: &[Slot<'a>],
-    agents: &[&Agent],
+    agents: &[&'b Agent],
     organisation: &str,
-) -> (Vec<Slot<'a>>, Vec<String>) {
+) -> (Vec<Slot<'a>>, Vec<&'b Agent>, Vec<String>) {
     let mut kept = Vec::new();
+    let mut serving = Vec::new();
     let mut others = Vec::new();
-    for (slot, agent) in slots.iter().zip(agents) {
+    for (slot, &agent) in slots.iter().zip(agents) {
         match agent.refusal(organisation) {
-            None => kept.push(slot.clone()),
+            None => {
+                kept.push(slot.clone());
+                serving.push(agent);
+            }
             Some(why) => others.push(why),
         }
     }
-    (kept, others)
+    (kept, serving, others)
 }
 
 /// The reasons a job is placed nowhere, with the machines reserved to other organisations.
@@ -2654,6 +2700,7 @@ async fn register(
         paused: false,
         noncompliant: None,
         machine: None,
+        measured_until: None,
         log: std::collections::VecDeque::new(),
         online_since: Some(epoch_millis(SystemTime::now())),
         presence: Vec::new(),
@@ -2734,6 +2781,8 @@ async fn heartbeat(
                     inner.agents[me].profile.machine.disk_free = load.disk_available;
                 }
                 inner.agents[me].machine = Some(load);
+                inner.agents[me].measured_until =
+                    Some(Instant::now() + server.config.offline_after);
             }
             // What it said since: dated when received if it did not date it.
             inner.agents[me].heard(beat.log.into_iter().map(|line| Line {
@@ -2809,17 +2858,15 @@ async fn next(
     order.extend(
         (0..inner.agents.len()).filter(|&i| i != me && is_simulated(&inner.agents[i]) == mine),
     );
+    let sidelined: Vec<bool> = (0..inner.agents.len())
+        .map(|i| inner.sidelined(i))
+        .collect();
+    let running = running_by_organisation(&inner.pipelines);
+    let taken = room::taken(&inner.agents, &inner.pipelines);
+    let claims = room::claims(inner, &sidelined, &taken, &running);
     let slots: Vec<Slot> = order
         .iter()
-        .map(|&i| {
-            let a = &inner.agents[i];
-            Slot {
-                profile: &a.profile,
-                online: a.online && !a.stopped,
-                running: a.running.len(),
-                capacity: a.capacity,
-            }
-        })
+        .map(|&i| inner.agents[i].slot(sidelined[i], taken[i]))
         .collect();
     let names: Vec<&str> = order
         .iter()
@@ -2829,14 +2876,13 @@ async fn next(
     let reserved = agents.iter().any(|a| a.restricted());
     // A need already placed in this request is placed once, with the same knowledge (for
     // each project, with a machine reserved to some organisations or projects).
-    let mut placed: Vec<(Need, runix_scheduler::Known, String, Placement)> = Vec::new();
+    let mut placed: Vec<(Need, runix_scheduler::Known, String, usize, Placement)> = Vec::new();
     // A pipeline whose every job is done, or paused, has nothing to hand out. The
     // pipelines of a higher priority first; between equals, the oldest first.
     let mut by_priority: Vec<usize> = (0..inner.pipelines.len())
         .filter(|&p| !inner.pipelines[p].done && !inner.pipelines[p].paused)
         .collect();
     by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
-    let running = running_by_organisation(&inner.pipelines);
     for p in by_priority {
         // A machine reserved to some organisations or projects runs their jobs only;
         // the others are placed among the machines that may run them.
@@ -2849,18 +2895,13 @@ async fn next(
             continue;
         }
         let kept = reserved.then(|| {
-            let (kept, others) = among(&slots, &agents, &organisation);
-            let names: Vec<&str> = order
-                .iter()
-                .zip(&agents)
-                .filter(|(_, a)| a.serves(&organisation))
-                .map(|(&i, _)| inner.agents[i].name.as_str())
-                .collect();
-            (kept, names, others)
+            let (kept, serving, others) = among(&slots, &agents, &organisation);
+            let names: Vec<&str> = serving.iter().map(|a| a.name.as_str()).collect();
+            (kept, serving, names, others)
         });
-        let (slots, names, others): (&[Slot], &[&str], &[String]) = match &kept {
-            Some((s, n, o)) => (s, n, o),
-            None => (&slots, &names, &[]),
+        let (slots, agents, names, others): (&[Slot], &[&Agent], &[&str], &[String]) = match &kept {
+            Some((s, a, n, o)) => (s, a, n, o),
+            None => (&slots, &agents, &names, &[]),
         };
         let pipeline = &mut inner.pipelines[p];
         // Its ready jobs, those that failed the most in their last runs first.
@@ -2883,6 +2924,7 @@ async fn next(
                 && let Some(why) = over_quota(&inner.quotas, &running, &pipeline.source.repository)
             {
                 pipeline.jobs[i].waiting = Some(why);
+                pipeline.jobs[i].no_room_since = None;
                 continue;
             }
             // A job this machine cannot run is not for it: no placement among all the
@@ -2894,22 +2936,33 @@ async fn next(
             }
             // Where its cache is, and how long it took on each machine, if it ran before.
             let known = inner.history.known(&job_key(pipeline, i), names);
-            let placement = match placed
-                .iter()
-                .find(|(n, k, o, _)| *n == need && *k == known && *o == organisation)
-            {
-                Some((_, _, _, p)) => p.clone(),
+            let task = Task {
+                pipeline: pipeline.id,
+                job: i,
+            };
+            let before = room::before(&claims, task, pipeline.plan.priority);
+            let placement = match placed.iter().find(|(n, k, o, b, _)| {
+                *n == need && *k == known && *o == organisation && *b == before.len()
+            }) {
+                Some((_, _, _, _, p)) => p.clone(),
                 None => {
-                    let p = match runix_scheduler::place_known(&need, slots, &known) {
+                    let p = match room::place(&need, slots, agents, &known, before) {
                         Placement::Nowhere(reasons) if !others.is_empty() => {
                             Placement::Nowhere(with_reserved(reasons, slots, others.to_vec()))
                         }
                         p => p,
                     };
-                    placed.push((need, known.clone(), organisation.clone(), p.clone()));
+                    placed.push((
+                        need.clone(),
+                        known.clone(),
+                        organisation.clone(),
+                        before.len(),
+                        p.clone(),
+                    ));
                     p
                 }
             };
+            pipeline.jobs[i].waits_for_room(&placement);
             match placement {
                 Placement::On(0) => {
                     // The code of a fork is never given a secret.
@@ -2962,11 +3015,9 @@ async fn next(
                         .flatten()
                         .filter(|e| seconds_now().saturating_sub(e.at) <= SHARED_KEPT.as_secs())
                         .cloned();
+                    // What was measured decided against another machine: said in its log.
+                    let moved = runix_scheduler::moved(&need, slots, &known, names, 0);
                     let agent = &mut inner.agents[me];
-                    let task = Task {
-                        pipeline: pipeline.id,
-                        job: i,
-                    };
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
@@ -2994,9 +3045,11 @@ async fn next(
                                 record.failed, record.runs
                             )));
                     }
-                    // Placed by its cache, or by what it took before: said in its log.
+                    // Placed by the load of the machines, by its cache, or by what it took
+                    // before: said in its log.
                     let timed = known.took.iter().flatten().count();
                     let why = match (known.warm(0), known.took(0)) {
+                        _ if moved.is_some() => moved,
                         (true, _) => Some(format!(
                             "placed on {}, which holds its cache: its result may be reused",
                             agent.name
@@ -3064,6 +3117,7 @@ async fn next(
                             .and(server.vault.as_ref().ok())
                             .map(|vault| vault.folders_key(&pipeline.source.repository)),
                     };
+                    let no_room_since = job.no_room_since.take();
                     let started = format!(
                         "job {} of pipeline {} (attempt {})",
                         planned.id, pipeline.id, job.attempts
@@ -3081,6 +3135,7 @@ async fn next(
                         job.attempts -= 1;
                         job.started = None;
                         job.queued_at = Some(Instant::now());
+                        job.no_room_since = no_room_since;
                         return away();
                     }
                     // The dynamic secrets: issued by Vault for it, without holding the
@@ -3102,7 +3157,9 @@ async fn next(
                     return response;
                 }
                 Placement::On(_) => pipeline.jobs[i].waiting = None,
-                Placement::Wait(reason) => pipeline.jobs[i].waiting = Some(reason),
+                Placement::Wait(reason) | Placement::NoRoom(reason) => {
+                    pipeline.jobs[i].waiting = Some(reason);
+                }
                 Placement::Nowhere(reasons) => {
                     pipeline.jobs[i].waiting = Some(reasons.join("; "));
                 }
@@ -4017,11 +4074,6 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
             view.projects.push(project);
         }
         view.pipelines += 1;
-        view.running += p
-            .jobs
-            .iter()
-            .filter(|j| j.state == JobState::Running)
-            .count();
         view.held += p
             .jobs
             .iter()
@@ -4032,9 +4084,12 @@ async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Resp
             })
             .count();
     }
+    // As they count for its quota.
+    let running = running_by_organisation(&inner.pipelines);
     let views: Vec<protocol::OrganisationView> = all
         .into_values()
         .map(|mut v| {
+            v.running = running.get(&v.name).copied().unwrap_or(0);
             v.projects.sort();
             v.quota = quota_of(&inner.quotas, &v.name).map(|q| q.jobs);
             v
@@ -4718,19 +4773,30 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
     inner.explain();
     server.persist(&mut inner).await;
     let now = Instant::now();
+    let taken = room::taken(&inner.agents, &inner.pipelines);
     Json(
         inner
             .agents
             .iter()
-            .map(|a| agent_view(a, now))
+            .zip(taken)
+            .map(|(a, taken)| agent_view(a, taken, now))
             .collect::<Vec<_>>(),
     )
     .into_response()
 }
 
-/// An agent, as the API shows it.
-pub(crate) fn agent_view(a: &Agent, now: Instant) -> AgentView {
+/// An agent, as the API shows it; `taken`: what the jobs it runs hold of its machine.
+pub(crate) fn agent_view(a: &Agent, taken: runix_scheduler::Taken, now: Instant) -> AgentView {
     AgentView {
+        cpus: a.profile.machine.cpus,
+        memory: a.profile.machine.memory,
+        gpus: a.profile.machine.gpus,
+        reserved: protocol::Reserved {
+            cpus: taken.cpus,
+            memory: taken.memory,
+            disk: taken.disk,
+            gpus: taken.gpus,
+        },
         projects: a.projects.clone(),
         id: a.id.clone(),
         name: a.name.clone(),

@@ -128,11 +128,19 @@ fn set_quota(server: &str, organisation: &str, jobs: Option<usize>) -> (u16, Str
 }
 
 fn submit(server: &str, repository: &str) -> u64 {
+    submit_workflow(
+        server,
+        repository,
+        "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n",
+    )
+}
+
+fn submit_workflow(server: &str, repository: &str, workflow: &str) -> u64 {
     let submitted: Submitted = http()
         .post(format!("{server}{}", protocol::PIPELINES))
         .header("Authorization", format!("Bearer {TOKEN}"))
         .send_json(Submit {
-            workflow: "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n".into(),
+            workflow: workflow.into(),
             source: Source {
                 repository: repository.into(),
                 revision: "abc123".into(),
@@ -150,6 +158,11 @@ fn submit(server: &str, repository: &str) -> u64 {
 }
 
 fn agent(server: &str) -> Client {
+    agent_that_is(server, "real")
+}
+
+/// An agent of a machine that is there (`real`), or not (`simulated`).
+fn agent_that_is(server: &str, execution: &str) -> Client {
     let mut client = Client::new(server);
     client
         .register(&Register {
@@ -165,7 +178,7 @@ fn agent(server: &str) -> Client {
                     gpus: 0,
                     name: "builder".into(),
                     platform: "linux".into(),
-                    execution: "real".into(),
+                    execution: execution.into(),
                     architecture: "x86_64".into(),
                     os_version: String::new(),
                     cpus: 4,
@@ -445,4 +458,33 @@ fn a_pipeline_held_by_the_quota_of_its_organisation_is_told_once() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(got.lock().unwrap().len(), 1);
     drop(stop);
+}
+
+/// A job played on a machine that is not there takes no place in the quota.
+#[test]
+fn a_simulated_job_holds_no_real_one() {
+    let server = start(vec![runix_api::Quota::parse("acme=1").unwrap()]);
+    let (agent, played) = (agent(&server), agent_that_is(&server, "simulated"));
+    let simulated = submit_workflow(
+        &server,
+        "https://github.com/acme/api.git",
+        "jobs:\n  build:\n    machine: { os: linux, execution: simulated }\n    steps: [{ run: 'true' }]\n",
+    );
+    let given = played.next().unwrap().expect("the simulated job");
+    assert_eq!(given.task.pipeline, simulated);
+    let real = submit(&server, "https://github.com/acme/api.git");
+    let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{real}"));
+    assert_eq!(view.jobs[0].waiting, None);
+    let organisations: Vec<OrganisationView> = get(&server, protocol::ORGANISATIONS);
+    assert_eq!(organisations[0].running, 0, "{organisations:?}");
+    let given = agent.next().unwrap().expect("the real job");
+    assert_eq!(given.task.pipeline, real);
+    // The real one counts.
+    let second = submit(&server, "https://github.com/acme/api.git");
+    assert!(agent.next().unwrap().is_none());
+    let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{second}"));
+    assert_eq!(
+        view.jobs[0].waiting.as_deref(),
+        Some("the quota of the organisation acme: 1 job at once, 1 running")
+    );
 }

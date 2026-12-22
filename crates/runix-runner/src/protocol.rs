@@ -1335,7 +1335,7 @@ pub struct OrganisationView {
     /// Its projects, made or with pipelines, by name.
     pub projects: Vec<String>,
     pub pipelines: usize,
-    /// Its jobs running now.
+    /// Its real jobs running now: a simulated one takes no place in its quota.
     pub running: usize,
     /// Its jobs ready but waiting for its quota.
     pub held: usize,
@@ -1699,6 +1699,18 @@ pub struct JobRun {
     pub ended_at: Option<u64>,
 }
 
+/// What the jobs running on a machine hold of it: what their `resources` ask for, or the
+/// most its owner gives a job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reserved {
+    pub cpus: u64,
+    /// Bytes.
+    pub memory: u64,
+    /// Bytes.
+    pub disk: u64,
+    pub gpus: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentView {
     pub id: String,
@@ -1711,6 +1723,17 @@ pub struct AgentView {
     pub pools: Vec<String>,
     pub capacity: usize,
     pub running: usize,
+    /// What its machine has, as it registered: its CPUs, its memory in bytes (0 when it
+    /// did not say), its GPUs.
+    #[serde(default)]
+    pub cpus: usize,
+    #[serde(default)]
+    pub memory: u64,
+    #[serde(default)]
+    pub gpus: u32,
+    /// What the jobs it runs hold of that: a job that asks for more than the rest waits.
+    #[serde(default)]
+    pub reserved: Reserved,
     pub online: bool,
     /// Seconds since its last request.
     pub last_seen: u64,

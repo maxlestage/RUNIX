@@ -2277,7 +2277,8 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// Jobs it runs at the same time.
+        /// The most jobs it runs at the same time. Within it, a job that asks for
+        /// `resources` waits until the jobs running there leave it that much.
         #[arg(long, default_value_t = 1)]
         capacity: usize,
         /// Where the sources of the jobs go while they run.
@@ -2328,7 +2329,8 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// Jobs it runs at the same time.
+        /// The most jobs it runs at the same time. Within it, a job that asks for
+        /// `resources` waits until the jobs running there leave it that much.
         #[arg(long, default_value_t = 1)]
         capacity: usize,
         /// Its working folder, where its identity is kept.
@@ -2362,7 +2364,8 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// Jobs it runs at the same time.
+        /// The most jobs it runs at the same time. Within it, a job that asks for
+        /// `resources` waits until the jobs running there leave it that much.
         #[arg(long, default_value_t = 1)]
         capacity: usize,
         /// Where the sources of the jobs go while they run.

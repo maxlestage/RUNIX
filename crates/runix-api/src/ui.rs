@@ -1309,7 +1309,8 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         body.push_str("<h2>Agents</h2>");
         body.push_str("<ul class=\"list two\">");
         let now = Instant::now();
-        for a in &inner.agents {
+        let taken = crate::room::taken(&inner.agents, &inner.pipelines);
+        for (a, taken) in inner.agents.iter().zip(taken) {
             let _ = write!(
                 body,
                 "<li class=\"card\"><div class=\"row\"><a class=\"name\" href=\"/agents/{}\">{}</a>",
@@ -1348,12 +1349,13 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             };
             let _ = write!(
                 body,
-                "</div><p class=\"meta\">{} {} · {} · {}/{} running{} · seen {}s ago</p></li>",
+                "</div><p class=\"meta\">{} {} · {} · {}/{} running{}{} · seen {}s ago</p></li>",
                 esc(&a.profile.machine.platform),
                 esc(&a.profile.machine.architecture),
                 esc(&pools),
                 a.running.len(),
                 a.capacity,
+                held(a, taken),
                 esc(&reserved),
                 now.duration_since(a.last_seen).as_secs()
             );
@@ -2042,6 +2044,15 @@ pub(crate) async fn system(State(server): State<Shared>, headers: HeaderMap) -> 
     page(StatusCode::OK, "The server", false, true, &body)
 }
 
+/// ` · 4 of 8 CPUs, 8 GB of 16 GB reserved`: what the jobs of an agent hold of its
+/// machine, when they hold something.
+fn held(a: &crate::Agent, taken: runix_scheduler::Taken) -> String {
+    let m = &a.profile.machine;
+    taken
+        .of_machine(m.cpus, m.memory, m.gpus)
+        .map_or(String::new(), |held| format!(" · {held}"))
+}
+
 /// An agent and its own log: what it said, and what the server noted about it.
 pub(crate) async fn agent(
     State(server): State<Shared>,
@@ -2078,13 +2089,14 @@ pub(crate) async fn agent(
     let m = &a.profile.machine;
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running · seen {}s ago</p><h2>Log</h2>",
+        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running{} · seen {}s ago</p><h2>Log</h2>",
         esc(&a.id),
         esc(&m.platform),
         esc(&m.architecture),
         m.cpus,
         a.running.len(),
         a.capacity,
+        held(a, crate::room::taken_by(a, &inner.pipelines)),
         Instant::now().duration_since(a.last_seen).as_secs()
     );
     if a.log.is_empty() {

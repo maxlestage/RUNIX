@@ -351,6 +351,37 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
                 a.capacity
             );
         }
+        metric(
+            &mut out,
+            "runix_agent_resource",
+            "gauge",
+            "What the machine of each agent has, as it registered, and what its running jobs hold of it: CPUs, bytes of memory and of disk, GPUs.",
+        );
+        for (a, taken) in inner
+            .agents
+            .iter()
+            .zip(crate::room::taken(&inner.agents, &inner.pipelines))
+        {
+            let (name, m) = (label(&a.name), &a.profile.machine);
+            for (resource, total, reserved) in [
+                ("cpus", Some(m.cpus as u64), taken.cpus),
+                ("memory", Some(m.memory), taken.memory),
+                // Its size is with what is measured of it.
+                ("disk", None, taken.disk),
+                ("gpus", Some(u64::from(m.gpus)), taken.gpus),
+            ] {
+                if let Some(total) = total {
+                    let _ = writeln!(
+                        out,
+                        "runix_agent_resource{{agent=\"{name}\",resource=\"{resource}\",kind=\"total\"}} {total}"
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "runix_agent_resource{{agent=\"{name}\",resource=\"{resource}\",kind=\"reserved\"}} {reserved}"
+                );
+            }
+        }
         // What the machines use, as their agents measured it at their last heartbeat.
         let measured: Vec<_> = inner
             .agents
@@ -1166,7 +1197,9 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
                 .map(move |(j, planned)| (p.id, j, planned))
         })
         .filter(|(_, j, _)| {
-            j.state == JobState::Queued && j.waiting.as_deref().is_some_and(|w| !w.contains("busy"))
+            j.state == JobState::Queued
+                && j.no_room_since.is_none()
+                && j.waiting.as_deref().is_some_and(|w| !w.contains("busy"))
         })
         .map(|(id, _, planned)| format!("#{id} {}", planned.id))
         .collect();

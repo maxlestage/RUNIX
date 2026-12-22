@@ -215,19 +215,23 @@ fn a_job_goes_to_the_free_machine_where_it_passed_the_fastest() {
 
 /// A server without a database, on a local port.
 fn start() -> String {
+    start_with(Duration::from_secs(30), runix_api::Policy::default())
+}
+
+fn start_with(offline_after: Duration, policy: runix_api::Policy) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
-        offline_after: Duration::from_secs(30),
+        offline_after,
         webhook_secret: None,
         data: std::env::temp_dir().join(format!("runix-priority-{}", std::process::id())),
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
         otlp: None,
-        policy: runix_api::Policy::default(),
+        policy,
         forge: runix_api::Forge::default(),
         notify: runix_notifications::Settings::default(),
         oidc: None,
@@ -420,4 +424,188 @@ fn the_jobs_that_failed_the_most_are_handed_out_first() {
     let machine = Client::resume(&again, &secret);
     let second = submit_workflow(&again, THREE);
     assert_eq!(hand_out(&machine, second), ["build", "lint", "test"]);
+}
+
+/// What a machine of 4 CPUs and 8 GB measured of itself.
+fn measure(load: f64) -> Option<protocol::MachineLoad> {
+    Some(protocol::MachineLoad {
+        memory_total: 8 << 30,
+        memory_available: 6 << 30,
+        load: Some([load, load, load]),
+        disk_total: 100 << 30,
+        disk_available: 50 << 30,
+    })
+}
+
+const CACHED: &str = "pipeline:\n  name: cached\n  jobs:\n    build:\n      runner: linux\n      cache: true\n      steps:\n        - run: make\n";
+
+/// A machine that holds the cache of the job of [`CACHED`], and another.
+fn warm_and_cold(server: &str) -> (Client, Client) {
+    let (warm, _) = agent(server, "warm-box");
+    submit_workflow(server, CACHED);
+    let given = warm.next().unwrap().expect("the job");
+    warm.finish(given.task, passed()).unwrap();
+    let (cold, _) = agent(server, "cold-box");
+    (warm, cold)
+}
+
+#[test]
+fn a_machine_under_strain_comes_after_the_others_and_is_never_refused_the_job() {
+    let server = start();
+    let (warm, cold) = warm_and_cold(&server);
+    // It says nothing of itself, as an agent of an earlier version: where the cache is.
+    let first = submit_workflow(&server, CACHED);
+    assert!(cold.next().unwrap().is_none(), "the cache was forgotten");
+    let given = warm.next().unwrap().expect("the job, where its cache is");
+    assert_eq!(given.task.pipeline, first);
+    warm.finish(given.task, passed()).unwrap();
+
+    // Loaded, but below twice its CPUs: the same.
+    warm.heartbeat(Vec::new(), measure(7.4)).unwrap();
+    cold.heartbeat(Vec::new(), measure(0.4)).unwrap();
+    submit_workflow(&server, CACHED);
+    assert!(cold.next().unwrap().is_none(), "the load decided too soon");
+    let given = warm.next().unwrap().expect("the job, where its cache is");
+    warm.finish(given.task, passed()).unwrap();
+
+    // Someone works on it: the other machine, and the log of the job says why.
+    warm.heartbeat(Vec::new(), measure(30.1)).unwrap();
+    let moved = submit_workflow(&server, CACHED);
+    assert!(warm.next().unwrap().is_none(), "the machine under strain");
+    let given = cold.next().unwrap().expect("the job, on the other");
+    assert_eq!(given.task.pipeline, moved);
+    let said = log(&server, moved);
+    assert!(
+        said.contains("placed on cold-box, the least loaded: load 0.4 on 4 CPUs (warm-box holds its cache, but is at load 30.1 on 4 CPUs)"),
+        "{said}"
+    );
+    assert!(!said.contains("which holds its cache"), "{said}");
+
+    // The only one with room, under strain: it has the job all the same.
+    let last = submit_workflow(&server, CACHED);
+    let given = warm.next().unwrap().expect("the job, on the only machine");
+    assert_eq!(given.task.pipeline, last);
+}
+
+#[test]
+fn a_measure_too_old_says_nothing_of_a_machine() {
+    // Short: the test waits for it.
+    let server = start_with(Duration::from_secs(3), runix_api::Policy::default());
+    let (warm, cold) = warm_and_cold(&server);
+    warm.heartbeat(Vec::new(), measure(30.1)).unwrap();
+    // It goes on asking for jobs, and no longer says what it uses.
+    let since = std::time::Instant::now();
+    while since.elapsed() < Duration::from_millis(3300) {
+        assert!(warm.next().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    submit_workflow(&server, CACHED);
+    assert!(cold.next().unwrap().is_none(), "an old measure decided");
+    assert!(warm.next().unwrap().is_some());
+}
+
+fn asks(cpu: u32, priority: &str) -> String {
+    format!(
+        "pipeline:\n  name: asks\n  priority: {priority}\n  jobs:\n    cpu-{cpu}:\n      runner: linux\n      resources: {{ cpu: {cpu} }}\n      steps:\n        - run: make\n"
+    )
+}
+
+fn waiting(server: &str, pipeline: u64) -> String {
+    let view: protocol::PipelineView = http()
+        .get(format!("{server}{}", protocol::pipeline(pipeline)))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    view.jobs[0].waiting.clone().unwrap_or_default()
+}
+
+/// A job that asks for a whole machine, behind small ones that never leave it empty: once
+/// it has waited long enough, one machine is left to empty itself for it, and it starts.
+#[test]
+fn a_large_job_does_not_wait_for_ever_behind_small_ones() {
+    let after = Duration::from_secs(4);
+    let server = start_with(
+        Duration::from_secs(30),
+        runix_api::Policy {
+            // Five minutes on a real server.
+            make_room_after: after,
+            ..runix_api::Policy::default()
+        },
+    );
+    assert_eq!(
+        runix_api::Policy::default().make_room_after,
+        Duration::from_secs(300)
+    );
+    let machine = |name: &str| {
+        let mut client = Client::new(&server);
+        client
+            .register(&Register {
+                token: TOKEN.into(),
+                name: name.into(),
+                capacity: 4,
+                organisations: Vec::new(),
+                projects: Vec::new(),
+                profile: profile(name),
+            })
+            .unwrap();
+        client
+    };
+    let give = |client: &Client, pipeline: u64| {
+        let given = client.next().unwrap().expect("a job");
+        assert_eq!(given.task.pipeline, pipeline);
+        given.task
+    };
+    let (box_a, box_b) = (machine("box-a"), machine("box-b"));
+    // One small job on the first machine, two on the second.
+    let small = || submit_workflow(&server, &asks(1, "normal"));
+    let a1 = give(&box_a, small());
+    submit_workflow(&server, &asks(3, "normal"));
+    let b3 = box_b.next().unwrap().expect("a job").task;
+    let b1 = give(&box_b, small());
+
+    let large = submit_workflow(&server, &asks(4, "normal"));
+    let since = std::time::Instant::now();
+    assert!(box_a.next().unwrap().is_none());
+    assert_eq!(
+        waiting(&server, large),
+        "box-a: 3 of 4 CPUs free, the job asks for 4; box-b: 0 of 4 CPUs free, the job asks for 4"
+    );
+    // Until then, what is free goes to those that fit in it, though they came later.
+    let a2 = small();
+    let a2 = give(&box_a, a2);
+    assert!(since.elapsed() < after, "this machine is too slow to tell");
+    box_a.finish(a2, passed()).unwrap();
+    std::thread::sleep(after.saturating_sub(since.elapsed()) + Duration::from_millis(200));
+
+    // From then on, the machine with the fewest jobs takes none that comes after it.
+    let kept = small();
+    assert!(box_a.next().unwrap().is_none(), "it was not left to empty");
+    let why = waiting(&server, kept);
+    assert!(
+        why.contains(&format!(
+            "box-a: left to empty itself for cpu-4 of pipeline {large}, which waited longer for room"
+        )),
+        "{why}"
+    );
+    // The other machine goes on: one at a time.
+    box_b.finish(b3, passed()).unwrap();
+    let b2 = give(&box_b, kept);
+    // And a job of a higher priority does not wait for it.
+    let urgent = submit_workflow(&server, &asks(1, "high"));
+    let a3 = give(&box_a, urgent);
+
+    let later = small();
+    box_a.finish(a1, passed()).unwrap();
+    assert!(box_a.next().unwrap().is_none(), "it still runs a job");
+    box_a.finish(a3, passed()).unwrap();
+    // Empty: the large job, before the small one, and nothing beside it.
+    let whole = give(&box_a, large);
+    assert!(box_a.next().unwrap().is_none(), "all its CPUs are held");
+    let b4 = give(&box_b, later);
+    for (client, task) in [(&box_b, b1), (&box_b, b2), (&box_b, b4), (&box_a, whole)] {
+        client.finish(task, passed()).unwrap();
+    }
 }

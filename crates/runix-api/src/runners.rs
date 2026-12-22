@@ -66,7 +66,8 @@ async fn set_paused(server: Shared, agent: String, paused: bool) -> Response {
     inner.agents[i].paused = paused;
     // The jobs waiting say so at once.
     inner.explain();
-    let view = crate::agent_view(&inner.agents[i], std::time::Instant::now());
+    let taken = crate::room::taken_by(&inner.agents[i], &inner.pipelines);
+    let view = crate::agent_view(&inner.agents[i], taken, std::time::Instant::now());
     Json(view).into_response()
 }
 
@@ -166,7 +167,11 @@ pub(crate) async fn show(
     jobs.sort_by_key(|x| std::cmp::Reverse((x.started_at, x.pipeline, x.job)));
     jobs.truncate(AGENT_HISTORY);
     Json(AgentDetail {
-        agent: crate::agent_view(a, std::time::Instant::now()),
+        agent: crate::agent_view(
+            a,
+            crate::room::taken_by(a, &inner.pipelines),
+            std::time::Instant::now(),
+        ),
         totals,
         jobs,
     })
@@ -195,7 +200,8 @@ pub(crate) async fn revoke(State(server): State<Shared>, Path(agent): Path<Strin
         }
     }
     let gone = inner.agents.remove(i);
-    let view = crate::agent_view(&gone, std::time::Instant::now());
+    let taken = crate::room::taken_by(&gone, &inner.pipelines);
+    let view = crate::agent_view(&gone, taken, std::time::Instant::now());
     for task in &gone.running {
         let Some(pipeline) = inner.pipeline(task.pipeline) else {
             continue;

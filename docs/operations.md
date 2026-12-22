@@ -159,7 +159,7 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   organisation without a quota of its own (repeatable). Beyond it, its ready jobs wait
   and say why (`the quota of the organisation acme: 4 jobs at once, 4 running`), and go
   as soon as one of its jobs ends; the jobs of the other organisations are not held by
-  it. `runix org list` (`GET /api/v1/organisations`) says each organisation, its
+  it. A simulated job uses no machine: it takes no place in a quota. `runix org list` (`GET /api/v1/organisations`) says each organisation, its
   projects, its pipelines, its jobs running, those held by its quota, and its quota.
   `runix org quota acme 6` (`PUT /api/v1/organisations/acme/quota`, admin) changes it
   while the server runs, `runix org quota '*' 8` that of every other organisation, and
@@ -457,6 +457,25 @@ Without these options, a job that limits nothing may use all the machine has: se
 where the workflows are not all yours. They leave its processes as they are: 16,384 at
 once for a job on the machine that sets no `resources` itself.
 
+`--capacity` is the most jobs an agent runs at once. Within it, a job that asks for
+`resources` is given only what is free: what each running job asked for is held until it
+ends (or the limit of `--job-cpus`, `--job-memory` and `--job-disk` when it asked for
+nothing, and that limit again for each of its services), and a job that asks for more
+than the rest waits, saying for what (`linux-01: 2 of 8 CPUs free, the job asks for 4`).
+Give a machine as many places as it can run small jobs: the large ones count for what they
+are. A machine that runs nothing always has room for a job it can run. A job that asks for
+nothing, where there is no `--job-` limit, holds nothing but its place: such jobs share
+all the machine has. GPUs are counted, not chosen: Docker gives a container as many as it
+asks for, not always others than those of another job. A job that has waited five minutes
+for room is not left behind smaller ones for ever: the machine that can run it and has the
+fewest jobs takes none that comes after it (of the same priority or a lower one) until it
+has room, those saying why they wait (`linux-01: left to empty itself for build of
+pipeline 12, which waited longer for room`); a server that starts again counts these five
+minutes again. What is held is worked out from the jobs that run, so a restart or another
+node changes nothing of it. `runix agent list` says it (`2/4 running · 4 of 8 CPUs, 8 GB of
+16 GB reserved`), as do the web interface, `GET /api/v1/agents` (`reserved`) and `/metrics`
+(`runix_agent_resource`).
+
 The agent says the limits in force as it starts (`a job gets 2 CPUs, 4GB of memory at
 most`). Those given to `runix agent register` are kept with its identity (`agent.json`):
 `runix agent run`, resumed without a token, holds its jobs to each of them its own command
@@ -465,8 +484,8 @@ of its command line count: one left out is lifted, for the next times too. When 
 change, the agent registers again, as for its tags.
 
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
-`runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
-its machine uses (memory, load, the disk it works on: measured by the agent and sent
+`runix agent list` says each agent, online or not, paused, reserved, its jobs, what they
+hold of its machine, and what that machine uses (memory, load, the disk it works on: measured by the agent and sent
 with each heartbeat);
 `runix agent show mac-mini` (`GET /api/v1/agents/{agent}`) gives its history: the jobs
 it ran, the newest first (the last 100: pipeline, job, how it ended, how long it ran,
@@ -549,9 +568,20 @@ files take): beyond it, what the job runs is stopped (`sandbox: stopped for lack
 disk …`); what it writes elsewhere is not counted. What the system does not
 allow is said in the log.
 
-Between the compatible machines that have room, a job with `cache` goes first to a
-machine that holds its cache: an agent keeps the cache of each repository from one job
-to the next (in `cache/` of its work folder, out of the fresh clone of each job), and
+Between the compatible machines that have room, those under strain come last: a load over
+one minute of at least twice their CPUs, or less memory available than the job asks for,
+as their agent measured them with its last heartbeat (a measure older than
+`--offline-after` says nothing; there is no load on Windows). It only orders them: when all
+are under strain, or none says, the rest decides alone, and an idle machine is never
+refused a job for it. A machine that already runs a job is refused one that asks for more
+memory than it has available (`linux-01: 2 GB of memory available now, the job asks for
+8 GB`). In a container, the load is that of the whole machine of the container. The log of
+the job says when it decided: `placed on mac-b, the least loaded: load 0.4 on 8 CPUs (mac-a
+holds its cache, but is at load 30.1 on 8 CPUs)`.
+
+Then, a job with `cache` goes first to a machine that holds its cache: an agent keeps
+the cache of each repository from one job to the next (in `cache/` of its work folder,
+out of the fresh clone of each job), and
 the server remembers, for 30 days, which machine kept the result of a job; the result
 is reused there when the steps and the inputs did not change (`reused from #N`). A
 result that had artifacts is not reused by an agent, as they were in the clone. The
@@ -567,7 +597,8 @@ machine, or what invalidated it), which `runix cache` reports over a period. The
 a job goes to the machine where it passed the fastest: the server keeps the last 5
 times of each job (repository, pipeline, job) on each machine, in the database, and
 takes their median. It never waits for such a machine while it is busy; a job no
-machine has run yet goes to the least loaded one. The log of the job says why:
+machine has run yet goes to the one that runs the fewest jobs for its capacity. The log
+of the job says why:
 `placed on mac-mini, which holds its cache: its result may be reused`, or `placed on
 mac-mini, where it passed in 42.0 s (the median of its last runs; timed on 2
 machines)`.
@@ -773,7 +804,10 @@ runix status --server http://127.0.0.1:7878
 
 - `GET /metrics` (with a token), in the Prometheus text format: the HTTP requests by
   route, method and status with a histogram of their durations; the agents online and
-  offline, real and simulated, their running jobs and capacity; the jobs by state, the
+  offline, real and simulated, their running jobs and capacity, what the machine of each
+  has and what its running jobs hold of it (`runix_agent_resource`, by `resource`: `cpus`,
+  `memory`, `disk`, `gpus`, and `kind`: `total` as it registered, but for the disk, and
+  `reserved`); the jobs by state, the
   pipelines by outcome; how long the jobs ran on their machine, by result and real or
   simulated (`runix_job_duration_seconds`), and the pipelines took, from the queueing
   of their first job to the end of their last, by outcome

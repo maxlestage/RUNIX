@@ -76,8 +76,8 @@ fn events(
                 ));
             }
         }
-        // A job no online machine can run (not one that waits for a busy one, nor for the
-        // quota of its organisation), for long enough.
+        // A job no online machine can run (not one that waits for a busy one, for room,
+        // nor for the quota of its organisation), for long enough.
         if !p.done && !p.paused {
             for (job, planned) in p.jobs.iter().zip(&p.plan.jobs) {
                 let Some(why) = job
@@ -91,7 +91,11 @@ fn events(
                     .queued
                     .and_then(|q| now.duration_since(q).ok())
                     .is_some_and(|waited| waited >= stuck_after);
-                if job.state == JobState::Queued && !why.contains("busy") && long {
+                if job.state == JobState::Queued
+                    && job.no_room_since.is_none()
+                    && !why.contains("busy")
+                    && long
+                {
                     out.push((
                         format!("stuck:{}:{}", p.id, planned.id),
                         base(

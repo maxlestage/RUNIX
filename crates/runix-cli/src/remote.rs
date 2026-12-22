@@ -310,6 +310,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         git_credentials,
         quotas,
         artifact_hashes,
+        make_room_after: runix_api::MAKE_ROOM_AFTER,
         renew_agent_credentials: if renew_agent_credentials == "never" {
             None
         } else {
@@ -4446,6 +4447,15 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
         if !a.tags.is_empty() {
             state.push(format!("tags {}", a.tags.join(", ")));
         }
+        let r = &a.reserved;
+        let reserved = runix_scheduler::Taken {
+            cpus: r.cpus,
+            memory: r.memory,
+            disk: r.disk,
+            gpus: r.gpus,
+        }
+        .of_machine(a.cpus, a.memory, a.gpus)
+        .map_or(String::new(), |r| format!(" · {r}"));
         let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
         let machine = a.machine.as_ref().map_or(String::new(), |m| {
             format!(
@@ -4459,7 +4469,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
             )
         });
         format!(
-            "{} {} · {} {} · {}/{} running{machine} · {}",
+            "{} {} · {} {} · {}/{} running{reserved}{machine} · {}",
             a.id,
             a.name,
             a.platform,
