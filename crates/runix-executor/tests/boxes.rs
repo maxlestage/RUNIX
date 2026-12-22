@@ -261,6 +261,70 @@ fn a_container_whose_shell_is_gone_is_killed_beyond_its_disk() {
     }
 }
 
+/// What an image, or a step, puts in place of `sh` and `chown` may never end: the
+/// container beyond its disk is killed all the same, and a job ends when its time is over.
+#[test]
+fn a_command_of_a_container_that_never_ends_holds_no_job() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("never");
+    const NEVER: &str = r"printf '#!/bin/ash\nwhile :; do sleep 1; done\n'";
+    let started = Instant::now();
+    let (result, lines) = alone(
+        &dir.0,
+        &planned(&format!(
+            r#"jobs:
+  shell:
+    runner: linux
+    container: {IMAGE}
+    timeout: 60s
+    resources: {{ disk: 10MB }}
+    steps:
+      - run: |
+          rm /bin/sh; {NEVER} > /bin/sh; chmod +x /bin/sh
+          head -c 40000000 /dev/zero > big; sleep 100; echo beyond
+"#
+        )),
+    );
+    assert!(started.elapsed() < Duration::from_secs(50), "{lines:#?}");
+    assert!(
+        matches!(result.status, Status::Failed { step: 1, .. }),
+        "{lines:#?}"
+    );
+    assert!(
+        said(
+            &lines,
+            "runix: container: killed for lack of disk (the job may write 10 MB in it)"
+        ),
+        "{lines:#?}"
+    );
+
+    // Given nothing by its `chown`, nor its user by its `id`: its time is over first.
+    for (name, command) in [("chown", "/bin/chown"), ("id", "/usr/bin/id")] {
+        let image = Image::build(
+            name,
+            &format!(
+                "FROM {IMAGE}\nRUN adduser -D dev && rm {command} && {NEVER} > {command} && chmod +x {command}\nUSER dev\n"
+            ),
+        );
+        let started = Instant::now();
+        let (result, lines) = alone(
+            &dir.0,
+            &planned(&format!(
+                "jobs:\n  {name}:\n    runner: linux\n    container: {}\n    timeout: 5s\n    steps: [checkout, {{ run: echo ran }}]\n",
+                image.0
+            )),
+        );
+        assert!(started.elapsed() < Duration::from_secs(40), "{lines:#?}");
+        assert!(
+            matches!(result.status, Status::TimedOut { .. }),
+            "{lines:#?}"
+        );
+        assert!(!said(&lines, "ran"), "{lines:#?}");
+    }
+}
+
 /// A step that runs after the failure still has its container, to clean or to say why,
 /// though it is still beyond its disk.
 #[test]

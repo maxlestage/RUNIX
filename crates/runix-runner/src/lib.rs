@@ -1293,8 +1293,16 @@ fn serve_agent(
             .any(|s| s.trim().trim_end_matches('/') == kept.server.trim_end_matches('/'))
     });
     let resumed = match known {
-        Some(kept) if kept.registered_as == fingerprint || config.token.is_empty() => {
-            if kept.registered_as != fingerprint {
+        Some(mut kept) if kept.registered_as == fingerprint || config.token.is_empty() => {
+            if kept.registered_as == fingerprint {
+                // Registered with these limits by a version that did not keep them.
+                if kept.most != profile.most {
+                    kept.most = profile.most;
+                    if let Some(Err(e)) = identity.map(|path| kept.save(path)) {
+                        say(&format!("its limits are not kept: {e}"));
+                    }
+                }
+            } else {
                 say(
                     "this machine changed since it registered: runix agent register updates what the server knows of it",
                 );

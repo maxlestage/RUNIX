@@ -505,7 +505,7 @@ pub enum Network {
 
 impl Network {
     /// As a workflow names it, when it cuts a job from its machine: such a job reaches no
-    /// service either.
+    /// service either, but from a Mac itself.
     pub fn cut(self) -> Option<&'static str> {
         match self {
             Network::None => Some("none"),

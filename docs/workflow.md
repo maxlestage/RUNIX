@@ -393,7 +393,8 @@ even when `allow` names it. Without `allow`, `restricted` is no network at all.
 
 A job with `network: none` or `restricted` cannot have [`services`](#services): they are
 reached through a network, and its own is cut. Such a workflow is refused when it is
-checked (`runix validate`, a run, a submission).
+checked (`runix validate`, a run, a submission). A job on a Mac itself (`runner: macos`,
+no `container`) may: it keeps the loopback of its machine, where they are published.
 
 The way out is a proxy of the job, that listens on its loopback, given to its steps in
 `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` (and in lowercase), with `NO_PROXY` for the
@@ -450,22 +451,23 @@ daemon gives by default:
   steps is its log.
 
 Its steps run as the user of its image. When that is not root, the workspace is given to
-that user, with each `checkout`.
+that user, with each `checkout` (by the `chown` of the image; the log says when it
+cannot).
 
 A container still shares the kernel of the machine, and what the machine listens on for
 its own network is within its reach unless its `network` is `none` or `restricted`.
 
 ### Services
 
-The services of a job start, on a network of their own, before its first step, and
-its steps start once each one is ready: its `ready` command succeeds in it or, without
-one, it runs and its ports accept connections. A service that stops or is not ready in
-time fails the job before its steps, with the last lines it wrote. Whatever the steps
-do, the services and their network are removed afterwards. Their disk is not limited: the
-`disk` of the job counts what the job writes, not what they do. A job whose `network` is
-`none` or `restricted` cannot have any; one that a policy of its server cuts from the
-network fails before its steps in a container, and on the machine runs without reaching
-them: its log says so.
+The services of a job start, on a network of their own, before its first step, and its
+steps start once each one is ready: its `ready` command succeeds in it or, without one,
+it runs and its ports accept connections. A service that stops or is not ready in time
+fails the job before its steps, with the last lines it wrote. Whatever the steps do, the
+services and their network are removed afterwards. Their disk is not limited: the `disk`
+of the job counts what the job writes, not what they do. A job whose `network` is `none`
+or `restricted` cannot have any (but on a Mac itself); one that a policy of its server
+cuts from the network fails before its steps in a container, and on the machine runs
+without reaching them: its log says so.
 
 The steps reach each one through `RUNIX_SERVICE_{NAME}_HOST`,
 `RUNIX_SERVICE_{NAME}_PORT` (its first port) and `RUNIX_SERVICE_{NAME}_PORT_{PORT}`: on

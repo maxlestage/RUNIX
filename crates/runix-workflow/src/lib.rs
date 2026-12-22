@@ -282,6 +282,17 @@ pub const ACTIONS: [&str; 1] = ["checkout"];
 /// The largest number of jobs one matrix may produce.
 pub const MAX_MATRIX: usize = 256;
 
+/// The system a job runs on, when its `runner` or its `machine` names one.
+fn target_os(job: &model::Job) -> Option<String> {
+    let target = match (&job.runner, &job.machine) {
+        (Some(model::Runner::Label(label)), _) => label.as_str(),
+        (Some(model::Runner::Spec(spec)), _) => spec.os.as_str(),
+        (None, Some(machine)) => machine.os.as_str(),
+        _ => return None,
+    };
+    plan::os_of(target)
+}
+
 fn check(workflow: &Workflow, problems: &mut Vec<String>) {
     if workflow.jobs.is_empty() {
         problems.push("the workflow has no job".to_owned());
@@ -459,20 +470,13 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 say(format!(
                     "shell: a container runs `sh` or `bash`, not `{shell}`"
                 ));
-            } else if matches!(shell.as_str(), "cmd" | "powershell") {
-                let target = match (&job.runner, &job.machine) {
-                    (Some(model::Runner::Label(label)), _) => Some(label.as_str()),
-                    (Some(model::Runner::Spec(spec)), _) => Some(spec.os.as_str()),
-                    (None, Some(machine)) => Some(machine.os.as_str()),
-                    _ => None,
-                };
-                if let Some(os) = target.and_then(plan::os_of)
-                    && os != "windows"
-                {
-                    say(format!(
-                        "shell: `{shell}` is a shell of Windows, not of {os}"
-                    ));
-                }
+            } else if matches!(shell.as_str(), "cmd" | "powershell")
+                && let Some(os) = target_os(job)
+                && os != "windows"
+            {
+                say(format!(
+                    "shell: `{shell}` is a shell of Windows, not of {os}"
+                ));
             }
         }
         if !job.toolchains.is_empty() && job.container.is_some() {
@@ -482,8 +486,10 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
             );
         }
         // Its services are on a network, and its own is cut: a container cannot join
-        // theirs, and what they publish on the machine is out of its reach.
+        // theirs, and what they publish on the machine is out of its reach. But on a Mac,
+        // which leaves a job its loopback.
         if !job.services.is_empty()
+            && (job.container.is_some() || target_os(job).as_deref() != Some("macos"))
             && let Some(network) = job.resources.as_ref().and_then(|r| r.network)
             && let Some(network) = network.cut()
         {
@@ -1006,6 +1012,23 @@ mod services {
                         let e = e.to_string();
                         assert!(refused && e.contains(said), "{e}");
                     }
+                }
+            }
+        }
+        // On a Mac, a job cut from the network keeps the loopback, where its services are
+        // published; a container has only its own.
+        for (container, refused) in [("", false), ("    container: alpine:3\n", true)] {
+            for runner in ["macos", "{ os: macos, arch: arm64 }"] {
+                let text = OK
+                    .replace("runner: linux", &format!("runner: {runner}"))
+                    .replace(
+                        "    services:\n",
+                        &format!("{container}    resources: {{ network: none }}\n    services:\n"),
+                    );
+                assert!(text.contains(runner), "{text}");
+                match crate::parse(&text) {
+                    Ok(_) => assert!(!refused, "{text}"),
+                    Err(e) => assert!(refused && e.to_string().contains(said), "{e}"),
                 }
             }
         }

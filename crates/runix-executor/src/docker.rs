@@ -58,6 +58,10 @@ const NETWORK: &str = "runix-jobs";
 const BETWEEN: &str = "com.docker.network.bridge.enable_icc";
 const MTU: &str = "com.docker.network.driver.mtu";
 
+/// How long the shell of a container has to kill what runs there, before the container
+/// itself is killed.
+const KILL_WAIT: Duration = Duration::from_secs(10);
+
 /// The largest packet of a network of Docker told nothing.
 const USUAL_MTU: u32 = 1500;
 
@@ -182,6 +186,51 @@ fn network() -> Result<Option<String>, String> {
     ];
     // Not made: another job made it meanwhile.
     make_network(NETWORK, &options, &Usual::read()).or_else(|why| there().unwrap_or(Err(why)))
+}
+
+/// What a command of docker says once it ended; stopped when `over` says so. What runs in
+/// a container is what its image, or a step, put there: it may never end.
+fn answer(mut command: Command, over: &dyn Fn() -> bool) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // Read meanwhile: a command nobody reads waits.
+    let read = |from: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(mut from) = from {
+                let _ = from.read_to_end(&mut said);
+            }
+            said
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if over() => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("it did not end in time".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+/// Whether a job is over, its time passed or cancelled: what is done for it ends too.
+fn over(deadline: Option<Instant>, output: &Output) -> bool {
+    output.cancelled() || deadline.is_some_and(|d| Instant::now() >= d)
 }
 
 pub(crate) fn docker() -> Command {
@@ -313,7 +362,7 @@ pub(crate) struct Container {
 
 /// The user and the group the steps of a container run as, when its image names a user
 /// that is not root.
-fn user_of(name: &str) -> Option<String> {
+fn user_of(name: &str, over: &dyn Fn() -> bool) -> Option<String> {
     let out = docker()
         .args(["inspect", "--format", "{{.Config.User}}", name])
         .output()
@@ -321,10 +370,9 @@ fn user_of(name: &str) -> Option<String> {
     if String::from_utf8_lossy(&out.stdout).trim().is_empty() {
         return None;
     }
-    let out = docker()
-        .args(["exec", name, "sh", "-c", "echo $(id -u):$(id -g)"])
-        .output()
-        .ok()?;
+    let mut exec = docker();
+    exec.args(["exec", name, "sh", "-c", "echo $(id -u):$(id -g)"]);
+    let out = answer(exec, over).ok()?;
     let user = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let (uid, gid) = user.split_once(':')?;
     let known = uid.parse::<u32>().is_ok_and(|uid| uid != 0) && gid.parse::<u32>().is_ok();
@@ -333,18 +381,18 @@ fn user_of(name: &str) -> Option<String> {
 
 /// Gives the workspace to `user`: Docker makes it, and copies into it, as root. A link is
 /// given itself, never what it leads to.
-fn give_workspace(name: &str, user: Option<&str>, output: &Output) {
+fn give_workspace(name: &str, user: Option<&str>, deadline: Option<Instant>, output: &Output) {
     let Some(user) = user else {
         return;
     };
-    let given = docker()
+    let mut chown = docker();
+    chown
         .args(["exec", "--user", "0", name])
-        .args(["chown", "-Rh", user, WORKSPACE])
-        .output();
-    let why = match given {
+        .args(["chown", "-Rh", user, WORKSPACE]);
+    let why = match answer(chown, &|| over(deadline, output)) {
         Ok(given) if given.status.success() => return,
         Ok(given) => reason(&given),
-        Err(e) => e.to_string(),
+        Err(e) => e,
     };
     output.line(
         Stream::Runix,
@@ -474,14 +522,13 @@ pub fn written(name: &str) -> Option<u64> {
 }
 
 /// Kills what runs in a container but its first process, which waits for the steps, as
-/// its root; whether it could be: an image, or a step, may leave no `sh` there.
+/// its root; whether it could be: an image, or a step, may leave no `sh` there, or one
+/// that never ends ([`KILL_WAIT`]).
 fn kill_inside(name: &str) -> bool {
-    docker()
-        .args(["exec", "--user", "0", name, "sh", "-c", "kill -9 -1"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut exec = docker();
+    exec.args(["exec", "--user", "0", name, "sh", "-c", "kill -9 -1"]);
+    let began = Instant::now();
+    answer(exec, &|| began.elapsed() >= KILL_WAIT).is_ok_and(|out| out.status.success())
 }
 
 /// Kills a container, with all that runs in it.
@@ -620,6 +667,7 @@ impl Container {
         name: &str,
         resources: Option<&Resources>,
         internal: &[String],
+        deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Container, String> {
         pull(image, output)?;
@@ -705,8 +753,8 @@ impl Container {
                 }
                 DiskWatch::start(name, limit, volumes)
             });
-        let user = user_of(name);
-        give_workspace(name, user.as_deref(), output);
+        let user = user_of(name, &|| over(deadline, output));
+        give_workspace(name, user.as_deref(), deadline, output);
         let hosts = resources
             .filter(|r| r.network == Some(Network::Restricted))
             .and_then(|r| r.hosts.as_ref())
@@ -817,7 +865,12 @@ impl Container {
     }
 
     /// Copies the content of `dir` into the workspace, given to the user of the image.
-    pub(crate) fn copy_in(&self, dir: &Path, output: &Output) -> Result<(), String> {
+    pub(crate) fn copy_in(
+        &self,
+        dir: &Path,
+        deadline: Option<Instant>,
+        output: &Output,
+    ) -> Result<(), String> {
         let copied = docker()
             .arg("cp")
             .arg(format!("{}/.", dir.display()))
@@ -827,7 +880,7 @@ impl Container {
         if !copied.status.success() {
             return Err(reason(&copied));
         }
-        give_workspace(&self.name, self.user.as_deref(), output);
+        give_workspace(&self.name, self.user.as_deref(), deadline, output);
         Ok(())
     }
 

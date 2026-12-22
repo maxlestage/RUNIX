@@ -269,8 +269,22 @@ fn the_limits_of_a_registration_hold_the_agent_run_after_it() {
         "{said}"
     );
 
+    // Registered by a version that did not keep them, then run once more with them, with
+    // the token: kept from then on.
+    let identity = work.join("agent.json");
+    let mut old: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&identity).unwrap()).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("most").is_some());
+    std::fs::write(&identity, old.to_string()).unwrap();
+    let limits = ["--job-memory", "128MB", "--job-cpus", "1"];
+    for (pipeline, more, token) in [(3, &limits[..], true), (4, &[], false)] {
+        let (passed, log, said) = run(pipeline, more, token);
+        assert!(!passed && log.contains("lack of memory"), "{log}");
+        assert!(said.contains("resumed as agent-1"), "{said}");
+    }
+
     // With the token, and without these options: its owner lifted them, for good.
-    for (pipeline, token) in [(3, true), (4, false)] {
+    for (pipeline, token) in [(5, true), (6, false)] {
         let (passed, log, said) = run(pipeline, &[], token);
         assert!(passed && log.contains("it had them"), "{log}");
         assert!(!said.contains("a job gets"), "{said}");

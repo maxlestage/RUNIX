@@ -1446,8 +1446,9 @@ fn run_attempt(
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
     // Cut from the network, by a policy of its server (a workflow that asks for it is
     // refused): a container cannot join its services, and a job on the machine finds
-    // nothing at their address.
+    // nothing at their address, but on a Mac, which leaves it the loopback.
     if !job.services.is_empty()
+        && (job.container.is_some() || !cfg!(target_os = "macos"))
         && let Some(network) = job
             .resources
             .as_ref()
@@ -1496,6 +1497,7 @@ fn run_attempt(
                 &boxed,
                 job.resources.as_ref(),
                 &context.internal,
+                deadline,
                 output,
             ) {
                 Ok(container) => Some(container),
@@ -1703,7 +1705,7 @@ fn run_attempt(
                 let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
                     .and_then(|files| match &container {
-                        Some(c) => c.copy_in(&workdir, output).map(|()| files),
+                        Some(c) => c.copy_in(&workdir, deadline, output).map(|()| files),
                         None => Ok(files),
                     });
                 match copied {
@@ -2186,7 +2188,7 @@ fn debug(
                 }
             }
             match container {
-                Some(c) => c.copy_in(workdir, output),
+                Some(c) => c.copy_in(workdir, deadline, output),
                 None => Ok(()),
             }
         });
