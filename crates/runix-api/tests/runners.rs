@@ -2,7 +2,8 @@
 //!
 //! A machine reserved to acme takes the jobs of acme only; the shared ones take every
 //! job, and a job of another organisation is placed among them alone, whatever the
-//! reserved machine has free. A job no shared machine can take says which are reserved.
+//! reserved machine has free. A job no shared machine can take says how many are reserved,
+//! never which nor to whom.
 //!
 //! A machine paused takes no new job, and the jobs waiting say so; resumed, it takes them
 //! again. A machine revoked is refused (told so), and the job it ran goes back to the
@@ -200,7 +201,7 @@ fn a_runner_reserved_to_an_organisation_takes_its_jobs_only() {
     assert!(acme.next().unwrap().is_none());
     assert_eq!(
         waiting(&server, zero).as_deref(),
-        Some("acme-box: reserved to acme")
+        Some("1 machine is reserved to others")
     );
 
     // A shared machine takes it.
@@ -271,7 +272,7 @@ fn a_runner_reserved_to_a_project_takes_its_jobs_only() {
     assert!(api.next().unwrap().is_none());
     assert_eq!(
         waiting(&server, web).as_deref(),
-        Some("api-box: reserved to tools, acme/api")
+        Some("1 machine is reserved to others")
     );
     // Its project, and its organisation, go to it.
     let mine = submit(&server, "git@github.com:acme/api.git");
@@ -346,7 +347,7 @@ fn a_runner_reserved_to_a_group_of_projects_takes_theirs_only() {
         assert!(mobile.next().unwrap().is_none(), "{other}");
         assert_eq!(
             waiting(&server, id).as_deref(),
-            Some("mobile-box: reserved to acme/mobile/*"),
+            Some("1 machine is reserved to others"),
             "{other}"
         );
     }

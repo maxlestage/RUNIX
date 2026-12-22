@@ -345,7 +345,7 @@ fn a_simulation_leaves_out_the_machines_the_server_would() {
     assert!(s.jobs[0].machines.is_empty(), "{s:#?}");
     assert_eq!(
         s.problems,
-        ["build: no machine of the server can run it (theirs: reserved to acme)"]
+        ["build: no machine of the server can run it (1 machine is reserved to others)"]
     );
 
     // One for all, paused: the same, until it is resumed.
@@ -364,7 +364,9 @@ fn a_simulation_leaves_out_the_machines_the_server_would() {
     turn("pause");
     assert_eq!(
         simulate("other").problems,
-        ["build: no machine of the server can run it (theirs: reserved to acme; shared: paused)"]
+        [
+            "build: no machine of the server can run it (shared: paused; 1 machine is reserved to others)"
+        ]
     );
     turn("resume");
     assert_eq!(

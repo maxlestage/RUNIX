@@ -398,6 +398,14 @@ struct Revoked {
     left: bool,
 }
 
+/// Why an agent takes no job of a project.
+enum Refused {
+    /// It is reserved to others. Whoever reads why a job waits may not know them: neither
+    /// the machine nor whose it is is named.
+    Others,
+    Why(String),
+}
+
 impl Agent {
     /// Lines of its log, in the order they were written (what the agent said comes with
     /// its next heartbeat, after what the server noted since): the oldest go past
@@ -424,27 +432,22 @@ impl Agent {
     }
 
     /// Why it may not take the jobs of `project` (`acme/api`), if it may not: it is
-    /// paused, or reserved to other organisations or projects.
-    fn refusal(&self, project: &str) -> Option<String> {
+    /// reserved to other organisations or projects, does not comply, or is paused.
+    fn refusal(&self, project: &str) -> Option<Refused> {
         let organisation = project.split('/').next().unwrap_or_default();
-        if let Some(why) = &self.noncompliant {
-            Some(format!("{}: not compliant ({why})", self.name))
-        } else if self.paused {
-            Some(format!("{}: paused", self.name))
-        } else if self.reserved()
+        // First: nothing else is said of a machine of others.
+        if self.reserved()
             && !self.organisations.iter().any(|o| o == organisation)
             && (self.projects.is_empty() || !runix_auth::covers(&self.projects, project))
         {
-            Some(format!(
-                "{}: reserved to {}",
-                self.name,
-                self.organisations
-                    .iter()
-                    .chain(&self.projects)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
+            Some(Refused::Others)
+        } else if let Some(why) = &self.noncompliant {
+            Some(Refused::Why(format!(
+                "{}: not compliant ({why})",
+                self.name
+            )))
+        } else if self.paused {
+            Some(Refused::Why(format!("{}: paused", self.name)))
         } else {
             None
         }
@@ -2410,7 +2413,7 @@ impl Inner {
 
 /// [`runix_scheduler::place`] among the machines that may run the jobs of
 /// `organisation` (the slots of `agents`, one each) and are not claimed by a job that goes
-/// `before`: those paused, or reserved to other organisations, are left out, and named
+/// `before`: those paused, or reserved to other organisations, are left out, and said
 /// among the reasons a job cannot be placed; whether one was.
 fn place_for(
     need: &Need,
@@ -2443,14 +2446,21 @@ fn among<'a, 'b>(
     let mut kept = Vec::new();
     let mut serving = Vec::new();
     let mut others = Vec::new();
+    let mut of_others = 0;
     for (slot, &agent) in slots.iter().zip(agents) {
         match agent.refusal(organisation) {
             None => {
                 kept.push(slot.clone());
                 serving.push(agent);
             }
-            Some(why) => others.push(why),
+            Some(Refused::Why(why)) => others.push(why),
+            Some(Refused::Others) => of_others += 1,
         }
+    }
+    match of_others {
+        0 => {}
+        1 => others.push("1 machine is reserved to others".into()),
+        n => others.push(format!("{n} machines are reserved to others")),
     }
     (kept, serving, others)
 }
