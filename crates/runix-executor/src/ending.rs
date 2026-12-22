@@ -170,11 +170,15 @@ mod tests {
                 continue;
             };
             let began = Instant::now();
+            let mut looks = 0;
             while child.try_wait().unwrap().is_none() {
                 ending.wait(Duration::from_secs(20));
+                looks += 1;
             }
             let took = began.elapsed();
             assert!(took < Duration::from_secs(10), "way {way}: {took:?}");
+            // Told, not looked for every [`BLIND`].
+            assert!(looks <= 3, "way {way}: {looks} looks");
         }
     }
 

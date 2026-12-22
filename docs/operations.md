@@ -483,8 +483,15 @@ there is a job for the agent, or after 20 seconds without one, and it asks again
 does not wait for an agent that is idle. That is one more connection an agent on the
 server (count two, with that of its heartbeats, against its limit of open files,
 `LimitNOFILE` in a unit of systemd). A proxy in front of the server must let a request say
-nothing for that long; when one cuts it sooner, the agent says so and waits half as long
-as it could. An agent or a server older than this asks, or is asked, every second.
+nothing for that long; when one cuts two in a row sooner, the agent says so and its
+requests wait half as long as they could for an hour. An agent or a server older than this
+asks, or is asked, every second.
+
+An agent starts a job once the server knows that it has it: one whose network is lost just
+as it is given a job does not run it beside another agent. The lines of a job that prints
+faster than they are sent keep neither the other jobs of the agent nor its cancellation
+waiting; above 500,000 lines not sent yet (a server away for long, a command that prints
+without end), the job is slowed rather than its lines filling the memory of the machine.
 
 `--capacity` is the most jobs an agent runs at once. Within it, a job that asks for
 `resources` is given only what is free: what each running job asked for is held until it

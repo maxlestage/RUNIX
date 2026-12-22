@@ -412,7 +412,8 @@ pub struct Renewed {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {
     /// How many seconds it accepts to wait for one, answered at once when a job becomes
-    /// ready for it. 0, or an agent of before, which says nothing: it does not wait. A
+    /// ready for it. Such an agent says in a heartbeat that it has the job before it
+    /// starts it: one never said is given to another. 0, or an agent of before, which says nothing: it does not wait. A
     /// server of before answers at once too.
     #[serde(default)]
     pub wait: u64,

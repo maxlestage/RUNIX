@@ -680,8 +680,9 @@ struct Job {
     received: u64,
     /// Its agent said it runs it (this attempt): it has it, whatever it printed.
     taken: bool,
-    /// Handed to a request that waited for it (this attempt): its agent may be gone.
-    waited: bool,
+    /// Handed to an agent whose requests wait (this attempt), which may be gone since:
+    /// such an agent says that it has a job before it starts it.
+    confirms: bool,
     /// Lines typed in its shell (a job run to be debugged) its agent has not taken yet,
     /// and whether nothing more will be.
     typed: Vec<String>,
@@ -1320,7 +1321,7 @@ async fn open_with(
                 no_room_since: None,
                 received: row.received,
                 taken: false,
-                waited: false,
+                confirms: false,
                 queued: row.queued_at.map(from_millis),
                 started: row.started_at.map(from_millis),
                 ended: row.ended_at.map(from_millis),
@@ -2302,8 +2303,7 @@ impl Inner {
         }
         let agent = &mut self.agents[i];
         agent.last_seen = Instant::now();
-        self.news |= agent.stopped || !agent.online;
-        agent.stopped = false;
+        self.news |= !agent.online;
         if !agent.online {
             agent.note("back online");
         }
@@ -2421,10 +2421,10 @@ impl Inner {
             }
         }
         for (task, name) in lost {
-            let waited = self
+            let confirms = self
                 .pipeline(task.pipeline)
-                .is_some_and(|p| p.jobs[task.job].waited);
-            if waited
+                .is_some_and(|p| p.jobs[task.job].confirms);
+            if confirms
                 && self.never_started(
                     task,
                     format!(
@@ -3028,6 +3028,8 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         inner.heard_from(i);
         let inner = &mut *inner;
         let agent = &mut inner.agents[i];
+        // Started again: it takes jobs, whatever it said before.
+        inner.news |= std::mem::take(&mut agent.stopped);
         agent.name = row.name;
         agent.secret = row.secret;
         agent.previous = row.previous;
@@ -3159,8 +3161,10 @@ async fn heartbeat(
                 at: line.at.or_else(|| Some(protocol::now_millis())),
                 ..line
             }));
+            // It takes no job any more: the request it left waiting is answered, and the
+            // jobs that would have gone to it go to the others.
+            inner.news |= inner.agents[me].stopped != beat.stopping;
             inner.agents[me].stopped = beat.stopping;
-            // It takes no job any more: the request it left waiting is answered.
             if beat.stopping {
                 server.waits.end(inner.agents[me].seq);
             }
@@ -3243,7 +3247,6 @@ async fn hand_out(
 ) -> Option<Response> {
     let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
-    let waited = ask.is_some();
     let me = match ask {
         None => {
             inner.sweep(server.config.offline_after);
@@ -3253,6 +3256,8 @@ async fn hand_out(
                 Err(refusal) => return Some(refusal.into_response()),
             };
             inner.comply(&server.rules());
+            // It asks for a job: it does not stop, whatever it said before.
+            inner.news |= std::mem::take(&mut inner.agents[me].stopped);
             *ask = Some(server.waits.ask(inner.agents[me].seq, waits));
             me
         }
@@ -3454,7 +3459,7 @@ async fn hand_out(
                     job.attempts += 1;
                     job.received = 0;
                     job.taken = false;
-                    job.waited = waited;
+                    job.confirms = waits;
                     job.started = Some(SystemTime::now());
                     if let Ok(mut m) = server.metrics.lock() {
                         m.placements += 1;

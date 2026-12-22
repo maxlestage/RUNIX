@@ -93,6 +93,10 @@ pub(crate) struct Ask {
 impl Waits {
     /// Something changed: whether a job is ready for an agent that waits is looked at.
     pub(crate) fn look(&self) {
+        // Nobody waits: a request that comes later sees what changed by itself.
+        if self.waiting.lock().is_ok_and(|w| w.is_empty()) {
+            return;
+        }
         self.changed.notify_one();
     }
 

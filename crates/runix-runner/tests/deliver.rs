@@ -440,7 +440,8 @@ fn a_server_that_does_not_make_requests_wait_is_not_asked_without_end() {
 }
 
 /// A proxy that lets no request say nothing for long: the agent waits less, says so, and
-/// has its jobs; the server is not taken to be away.
+/// has its jobs; the server is not taken to be away. One cut alone changes nothing: the
+/// server may have started again.
 #[test]
 fn a_request_a_proxy_cuts_waits_less_the_next_time() {
     let dir = folder("proxy");
@@ -458,13 +459,18 @@ fn a_request_a_proxy_cuts_waits_less_the_next_time() {
     let (ended, said) = work(&server, &dir, |_| !server.when(&finished("ok")).is_empty());
     ended.unwrap();
     let asked = waits(&server);
-    assert_eq!(asked[..2], [runix_runner::WAIT.as_secs(), 1], "{said:?}");
-    assert!(asked[2..].iter().all(|w| *w == 1), "{asked:?}");
+    let whole = runix_runner::WAIT.as_secs();
+    assert_eq!(asked[..3], [whole, whole, 1], "{said:?}");
+    assert!(asked[3..].iter().all(|w| *w == 1), "{asked:?}");
     assert!(
-        said.iter().any(|l| l.contains("was cut after 2 s")),
+        said.iter()
+            .any(|l| l.contains("are cut after 2 s") && l.contains("504")),
         "{said:?}"
     );
-    assert!(!said.iter().any(|l| l.contains("unreachable")), "{said:?}");
+    assert!(
+        !said.iter().any(|l| l.contains("unreachable")),
+        "{asked:?} {said:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -525,5 +531,104 @@ fn lines_sent_again_keep_their_place_before_those_printed_since() {
     for (n, line) in kept.iter().enumerate() {
         assert_eq!(*line, format!("line {n}"));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A job is not started before the server knows that this agent has it: were the network
+/// lost right then, the server gives it to another agent, and it would run twice.
+#[test]
+fn a_job_is_started_once_the_server_knows_this_agent_has_it() {
+    let dir = folder("confirmed");
+    let jobs = Mutex::new(vec!["gone", "job"]);
+    let tries: Arc<Mutex<Vec<String>>> = Arc::default();
+    let refused = AtomicBool::new(false);
+    let server = {
+        let tries = tries.clone();
+        serve(Arc::new(move |path: &str, body: &[u8]| {
+            if path == protocol::HEARTBEAT {
+                let beat: protocol::Heartbeat = serde_json::from_slice(body).unwrap();
+                let has = |name: &str| beat.running.iter().any(|t| t.pipeline == name.len() as u64);
+                // Given to another agent before this one said that it has it.
+                if has("gone") {
+                    tries.lock().unwrap().push("gone".into());
+                    let lost = serde_json::json!({ "cancel": [], "lost": beat.running });
+                    return (200, lost.to_string());
+                }
+                // Not heard the first time.
+                if has("job") && !refused.swap(true, Ordering::Relaxed) {
+                    tries.lock().unwrap().push("unheard".into());
+                    return (503, String::new());
+                }
+                if has("job") {
+                    tries.lock().unwrap().push("heard".into());
+                }
+            }
+            usual(path, &jobs)
+        }))
+    };
+    let runs: Play = {
+        let (usual, tries) = (play(), tries.clone());
+        Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
+            let id = &assignment.job.id;
+            tries.lock().unwrap().push(format!("{id} runs"));
+            usual(assignment, dir, keep, lines, cancel, input, client)
+        })
+    };
+    let (ended, said) = work_with(&server, &dir, runs, |_| {
+        !server.when(&finished("job")).is_empty()
+    });
+    ended.unwrap();
+    let tries = tries.lock().unwrap();
+    assert_eq!(
+        tries[..4],
+        ["gone", "unheard", "heard", "job runs"],
+        "{said:?}"
+    );
+    assert!(!tries.contains(&"gone runs".to_owned()), "{tries:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A job that prints faster than its lines are sent: the agent goes on seeing to the rest,
+/// and stops it when it is cancelled.
+#[test]
+fn a_job_that_prints_without_end_is_cancelled_all_the_same() {
+    let dir = folder("endless");
+    let jobs = Mutex::new(vec!["endless"]);
+    let task = Task {
+        pipeline: 7,
+        job: 0,
+    };
+    let server = serve(Arc::new(move |path: &str, body: &[u8]| {
+        if path == protocol::HEARTBEAT {
+            let beat: protocol::Heartbeat = serde_json::from_slice(body).unwrap();
+            let printed = beat.running.contains(&task);
+            let cancel = if printed { vec![task] } else { Vec::new() };
+            return (200, serde_json::json!({ "cancel": cancel }).to_string());
+        }
+        if path.starts_with(&protocol::lines(task)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        usual(path, &jobs)
+    }));
+    let endless: Play = {
+        let usual = play();
+        Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
+            let began = Instant::now();
+            // Without end, were it not for the test.
+            while !cancel.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(40) {
+                let line = protocol::Line::now(runix_executor::Stream::Stdout, "y");
+                lines.lock().unwrap().extend(vec![line; 200]);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(cancel.load(Ordering::Relaxed), "never cancelled");
+            usual(assignment, dir, keep, lines, cancel, input, client)
+        })
+    };
+    let (ended, said) = work_with(&server, &dir, endless, |said| {
+        said.iter().any(|l| l.contains("cancelled, stopping it"))
+            && !server.when(&finished("endless")).is_empty()
+    });
+    ended.unwrap();
+    assert!(!said.iter().any(|l| l.contains("panicked")), "{said:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -536,6 +536,51 @@ fn a_job_given_to_a_machine_that_died_as_it_waited_goes_to_another() {
     );
 }
 
+/// The same, once the agent said that it has the job: it may have run some of it, and it
+/// is not run a second time unless its `retry` says so.
+#[test]
+fn a_job_its_agent_said_it_has_is_not_run_twice() {
+    let server = start("confirmed", Duration::from_secs(3));
+    let quiet = client(&server, "quiet", 1);
+    let waiting = wait(&quiet);
+    let id = submit(&server, &job("a", ""));
+    let given = waiting.job("submitted");
+    quiet.heartbeat(vec![given.task], None).unwrap();
+    let other = client(&server, "other", 1);
+    let began = Instant::now();
+    while view(&server, id).outcome.is_none() {
+        assert!(began.elapsed() < Duration::from_secs(30));
+        assert!(other.next().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    match &view(&server, id).jobs[0].state {
+        JobState::Done(Status::Unavailable(why)) => {
+            assert!(why.contains("stopped answering"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An agent that stops goes on with its jobs, and says so again and again: no job waits
+/// for it meanwhile, though it has less to do than the others.
+#[test]
+fn no_job_waits_for_an_agent_that_stops_while_it_still_works() {
+    let server = start("leaving", LONG);
+    let leaving = client(&server, "leaving", 4);
+    let staying = client(&server, "staying", 4);
+    submit(&server, &(job("a", "") + &job("b", "") + &job("c", "")));
+    let a = leaving.next().unwrap().expect("a job");
+    for _ in 0..2 {
+        staying.next().unwrap().expect("a job");
+    }
+    leaving.stopping().unwrap();
+    let line = protocol::Line::now(runix_executor::Stream::Stdout, "still there");
+    leaving.lines(a.task, &[line]).unwrap();
+    let waiting = wait(&staying);
+    submit(&server, &job("d", ""));
+    assert_eq!(waiting.job("not left to the one that stops").job.id, "d");
+}
+
 /// A Git repository with one commit.
 fn repository(name: &str) -> Source {
     let dir = temp(name);

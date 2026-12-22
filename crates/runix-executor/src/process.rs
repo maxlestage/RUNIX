@@ -700,21 +700,26 @@ fn reap(
 mod tests {
     use super::*;
 
-    /// Its end seen at the next look, no command would take less than that.
+    /// Its end seen at the next look, no command that still ran at the first would take less
+    /// than the time between them.
     #[cfg(unix)]
     #[test]
     fn a_command_is_over_when_it_ends_not_at_the_next_look() {
-        let fastest = (0..100)
-            .map(|_| {
-                let mut child = Command::new("true").spawn().unwrap();
+        let fastest = (0..200)
+            .filter_map(|_| {
+                let mut child = Command::new("sleep").arg("0.002").spawn().unwrap();
+                let still = AtomicBool::new(false);
                 let began = Instant::now();
-                let (end, consumed) = wait(&mut child, None, &|| false);
+                let (end, consumed) = wait(&mut child, None, &|| {
+                    still.store(true, Ordering::Relaxed);
+                    false
+                });
                 assert!(matches!(end, End::Exited(0)));
                 assert!(consumed.is_some_and(|(_, memory)| memory > 0));
-                began.elapsed()
+                still.load(Ordering::Relaxed).then(|| began.elapsed())
             })
             .min();
-        assert!(fastest < Some(LOOK * 3 / 4), "{fastest:?}");
+        assert!(fastest.is_some_and(|f| f < LOOK * 3 / 4), "{fastest:?}");
     }
 
     #[test]
