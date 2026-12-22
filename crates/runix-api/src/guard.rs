@@ -67,6 +67,11 @@ impl Limits {
 #[derive(Clone)]
 pub(crate) struct Object(pub(crate) String);
 
+/// Who did it, as its handler tells the audit trail when the credential was in the body
+/// of the request: `token:build-machines`.
+#[derive(Clone)]
+pub(crate) struct Actor(pub(crate) String);
+
 /// More the audit trail keeps of a request than what it was: each action on its object,
 /// by the same actor (a change of the workflow a pipeline was made of).
 #[derive(Clone)]
@@ -430,6 +435,20 @@ pub(crate) async fn limited(
     response
 }
 
+/// Who holds this token, without any secret.
+pub(crate) fn holder(server: &crate::Server, token: &str) -> String {
+    match server.identity(token) {
+        // A token the server started with: told apart by the start of its SHA-256.
+        Some(who) if who.name == runix_auth::SERVER => {
+            let sha = crate::hash(token);
+            let hex: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
+            format!("token:{hex}")
+        }
+        Some(who) => format!("token:{}", who.name),
+        None => "unknown credentials".into(),
+    }
+}
+
 /// Who sent the request, without any secret.
 async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> String {
     let session = || async {
@@ -446,16 +465,7 @@ async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> Stri
         return who;
     }
     if let Some(token) = crate::bearer(headers) {
-        return match server.identity(&token) {
-            // A token the server started with: told apart by the start of its SHA-256.
-            Some(who) if who.name == runix_auth::SERVER => {
-                let sha = crate::hash(&token);
-                let hex: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
-                format!("token:{hex}")
-            }
-            Some(who) => format!("token:{}", who.name),
-            None => "unknown credentials".into(),
-        };
+        return holder(server, &token);
     }
     if route == "/api/v1/hooks/git" {
         return "webhook".into();
@@ -517,9 +527,14 @@ async fn project(
 }
 
 /// The routes of the agents about their jobs: kept only for what their handler says
-/// the agent did ([`AgentActions`]).
+/// the agent did ([`AgentActions`]). The others under `/api/v1/agents/` are what people do
+/// to an agent.
 fn agent_traffic(route: &str) -> bool {
-    route.starts_with("/api/v1/agents/") && route != protocol::REGISTER
+    matches!(
+        route,
+        protocol::RENEW | protocol::LEAVE | protocol::HEARTBEAT
+    ) || route.starts_with("/api/v1/agents/jobs/")
+        || route.starts_with("/api/v1/agents/blobs/")
 }
 
 /// Every action, into the audit trail.
@@ -594,9 +609,12 @@ async fn act(
     ip: String,
 ) -> Response {
     let method = request.method().clone();
-    let who = actor(&server, request.headers(), &route).await;
+    let mut who = actor(&server, request.headers(), &route).await;
     let origin = origin(&who, &route, request.headers());
     let response = next.run(request).await;
+    if let Some(Actor(said)) = response.extensions().get::<Actor>() {
+        who.clone_from(said);
+    }
     let (mut action, mut object) = describe(&method, &route, &path);
     // The answer of a request done before, given again: not done a second time.
     if response
@@ -878,6 +896,29 @@ mod audit_tests {
             d(Method::PATCH, "/api/v1/new", "/api/v1/new"),
             ("patch /api/v1/new".into(), None)
         );
+    }
+
+    #[test]
+    fn what_is_done_to_an_agent_is_kept_and_not_its_own_traffic() {
+        for route in [
+            protocol::REGISTER,
+            "/api/v1/agents/{agent}",
+            "/api/v1/agents/{agent}/pause",
+            "/api/v1/agents/{agent}/resume",
+        ] {
+            assert!(!agent_traffic(route), "{route}");
+        }
+        for route in [
+            protocol::RENEW,
+            protocol::LEAVE,
+            protocol::HEARTBEAT,
+            protocol::NEXT,
+            protocol::BLOBS_MISSING,
+            "/api/v1/agents/blobs/{sha256}",
+            "/api/v1/agents/jobs/{pipeline}/{job}/finish",
+        ] {
+            assert!(agent_traffic(route), "{route}");
+        }
     }
 
     #[test]

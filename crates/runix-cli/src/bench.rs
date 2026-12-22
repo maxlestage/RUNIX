@@ -236,6 +236,7 @@ fn register(
             capacity: 4,
             organisations: Vec::new(),
             profile: machine(i),
+            secret: None,
         });
         latencies.push(t.elapsed());
         match done {

@@ -144,6 +144,7 @@ fn signing_in_then_following_a_pipeline_down_to_its_log() {
             capacity: 1,
             organisations: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let submitted = browser()
@@ -235,6 +236,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     // Its machine: 4 GB, 1 GB of it still free.
@@ -348,6 +350,7 @@ fn the_pipeline_page_draws_its_jobs_as_a_graph() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let workflow = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n  lint:\n    runner: linux\n    allow_failure: true\n    steps:\n      - run: lint\n  test:\n    runner: linux\n    needs: [build]\n    steps:\n      - run: make test\n  a-deployment-with-a-very-long-name:\n    runner: linux\n    needs: [test, lint]\n    steps:\n      - run: deploy\n";
@@ -432,6 +435,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -645,6 +649,7 @@ fn a_failed_job_runs_again_from_its_page() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -733,6 +738,7 @@ fn the_page_of_a_job_shows_its_history() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let submit = |workflow: &str, branch: &str| {
@@ -907,6 +913,7 @@ fn the_page_of_a_job_shows_what_it_consumed() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -998,6 +1005,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1118,6 +1126,7 @@ fn each_line_of_a_log_says_when_it_was_written() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1215,6 +1224,7 @@ fn the_lines_of_a_log_have_a_level_to_show_or_keep() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1347,6 +1357,7 @@ fn a_structured_log_is_read_and_given_as_structured_data() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1486,6 +1497,7 @@ fn an_agent_has_a_page_with_its_log() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     agent
@@ -1583,6 +1595,7 @@ fn the_log_of_a_pipeline_is_the_lines_of_its_jobs_as_they_were_written() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1723,6 +1736,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let submit = |runner: &str| {
@@ -2090,6 +2104,7 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()

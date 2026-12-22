@@ -193,6 +193,7 @@ fn reports_sent_again_are_received_once() {
                 simulators: Vec::new(),
                 pools: runix_runner_agent::pools("linux", |n| n == "git"),
             },
+            secret: None,
         })
         .unwrap();
     let source = Source {

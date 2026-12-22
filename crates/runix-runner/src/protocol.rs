@@ -374,7 +374,15 @@ pub struct Register {
     /// `organisations`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// The secret of the agent it is already, when it registers again: that agent is
+    /// updated (its id, paused or not, its history stay). None: a new agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
+
+/// What the server says (403) of an agent whose requests come with another certificate
+/// than its own: with its token, it registers again, for the one it has now.
+pub const BOUND: &str = "is bound to the certificate it registered with";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Registered {

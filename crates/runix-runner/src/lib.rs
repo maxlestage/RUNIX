@@ -1135,14 +1135,36 @@ impl Identity {
         }
         runix_cache::sha256(what.to_string().as_bytes())
     }
+
+    /// The identity in a file, when it is of one of `servers` (separated by commas): its
+    /// secret goes to no other.
+    pub fn of(path: &Path, servers: &str) -> Option<Identity> {
+        Identity::load(path).filter(|kept| {
+            servers
+                .split(',')
+                .any(|s| s.trim().trim_end_matches('/') == kept.server.trim_end_matches('/'))
+        })
+    }
 }
 
 /// Registers this machine with the server of `config` and keeps its identity in
-/// `path`: `runix agent register`.
+/// `path`: `runix agent register`. Registered with it already, it is the same agent, as
+/// it is now.
 pub fn register_kept(config: &Config, profile: &Profile, path: &Path) -> Result<Identity, Error> {
-    let register = registration(config, profile);
+    let mut register = registration(config, profile);
+    register.secret = Identity::of(path, &config.server).map(|kept| kept.secret);
     let mut client = Client::new(&config.server);
-    let registered = client.register(&register)?;
+    // The nodes on standby do not register: the next one, once each.
+    let mut others = client.servers.len().saturating_sub(1);
+    let registered = loop {
+        match register_as(&mut client, &register, Some(path)) {
+            Err(Error::Unreachable(_)) if others > 0 => {
+                client.next_server();
+                others -= 1;
+            }
+            other => break other?,
+        }
+    };
     let identity = Identity {
         server: client.server().to_owned(),
         agent: registered.agent,
@@ -1167,7 +1189,23 @@ fn registration(config: &Config, profile: &Profile) -> Register {
         profile: profile.clone(),
         organisations: config.organisations.clone(),
         projects: config.projects.clone(),
+        secret: None,
     }
+}
+
+/// Registers; for the machine of an agent revoked, the refusal says which file (`identity`)
+/// makes it that agent.
+fn register_as(
+    client: &mut Client,
+    register: &Register,
+    identity: Option<&Path>,
+) -> Result<Registered, Error> {
+    client.register(register).map_err(|e| match (e, identity) {
+        (Error::Refused(403, why), Some(path)) if why.contains(IDENTITY) => {
+            Error::Refused(403, format!("{why} ({})", path.display()))
+        }
+        (e, _) => e,
+    })
 }
 
 /// [`serve`], as the agent of the identity kept in `identity`: see [`serve_as`].
@@ -1218,7 +1256,8 @@ pub fn serve_once_with(
 /// [`serve_with`], as the agent of an identity kept in `identity` when there is one
 /// (registered with `runix agent register`, or by an earlier run): resumed without
 /// registering, unless what it is changed or the server no longer knows it, and then
-/// registered again with the token of `config`, if it has one. Its new identity is kept.
+/// registered again with the token of `config`, if it has one: still the same agent, when
+/// the server knows it. Its new identity is kept.
 pub fn serve_as(
     config: &Config,
     profile: &Profile,
@@ -1254,7 +1293,7 @@ fn serve_agent(
     };
     let say: &dyn Fn(&str) = &say;
     let mut client = Client::new(&config.server);
-    let register = registration(config, profile);
+    let mut register = registration(config, profile);
     let fingerprint = Identity::fingerprint(&register);
     // Its identity is kept again whenever it registers or renews its secret: whether
     // it is.
@@ -1286,12 +1325,9 @@ fn serve_agent(
     };
     // When its secret is to be renewed next: none, never.
     let mut renew_at: Option<Instant> = None;
-    let known = identity.and_then(Identity::load).filter(|kept| {
-        config
-            .server
-            .split(',')
-            .any(|s| s.trim().trim_end_matches('/') == kept.server.trim_end_matches('/'))
-    });
+    let known = identity.and_then(|path| Identity::of(path, &config.server));
+    // Registering again, it is the agent it was: paused or not, its history.
+    register.secret = known.as_ref().map(|kept| kept.secret.clone());
     let resumed = match known {
         Some(mut kept) if kept.registered_as == fingerprint || config.token.is_empty() => {
             if kept.registered_as == fingerprint {
@@ -1344,7 +1380,7 @@ fn serve_agent(
         if let Some(r) = &resumed {
             break r.clone();
         }
-        match client.register(&register) {
+        match register_as(&mut client, &register, identity) {
             Ok(r) => {
                 keep(&client, &r);
                 break r;
@@ -1781,21 +1817,34 @@ fn serve_agent(
                     pause(limit, &delivering);
                 }
             }
-            Err(Error::Unknown) => {
+            Err(e)
+                if matches!(e, Error::Unknown)
+                    || (!config.token.is_empty() && another_certificate(&e)) =>
+            {
                 // The server forgot this agent: register again. The jobs it was running
                 // were given back to the queue by the server; they are reported anyway.
+                // Or its certificate was renewed since it registered: the same agent, with
+                // the one it has now.
                 if config.token.is_empty() {
                     return Err(Error::Refused(
                         401,
                         "the server does not know this agent any more, and it has no registration token: runix agent register again".into(),
                     ));
                 }
-                say("the server does not know this agent any more: registering again");
-                client.secret = None;
+                let secret = client.secret.take();
+                if matches!(e, Error::Unknown) {
+                    say("the server does not know this agent any more: registering again");
+                    register.secret = None;
+                } else {
+                    say(
+                        "its certificate is another than when it registered: registering again with it",
+                    );
+                    register.secret = secret;
+                }
                 // Its jobs go on while the server does not answer.
                 let mut wait = config.poll.max(Duration::from_millis(200));
                 registered = loop {
-                    match client.register(&register) {
+                    match register_as(&mut client, &register, identity) {
                         Ok(registered) => break registered,
                         Err(e @ Error::Unreachable(_)) => {
                             if stop.load(Ordering::Relaxed) && running.is_empty() {
@@ -1851,6 +1900,11 @@ fn serve_agent(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The server refuses this agent for its certificate, not the one it registered with.
+fn another_certificate(e: &Error) -> bool {
+    matches!(e, Error::Refused(403, why) if why.contains(protocol::BOUND))
 }
 
 /// When a secret got now is to be renewed: never for 0.

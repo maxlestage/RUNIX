@@ -463,6 +463,37 @@ impl Agent {
         self.paused || self.noncompliant.is_some() || self.reserved()
     }
 
+    /// As it was just written: online, seen now (one that does not come back is lost
+    /// after the usual delay), running nothing known yet.
+    fn kept(row: AgentRow) -> Agent {
+        Agent {
+            id: row.id,
+            name: row.name,
+            secret: row.secret,
+            previous: row.previous,
+            renewed_at: row.renewed_at,
+            certificate: row.certificate,
+            profile: row.profile,
+            capacity: row.capacity,
+            running: Vec::new(),
+            unseen: Default::default(),
+            last_seen: Instant::now(),
+            stopped: false,
+            online: true,
+            stored: true,
+            organisations: row.organisations,
+            projects: row.projects,
+            seq: row.seq,
+            paused: row.paused,
+            noncompliant: None,
+            machine: None,
+            measured_until: None,
+            log: std::collections::VecDeque::new(),
+            online_since: Some(epoch_millis(SystemTime::now())),
+            presence: row.presence,
+        }
+    }
+
     fn row(&self) -> AgentRow {
         AgentRow {
             projects: self.projects.clone(),
@@ -952,7 +983,6 @@ async fn open_with(
         make_room_after: config.policy.make_room_after,
         ..Inner::default()
     };
-    let now = Instant::now();
     for row in db.agents().await? {
         inner.registered = inner.registered.max(row.seq);
         if row.revoked_at.is_some() {
@@ -964,37 +994,9 @@ async fn open_with(
             });
             continue;
         }
-        inner.agents.push(Agent {
-            id: row.id,
-            name: row.name,
-            secret: row.secret,
-            previous: row.previous,
-            renewed_at: row.renewed_at,
-            certificate: row.certificate,
-            profile: row.profile,
-            capacity: row.capacity,
-            running: Vec::new(),
-            unseen: Default::default(),
-            // Seen now: an agent that does not come back is lost after the usual delay.
-            last_seen: now,
-            stopped: false,
-            online: true,
-            stored: true,
-            organisations: row.organisations,
-            projects: row.projects,
-            seq: row.seq,
-            paused: row.paused,
-            noncompliant: None,
-            machine: None,
-            measured_until: None,
-            log: std::collections::VecDeque::new(),
-            // Online from now, as it is taken to be.
-            online_since: Some(epoch_millis(SystemTime::now())),
-            presence: row.presence,
-        });
-        if let Some(agent) = inner.agents.last_mut() {
-            agent.note("known from the database by a server that started again");
-        }
+        let mut agent = Agent::kept(row);
+        agent.note("known from the database by a server that started again");
+        inner.agents.push(agent);
     }
     inner.secrets = db.secrets().await?;
     inner.releases = db.releases().await?;
@@ -2037,14 +2039,40 @@ impl Server {
 }
 
 impl Inner {
+    /// The agent of that secret (its SHA-256), the one it renewed included.
+    fn holding(&self, secret: &[u8; 32]) -> Option<usize> {
+        self.agents
+            .iter()
+            .position(|a| same(&a.secret, secret) || a.previous.is_some_and(|p| same(&p, secret)))
+    }
+
+    /// The agent revoked that had that secret.
+    fn revoked_with(&self, secret: &[u8; 32]) -> Option<&Revoked> {
+        self.revoked
+            .iter()
+            .find(|r| same(&r.secret, secret) || r.previous.is_some_and(|p| same(&p, secret)))
+    }
+
+    /// The agent is heard from now.
+    fn heard_from(&mut self, i: usize) {
+        // A machine cut off by a fault of the lab: nothing it says is heard.
+        if self.unheard(i) {
+            return;
+        }
+        let agent = &mut self.agents[i];
+        agent.last_seen = Instant::now();
+        agent.stopped = false;
+        if !agent.online {
+            agent.note("back online");
+            agent.online_since = Some(epoch_millis(SystemTime::now()));
+        }
+        agent.online = true;
+    }
+
     /// The agent that sent the request; it is seen now.
     fn agent(&mut self, headers: &HeaderMap) -> Result<usize, Refusal> {
         let secret = bearer(headers).map(|s| hash(&s));
-        let found = secret.and_then(|s| {
-            self.agents
-                .iter()
-                .position(|a| same(&a.secret, &s) || a.previous.is_some_and(|p| same(&p, &s)))
-        });
+        let found = secret.and_then(|s| self.holding(&s));
         match found {
             // Bound to a certificate: it comes with that one, or not at all (its secret
             // alone, taken, is not enough).
@@ -2055,8 +2083,9 @@ impl Inner {
                 Err(refuse(
                     StatusCode::FORBIDDEN,
                     format!(
-                        "the agent {} is bound to the certificate it registered with: this request comes with another, or none",
-                        self.agents[i].name
+                        "the agent {} {}: this request comes with another, or none",
+                        self.agents[i].name,
+                        protocol::BOUND
                     ),
                 ))
             }
@@ -2069,24 +2098,11 @@ impl Inner {
                     self.agents[i].previous = None;
                     self.agents[i].stored = false;
                 }
-                // A machine cut off by a fault of the lab: nothing it says is heard.
-                if !self.unheard(i) {
-                    self.agents[i].last_seen = Instant::now();
-                    self.agents[i].stopped = false;
-                    if !self.agents[i].online {
-                        self.agents[i].note("back online");
-                        self.agents[i].online_since = Some(epoch_millis(SystemTime::now()));
-                    }
-                    self.agents[i].online = true;
-                }
+                self.heard_from(i);
                 Ok(i)
             }
             // Revoked: told so, and it stops (it does not register again).
-            None => match secret.and_then(|s| {
-                self.revoked
-                    .iter()
-                    .find(|r| same(&r.secret, &s) || r.previous.is_some_and(|p| same(&p, &s)))
-            }) {
+            None => match secret.and_then(|s| self.revoked_with(&s)) {
                 Some(r) if r.left => Err(refuse(
                     StatusCode::FORBIDDEN,
                     format!(
@@ -2603,13 +2619,22 @@ fn secret() -> Result<String, Refusal> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// An agent registers, or registers again. The audit trail says with which token, and
+/// which agent it is.
 async fn register(
     State(server): State<Shared>,
     headers: HeaderMap,
     Json(request): Json<Register>,
 ) -> Response {
+    let who = guard::holder(&server, &request.token);
+    let mut response = registered(&server, &headers, request).await;
+    response.extensions_mut().insert(guard::Actor(who));
+    response
+}
+
+async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> Response {
     // Bound to the certificate it registers with, when it presents one.
-    let certificate = tls::certificate(&headers);
+    let certificate = tls::certificate(headers);
     let who = match server.identity(&request.token) {
         None => {
             return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
@@ -2676,52 +2701,90 @@ async fn register(
         Err(refusal) => return refusal.into_response(),
     };
     let mut inner = server.inner.lock().await;
-    inner.registered += 1;
-    let seq = inner.registered;
-    let id = format!("agent-{seq}");
-    inner.agents.push(Agent {
+    // The secret of the agent it is already: that one is updated, whatever changed on its
+    // machine, and stays as it was, paused or not. Revoked, it stays revoked.
+    let used = request.secret.as_deref().map(hash);
+    if let Some(revoked) = used.as_ref().and_then(|s| inner.revoked_with(s)) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the agent {} is revoked: remove agent.json from its working folder to register this machine as a new one",
+                revoked.name
+            ),
+        )
+        .into_response();
+    }
+    let again = used.as_ref().and_then(|s| inner.holding(s));
+    let (id, seq, paused, presence) = match again.map(|i| &inner.agents[i]) {
+        Some(a) => (a.id.clone(), a.seq, a.paused, a.presence.clone()),
+        None => {
+            let seq = inner.registered + 1;
+            (format!("agent-{seq}"), seq, false, Vec::new())
+        }
+    };
+    let row = AgentRow {
         id: id.clone(),
+        seq,
         name: request.name,
         secret: hash(&secret),
-        previous: None,
-        renewed_at: None,
+        // Still accepted until it uses the new one: this answer may be lost on its way.
+        previous: again.and(used),
+        renewed_at: again.map(|_| epoch_millis(SystemTime::now()) / 1000),
         certificate,
         profile: request.profile,
         capacity: request.capacity.max(1),
-        running: Vec::new(),
-        unseen: Default::default(),
-        last_seen: Instant::now(),
-        stopped: false,
-        online: true,
-        stored: false,
         organisations,
         projects,
-        seq,
-        paused: false,
-        noncompliant: None,
-        machine: None,
-        measured_until: None,
-        log: std::collections::VecDeque::new(),
-        online_since: Some(epoch_millis(SystemTime::now())),
-        presence: Vec::new(),
-    });
-    if let Some(agent) = inner.agents.last_mut() {
-        let m = &agent.profile.machine;
-        let note = format!(
-            "registered as {id}: {} {} · {} CPUs · {} at once",
-            m.platform, m.architecture, m.cpus, agent.capacity
-        );
-        agent.note(note);
+        paused,
+        revoked_at: None,
+        left: false,
+        presence,
+    };
+    // Kept before it is told so: a machine that holds no token would be lost with it.
+    if let Some(db) = &server.db
+        && let Err(e) = db.save_agent(&row).await
+    {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the database did not keep this registration, nothing changed: {e}"),
+        )
+        .into_response();
+    }
+    let name = row.name.clone();
+    let m = &row.profile.machine;
+    let what = format!(
+        "{} {} · {} CPUs · {} at once",
+        m.platform, m.architecture, m.cpus, row.capacity
+    );
+    if let Some(i) = again {
+        inner.heard_from(i);
+        let agent = &mut inner.agents[i];
+        agent.name = row.name;
+        agent.secret = row.secret;
+        agent.previous = row.previous;
+        agent.renewed_at = row.renewed_at;
+        agent.certificate = row.certificate;
+        agent.profile = row.profile;
+        agent.capacity = row.capacity;
+        agent.organisations = row.organisations;
+        agent.projects = row.projects;
+        agent.note(format!("registered again, still {id}: {what}"));
+    } else {
+        inner.registered = seq;
+        let mut agent = Agent::kept(row);
+        agent.note(format!("registered as {id}: {what}"));
+        inner.agents.push(agent);
     }
     inner.comply(&server.rules());
     server.persist(&mut inner).await;
-    Json(Registered {
+    let object = guard::Object(format!("agent {id} {name}"));
+    let answer = Json(Registered {
         agent: id,
         secret,
         offline_after: server.config.offline_after.as_secs().max(1),
         renew_every: renew_every(&server.config.policy),
-    })
-    .into_response()
+    });
+    (axum::Extension(object), answer).into_response()
 }
 
 /// How many heartbeats in a row may leave out a job given to an agent before it is an

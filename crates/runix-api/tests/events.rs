@@ -511,6 +511,7 @@ fn a_token_limited_to_projects_hears_of_their_pipelines_only() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let ours = submit(
@@ -695,6 +696,7 @@ fn the_same_events_are_sent_as_server_sent_events() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let ours = submit(

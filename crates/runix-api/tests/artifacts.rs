@@ -539,6 +539,7 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile,
+            secret: None,
         })
         .unwrap();
     let file = data.join("liar.txt");

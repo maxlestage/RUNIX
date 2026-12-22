@@ -2319,6 +2319,7 @@ pub(crate) enum AgentCommand {
     /// identity (the agent it is, and its credential) is kept in its working folder,
     /// readable by its owner only. `runix agent run` with that folder then needs no
     /// token, and its restarts are the same agent (paused or not, its history).
+    /// Registered already in that folder, it is the same agent, as it is now.
     Register {
         /// The server, e.g. https://ci.example.org.
         #[arg(long, default_value = profile::server(), required = profile::required())]

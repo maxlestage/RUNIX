@@ -21,7 +21,9 @@
 
 use std::time::Duration;
 
-use runix_runner::protocol::{self, AgentView, PipelineView, Register, Source, Submit, Submitted};
+use runix_runner::protocol::{
+    self, AgentView, JobState, PipelineView, Register, Source, Submit, Submitted,
+};
 use runix_runner::{Client, Error};
 use runix_runner_agent::{Capability, Machine, Profile};
 
@@ -166,6 +168,7 @@ fn registration(name: &str, capacity: usize, organisations: &[&str]) -> Register
             simulators: Vec::new(),
             pools: runix_runner_agent::pools("linux", |_| false),
         },
+        secret: None,
     }
 }
 
@@ -1071,4 +1074,200 @@ fn an_ephemeral_runner_leaves_once_it_ran_its_job_and_is_refused_from_then_on() 
     );
     let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
     assert_eq!(agents.len(), 1);
+}
+
+/// Registers `name` again, as the agent of `secret`: its new secret, and its id.
+fn again(
+    server: &str,
+    secret: &str,
+    change: impl Fn(&mut Register),
+) -> Result<(String, String), Error> {
+    let mut request = registration("mac", 1, &[]);
+    request.secret = Some(secret.to_owned());
+    change(&mut request);
+    let done = Client::new(server).register(&request)?;
+    Ok((done.agent, done.secret))
+}
+
+#[test]
+fn a_machine_that_registers_again_is_the_same_agent() {
+    let postgres = runix_db::scratch::Postgres::start().ok();
+    let url = postgres.as_ref().map(|p| p.url.as_str());
+    let (address, first) = start_at(url);
+    let server = format!("http://{address}");
+    let mut mac = Client::new(&server);
+    let kept = mac.register(&registration("mac", 1, &[])).unwrap().secret;
+    // It runs a job as it stops.
+    let one = submit(&server, "https://github.com/acme/api.git");
+    let job = mac.next().unwrap().expect("the job");
+    assert_eq!(manage(&server, TOKEN, "mac", "pause").0, 200);
+
+    // Its tools changed, its name, its capacity, whom it is for: still agent-1, paused.
+    let (id, secret) = again(&server, &kept, |r| {
+        r.name = "studio".into();
+        r.capacity = 3;
+        r.organisations = vec!["acme".into()];
+        r.profile.tags = vec!["gpu".into()];
+        r.profile.capabilities[0].detail = "another version".into();
+    })
+    .unwrap();
+    assert_eq!(id, "agent-1");
+    assert_ne!(secret, kept);
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert_eq!(agents.len(), 1, "{agents:?}");
+    let now = &agents[0];
+    assert!(now.paused && now.online, "{now:?}");
+    assert_eq!(
+        (now.name.as_str(), now.capacity, now.running),
+        ("studio", 3, 1)
+    );
+    assert_eq!(now.organisations, ["acme"]);
+    assert_eq!(now.tags, ["gpu"]);
+    // The answer lost: the secret before still registers it; once the new one is used,
+    // it is nobody's.
+    let (id, secret) = again(&server, &kept, |_| {}).unwrap();
+    assert_eq!(id, "agent-1");
+    assert_eq!(asking_with(&server, &secret), 204);
+    assert_eq!(asking_with(&server, &kept), 401);
+
+    // The result of the job it ended meanwhile is taken from it.
+    let result = runix_executor::JobResult {
+        id: job.job.id.clone(),
+        status: runix_executor::Status::Passed,
+        attempts: 1,
+        duration: Duration::from_secs(1),
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: None,
+        usage: None,
+        toolchains: Vec::new(),
+    };
+    Client::resume(&server, &secret)
+        .report(job.task, job.attempt, result, Vec::new())
+        .unwrap();
+    let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{one}"));
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed));
+
+    // The secret is not enough: without a valid token, nothing changes.
+    let refused = again(&server, &secret, |r| r.token = "nobody".into());
+    assert!(
+        matches!(refused, Err(Error::Refused(401, _))),
+        "{refused:?}"
+    );
+    // The secret of nobody, or none (an agent of a version before): a new agent.
+    assert_eq!(again(&server, "unknown", |_| {}).unwrap().0, "agent-2");
+    let mut older = serde_json::to_value(registration("older", 1, &[])).unwrap();
+    assert!(older.as_object_mut().unwrap().remove("secret").is_none());
+    let answer: serde_json::Value = http()
+        .post(format!("{server}{}", protocol::REGISTER))
+        .send_json(&older)
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(answer["agent"], "agent-3");
+
+    // Over a restart of the server, it is still that agent, paused; revoked, it is refused
+    // whatever changed, and told how to begin again.
+    let server = if url.is_some() {
+        drop(first);
+        let (address, second) = start_at(url);
+        std::mem::forget(second);
+        format!("http://{address}")
+    } else {
+        std::mem::forget(first);
+        server
+    };
+    let (id, secret) = again(&server, &secret, |r| r.capacity = 2).unwrap();
+    assert_eq!(id, "agent-1");
+    let agents: Vec<AgentView> = get(&server, protocol::AGENTS);
+    assert!(agents[0].paused && agents[0].capacity == 2, "{agents:?}");
+    assert_eq!(manage(&server, TOKEN, "agent-1", "revoke").0, 200);
+    match again(&server, &secret, |r| r.capacity = 4) {
+        Err(Error::Refused(403, why)) => assert_eq!(
+            why,
+            "the agent mac is revoked: remove agent.json from its working folder to register this machine as a new one"
+        ),
+        other => panic!("a revoked agent registered: {other:?}"),
+    }
+    assert_eq!(get::<Vec<AgentView>>(&server, protocol::AGENTS).len(), 2);
+}
+
+#[test]
+fn a_job_the_machine_no_longer_runs_is_given_back_though_it_registered_again() {
+    let server = start();
+    let mut mac = Client::new(&server);
+    let kept = mac.register(&registration("mac", 1, &[])).unwrap().secret;
+    let pipeline = submit(&server, "https://github.com/acme/api.git");
+    let job = mac.next().unwrap().expect("the job");
+
+    // Killed as it ran it, its tools changed, started again: its heartbeats leave it out.
+    let (_, secret) = again(&server, &kept, |r| r.profile.simulators = vec!["x".into()]).unwrap();
+    let mac = Client::resume(&server, &secret);
+    let state = || -> JobState {
+        let view: PipelineView = get(&server, &format!("/api/v1/pipelines/{pipeline}"));
+        view.jobs[0].state.clone()
+    };
+    for _ in 0..2 {
+        mac.heartbeat(Vec::new(), None).unwrap();
+        assert_eq!(state(), JobState::Running);
+    }
+    mac.heartbeat(Vec::new(), None).unwrap();
+    assert_eq!(state(), JobState::Queued);
+    let given = mac.next().unwrap().expect("the job, given back");
+    assert_eq!((given.task, given.attempt), (job.task, 2));
+}
+
+#[test]
+fn what_is_done_to_a_runner_is_in_the_audit_trail_with_who_did_it() {
+    let server = start();
+    let created: serde_json::Value = http()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "name": "build-machines", "role": "runner-admin" }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let token = created["token"].as_str().unwrap();
+    let mut request = registration("mac", 1, &[]);
+    request.token = token.to_owned();
+    let mut mac = Client::new(&server);
+    mac.register(&request).unwrap();
+    mac.heartbeat(Vec::new(), None).unwrap();
+    assert_eq!(manage(&server, token, "mac", "pause").0, 200);
+    assert_eq!(manage(&server, token, "agent-1", "resume").0, 200);
+    assert_eq!(manage(&server, token, "mac", "revoke").0, 200);
+    assert_eq!(manage(&server, token, "mac", "revoke").0, 404);
+    request.token = "nobody".into();
+    assert!(Client::new(&server).register(&request).is_err());
+
+    let trail: Vec<protocol::AuditEntry> = get(&server, protocol::AUDIT);
+    let done: Vec<(&str, Option<&str>, &str, u16)> = trail
+        .iter()
+        .rev()
+        .filter(|e| e.action.starts_with("agent."))
+        .map(|e| {
+            (
+                e.action.as_str(),
+                e.object.as_deref(),
+                e.actor.as_str(),
+                e.status,
+            )
+        })
+        .collect();
+    let by = "token:build-machines";
+    assert_eq!(
+        done,
+        [
+            ("agent.register", Some("agent agent-1 mac"), by, 200),
+            ("agent.pause", Some("agent mac"), by, 200),
+            ("agent.resume", Some("agent agent-1"), by, 200),
+            ("agent.revoke", Some("agent mac"), by, 200),
+            ("agent.revoke", Some("agent mac"), by, 404),
+            ("agent.register", None, "unknown credentials", 401),
+        ]
+    );
 }

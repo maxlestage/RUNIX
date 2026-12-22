@@ -291,6 +291,7 @@ fn a_runner_that_goes_offline_and_comes_back_is_told() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: runix_runner_agent::detect(&temp("runner-work")),
+            secret: None,
         })
         .unwrap();
     // Heard from for over a second, then silent for longer than the server waits.

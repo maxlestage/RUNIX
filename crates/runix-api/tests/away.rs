@@ -208,39 +208,42 @@ fn view(server: &str, id: u64) -> PipelineView {
     serde_json::from_str(&body).unwrap()
 }
 
+fn registration(name: &str, capacity: usize) -> Register {
+    Register {
+        token: TOKEN.into(),
+        name: name.into(),
+        capacity,
+        organisations: Vec::new(),
+        projects: Vec::new(),
+        profile: Profile {
+            tags: Vec::new(),
+            most: Default::default(),
+            machine: Machine {
+                gpus: 0,
+                name: name.into(),
+                platform: "linux".into(),
+                execution: "real".into(),
+                architecture: "x86_64".into(),
+                os_version: String::new(),
+                cpus: 2,
+                memory: 4 << 30,
+                disk_free: 20 << 30,
+            },
+            capabilities: vec![Capability {
+                name: "git".into(),
+                available: true,
+                detail: "test".into(),
+            }],
+            simulators: Vec::new(),
+            pools: runix_runner_agent::pools("linux", |n| n == "git"),
+        },
+        secret: None,
+    }
+}
+
 fn register(server: &str, name: &str, capacity: usize) -> Client {
     let mut agent = Client::new(server);
-    agent
-        .register(&Register {
-            token: TOKEN.into(),
-            name: name.into(),
-            capacity,
-            organisations: Vec::new(),
-            projects: Vec::new(),
-            profile: Profile {
-                tags: Vec::new(),
-                most: Default::default(),
-                machine: Machine {
-                    gpus: 0,
-                    name: name.into(),
-                    platform: "linux".into(),
-                    execution: "real".into(),
-                    architecture: "x86_64".into(),
-                    os_version: String::new(),
-                    cpus: 2,
-                    memory: 4 << 30,
-                    disk_free: 20 << 30,
-                },
-                capabilities: vec![Capability {
-                    name: "git".into(),
-                    available: true,
-                    detail: "test".into(),
-                }],
-                simulators: Vec::new(),
-                pools: runix_runner_agent::pools("linux", |n| n == "git"),
-            },
-        })
-        .unwrap();
+    agent.register(&registration(name, capacity)).unwrap();
     agent
 }
 
@@ -359,6 +362,56 @@ fn what_cannot_be_written_is_refused_and_nothing_of_it_is_lost() {
     );
     assert!(log.contains("one\u{fffd}two"), "{log}");
     assert_eq!(view(&server, other).jobs[0].state, JobState::Running);
+}
+
+#[test]
+fn a_registration_the_database_does_not_keep_is_refused_and_changes_nothing() {
+    let Some(postgres) = postgres() else { return };
+    let wire = wire(&postgres.url);
+    let data = temp("registered");
+    let (server, stop) = start(ANY, &wire.url, None, &data, 60);
+    let first = Client::new(&server)
+        .register(&registration("mac", 1))
+        .unwrap();
+    let mut again = registration("studio", 4);
+    again.secret = Some(first.secret.clone());
+
+    wire.cut();
+    std::thread::scope(|all| {
+        all.spawn(|| away(Client::new(&server).register(&registration("other", 1))));
+        all.spawn(|| away(Client::new(&server).register(&again)));
+    });
+    wire.join();
+
+    // Neither a machine more, nor a change of the one there is.
+    let agents = |server: &str| -> Vec<(String, String, usize)> {
+        let (code, body) = get(server, protocol::AGENTS);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Vec<protocol::AgentView>>(&body)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.id, a.name, a.capacity))
+            .collect()
+    };
+    let one = |id: &str, name: &str, capacity| (id.to_owned(), name.to_owned(), capacity);
+    assert_eq!(agents(&server), [one("agent-1", "mac", 1)]);
+    assert!(
+        Client::resume(&server, &first.secret)
+            .next()
+            .unwrap()
+            .is_none()
+    );
+    // Asked again: done, and there after a restart.
+    let done = Client::new(&server).register(&again).unwrap();
+    assert_eq!(done.agent, "agent-1");
+    register(&server, "other", 1);
+    drop(stop);
+    let (server, _stop) = start(ANY, &wire.url, None, &data, 60);
+    assert_eq!(
+        agents(&server),
+        [one("agent-1", "studio", 4), one("agent-2", "other", 1)]
+    );
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 #[test]

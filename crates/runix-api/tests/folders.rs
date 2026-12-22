@@ -710,6 +710,7 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
             capacity: 1,
             organisations: Vec::new(),
             profile: runix_runner_agent::detect(&work),
+            secret: None,
         })
         .unwrap();
     let assignment = agent.next().unwrap().expect("the job");

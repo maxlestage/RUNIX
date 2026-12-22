@@ -343,8 +343,13 @@ credential are kept in `agent.json` in its working folder (`--work`), readable b
 owner only, without the token. `runix agent run` with that folder then needs no token,
 and every restart is the same agent: paused or not, its history, never a new one. An
 agent that ran with a token keeps its identity the same way. When its name, capacity,
-organisations, tags or machine change, it registers again if it has the token (else it says
-so and stays as it was); revoked, it stops and does not come back. It renews its secret
+organisations, tags, certificate or machine change (an update of the system or of a tool
+is enough), it registers again if it has the token, and is still the same agent, as it is
+now; without the token it says so and stays as it was, until `runix agent register` with a
+token updates it. Revoked, it stops and does not come back, whatever changes on its
+machine: to make that machine a new agent on purpose, remove its `agent.json`. The server
+cannot tell a machine whose `agent.json` is gone from another one: to keep it out, revoke
+its token too (`runix token revoke`). It renews its secret
 between two jobs as often as the server says (`runix server --renew-agent-credentials`,
 24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the
 one before is refused once the new one is used (the log of the agent says each renewal).

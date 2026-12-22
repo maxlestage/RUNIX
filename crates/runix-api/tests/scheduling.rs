@@ -133,6 +133,7 @@ fn agent(server: &str, name: &str) -> (Client, String) {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(name),
+            secret: None,
         })
         .unwrap();
     (client, registered.secret)

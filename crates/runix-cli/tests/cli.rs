@@ -6231,28 +6231,57 @@ fn agents_present_a_certificate_to_a_server_over_mutual_tls() {
         Some((&agent_cert, &agent_key)),
     );
     assert_eq!(code, Some(0), "{out}{err}");
-    let (code, out, err) = runix(
-        &[
-            "runner",
-            "run",
-            "--name",
-            "keeper",
-            "--work",
-            kept.to_str().unwrap(),
-        ],
-        &dir,
-        Some((&other_cert, &other_key)),
-    );
-    assert_eq!(code, Some(1), "{out}");
+    let keeper = |token: Option<&str>| {
+        let mut command = bin();
+        command
+            .args(["runner", "run", "--name", "keeper", "--server", &address])
+            .arg("--work")
+            .arg(&kept)
+            .env("NO_COLOR", "1")
+            .env_remove("RUNIX_TOKEN")
+            .env("RUNIX_TLS_CA", &ca)
+            .env("RUNIX_TLS_CERT", &other_cert)
+            .env("RUNIX_TLS_KEY", &other_key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(token) = token {
+            command.env("RUNIX_TOKEN", token);
+        }
+        command.spawn().unwrap()
+    };
+    let out = keeper(None).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
     assert!(
         err.contains("the agent keeper is bound to the certificate it registered with"),
         "{err}"
     );
-    let (code, list, err) = runix(&["runner", "list", "--json"], &dir, None);
-    assert_eq!(code, Some(0), "{err}");
-    let agents: serde_json::Value = serde_json::from_str(&list).unwrap();
-    let bound = agents[0]["certificate"].as_str().unwrap_or_default();
-    assert_eq!(bound.len(), 64, "{list}");
+    let agents = || -> serde_json::Value {
+        let (code, list, err) = runix(&["runner", "list", "--json"], &dir, None);
+        assert_eq!(code, Some(0), "{err}");
+        serde_json::from_str(&list).unwrap()
+    };
+    let bound = agents()[0]["certificate"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(bound.len(), 64, "{}", agents());
+    // Its certificate renewed: with its token as well, it is the same agent, bound to the
+    // one it has now.
+    let renewed = Child(keeper(Some(TOKEN)));
+    let mut now = agents();
+    for _ in 0..300 {
+        if now[0]["certificate"] != bound.as_str() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        now = agents();
+    }
+    assert_ne!(now[0]["certificate"], bound.as_str(), "{now}");
+    assert_eq!(now[0]["id"], "agent-1", "{now}");
+    assert_eq!(now.as_array().map(Vec::len), Some(1), "{now}");
+    drop(renewed);
     let (code, _, err) = runix(&["runner", "revoke", "keeper", "--yes"], &dir, None);
     assert_eq!(code, Some(0), "{err}");
 
