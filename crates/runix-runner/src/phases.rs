@@ -191,6 +191,15 @@ fn of_command(command: &str) -> Option<Phase> {
             "restore" | "package" => Some(Phase::Download),
             _ => None,
         },
+        // Its commands, by their English names or their French ones.
+        "rythme" => match sub {
+            "install" | "installer" | "add" | "ajouter" | "update" | "mettre-a-jour" => {
+                Some(Phase::Download)
+            }
+            "build" | "construire" | "check" | "verifier" | "vérifier" => Some(Phase::Build),
+            "test" | "tester" => Some(Phase::Test),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -234,6 +243,12 @@ mod tests {
             ("python3 -m pytest -q", Phase::Test),
             ("pytest", Phase::Test),
             ("go test ./...", Phase::Test),
+            ("rythme install", Phase::Download),
+            ("rythme check", Phase::Build),
+            ("rythme build -o dist/app", Phase::Build),
+            ("rythme test --format json > tests.json", Phase::Test),
+            ("rythme tester", Phase::Test),
+            ("rythme src/main.ry", Phase::Other),
             ("mvn -B verify", Phase::Test),
             ("make check", Phase::Test),
             ("bundle exec rspec", Phase::Test),

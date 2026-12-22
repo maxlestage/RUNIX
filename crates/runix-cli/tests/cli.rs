@@ -6593,6 +6593,59 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With the last Rythme published, installed as a toolchain in the folder of the test.
+#[cfg(unix)]
+#[test]
+fn init_writes_the_workflow_of_a_rythme_project_and_it_runs() {
+    let dir = folder("init-rythme");
+    let write = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("rythme.toml", "name = \"sum\"\nversion = \"0.1.0\"\n");
+    write("src/numbers.ry", "fn sum(a b) = a + b\n");
+    write("src/main.ry", "use numbers\n\nprint(numbers.sum(2 3))\n");
+    write(
+        "tests/numbers_test.ry",
+        "use sum/numbers\n\ntest \"adds\" = assert_eq(numbers.sum(2 3) 5)\n",
+    );
+    let out = runix(&dir, &["init"]);
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · rythme (rythme.toml)\n",
+        "{}",
+        text(&out.stderr)
+    );
+    let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+    // Written for the Rythme of the machine; here, one is not expected on it.
+    let with = workflow.replace(
+        "      runner: linux\n",
+        &format!(
+            "      runner: {}\n      toolchains: {{ rythme: latest }}\n",
+            std::env::consts::OS
+        ),
+    );
+    assert_ne!(with, workflow);
+    write(".runix/pipeline.yml", &with);
+    let run = || {
+        let out = bin()
+            .args(["pipeline", "run", "--branch", "main"])
+            .current_dir(&dir)
+            .env("RUNIX_TOOLCHAINS", dir.join(".runix/toolchains"))
+            .output()
+            .unwrap();
+        (out.status.success(), text(&out.stdout) + &text(&out.stderr))
+    };
+    let (passed, said) = run();
+    assert!(passed, "{said}");
+    write("src/numbers.ry", "fn sum(a b) = a - b\n");
+    let (passed, said) = run();
+    assert!(!passed, "{said}");
+    assert!(said.contains("adds"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn what_the_commands_read_from_a_server_they_say_as_json_for_other_commands() {
     use std::io::BufRead;

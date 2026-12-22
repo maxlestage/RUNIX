@@ -66,7 +66,7 @@ struct Cli {
 enum Command {
     /// Create a workflow to start from, in .runix/pipeline.yml: for the kind of project
     /// its files say (Cargo.toml, package.json, go.mod, pyproject.toml or
-    /// requirements.txt, pom.xml or build.gradle), with the version of the language it
+    /// requirements.txt, pom.xml or build.gradle, rythme.toml), with the version of the language it
     /// pins (rust-toolchain.toml, .nvmrc, go.mod, .python-version, pom.xml) as its
     /// toolchains.
     Init {
