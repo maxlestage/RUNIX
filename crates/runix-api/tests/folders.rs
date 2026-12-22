@@ -837,6 +837,9 @@ fn what_cargo_built_on_one_machine_is_not_built_again_on_another() {
       runner: {os}
       cache:
         directories: [target]
+      # What it prints is read below, whatever this test is run with.
+      env:
+        CARGO_TERM_COLOR: never
       steps:
         - checkout
         - run: cargo run --offline
