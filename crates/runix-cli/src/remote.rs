@@ -3623,6 +3623,13 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                     .call(),
             )
             .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))?;
+            // A true release, but another one, would check as well.
+            if release.version != version {
+                return Err(format!(
+                    "the server answered release {} when asked for {version}",
+                    release.version
+                ));
+            }
             let (Some(signature), Some(signed_by)) = (&release.signature, &release.signed_by)
             else {
                 return Err(format!(
@@ -3657,9 +3664,15 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             }
             runix_secrets::verify(&key, &release.statement(), signature)
                 .map_err(|e| format!("release {version}: {e}"))?;
+            if release.state != protocol::ReleaseState::Published {
+                return Err(format!(
+                    "release {version} is not published any more: it was withdrawn after it was signed"
+                ));
+            }
             println!(
-                "{} release {version} signed by {}… · commit {} · pipeline #{}",
+                "{} release {version} of {} signed by {}… · commit {} · pipeline #{}",
                 paint.ok("✓"),
+                release.provenance.repository,
                 &key[..16],
                 &release.provenance.commit[..release.provenance.commit.len().min(12)],
                 release.provenance.pipeline
