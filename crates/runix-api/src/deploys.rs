@@ -96,7 +96,10 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
     let d = &mut inner.deployments[index];
     d.pipeline = Some(pipeline);
     d.state = DeploymentState::Running;
-    d.reason = said;
+    // A teardown says already why.
+    if said.is_some() {
+        d.reason = said;
+    }
     if env.strategy == runix_deploy::Strategy::BlueGreen
         && d.kind != Kind::Preview
         && d.kind != Kind::Teardown

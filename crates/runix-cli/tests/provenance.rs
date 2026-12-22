@@ -557,6 +557,8 @@ fn what_nobody_verified_is_never_said_to_be() {
 #[test]
 fn a_repository_that_never_answers_holds_nobody() {
     let place = Place::new("silent", &[]);
+    // No machine here takes its jobs: the only one would wait for the repository too.
+    let elsewhere = WORKFLOW.replace("runner: linux", "runner: elsewhere");
     // It takes the connection, and says nothing.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/app.git", silent.local_addr().unwrap());
@@ -564,13 +566,22 @@ fn a_repository_that_never_answers_holds_nobody() {
         let submitted = scope.spawn(|| {
             let started = Instant::now();
             let body = serde_json::json!({
-                "workflow": WORKFLOW,
+                "workflow": elsewhere,
                 "source": { "repository": url, "revision": "main" },
             });
             (place.post("/api/v1/pipelines", &body), started.elapsed())
         });
         std::thread::sleep(Duration::from_secs(1));
         assert!(!submitted.is_finished());
+        // A commit given whole is not waited for either.
+        let started = Instant::now();
+        let body = serde_json::json!({
+            "workflow": elsewhere,
+            "source": { "repository": url, "revision": "0123456789".repeat(4) },
+        });
+        let (code, said) = place.post("/api/v1/pipelines", &body);
+        assert_eq!(code, 200, "{said}");
+        assert!(started.elapsed() < Duration::from_secs(1));
         // The others go on meanwhile.
         let started = Instant::now();
         let id = place.submit(WORKFLOW, "main", serde_json::json!({}));

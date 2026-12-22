@@ -142,7 +142,7 @@ impl Named {
 
     /// The commit `revision` names, as Git reads it, and the branch or the tag it is.
     fn resolve(&self, revision: &str) -> Option<(String, Option<String>)> {
-        if hash(revision) && matches!(revision.len(), 40 | 64) {
+        if whole(revision) {
             return Some((revision.to_ascii_lowercase(), None));
         }
         for name in [
@@ -174,19 +174,67 @@ impl Named {
     }
 }
 
-/// What is left to compare, for a pipeline that was made.
-pub(crate) struct Comparing {
-    source: Source,
+/// What the branches and the tags of a repository say of a revision, and of what the
+/// caller declared.
+struct Found {
+    commit: String,
+    reference: Option<String>,
+    /// What is not confirmed.
+    declared: slsa::Declared,
     /// A name to ask for when the repository gives no commit by its hash.
     name: Option<String>,
     referenced: bool,
+}
+
+impl Found {
+    fn of(named: &Named, revision: &str, asked: &slsa::Declared) -> Option<Found> {
+        let (commit, itself) = named.resolve(revision)?;
+        let confirmed = |kind: &str, asked: &Option<String>| {
+            let name = format!("refs/{kind}/{}", asked.as_deref()?);
+            (named.at(&name) == Some(commit.as_str())).then_some(name)
+        };
+        let tag = confirmed("tags", &asked.tag);
+        let branch = confirmed("heads", &asked.branch);
+        Some(Found {
+            declared: slsa::Declared {
+                revision: None,
+                tag: asked.tag.clone().filter(|_| tag.is_none()),
+                branch: asked.branch.clone().filter(|_| branch.is_none()),
+            },
+            // A caller who declares a tag nobody knows is not given the name of the
+            // branch either: what they asked for is not what was found.
+            reference: match (&asked.tag, &asked.branch) {
+                (Some(_), _) => tag,
+                (None, Some(_)) => branch,
+                (None, None) => itself.clone(),
+            },
+            name: itself.or_else(|| {
+                named
+                    .0
+                    .iter()
+                    .find(|(n, c)| n != "HEAD" && *c == commit)
+                    .map(|(n, _)| n.clone())
+            }),
+            referenced: named.lead_to(&commit),
+            commit,
+        })
+    }
+}
+
+/// What is left to compare, for a pipeline that was made.
+pub(crate) struct Comparing {
+    source: Source,
     text: String,
+    asked: slsa::Declared,
+    /// None: the repository was not asked yet, the commit was given whole.
+    found: Option<Found>,
 }
 
 /// Resolves the revision of `source` against its repository, and changes it for the
 /// commit it is now; what is confirmed of what the caller `asked`, and what is left to
-/// compare. What goes wrong is in the log of the server, never in its answer: a caller
-/// is not told what the server could reach.
+/// compare. A commit given whole does not make the caller wait: the repository is asked
+/// while the jobs run. What goes wrong is in the log of the server, never in its answer:
+/// a caller is not told what the server could reach.
 pub(crate) async fn resolve(
     server: &Shared,
     source: &mut Source,
@@ -205,6 +253,18 @@ pub(crate) async fn resolve(
             branch: asked.branch.map(str::to_owned),
         },
     };
+    let mut comparing = Comparing {
+        source: source.clone(),
+        text: text.to_owned(),
+        asked: proven.declared.clone(),
+        found: None,
+    };
+    if whole(&source.revision) {
+        source.revision.make_ascii_lowercase();
+        comparing.source.clone_from(source);
+        proven.origin = None;
+        return (proven, Some(comparing));
+    }
     let named = {
         let Ok(Ok(_one)) = tokio::time::timeout(NAMING, server.reading.acquire()).await else {
             tracing::warn!(
@@ -227,7 +287,7 @@ pub(crate) async fn resolve(
             return (proven, None);
         }
     };
-    let Some((commit, itself)) = named.resolve(&source.revision) else {
+    let Some(found) = Found::of(&named, &source.revision, &proven.declared) else {
         tracing::warn!(
             "{}: {} is no branch, no tag and no commit of theirs",
             source.repository,
@@ -235,46 +295,21 @@ pub(crate) async fn resolve(
         );
         return (proven, None);
     };
-    let confirmed = |name: String| (named.at(&name) == Some(commit.as_str())).then_some(name);
-    let tag = asked.tag.and_then(|t| confirmed(format!("refs/tags/{t}")));
-    let branch = asked
-        .branch
-        .and_then(|b| confirmed(format!("refs/heads/{b}")));
-    if tag.is_some() {
-        proven.declared.tag = None;
-    }
-    if branch.is_some() {
-        proven.declared.branch = None;
-    }
-    proven.declared.revision = None;
-    // A caller who declares a tag nobody knows is not given the name of the branch either:
-    // what they asked for is not what was found.
-    proven.reference = match (asked.tag, asked.branch) {
-        (Some(_), _) => tag,
-        (None, Some(_)) => branch,
-        (None, None) => itself.clone(),
-    };
-    proven.commit = Some(commit.clone());
     proven.origin = None;
-    source.revision.clone_from(&commit);
-    let comparing = Comparing {
-        source: source.clone(),
-        name: itself.or_else(|| {
-            named
-                .0
-                .iter()
-                .find(|(n, c)| n != "HEAD" && *c == commit)
-                .map(|(n, _)| n.clone())
-        }),
-        referenced: named.lead_to(&commit),
-        text: text.to_owned(),
-    };
+    source.revision.clone_from(&found.commit);
+    comparing.source.clone_from(source);
+    comparing.found = Some(found);
     (proven, Some(comparing))
+}
+
+/// Whether `revision` is the hash of a commit, whole.
+fn whole(revision: &str) -> bool {
+    hash(revision) && matches!(revision.len(), 40 | 64)
 }
 
 impl Comparing {
     /// Reads the workflow at the commit: is it the one submitted?
-    fn origin(&self, credential: Option<&GitCredential>) -> Result<Origin, String> {
+    fn origin(&self, found: &Found, credential: Option<&GitCredential>) -> Result<Origin, String> {
         scratch(|dir| {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let git = |args: &[&str], credential| fetch_within(dir, args, credential, READING);
@@ -297,7 +332,7 @@ impl Comparing {
                 )
             };
             // By its hash; a repository that only gives what it names, by its name.
-            get(commit).or_else(|e| match &self.name {
+            get(commit).or_else(|e| match &found.name {
                 Some(name) => get(name),
                 None => Err(e),
             })?;
@@ -310,7 +345,7 @@ impl Comparing {
             let there = git(&["show", &format!("{commit}:{WORKFLOW}")], None).ok();
             Ok(match there {
                 Some(text) if text == self.text && !text.contains('\u{fffd}') => {
-                    if self.referenced {
+                    if found.referenced {
                         Origin::Commit
                     } else {
                         Origin::Unreferenced
@@ -323,28 +358,54 @@ impl Comparing {
 
     /// Compares, beside the jobs of pipeline `id`, and signs its provenance if it passed
     /// meanwhile.
-    pub(crate) fn go(self, server: &Shared, id: u64) {
+    pub(crate) fn go(mut self, server: &Shared, id: u64) {
         let server = Arc::clone(server);
         tokio::spawn(async move {
             let one = server.reading.acquire().await;
             let credential = crate::hooks::credential_for(&server, &self.source.repository);
-            let found = tokio::task::spawn_blocking(move || {
-                self.origin(credential.as_ref())
-                    .map_err(|e| format!("{}: {e}", self.source.repository))
+            let found = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let found = match self.found.take() {
+                    Some(found) => found,
+                    None => {
+                        let named = Named::of(&self.source, credential.as_ref())?;
+                        Found::of(&named, &self.source.revision, &self.asked)
+                            .ok_or("no such commit")?
+                    }
+                };
+                let origin = self
+                    .origin(&found, credential.as_ref())
+                    .map_err(|e| format!("{}: {e}", self.source.repository));
+                Ok((found, origin))
             })
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
             drop(one);
-            let origin = found.unwrap_or_else(|e| {
+            let (found, origin) = match found {
+                Ok((found, origin)) => (Some(found), origin),
+                Err(e) => (None, Err(e)),
+            };
+            let origin = origin.unwrap_or_else(|e| {
                 tracing::warn!("the workflow of pipeline {id} is not compared: {e}");
                 Origin::Unresolved
             });
             let mut inner = server.inner.lock().await;
-            if let Some(p) = inner.pipelines.iter_mut().find(|p| p.id == id)
-                && let Some(proven) = &mut p.proven
-            {
+            // Those that replay it wait for the same answer.
+            let mut same = vec![id];
+            for p in &mut inner.pipelines {
+                if p.id != id && !p.replay_of.is_some_and(|of| same.contains(&of)) {
+                    continue;
+                }
+                same.push(p.id);
+                let Some(proven) = p.proven.as_mut().filter(|p| p.origin.is_none()) else {
+                    continue;
+                };
                 proven.origin = Some(origin);
+                if let Some(found) = &found {
+                    proven.commit = Some(found.commit.clone());
+                    proven.reference.clone_from(&found.reference);
+                    proven.declared.clone_from(&found.declared);
+                }
                 p.proven_saved = false;
             }
             server.persist_quietly(&mut inner).await;
