@@ -24,11 +24,14 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn config() -> runix_api::Config {
+    // A folder for each server: the tests run beside each other.
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = MADE.fetch_add(1, Ordering::Relaxed);
     runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
         offline_after: Duration::from_secs(30),
         webhook_secret: None,
-        data: temp("data"),
+        data: temp(&format!("data-{number}")),
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),

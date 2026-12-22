@@ -132,7 +132,11 @@ fn each_role_does_what_it_may_and_no_more() {
         tokens: vec![OWNER.to_owned()],
         offline_after: Duration::from_secs(30),
         webhook_secret: None,
-        data: temp("data"),
+        data: temp(&format!("data-{}", {
+            // A folder for each server: the tests run beside each other.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        })),
         lab: false,
         limits: runix_api::Limits::default(),
         retention: runix_api::Retention::default(),
