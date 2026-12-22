@@ -383,12 +383,23 @@ struct Agent {
     /// Its own log: what it said (sent with its heartbeats) and what the server noted
     /// about it, the last [`AGENT_LOG`] lines.
     log: std::collections::VecDeque<Line>,
+    /// How far its clock was from that of the server at its last two heartbeats, in
+    /// milliseconds: ahead when positive ([`Agent::clock`]).
+    clock: [i64; 2],
     /// Since when it is online (milliseconds since 1970), while it is.
     online_since: Option<u64>,
     /// The periods it was online that ended, [from, to) in milliseconds since 1970, of
     /// the last [`PRESENCE_DAYS`] days.
     presence: Vec<(u64, u64)>,
 }
+
+/// A real machine with less room than that on the disk its jobs work on takes no new one:
+/// the checkout alone would fill it.
+const DISK_FULL: u64 = 500 << 20;
+
+/// From how many milliseconds between its clock and that of the server an agent is said to
+/// have a wrong one.
+const CLOCK_WRONG: u64 = 30_000;
 
 /// How many days of the periods an agent was online a server keeps.
 const PRESENCE_DAYS: u64 = 400;
@@ -451,6 +462,8 @@ impl Agent {
                 "{}: not compliant ({why})",
                 self.name
             )))
+        } else if let Some(why) = self.disk_full() {
+            Some(Refused::Why(format!("{}: {why}", self.name)))
         } else if self.paused {
             Some(Refused::Why(format!("{}: paused", self.name)))
         } else {
@@ -466,13 +479,27 @@ impl Agent {
 
     /// Some jobs are not for it.
     fn restricted(&self) -> bool {
-        self.on_pause() || self.noncompliant.is_some() || self.reserved()
+        self.on_pause()
+            || self.noncompliant.is_some()
+            || self.reserved()
+            || self.disk_full().is_some()
     }
 
-    /// As it was just written: online, seen now (one that does not come back is lost
-    /// after the usual delay), running nothing known yet; as its machine registered it,
-    /// until it is [set up](Agent::set_up).
+    /// As it was just written, running nothing known yet; as its machine registered it,
+    /// until it is [set up](Agent::set_up). Online, seen now, when it was as it was
+    /// written (one that does not come back is lost after the usual delay): the period
+    /// going on is written `[since, since]`, one that ended never is.
     fn kept(mut row: AgentRow) -> Agent {
+        let online_since = match row.presence.last() {
+            Some(&(since, to)) if since == to => {
+                row.presence.pop();
+                Some(since)
+            }
+            // It was offline, and a server that starts again brings no machine back.
+            Some(_) => None,
+            // Written by a server that did not say.
+            None => Some(epoch_millis(SystemTime::now())),
+        };
         // Its name on this server, not that of its host: what the scheduler says of it.
         row.profile.machine.name.clone_from(&row.name);
         Agent {
@@ -496,7 +523,7 @@ impl Agent {
             unseen: Default::default(),
             last_seen: Instant::now(),
             stopped: false,
-            online: true,
+            online: online_since.is_some(),
             stored: true,
             organisations: row.organisations,
             projects: row.projects,
@@ -506,7 +533,8 @@ impl Agent {
             machine: None,
             measured_until: None,
             log: std::collections::VecDeque::new(),
-            online_since: Some(epoch_millis(SystemTime::now())),
+            clock: [0; 2],
+            online_since,
             presence: row.presence,
         }
     }
@@ -531,8 +559,55 @@ impl Agent {
             paused: self.paused,
             revoked_at: None,
             left: false,
-            presence: self.presence.clone(),
+            presence: self.presence_kept(),
         }
+    }
+
+    /// The periods it was online as they are written: the one going on ends as it begins.
+    fn presence_kept(&self) -> Vec<(u64, u64)> {
+        let mut periods = self.presence.clone();
+        periods.extend(self.online_since.map(|since| (since, since)));
+        periods
+    }
+
+    /// It is heard from again, or runs a job: online from now on.
+    fn comes_back(&mut self) {
+        self.online = true;
+        if self.online_since.is_none() {
+            self.online_since = Some(epoch_millis(SystemTime::now()));
+            self.stored = false;
+        }
+    }
+
+    /// How many seconds ago it was last heard from: one offline since before this server
+    /// started, since its last period online ended.
+    pub(crate) fn last_heard(&self) -> u64 {
+        match self.presence.last() {
+            Some(&(_, to)) if !self.online => {
+                epoch_millis(SystemTime::now()).saturating_sub(to) / 1000
+            }
+            _ => self.last_seen.elapsed().as_secs(),
+        }
+    }
+
+    /// How far its clock is from that of the server, in seconds (negative: behind), when
+    /// it is too far: at its last two heartbeats, since one may have come late.
+    pub(crate) fn clock(&self) -> Option<i64> {
+        let [before, last] = self.clock;
+        let wrong = |ms: i64| ms.unsigned_abs() > CLOCK_WRONG;
+        (wrong(before) && wrong(last) && (before < 0) == (last < 0)).then_some(last / 1000)
+    }
+
+    /// The disk its jobs work on has almost no room left: why it takes no new one.
+    pub(crate) fn disk_full(&self) -> Option<String> {
+        let load = self.machine.as_ref()?;
+        (load.disk_total > 0 && load.disk_available < DISK_FULL && !is_simulated(self)).then(|| {
+            format!(
+                "its disk is nearly full ({} free of {})",
+                runix_scheduler::size(load.disk_available),
+                runix_scheduler::size(load.disk_total)
+            )
+        })
     }
 
     /// The periods it was online, the one going on to `now` included.
@@ -547,7 +622,8 @@ impl Agent {
     /// It went offline at `at`: the period it was online ends (kept, and written).
     fn gone(&mut self, at: u64) {
         if let Some(since) = self.online_since.take() {
-            self.presence.push((since, at.max(since)));
+            // Never as short as nothing, which is how the one going on is written.
+            self.presence.push((since, at.max(since + 1)));
             let oldest = at.saturating_sub(PRESENCE_DAYS * 86_400_000);
             self.presence.retain(|&(_, to)| to >= oldest);
             self.stored = false;
@@ -1176,6 +1252,8 @@ async fn open_with(
                     pipeline: id,
                     job: index,
                 });
+                // Were it lost, its job would never be given back otherwise.
+                agent.comes_back();
             }
             jobs.push(Job {
                 state: row.state.clone(),
@@ -1292,7 +1370,17 @@ fn pulse(server: std::sync::Weak<Server>) {
             let Some(server) = there(&server) else {
                 break;
             };
-            server.inner.lock().await.pulse(true);
+            {
+                let mut inner = server.inner.lock().await;
+                inner.pulse(true);
+                // A machine that went silent is found though nobody asks for anything:
+                // its jobs are given back, and those to be told of it are.
+                if inner.silent(server.config.offline_after) {
+                    inner.sweep(server.config.offline_after);
+                    inner.explain();
+                    server.persist(&mut inner).await;
+                }
+            }
             drop(server);
             tokio::time::sleep(PULSE).await;
         }
@@ -2136,9 +2224,8 @@ impl Inner {
         agent.stopped = false;
         if !agent.online {
             agent.note("back online");
-            agent.online_since = Some(epoch_millis(SystemTime::now()));
         }
-        agent.online = true;
+        agent.comes_back();
     }
 
     /// The agent that sent the request; it is seen now.
@@ -2214,6 +2301,14 @@ impl Inner {
                 agent.last_seen = (agent.last_seen + late).min(now);
             }
         }
+    }
+
+    /// Whether an agent taken to be online was not heard from for that long.
+    fn silent(&self, offline_after: Duration) -> bool {
+        let now = Instant::now();
+        self.agents
+            .iter()
+            .any(|a| a.online && now.duration_since(a.last_seen) > offline_after)
     }
 
     fn sweep(&mut self, offline_after: Duration) {
@@ -2771,18 +2866,29 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         .into_response();
     }
     let again = used.as_ref().and_then(|s| inner.holding(s));
+    // Online from now on, whatever becomes of this server.
+    let now = epoch_millis(SystemTime::now());
     let (id, seq, paused, presence, settings) = match again.map(|i| &inner.agents[i]) {
         Some(a) => (
             a.id.clone(),
             a.seq,
             a.paused,
-            a.presence.clone(),
+            match a.online_since {
+                Some(_) => a.presence_kept(),
+                None => [a.presence_kept(), vec![(now, now)]].concat(),
+            },
             a.settings.clone(),
         ),
         None => {
             let seq = inner.registered + 1;
             let settings = Default::default();
-            (format!("agent-{seq}"), seq, false, Vec::new(), settings)
+            (
+                format!("agent-{seq}"),
+                seq,
+                false,
+                vec![(now, now)],
+                settings,
+            )
         }
     };
     request.profile.machine.name.clone_from(&request.name);
@@ -2921,19 +3027,50 @@ async fn renew(State(server): State<Shared>, headers: HeaderMap) -> Response {
 async fn heartbeat(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Json(beat): Json<Heartbeat>,
+    Json(mut beat): Json<Heartbeat>,
 ) -> Response {
+    // Before it waits for its turn.
+    let received = protocol::now_millis();
     let mut inner = server.inner.lock().await;
     match inner.agent(&headers) {
         Ok(me) => {
+            if let Some(at) = beat.at {
+                let off = i64::try_from(at).unwrap_or(i64::MAX)
+                    - i64::try_from(received).unwrap_or(i64::MAX);
+                let agent = &mut inner.agents[me];
+                let said = agent.clock();
+                agent.clock = [agent.clock[1], off];
+                match (said, agent.clock()) {
+                    (None, Some(clock)) => agent.note(format!(
+                        "its clock is {} that of the server: the dates of its log are set right",
+                        protocol::clock_said(clock)
+                    )),
+                    (Some(_), None) => agent.note("its clock is right again"),
+                    _ => {}
+                }
+                // Dated by the clock of the server, among what the server notes.
+                if off.unsigned_abs() > CLOCK_WRONG {
+                    for line in &mut beat.log {
+                        line.at = line.at.map(|at| at.saturating_add_signed(-off));
+                    }
+                }
+            }
             if let Some(load) = beat.machine {
                 // The disk it has free now is what a job that asks for disk is held to.
-                if load.disk_available > 0 {
+                if load.disk_total > 0 {
                     inner.agents[me].profile.machine.disk_free = load.disk_available;
                 }
                 inner.agents[me].machine = Some(load);
                 inner.agents[me].measured_until =
                     Some(Instant::now() + server.config.offline_after);
+            }
+            if let Some(tools) = beat.tools
+                && inner.agents[me].runs_now(tools)
+            {
+                let inner = &mut *inner;
+                inner.agents[me].set_up(&inner.groups);
+                inner.comply(&server.rules());
+                inner.news = true;
             }
             // What it said since: dated when received if it did not date it.
             inner.agents[me].heard(beat.log.into_iter().map(|line| Line {
@@ -5000,7 +5137,6 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let now = Instant::now();
     let taken = room::taken(&inner.agents, &inner.pipelines);
     Json(
         inner
@@ -5008,14 +5144,14 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
             .iter()
             .zip(taken)
             .filter(|(a, _)| a.managed_by(&who))
-            .map(|(a, taken)| agent_view(a, taken, now))
+            .map(|(a, taken)| agent_view(a, taken))
             .collect::<Vec<_>>(),
     )
     .into_response()
 }
 
 /// An agent, as the API shows it; `taken`: what the jobs it runs hold of its machine.
-pub(crate) fn agent_view(a: &Agent, taken: runix_scheduler::Taken, now: Instant) -> AgentView {
+pub(crate) fn agent_view(a: &Agent, taken: runix_scheduler::Taken) -> AgentView {
     AgentView {
         cpus: a.profile.machine.cpus,
         memory: a.profile.machine.memory,
@@ -5036,7 +5172,9 @@ pub(crate) fn agent_view(a: &Agent, taken: runix_scheduler::Taken, now: Instant)
         capacity: a.capacity,
         running: a.running.len(),
         online: a.online,
-        last_seen: now.duration_since(a.last_seen).as_secs(),
+        last_seen: a.last_heard(),
+        clock: a.clock(),
+        capabilities: a.profile.capabilities.clone(),
         organisations: a.organisations.clone(),
         paused: a.paused,
         noncompliant: a.noncompliant.clone(),

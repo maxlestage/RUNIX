@@ -73,7 +73,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   dropped at once; the log of the agent says each of these. A result names up to some
   hundred thousand files (128 MB of names).
 - **An agent out of touch** (its network cut, its machine asleep) for longer than
-  `--offline-after`: the server gives its jobs back, and those with `retry: { on:
+  `--offline-after`: the server sees it by itself, whether or not anybody asks it for
+  anything, and tells the channels that asked for it; it gives its jobs back, and those with `retry: { on:
   [runner_lost] }` run again elsewhere. Back in touch, the agent learns that they are no
   longer expected of it and stops them (`the server gave it to another agent, or forgot
   it: stopping it here`); given one of them again, it ends its first attempt before it
@@ -514,9 +515,10 @@ of its command line count: one left out is lifted, for the next times too. When 
 change, the agent registers again, as for its tags.
 
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
-`runix agent list` says each agent, online or not, paused, reserved, its jobs, what they
-hold of its machine, and what that machine uses (memory, load, the disk it works on: measured by the agent and sent
-with each heartbeat);
+`runix agent list` says each agent, online or for how long it is not, paused, reserved, its
+jobs, what they hold of its machine, and what that machine uses (memory, load, the disk it
+works on: measured by the agent and sent with each heartbeat; in a container, the memory
+is what the container is given);
 `runix agent show mac-mini` (`GET /api/v1/agents/{agent}`) gives its history: the jobs
 it ran, the newest first (the last 100: pipeline, job, how it ended, how long it ran,
 the attempt), and what they add up to (`2 job(s): 1 passed, 1 failed, 0 other, 0
@@ -528,6 +530,24 @@ is told `the agent … is revoked`, and stops, instead of registering again), an
 it ran go back to the queue, whatever their retry. Paused and revoked stay so over a
 restart of the server, and the audit trail keeps each of these actions: who did it, and to
 which agent.
+
+#### What a machine becomes while its agent runs
+
+- **Its tools.** The agent looks at Docker again every 30 seconds at most (as often as
+  `--offline-after` when that is shorter), and at all its tools every 10 minutes, between
+  two jobs. What changed goes to the server with the next heartbeat, and is in the log of
+  the agent (`docker: gone: Docker does not answer here`): the jobs in a container then go
+  to other machines, or wait and say so, and come back with Docker. A tool is said to be
+  gone at its second miss in a row. `runix agent show` lists the tools. The tags, the
+  reservations and the system of a machine are only taken from its registration.
+- **Its disk.** A machine with less than 500 MB free on the disk of its working folder
+  takes no new job, and the jobs waiting say so (`mac-mini: its disk is nearly full (80 MB
+  free of 50 GB)`), until there is room.
+- **Its clock.** One wrong by more than 30 seconds is said (`runix agent list`, the page of
+  the agent, the alert `agent-clock-wrong`), never refused; the lines of the log of the
+  agent are then dated by the clock of the server.
+- **A server that starts again** finds each machine as it left it: one that was offline
+  stays so until it is heard from, and one that was online goes on with the same period.
 
 #### Machines set from the server
 
@@ -1091,7 +1111,7 @@ runix status --server http://127.0.0.1:7878
   server could not handle it); 503 when a service is down.
 - `GET /api/v1/alerts`: a service down, a file in use with no sound copy left (`files-lost`), the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
   online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
-  below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
+  below 1 % or 500 MB free), its clock wrong (`agent-clock-wrong`), most of the last pipelines failed, faults in force.
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
   critical.
 - **Logs**: the server writes its log on the standard error, as text or, with

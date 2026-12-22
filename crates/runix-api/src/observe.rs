@@ -344,8 +344,19 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
             "gauge",
             "Jobs each agent may run at once.",
         );
+        metric(
+            &mut out,
+            "runix_agent_online",
+            "gauge",
+            "Whether each agent is online: 1, or 0 once it was not heard from for too long.",
+        );
         for a in &inner.agents {
             let name = label(&a.name);
+            let _ = writeln!(
+                out,
+                "runix_agent_online{{agent=\"{name}\"}} {}",
+                u8::from(a.online)
+            );
             let _ = writeln!(
                 out,
                 "runix_agent_running_jobs{{agent=\"{name}\"}} {}",
@@ -388,10 +399,12 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
                 );
             }
         }
-        // What the machines use, as their agents measured it at their last heartbeat.
+        // What the machines use, as their agents measured it at their last heartbeat: not
+        // what one that is gone used.
         let measured: Vec<_> = inner
             .agents
             .iter()
+            .filter(|a| a.online)
             .filter_map(|a| Some((label(&a.name), a.machine.as_ref()?)))
             .collect();
         if !measured.is_empty() {
@@ -1165,7 +1178,13 @@ async fn checks(server: &crate::Server) -> Vec<Check> {
     let taking = inner
         .agents
         .iter()
-        .filter(|a| a.online && !a.on_pause() && a.profile.machine.execution != "simulated")
+        .filter(|a| {
+            a.online
+                && !a.on_pause()
+                && a.noncompliant.is_none()
+                && a.disk_full().is_none()
+                && a.profile.machine.execution != "simulated"
+        })
         .count();
     let paused = inner.agents.iter().filter(|a| a.on_pause()).count();
     checks.push(Check {
@@ -1440,7 +1459,8 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
         .filter(|a| a.online)
         .filter_map(|a| {
             let m = a.machine.as_ref()?;
-            (m.disk_total > 0 && !disk_ok(m.disk_total, m.disk_available)).then(|| {
+            let low = m.disk_total > 0 && !disk_ok(m.disk_total, m.disk_available);
+            (low || a.disk_full().is_some()).then(|| {
                 format!(
                     "{} ({} free of {})",
                     a.name,
@@ -1455,6 +1475,23 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
             name: "agent-disk-full".into(),
             severity: "warning".into(),
             summary: format!("the disk of agents is nearly full: {}", full.join(", ")),
+        });
+    }
+    // Those whose clock is wrong: the dates of what they do are.
+    let clocks: Vec<String> = inner
+        .agents
+        .iter()
+        .filter(|a| a.online)
+        .filter_map(|a| {
+            let said = runix_runner::protocol::clock_said(a.clock()?);
+            Some(format!("{} ({said} that of the server)", a.name))
+        })
+        .collect();
+    if !clocks.is_empty() {
+        alerts.push(Alert {
+            name: "agent-clock-wrong".into(),
+            severity: "warning".into(),
+            summary: format!("the clock of agents is wrong: {}", clocks.join(", ")),
         });
     }
     let failed = finished.iter().filter(|o| **o == Outcome::Failed).count();

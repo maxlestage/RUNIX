@@ -125,6 +125,19 @@ pub const SIMULATED: [(&str, &str, &str); 3] = [
     ("visionos_simulator", "xrOS", "visionOS"),
 ];
 
+/// The capability of a machine whose Docker answers.
+pub const DOCKER: &str = "docker";
+
+/// Whether Docker answers now, and its version.
+pub fn docker() -> Capability {
+    capability(
+        DOCKER,
+        output("docker", &["version", "--format", "{{.Server.Version}}"])
+            .map(|v| format!("Docker {}", v.trim())),
+        "Docker does not answer here",
+    )
+}
+
 /// Every capability of the machine, and its iOS simulators.
 pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
     let mut found = vec![
@@ -133,12 +146,7 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
             version("git", &["--version"]),
             "git is not installed",
         ),
-        capability(
-            "docker",
-            output("docker", &["version", "--format", "{{.Server.Version}}"])
-                .map(|v| format!("Docker {}", v.trim())),
-            "Docker does not answer here",
-        ),
+        docker(),
         capability(
             "cargo",
             version("cargo", &["--version"]),

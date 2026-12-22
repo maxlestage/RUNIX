@@ -282,10 +282,9 @@ async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent
     }
     // The agents belong to every project.
     if asked.pipeline.is_none() && who.projects.is_empty() {
-        let now = Instant::now();
         for a in &inner.agents {
             // What its jobs hold is not in this event.
-            let view = crate::agent_view(a, Default::default(), now);
+            let view = crate::agent_view(a, Default::default());
             let event = Event::Runner {
                 agent: view.id.clone(),
                 name: view.name,

@@ -20,6 +20,9 @@
 //! version of its agent) is given no job, and the jobs waiting say why; it is held to
 //! them again as soon as they change.
 //!
+//! A machine offline as its server stops is not brought back by the next one; one with no
+//! room on its disk, a wrong clock or other tools is as its last heartbeats say.
+//!
 //! The server changes the tags, the reservations, the group and the capacity of a machine
 //! without touching it: they hold at once, over a new registration and a restart, until
 //! they are given back. A group reserves and pauses its machines together, and is a pool.
@@ -114,6 +117,17 @@ fn get<T: serde::de::DeserializeOwned>(server: &str, path: &str) -> T {
         .unwrap()
         .body_mut()
         .read_json()
+        .unwrap()
+}
+
+fn text(server: &str, path: &str) -> String {
+    http()
+        .get(format!("{server}{path}"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
         .unwrap()
 }
 
@@ -804,14 +818,158 @@ fn the_periods_a_runner_was_online_are_kept_over_a_restart() {
     assert!((1_200..2_200).contains(&(to - from)), "{}", to - from);
     drop(first);
 
-    // Another server on the same database: the period it was online is still there, and
-    // the agent, taken to be online again, starts another.
-    let (address, _second) = start_with(Some(&postgres.url), Duration::from_millis(500));
+    // Another server on the same database: the period it was online is still there, and it
+    // is offline, as it was.
+    let (address, second) = start_with(Some(&postgres.url), Duration::from_secs(3));
     let server = format!("http://{address}");
     let back = online(&server);
-    assert_eq!(back.presence.len(), 2, "{:?}", back.presence);
-    assert_eq!(back.presence[0], (from, to));
-    assert!(back.presence[1].0 > to);
+    assert!(!back.online);
+    assert_eq!(back.presence, [(from, to)]);
+    let heard = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(back.last_seen.abs_diff((heard - to) / 1000) <= 1);
+    // One that is online as its server stops is as the next one starts: the same period.
+    let still = register(&server, "still", 1, &[]).unwrap();
+    still.heartbeat(Vec::new(), None).unwrap();
+    let of = |server: &str| -> AgentView {
+        get::<Vec<AgentView>>(server, protocol::AGENTS)
+            .into_iter()
+            .find(|a| a.name == "still")
+            .unwrap()
+    };
+    let since = of(&server).presence[0].0;
+    drop(second);
+    let (address, _third) = start_with(Some(&postgres.url), Duration::from_secs(3));
+    let server = format!("http://{address}");
+    let now = of(&server);
+    assert!(now.online);
+    assert_eq!(now.presence.len(), 1, "{:?}", now.presence);
+    assert_eq!(now.presence[0].0, since);
+    assert!(!online(&server).online);
+    // Nothing is heard from it any more: it is lost as usual.
+    std::thread::sleep(Duration::from_millis(3_600));
+    let gone = of(&server);
+    assert!(!gone.online);
+    assert_eq!(gone.presence.len(), 1, "{:?}", gone.presence);
+}
+
+/// A heartbeat, as an agent of any version may write it.
+fn beat(server: &str, secret: &str, body: serde_json::Value) {
+    let answer = http()
+        .post(format!("{server}{}", protocol::HEARTBEAT))
+        .header("Authorization", format!("Bearer {secret}"))
+        .send_json(body)
+        .unwrap();
+    assert_eq!(answer.status().as_u16(), 200);
+}
+
+#[test]
+fn a_machine_is_as_its_last_heartbeats_say() {
+    let server = start();
+    let mut box_ = Client::new(&server);
+    let secret = box_.register(&registration("box", 1, &[])).unwrap().secret;
+    let agent = || -> AgentView { get::<Vec<AgentView>>(&server, protocol::AGENTS).remove(0) };
+    let alerts = || -> Vec<String> {
+        get::<Vec<protocol::Alert>>(&server, protocol::ALERTS)
+            .into_iter()
+            .map(|a| format!("{}: {}", a.name, a.summary))
+            .collect()
+    };
+    let first = submit(&server, "https://github.com/acme/app.git");
+    let why = || -> String {
+        get::<PipelineView>(&server, &format!("{}/{first}", protocol::PIPELINES)).jobs[0]
+            .waiting
+            .clone()
+            .unwrap_or_default()
+    };
+    // Its disk has no room for a job: it is given none, and that is why the job waits.
+    let disk = |available: u64| {
+        serde_json::json!({
+            "running": [],
+            "machine": {
+                "memory_total": 8u64 << 30, "memory_available": 4u64 << 30,
+                "disk_total": 50u64 << 30, "disk_available": available,
+            }
+        })
+    };
+    for available in [0, 80 << 20] {
+        beat(&server, &secret, disk(available));
+        assert!(box_.next().unwrap().is_none());
+        assert!(
+            why().contains("box: its disk is nearly full ("),
+            "{}",
+            why()
+        );
+    }
+    // Room again: it is.
+    beat(&server, &secret, disk(20 << 30));
+    let job = box_.next().unwrap().unwrap();
+
+    // Its clock is ten minutes late: said once two heartbeats agree, one may be late.
+    let late = || {
+        let at = protocol::now_millis() - 600_000;
+        let line = serde_json::json!({ "stream": "stdout", "text": "all well", "at": at });
+        serde_json::json!({ "running": [job.task], "at": at, "log": [line] })
+    };
+    beat(&server, &secret, late());
+    assert_eq!(agent().clock, None);
+    beat(&server, &secret, late());
+    let clock = agent().clock.unwrap();
+    assert!((-601..=-599).contains(&clock), "{clock}");
+    let said = alerts().join("\n");
+    assert!(
+        said.contains("agent-clock-wrong: the clock of agents is wrong: box ("),
+        "{said}"
+    );
+    // Its lines are dated by the clock of the server.
+    let log = text(&server, "/api/v1/agents/box/log?format=jsonl");
+    let at: Vec<u64> = log
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|l| l["text"] == "all well")
+        .map(|l| l["at"].as_u64().unwrap())
+        .collect();
+    assert!(!at.is_empty());
+    assert!(at.iter().all(|at| protocol::now_millis() - at < 60_000));
+    // An agent of before says nothing of its clock nor of its tools: nothing changes.
+    beat(
+        &server,
+        &secret,
+        serde_json::json!({ "running": [job.task] }),
+    );
+    assert_eq!(agent().clock, Some(clock));
+    for _ in 0..2 {
+        let now = protocol::now_millis();
+        beat(
+            &server,
+            &secret,
+            serde_json::json!({ "running": [job.task], "at": now }),
+        );
+    }
+    assert_eq!(agent().clock, None);
+    assert!(!alerts().join("\n").contains("agent-clock-wrong"));
+
+    // Its tools changed: its pools follow, but nothing its owner alone decides.
+    let before = agent();
+    beat(
+        &server,
+        &secret,
+        serde_json::json!({
+            "running": [job.task],
+            "tools": {
+                "capabilities": [{ "name": "docker", "available": true, "detail": "Docker 29" }],
+                "tags": ["gpu"], "platform": "macos",
+            },
+        }),
+    );
+    let after = agent();
+    assert!(after.pools.contains(&"linux-heavy".to_owned()), "{after:?}");
+    assert_eq!(after.capabilities[0].detail, "Docker 29");
+    assert_eq!((after.tags, after.platform), (before.tags, before.platform));
+    let metrics = text(&server, "/metrics");
+    assert!(metrics.contains("runix_agent_online{agent=\"box\"} 1"));
 }
 
 #[test]

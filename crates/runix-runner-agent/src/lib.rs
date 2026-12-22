@@ -155,6 +155,28 @@ pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
     pools
 }
 
+/// The pools of a machine that was in `pools` with the capabilities `before`, now that it
+/// has those of `now`: the pools its capabilities put it in follow them, the others stay.
+pub fn pools_after(
+    platform: &str,
+    pools: &[String],
+    before: &[Capability],
+    now: &[Capability],
+) -> Vec<String> {
+    let of = |capabilities: &[Capability]| {
+        self::pools(platform, |name| {
+            capabilities.iter().any(|c| c.name == name && c.available)
+        })
+    };
+    let (left, mut after) = (of(before), of(now));
+    for pool in pools {
+        if !left.contains(pool) && !after.contains(pool) {
+            after.push(pool.clone());
+        }
+    }
+    after
+}
+
 /// The name of this machine: that of its agent, when none is given.
 pub fn host_name() -> String {
     System::host_name().unwrap_or_else(|_| "unknown".to_owned())
@@ -164,7 +186,7 @@ pub fn host_name() -> String {
 pub fn detect(workdir: &Path) -> Profile {
     let memory = System::new().map_or(0, |mut system| {
         system.refresh_memory();
-        system.total_memory()
+        system::memory(&system).0
     });
     let platform = std::env::consts::OS.to_owned();
     let os_version = System::long_os_version()

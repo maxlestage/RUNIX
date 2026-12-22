@@ -19,16 +19,58 @@ pub struct Disk {
 /// The disk whose mount point holds `path` (the longest match), if any.
 pub fn disk(path: &Path) -> Option<Disk> {
     let path = plain(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
-    let disks = Disks::new_with_refreshed_list().ok()?;
-    disks
-        .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| Disk {
-            mount: d.mount_point().to_path_buf(),
-            total: d.total_space(),
-            available: d.available_space(),
-        })
+    let disks = Disks::new_with_refreshed_list().ok();
+    let found = disks.as_ref().and_then(|disks| {
+        disks
+            .iter()
+            .filter(|d| path.starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().as_os_str().len())
+            .map(|d| Disk {
+                mount: d.mount_point().to_path_buf(),
+                total: d.total_space(),
+                available: d.available_space(),
+            })
+    });
+    #[cfg(target_os = "linux")]
+    let found = right(&path, found);
+    found
+}
+
+/// The file system `path` is on, asked for itself: the list of the disks leaves out some
+/// (tmpfs, overlay), and names the one below them.
+#[cfg(target_os = "linux")]
+fn right(path: &Path, found: Option<Disk>) -> Option<Disk> {
+    // A folder not made yet is on the disk of the first above it that is.
+    let Some((here, on)) = path
+        .ancestors()
+        .find_map(|p| Some((p, rustix::fs::statvfs(p).ok()?)))
+    else {
+        return found;
+    };
+    let total = on.f_blocks.saturating_mul(on.f_frsize);
+    if total == 0 {
+        return found;
+    }
+    Some(Disk {
+        mount: found
+            .filter(|d| d.total == total)
+            .map_or_else(|| here.to_path_buf(), |d| d.mount),
+        total,
+        available: on.f_bavail.saturating_mul(on.f_frsize),
+    })
+}
+
+/// The bytes of memory of `system`, and those new work can still have: of the container
+/// this runs in, when it is given less than its machine has.
+pub(crate) fn memory(system: &System) -> (u64, u64) {
+    let (total, available) = (system.total_memory(), system.available_memory());
+    #[cfg(target_os = "linux")]
+    if let Some(limits) = system.cgroup_limits()
+        && (1..total).contains(&limits.total_memory)
+    {
+        return (limits.total_memory, available.min(limits.free_memory));
+    }
+    (total, available)
 }
 
 /// A path without the `\\?\` prefix Windows gives a canonical path, which no mount
@@ -57,7 +99,7 @@ pub struct Host {
 pub fn host() -> Host {
     let (memory_total, memory_available) = System::new().map_or((0, 0), |mut system| {
         system.refresh_memory();
-        (system.total_memory(), system.available_memory())
+        memory(&system)
     });
     let load = if cfg!(windows) {
         None

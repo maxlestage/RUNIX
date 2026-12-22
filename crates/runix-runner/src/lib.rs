@@ -12,6 +12,7 @@ pub mod caching;
 pub mod credentials;
 pub mod efficiency;
 mod folders;
+mod looking;
 pub mod phases;
 pub mod protocol;
 pub mod tls;
@@ -24,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use looking::Looking;
 use protocol::{Ask, Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
 use protocol::{StoredArtifact, StoredFile};
 use runix_executor::{Artifact, End, Event, JobResult, Single, Status, Stream};
@@ -246,7 +248,7 @@ impl Client {
             running,
             machine,
             log,
-            stopping: false,
+            ..Heartbeat::default()
         })
     }
 
@@ -1496,7 +1498,7 @@ fn serve_agent(
             } else {
                 // Of its folder, or it would be another agent; and not beside this one.
                 say(&format!(
-                    "this machine changed since it registered: runix agent register --work {} updates what the server knows of it (once this agent is stopped)",
+                    "this machine changed since it registered: its server is told of its tools; for the rest (its system, its memory, its name…), runix agent register --work {}, once this agent is stopped",
                     config.work.display()
                 ));
             }
@@ -1607,6 +1609,10 @@ fn serve_agent(
     let mut wait = WAIT;
     let mut cut: Option<Duration> = None;
     let mut leaving = false;
+    // An ephemeral one runs one job, with what it found when it started.
+    let mut looking = (!once)
+        .then(|| Looking::at(profile, Duration::from_secs(registered.offline_after)))
+        .flatten();
 
     loop {
         let stopping = stop.load(Ordering::Relaxed);
@@ -1787,6 +1793,10 @@ fn serve_agent(
                     over.push(job.dir);
                 }
             }
+            let news = looking.as_mut().and_then(|l| {
+                l.look(running.is_empty(), &bell, say);
+                l.news()
+            });
             // While jobs run, often enough to stop a cancelled one quickly.
             let every = if running.is_empty() {
                 beat
@@ -1816,6 +1826,8 @@ fn serve_agent(
                     log: log.clone(),
                     // Said as soon as it is known: it takes no other job.
                     stopping,
+                    at: Some(protocol::now_millis()),
+                    tools: news.clone(),
                 });
                 // The server is away: that is what cut the request, not a proxy.
                 if beat.is_err() {
@@ -1831,6 +1843,9 @@ fn serve_agent(
                     lines.drain(..over);
                 }
                 let protocol::Beat { cancel, lost } = beat?;
+                if let Some(looking) = &mut looking {
+                    looking.told(news);
+                }
                 for task in lost {
                     if let Some(job) = running.get(&task)
                         && !job.cancel.swap(true, Ordering::Relaxed)
@@ -1929,6 +1944,15 @@ fn serve_agent(
                     "{} · {} (attempt {})",
                     assignment.pipeline, assignment.job.id, assignment.attempt
                 ));
+                // The server did not know yet. What it is told first, then that the job
+                // does not run here: the server gives it to another machine.
+                if assignment.job.container.is_some()
+                    && looking.as_ref().is_some_and(Looking::no_docker)
+                {
+                    say("not started here: Docker does not answer any more");
+                    last_beat = None;
+                    continue;
+                }
                 let lines = Arc::new(Mutex::new(Vec::new()));
                 let task = assignment.task;
                 let attempt = assignment.attempt;
@@ -2087,6 +2111,9 @@ fn serve_agent(
                         "its certificate is another than when it registered: registering again with it",
                     );
                     register.secret = secret;
+                }
+                if let Some(looking) = &looking {
+                    looking.update(&mut register);
                 }
                 left.extend(asking.take());
                 // Its jobs go on while the server does not answer.

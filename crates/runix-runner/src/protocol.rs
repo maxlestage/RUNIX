@@ -432,6 +432,40 @@ pub struct Heartbeat {
     /// It stops: it is given no other job, and none is kept for it to come back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopping: bool,
+    /// What time its clock says (milliseconds since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// What its machine can run, when that changed since the server was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Tools>,
+}
+
+/// What the machine of an agent can run, as the agent found it again while it runs. Never
+/// its tags, its limits, its platform or whom it is reserved to: those are registered.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tools {
+    pub capabilities: Vec<runix_runner_agent::Capability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulators: Vec<String>,
+}
+
+/// How long ago something was last heard from, in words: `42 s`, `5 min`, `3 h`, `2 days`.
+pub fn ago(seconds: u64) -> String {
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..7_200 => format!("{} min", seconds / 60),
+        7_200..172_800 => format!("{} h", seconds / 3_600),
+        _ => format!("{} days", seconds / 86_400),
+    }
+}
+
+/// A clock wrong by that many seconds, in words: `412 s behind`.
+pub fn clock_said(seconds: i64) -> String {
+    format!(
+        "{} s {}",
+        seconds.unsigned_abs(),
+        if seconds < 0 { "behind" } else { "ahead of" }
+    )
 }
 
 /// What the machine of an agent uses now, measured on the machine by the agent.
@@ -1814,6 +1848,13 @@ pub struct AgentView {
     pub online: bool,
     /// Seconds since its last request.
     pub last_seen: u64,
+    /// How many seconds its clock is ahead of that of the server, or behind it when
+    /// negative: only when it is wrong by more than 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<i64>,
+    /// What its machine can run, or why not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<runix_runner_agent::Capability>,
     /// The organisations it is reserved to; none when it is shared.
     #[serde(default)]
     pub organisations: Vec<String>,

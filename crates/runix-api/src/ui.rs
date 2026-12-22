@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use runix_executor::{Outcome, Status, Stream};
 use runix_runner::phases::Phase;
-use runix_runner::protocol::{JobState, PipelineView};
+use runix_runner::protocol::{self, JobState, PipelineView};
 
 use crate::levels::Level;
 use crate::{Inner, Shared, hash, same, secret, view};
@@ -1316,7 +1316,6 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     } else if everything || mine {
         body.push_str("<h2>Agents</h2>");
         body.push_str("<ul class=\"list two\">");
-        let now = Instant::now();
         let taken = crate::room::taken(&inner.agents, &inner.pipelines);
         for (a, taken) in inner.agents.iter().zip(taken) {
             if !a.managed_by(&who) {
@@ -1360,7 +1359,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             };
             let _ = write!(
                 body,
-                "</div><p class=\"meta\">{} {} · {} · {}/{} running{}{} · seen {}s ago</p></li>",
+                "</div><p class=\"meta\">{} {} · {} · {}/{} running{}{} · seen {} ago</p></li>",
                 esc(&a.profile.machine.platform),
                 esc(&a.profile.machine.architecture),
                 esc(&pools),
@@ -1368,7 +1367,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
                 a.capacity,
                 held(a, taken),
                 esc(&reserved),
-                now.duration_since(a.last_seen).as_secs()
+                protocol::ago(a.last_heard())
             );
         }
         body.push_str("</ul>");
@@ -2108,7 +2107,7 @@ pub(crate) async fn agent(
     let m = &a.profile.machine;
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running{} · seen {}s ago</p>",
+        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running{} · seen {} ago</p>",
         esc(&a.id),
         esc(&m.platform),
         esc(&m.architecture),
@@ -2116,8 +2115,42 @@ pub(crate) async fn agent(
         a.running.len(),
         a.capacity,
         held(a, crate::room::taken_by(a, &inner.pipelines)),
-        Instant::now().duration_since(a.last_seen).as_secs()
+        protocol::ago(a.last_heard())
     );
+    // Why it takes no job, or what is wrong with it.
+    let clock = a.clock().map(|c| {
+        format!(
+            "its clock is {} that of the server",
+            protocol::clock_said(c)
+        )
+    });
+    let compliant = a
+        .noncompliant
+        .as_ref()
+        .map(|why| format!("it does not comply with the policies: {why}"));
+    for why in [compliant, a.disk_full(), clock].into_iter().flatten() {
+        let _ = write!(body, "<p class=\"why\">{}</p>", esc(&why));
+    }
+    let tools: Vec<String> = a
+        .profile
+        .capabilities
+        .iter()
+        .filter(|c| c.available)
+        .map(|c| {
+            format!(
+                "{} <span class=\"meta\">{}</span>",
+                esc(&c.name),
+                esc(&c.detail)
+            )
+        })
+        .collect();
+    if !tools.is_empty() {
+        let _ = write!(
+            body,
+            "<h2>Tools</h2><ul class=\"tools\"><li>{}</li></ul>",
+            tools.join("</li><li>")
+        );
+    }
     let (action, label, then) = if a.paused {
         (
             "resume",

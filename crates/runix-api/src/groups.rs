@@ -20,7 +20,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runix_auth::Identity;
 use runix_db::GroupRow;
-use runix_runner::protocol::{AgentSettings, AgentView, RunnerGroup, SetAgent, SetRunnerGroup};
+use runix_runner::protocol::{
+    AgentSettings, AgentView, RunnerGroup, SetAgent, SetRunnerGroup, Tools,
+};
 use runix_runner_agent::Profile;
 
 use crate::{Agent, Inner, Refusal, Shared, access, refuse};
@@ -102,6 +104,44 @@ impl Agent {
         {
             self.profile.pools.push(group.name.clone());
         }
+    }
+
+    /// Its machine runs these tools now: whether that changed. Its pools follow, those it
+    /// is in by what it can run; [`Agent::set_up`] comes next.
+    pub(crate) fn runs_now(&mut self, tools: Tools) -> bool {
+        let before = &self.profile.capabilities;
+        if *before == tools.capabilities && self.profile.simulators == tools.simulators {
+            return false;
+        }
+        let known = |name: &str| before.iter().find(|c| c.name == name);
+        let changed: Vec<String> = tools
+            .capabilities
+            .iter()
+            .filter(|c| known(&c.name) != Some(*c))
+            // It never had it, and said why otherwise.
+            .filter(|c| c.available || known(&c.name).is_some_and(|k| k.available))
+            .map(|c| {
+                format!(
+                    "{}: {}{}",
+                    c.name,
+                    if c.available { "" } else { "gone: " },
+                    c.detail
+                )
+            })
+            .collect();
+        self.offered.pools = runix_runner_agent::pools_after(
+            &self.profile.machine.platform,
+            &self.offered.pools,
+            before,
+            &tools.capabilities,
+        );
+        self.profile.capabilities = tools.capabilities;
+        self.profile.simulators = tools.simulators;
+        self.stored = false;
+        if !changed.is_empty() {
+            self.note(format!("its tools changed: {}", changed.join(" · ")));
+        }
+        true
     }
 
     /// The organisations and projects of its reservation, then those of its group.
@@ -202,11 +242,7 @@ async fn agent_set(
     inner.explain();
     server.persist(inner).await;
     let taken = crate::room::taken_by(&inner.agents[i], &inner.pipelines);
-    Ok(crate::agent_view(
-        &inner.agents[i],
-        taken,
-        std::time::Instant::now(),
-    ))
+    Ok(crate::agent_view(&inner.agents[i], taken))
 }
 
 /// The settings of the agent `i` once `set` is applied, and what changes, in words.

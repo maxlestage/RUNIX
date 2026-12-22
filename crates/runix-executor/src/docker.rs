@@ -242,6 +242,34 @@ pub(crate) fn docker() -> Command {
     command
 }
 
+/// What a command that only looks says, if it succeeds within `limit`: a Docker that
+/// hangs is one that does not answer. What it says is short: it never fills a pipe.
+fn looked(mut command: Command, limit: Duration) -> Option<String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut said = String::new();
+                child.stdout.as_mut()?.read_to_string(&mut said).ok()?;
+                return status.success().then_some(said);
+            }
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 /// The first line of what a failed command wrote.
 pub(crate) fn reason(output: &std::process::Output) -> String {
     let text = String::from_utf8_lossy(&output.stderr);
@@ -341,14 +369,10 @@ pub(crate) fn pull(image: &str, arch: Option<&str>, output: &Output) -> Result<(
         return Err(format!("`{image}` is not an image name"));
     }
     let arch = arch.map(architecture);
-    let present = docker()
-        .args(["image", "inspect", "--format", "{{.Architecture}}", image])
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|out| {
-            out.status.success()
-                && arch.is_none_or(|a| String::from_utf8_lossy(&out.stdout).trim() == a)
-        });
+    let mut inspect = docker();
+    inspect.args(["image", "inspect", "--format", "{{.Architecture}}", image]);
+    let present = looked(inspect, Duration::from_secs(60))
+        .is_some_and(|said| arch.is_none_or(|a| said.trim() == a));
     if !present {
         let platform = arch.map(|a| format!("--platform=linux/{a}"));
         output.line(

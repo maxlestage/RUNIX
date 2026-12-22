@@ -4649,6 +4649,16 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
             .and_then(parse::<protocol::AgentDetail>)
             .map(|d| {
                 println!("{}", agent_line(&d.agent));
+                let tools: Vec<String> = d
+                    .agent
+                    .capabilities
+                    .iter()
+                    .filter(|c| c.available)
+                    .map(|c| format!("{} ({})", c.name, c.detail))
+                    .collect();
+                if !tools.is_empty() {
+                    println!("tools: {}", tools.join(", "));
+                }
                 let t = &d.totals;
                 println!(
                     "{} job(s): {} passed, {} failed, {} other, {} running · ran {}",
@@ -4713,7 +4723,17 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
 
 /// An agent, on one line.
 fn agent_line(a: &protocol::AgentView) -> String {
-    let mut state = vec![if a.online { "online" } else { "offline" }.to_owned()];
+    let mut state = vec![if a.online {
+        "online".to_owned()
+    } else {
+        format!("offline for {}", protocol::ago(a.last_seen))
+    }];
+    if let Some(clock) = a.clock {
+        state.push(format!(
+            "clock {} that of the server",
+            protocol::clock_said(clock)
+        ));
+    }
     if a.paused {
         state.push("paused".into());
     }
@@ -4749,7 +4769,9 @@ fn agent_line(a: &protocol::AgentView) -> String {
     .map_or(String::new(), |r| format!(" · {r}"));
     // In the units of what is reserved, on the same line.
     let gb = runix_scheduler::size;
-    let machine = a.machine.as_ref().map_or(String::new(), |m| {
+    // One that is gone uses nothing any more.
+    let machine = a.machine.as_ref().filter(|_| a.online);
+    let machine = machine.map_or(String::new(), |m| {
         format!(
             " · memory {} free of {}{} · disk {} free of {}",
             gb(m.memory_available),
