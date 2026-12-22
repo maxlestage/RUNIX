@@ -139,7 +139,7 @@ mod here {
 
     use serde::{Deserialize, Serialize};
 
-    use super::{ATTEMPT, Left, Marker, OWN, Swept};
+    use super::{Left, Marker, OWN, Swept};
 
     /// The label of what Docker holds for a job: the [`Owner`] that runs it.
     const LABEL: &str = "runix.owner";
@@ -500,7 +500,7 @@ mod here {
     /// may clone in folders of the same name). Stopped; how many.
     #[cfg(target_os = "linux")]
     fn processes(stale: &[Stale], me: &Owner) -> usize {
-        let variable = format!("{ATTEMPT}=");
+        let variable = format!("{}=", super::ATTEMPT);
         // Those of a boot before ended with it.
         let jobs: Vec<(&[u8], u32, &str)> = stale
             .iter()
@@ -1106,7 +1106,7 @@ mod here {
             let run = |workspace: &str| {
                 std::process::Command::new("sleep")
                     .arg("60")
-                    .env(ATTEMPT, temp.join(workspace))
+                    .env(crate::leftovers::ATTEMPT, temp.join(workspace))
                     .spawn()
                     .unwrap()
             };
