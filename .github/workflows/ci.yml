@@ -136,9 +136,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Agent tests on a real Intel Mac
         run: test "$(uname -m)" = x86_64 && cargo test -p runix-runner-agent -- --nocapture
+      # Built, then run: a compiler that never ends is not an agent that never answers.
+      - name: The command is built
+        timeout-minutes: 30
+        run: cargo build -p runix-cli
       - name: runix agent status
-        run: cargo run -p runix-cli -- agent status
+        timeout-minutes: 5
+        run: |
+          target/debug/runix agent status & status=$!
+          for _ in $(seq 60); do kill -0 $status 2>/dev/null || break; sleep 2; done
+          if kill -0 $status 2>/dev/null; then
+            ps -axo pid,ppid,etime,command | grep -v '\[' | tail -40
+            sample $status 2 -mayDie || true
+            kill $status
+          fi
+          wait $status
       - name: A server gives the agent the jobs of its architecture
+        timeout-minutes: 30
         env:
           RUNIX_REQUIRE_ARCH: x86_64
         run: cargo test -p runix-cli --test arch -- --nocapture
