@@ -250,6 +250,9 @@ pub struct Options {
     /// The addresses and networks inside a job with `network: restricted` may reach
     /// ([`internal_networks`] of this machine, by default).
     pub internal: Vec<String>,
+    /// What its jobs run on this machine are kept apart from ([`Single::private`]);
+    /// none: they see the machine as their user does.
+    pub private: Vec<PathBuf>,
 }
 
 /// The variable of the agent's environment that names the addresses and networks inside
@@ -285,6 +288,7 @@ impl Options {
             commit: None,
             peers: Vec::new(),
             internal: internal_networks(),
+            private: Vec::new(),
         }
     }
 
@@ -384,6 +388,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         // Nobody types in a local run.
         input: None,
         internal: options.internal.clone(),
+        private: options.private.clone(),
     });
 
     loop {
@@ -729,6 +734,11 @@ pub struct Single {
     pub input: Option<Arc<process::Input>>,
     /// The addresses and networks inside it may reach, with `network: restricted`.
     pub internal: Vec<String>,
+    /// The folders and files of its machine the job is kept apart from, when it runs on
+    /// the machine itself: the folder of its agent, the credentials of its user. With
+    /// any, it also has a temporary folder and processes of its own, and does not run
+    /// unless that holds. None: it sees the machine as its user does.
+    pub private: Vec<PathBuf>,
 }
 
 /// Runs one job, its retries included, and returns its result. The caller has already
@@ -751,6 +761,7 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         peers: single.peers.clone(),
         input: single.input.clone(),
         internal: single.internal.clone(),
+        private: single.private.clone(),
     };
     let result = run_job(job, &context);
     (context.emit)(&Event::Finished(Box::new(result.clone())));
@@ -777,6 +788,8 @@ struct RunContext {
     input: Option<Arc<process::Input>>,
     /// The addresses and networks inside its jobs may reach (`network: restricted`).
     internal: Vec<String>,
+    /// What its jobs run on the machine are kept apart from.
+    private: Vec<PathBuf>,
 }
 
 impl RunContext {
@@ -1136,6 +1149,7 @@ fn sandbox_limits(
             .as_deref()
             .and_then(|d| runix_workflow::units::parse_size(d).ok()),
         workspace: Some(workdir.to_path_buf()),
+        view: None,
     }
 }
 
@@ -1250,20 +1264,49 @@ fn run_attempt(
         }
         None => None,
     };
+    // Kept apart, on the machine itself: the folders of its agent and of its user it
+    // is not to see, the temporary folder of the machine; its workspace, shown.
+    let view = (container.is_none() && !context.private.is_empty()).then(|| {
+        let mut hide = context.private.clone();
+        hide.push(std::env::temp_dir());
+        runix_sandbox::View {
+            hide,
+            show: vec![workdir.clone()],
+        }
+    });
     // On the machine itself: the sandbox holds its resources, where the system allows.
-    let mut sandbox = match (&container, &job.resources) {
-        (None, Some(resources)) => {
+    let mut sandbox = match (&container, &job.resources, &view) {
+        (None, None, None) | (Some(_), _, _) => None,
+        (None, resources, _) => {
+            let none = runix_workflow::model::Resources::default();
+            let mut limits = sandbox_limits(
+                resources.as_ref().unwrap_or(&none),
+                &workdir,
+                &context.internal,
+            );
+            limits.view = view.clone();
             let sandbox = runix_sandbox::Sandbox::new(
                 &format!("runix-{}-{unique}", std::process::id()),
-                &sandbox_limits(resources, &workdir, &context.internal),
+                &limits,
             );
             for line in sandbox.report() {
                 output.line(Stream::Runix, &line);
             }
             Some(sandbox)
         }
-        _ => None,
     };
+    // A job to keep apart runs apart, or not at all: its agent promised it.
+    if view.is_some() && !sandbox.as_ref().is_some_and(runix_sandbox::Sandbox::apart) {
+        output.line(
+            Stream::Runix,
+            "its agent keeps its jobs apart (--isolate), and this one cannot be: it does not run",
+        );
+        let _ = fs::remove_dir_all(&workdir);
+        return Attempt::Failed {
+            step: 0,
+            code: None,
+        };
+    }
     if let (Some(c), Some(s)) = (&container, &running_services)
         && let Err(e) = s.connect(&c.name)
     {

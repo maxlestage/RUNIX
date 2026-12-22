@@ -238,6 +238,7 @@ runix agent run --server http://ci.example.org:7878 --organisations acme
 runix agent run --server http://ci.example.org:7878 --projects acme/api
 runix agent run --server http://ci.example.org:7878 --projects 'acme/mobile/*'
 runix agent run --server http://ci.example.org:7878 --tags gpu,eu-west
+runix agent run --server http://ci.example.org:7878 --isolate
 runix agent list --server http://ci.example.org:7878
 runix agent show mac-mini --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878

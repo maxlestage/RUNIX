@@ -2256,6 +2256,13 @@ pub(crate) enum AgentCommand {
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+        /// Keep its jobs apart from this machine (Linux): one that runs on the machine
+        /// itself sees neither the folder of the agent (its identity, its other jobs),
+        /// nor the credentials of its user (SSH keys, tokens), nor the temporary folder
+        /// of the machine, nor Docker, nor any process but its own; it has those of its
+        /// own, removed with it. The agent does not start where that cannot hold.
+        #[arg(long)]
+        isolate: bool,
         /// Ephemeral: registered with the token, it takes one job, runs it in a folder
         /// of its own, reports it, removes that folder and leaves the server, which
         /// refuses its secret from then on. No identity is kept.
@@ -2330,6 +2337,13 @@ pub(crate) enum AgentCommand {
         /// `runner: { labels }` name them. Changed, it registers again (RUNIX_TOKEN).
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+        /// Keep its jobs apart from this machine (Linux): one that runs on the machine
+        /// itself sees neither the folder of the agent (its identity, its other jobs),
+        /// nor the credentials of its user (SSH keys, tokens), nor the temporary folder
+        /// of the machine, nor Docker, nor any process but its own; it has those of its
+        /// own, removed with it. The agent does not start where that cannot hold.
+        #[arg(long)]
+        isolate: bool,
         /// A service of the system (Linux, as root) rather than of the user.
         #[arg(long)]
         system: bool,
@@ -4793,6 +4807,7 @@ fn main() -> ExitCode {
                     organisations,
                     projects,
                     tags,
+                    isolate,
                     system,
                     start,
                 },
@@ -4807,6 +4822,7 @@ fn main() -> ExitCode {
                 organisations,
                 projects,
                 tags,
+                isolate,
                 system,
                 start,
             },
@@ -4833,6 +4849,7 @@ fn main() -> ExitCode {
                     organisations,
                     projects,
                     tags,
+                    isolate,
                     ephemeral,
                 },
         } => remote::agent_run(
@@ -4846,6 +4863,7 @@ fn main() -> ExitCode {
                 organisations,
                 projects,
                 tags,
+                isolate,
                 ephemeral,
             },
             &paint,
@@ -4873,6 +4891,7 @@ fn main() -> ExitCode {
                 organisations,
                 projects,
                 tags,
+                isolate: false,
                 ephemeral: false,
             },
             &paint,

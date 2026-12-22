@@ -2609,7 +2609,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Seguridad avanzada de los runners",
         ),
         priority: "P0",
-        started: false,
+        started: true,
         goal: Some(L(
             "The most important work for a public CI: protect the machines and the jobs from hostile code.",
             "Le chantier le plus important pour une CI publique : protéger les machines et les jobs du code hostile.",

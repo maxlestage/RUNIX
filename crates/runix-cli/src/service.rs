@@ -51,6 +51,8 @@ pub struct Install {
     pub projects: Vec<String>,
     /// Its tags.
     pub tags: Vec<String>,
+    /// Its jobs are kept apart from the machine.
+    pub isolate: bool,
     /// A unit of the system (Linux, as root) rather than of the user.
     pub system: bool,
     /// Started now (and at every start of the machine, or session).
@@ -171,6 +173,9 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
     }
     if !install.tags.is_empty() {
         out.extend(["--tags".into(), install.tags.join(",")]);
+    }
+    if install.isolate {
+        out.push("--isolate".into());
     }
     out
 }
@@ -648,6 +653,7 @@ mod tests {
             organisations: vec!["acme".into(), "other".into()],
             projects: vec!["third/app".into()],
             tags: vec!["gpu".into()],
+            isolate: true,
             system: false,
             start: false,
         }
@@ -665,7 +671,7 @@ mod tests {
         assert!(text.contains(
             "ExecStart=\"/usr/local/bin/runix\" \"agent\" \"run\" \"--server\" \"https://ci.example.org\" \
              \"--capacity\" \"2\" \"--name\" \"mac mini \\\"2\\\"\" \"--work\" \"/var/runix 100%%\" \"--keep\" \
-             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\"\n"
+             \"--organisations\" \"acme,other\" \"--projects\" \"third/app\" \"--tags\" \"gpu\" \"--isolate\"\n"
         ), "{text}");
         assert!(text.contains("EnvironmentFile=/home/me/.config/runix/agent.env\n"));
         assert!(text.contains("WantedBy=default.target\n"));

@@ -259,13 +259,13 @@ async fn the_roadmap_shows_the_phases_the_plan_and_the_mac_priorities() {
         assert_eq!(html.matches("<li class=\"phase").count(), 20, "{lang:?}");
         assert_eq!(
             html.matches("<li class=\"phase is-current").count(),
-            13,
+            14,
             "{lang:?}"
         );
         let next = html.split("id=\"runix-2\"").nth(1).unwrap();
         let next = next.split("id=\"zero-budget\"").next().unwrap();
-        assert_eq!(next.matches("<li class=\"phase\"").count(), 7, "{lang:?}");
-        assert_eq!(next.matches("phase is-current").count(), 1, "{lang:?}");
+        assert_eq!(next.matches("<li class=\"phase\"").count(), 6, "{lang:?}");
+        assert_eq!(next.matches("phase is-current").count(), 2, "{lang:?}");
         for (n, priority) in [(13, "P0"), (14, "P0"), (17, "P1"), (20, "P3")] {
             assert!(next.contains(&format!(">{n}</span>")), "{lang:?}: {n}");
             assert!(next.contains(&format!(" · {priority}</span>")), "{lang:?}");
