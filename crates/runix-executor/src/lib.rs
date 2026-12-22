@@ -1117,19 +1117,21 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
     }
 }
 
-/// The tests of a JUnit report, or of every `.xml` report of a folder.
+/// The tests of a report (JUnit XML, or the JSON of `rythme test`), or of every one of a
+/// folder: its `.xml` files, and those of its `.json` files that are of `rythme test`.
 fn read_reports(
     base: &Path,
     relative: &Path,
     held: bool,
 ) -> Result<Vec<runix_tests::TestCase>, String> {
     let path = inside::read(base, relative, held)?;
-    let files: Vec<PathBuf> = if path.is_dir() {
+    let folder = path.is_dir();
+    let files: Vec<PathBuf> = if folder {
         let mut found: Vec<PathBuf> = fs::read_dir(&path)
             .map_err(|e| e.to_string())?
             .flatten()
             .map(|e| relative.join(e.file_name()))
-            .filter(|p| p.extension().is_some_and(|x| x == "xml"))
+            .filter(|p| p.extension().is_some_and(|x| x == "xml" || x == "json"))
             .collect();
         found.sort();
         found
@@ -1140,10 +1142,18 @@ fn read_reports(
     };
     let mut cases = Vec::new();
     for file in files {
-        let text = inside::text(base, &file, held)?;
-        cases.extend(
-            runix_tests::parse_junit(&text).map_err(|e| format!("{}: {e}", file.display()))?,
-        );
+        let read = inside::text(base, &file, held);
+        // A folder of reports may hold other JSON files, that are none of ours.
+        if folder
+            && file.extension().is_some_and(|x| x == "json")
+            && !read
+                .as_ref()
+                .is_ok_and(|text| runix_tests::rythme::is(text))
+        {
+            continue;
+        }
+        let text = read?;
+        cases.extend(runix_tests::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?);
     }
     Ok(cases)
 }

@@ -6086,7 +6086,7 @@ fn tests_report(runs: usize, first: bool, paint: &Paint) -> ExitCode {
         .collect();
     if with_tests.is_empty() {
         println!(
-            "no test report yet: add a `tests:` step to a job (a JUnit XML report), then `runix pipeline run`"
+            "no test report yet: add a `tests:` step to a job (a JUnit XML report, or that of `rythme test --format json`), then `runix pipeline run`"
         );
         return ExitCode::SUCCESS;
     }

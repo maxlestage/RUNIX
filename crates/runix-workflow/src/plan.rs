@@ -48,7 +48,7 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "When::is_success")]
         when: When,
     },
-    /// A test report to read (JUnit XML): a file, or a folder of them.
+    /// A test report to read (JUnit XML, or the JSON of `rythme test`): a file, or a folder of them.
     Tests {
         report: String,
         /// The artifact the reports are kept in too (whether the job passes or not).
