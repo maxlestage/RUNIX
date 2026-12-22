@@ -12,6 +12,7 @@
 
 mod checkout;
 pub mod docker;
+mod ending;
 pub mod federation;
 pub mod folders;
 mod inside;

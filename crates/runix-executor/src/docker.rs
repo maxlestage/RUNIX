@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use runix_workflow::model::{Network, Resources};
 use runix_workflow::units::parse_size;
 
+use crate::ending::Ending;
 use crate::process::{self, End};
 use crate::{Output, Stream};
 
@@ -210,6 +211,7 @@ fn answer(mut command: Command, over: &dyn Fn() -> bool) -> Result<std::process:
     };
     let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
     let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let mut ending = Ending::of(&child);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -218,7 +220,7 @@ fn answer(mut command: Command, over: &dyn Fn() -> bool) -> Result<std::process:
                 let _ = child.wait();
                 return Err("it did not end in time".into());
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => ending.wait(process::LOOK),
             Err(e) => return Err(e.to_string()),
         }
     };

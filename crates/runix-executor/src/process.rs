@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+use crate::ending::Ending;
 use crate::{Output, Stream};
 
 /// How a command ended.
@@ -562,12 +563,16 @@ fn follow(
 /// waited for.
 type Consumed = Option<(u64, u64)>;
 
+/// How often a job is looked at while its command runs, for whether it is cancelled.
+pub const LOOK: Duration = Duration::from_millis(20);
+
 /// Waits for the command, stopped at the deadline or when the job is cancelled.
 fn wait(
     child: &mut std::process::Child,
     deadline: Option<Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> (End, Consumed) {
+    let mut ending = Ending::of(child);
     loop {
         match reap(child, false) {
             Ok(Some((code, consumed))) => {
@@ -592,7 +597,8 @@ fn wait(
             let consumed = reap(child, true).ok().flatten().and_then(|(_, c)| c);
             return (End::Cancelled, consumed);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        ending.wait(left.map_or(LOOK, |left| left.min(LOOK)));
     }
 }
 
@@ -660,6 +666,23 @@ fn reap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Its end seen at the next look, no command would take less than that.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_over_when_it_ends_not_at_the_next_look() {
+        let fastest = (0..100)
+            .map(|_| {
+                let mut child = Command::new("true").spawn().unwrap();
+                let began = Instant::now();
+                let (end, consumed) = wait(&mut child, None, &|| false);
+                assert!(matches!(end, End::Exited(0)));
+                assert!(consumed.is_some_and(|(_, memory)| memory > 0));
+                began.elapsed()
+            })
+            .min();
+        assert!(fastest < Some(LOOK * 3 / 4), "{fastest:?}");
+    }
 
     #[test]
     fn a_line_without_an_end_is_cut_and_the_others_are_whole() {
