@@ -1456,7 +1456,9 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   header, `token=` in the address of a badge, the form to sign in, the registration of an
   agent, an invitation, the token or the signature of a webhook (a request without
   credentials, answered 401 so that its client sends them, is not a failure). In a
-  cluster, `/api/v1/nodes` counts with the rest, on each node.
+  cluster, `/api/v1/nodes` counts with the rest, on each node. The same credential refused
+  again in that minute counts once (a machine whose token was revoked does not lock out the
+  others behind its address); a signature counts each time, as it is of its body.
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
   jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
   named token, a fingerprint for a token the server started with, never the token;

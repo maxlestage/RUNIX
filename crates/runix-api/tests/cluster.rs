@@ -272,19 +272,20 @@ fn the_nodes_are_not_told_to_who_guesses_tokens() {
     let (a, _keep_a) = node("a", &postgres.url, &data);
     wait("node a leads", || leader(&a).as_deref() == Some("a"));
     assert_eq!(get(&a, protocol::AGENTS).0, 200);
-    let guess = || {
+    let guess = |token: u32| {
         http()
             .get(format!("{a}{}", protocol::NODES))
-            .header("Authorization", "Bearer guessed-token")
+            .header("Authorization", format!("Bearer guessed-{token}"))
             .call()
             .unwrap()
             .status()
             .as_u16()
     };
-    for _ in 0..runix_api::Limits::default().auth_failures {
-        assert_eq!(guess(), 401);
+    let most = runix_api::Limits::default().auth_failures;
+    for token in 0..most {
+        assert_eq!(guess(token), 401);
     }
-    assert_eq!(guess(), 429);
+    assert_eq!(guess(most), 429);
     // Locked out of everything the node serves, not of this route alone.
     assert_eq!(get(&a, protocol::NODES).0, 429);
     assert_eq!(get(&a, protocol::AGENTS).0, 429);

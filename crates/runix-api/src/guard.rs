@@ -5,7 +5,9 @@
 //!   beyond, 429 with `Retry-After`.
 //! - An address whose authentications fail `Limits::auth_failures` times within a
 //!   minute gets 429 for every request until the minute ends: tokens, agent secrets and
-//!   the secret of the webhooks cannot be guessed at speed, wherever they are given.
+//!   the secret of the webhooks cannot be guessed at speed, wherever they are given. The
+//!   same credential refused again counts once: a machine that asks again and again with
+//!   one that expired guesses nothing, and does not lock out the others of its address.
 //! - Every request that changes something (POST, PUT, PATCH, DELETE), except the
 //!   traffic of the agents about their jobs, goes into the audit trail: when, who (the
 //!   name of the token, or a fingerprint, never the token), from where (as the server
@@ -28,6 +30,7 @@ use runix_runner::protocol::{self, AuditEntry};
 pub use runix_audit::Addresses;
 pub(crate) use runix_audit::iso8601;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::Shared;
 
@@ -38,7 +41,7 @@ pub struct Limits {
     pub per_second: u32,
     /// Requests at once, above the average.
     pub burst: u32,
-    /// Failed authentications in a minute before the address is locked out until the
+    /// Failed authentications in a minute, the same credential counting once, before the address is locked out until the
     /// minute ends; 0: never.
     pub auth_failures: u32,
 }
@@ -71,6 +74,11 @@ pub(crate) struct Object(pub(crate) String);
 /// of the request: `token:build-machines`.
 #[derive(Clone)]
 pub(crate) struct Actor(pub(crate) String);
+
+/// The credential the body of a request gave, as its handler tells the count of the failed
+/// authentications: its SHA-256.
+#[derive(Clone)]
+pub(crate) struct Tried(pub(crate) [u8; 32]);
 
 /// More the audit trail keeps of a request than what it was: each action on its object,
 /// by the same actor (a change of the workflow a pipeline was made of).
@@ -313,8 +321,10 @@ pub(crate) async fn expire(server: &crate::Server, keep: Option<Duration>) -> u6
 struct Client {
     tokens: f64,
     refilled: Instant,
-    /// Failed authentications since `window`.
+    /// Failed authentications since `window`, each credential once.
     failures: u32,
+    /// Those credentials: the start of their SHA-256.
+    refused: Vec<[u8; 8]>,
     window: Instant,
 }
 
@@ -351,11 +361,7 @@ fn too_many(seconds: u64, why: &str) -> Response {
 fn tries(request: &Request) -> bool {
     let headers = request.headers();
     headers.contains_key(header::AUTHORIZATION)
-        // In the body: a token, the code of an invitation.
-        || matches!(
-            request.uri().path(),
-            "/login" | protocol::ACCEPT | protocol::REGISTER
-        )
+        || in_body(request)
         // The secret of the webhooks, or what it signed.
         || ["x-gitlab-token", "x-hub-signature", "x-hub-signature-256"]
             .iter()
@@ -363,6 +369,40 @@ fn tries(request: &Request) -> bool {
         // In the address (a badge), read as the handlers read it.
         || Query::<HashMap<String, String>>::try_from_uri(request.uri())
             .is_ok_and(|query| query.contains_key("token"))
+}
+
+/// Whether its credential is in its body: a token, the code of an invitation.
+fn in_body(request: &Request) -> bool {
+    matches!(
+        request.uri().path(),
+        "/login" | protocol::ACCEPT | protocol::REGISTER
+    )
+}
+
+/// All the credentials it gives out of its body, to tell a guess from the same one again.
+/// None for a signature: the same one over another body is another guess.
+fn given(request: &Request) -> Option<Vec<u8>> {
+    let headers = request.headers();
+    if ["x-hub-signature", "x-hub-signature-256"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return None;
+    }
+    let mut given = Vec::new();
+    for name in ["authorization", "x-gitlab-token"] {
+        for value in headers.get_all(name) {
+            given.extend_from_slice(name.as_bytes());
+            given.extend_from_slice(&crate::hash(&String::from_utf8_lossy(value.as_bytes())));
+        }
+    }
+    if let Ok(query) = Query::<HashMap<String, String>>::try_from_uri(request.uri())
+        && let Some(token) = query.get("token")
+    {
+        given.extend_from_slice(b"token");
+        given.extend_from_slice(&crate::hash(token));
+    }
+    Some(given)
 }
 
 /// The limits, around every request.
@@ -389,10 +429,12 @@ pub(crate) async fn limited(
             tokens: f64::from(limits.burst.max(limits.per_second)),
             refilled: now,
             failures: 0,
+            refused: Vec::new(),
             window: now,
         });
         if now.duration_since(client.window) >= MINUTE {
             client.failures = 0;
+            client.refused.clear();
             client.window = now;
         }
         if limits.auth_failures > 0 && client.failures >= limits.auth_failures {
@@ -414,13 +456,30 @@ pub(crate) async fn limited(
         }
     }
     let tried = tries(&request);
+    let (given, in_body) = (given(&request).filter(|_| tried), in_body(&request));
     let mut response = next.run(request).await;
     if tried
         && response.status() == StatusCode::UNAUTHORIZED
         && let Ok(mut guard) = counts.lock()
         && let Some(client) = guard.clients.get_mut(&ip)
     {
-        client.failures += 1;
+        // One whose body was not read is a guess each time.
+        let body = response.extensions().get::<Tried>();
+        let same = given.filter(|_| body.is_some() == in_body).map(|mut all| {
+            all.extend(body.iter().flat_map(|Tried(sha)| sha));
+            let sha: [u8; 32] = Sha256::digest(&all).into();
+            let mut start = [0; 8];
+            start.copy_from_slice(&sha[..8]);
+            start
+        });
+        match same {
+            Some(same) if client.refused.contains(&same) => {}
+            Some(same) => {
+                client.refused.push(same);
+                client.failures += 1;
+            }
+            None => client.failures += 1,
+        }
     }
     let headers = response.headers_mut();
     for (name, value) in [

@@ -266,7 +266,13 @@ pub(crate) async fn accept(State(server): State<Shared>, Json(taken): Json<Accep
     // cannot be made.
     let invitation = match take(&server, &taken.code, &taken.name) {
         Ok(i) => i,
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => {
+            let mut refused = refusal.into_response();
+            refused
+                .extensions_mut()
+                .insert(crate::guard::Tried(crate::hash(&taken.code)));
+            return refused;
+        }
     };
     let token = TokenInfo {
         name: taken.name.clone(),

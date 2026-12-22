@@ -2629,8 +2629,10 @@ async fn register(
     Json(request): Json<Register>,
 ) -> Response {
     let who = guard::holder(&server, &request.token);
+    let tried = guard::Tried(hash(&request.token));
     let mut response = registered(&server, &headers, request).await;
     response.extensions_mut().insert(guard::Actor(who));
+    response.extensions_mut().insert(tried);
     response
 }
 

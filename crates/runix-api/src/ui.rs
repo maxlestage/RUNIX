@@ -297,11 +297,15 @@ pub(crate) async fn login(
     Form(form): Form<Login>,
 ) -> Response {
     let Some(who) = server.identity(&form.token) else {
-        return login_refused(
+        let mut refused = login_refused(
             &server,
             StatusCode::UNAUTHORIZED,
             "This token is not valid here.",
         );
+        refused
+            .extensions_mut()
+            .insert(crate::guard::Tried(hash(&form.token)));
+        return refused;
     };
     open_session(&server, &headers, who, Some(hash(&form.token)), false).await
 }
