@@ -611,6 +611,7 @@ pub(crate) async fn release(
         }
         body.push_str("</ul></li></ul>");
     }
+    body.push_str(&dependencies(&r));
     body.push_str("<h2>Provenance</h2>");
     // Its files are served only when the workflow is that of the commit.
     if let Some(origin) = r.attested.as_ref().and_then(|a| a.statement()) {
@@ -657,6 +658,87 @@ pub(crate) async fn release(
     }
     body.push_str("</ul>");
     page(StatusCode::OK, &r.version, false, true, &body)
+}
+
+/// What a release depends on, and what is known of it now.
+fn dependencies(r: &runix_runner::protocol::Release) -> String {
+    let mut out = String::new();
+    if r.dependencies.is_none() && r.checked.is_none() {
+        return out;
+    }
+    out.push_str("<h2>Dependencies</h2>");
+    let mut line = |text: &str| {
+        let _ = write!(out, "<p class=\"sub\">{}</p>", esc(text));
+    };
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    if let Some(d) = &r.dependencies {
+        match &d.failed {
+            Some(why) => line(&format!("Not read: {why}.")),
+            None if d.read.is_empty() && d.unread.is_empty() => line("No lockfile in its commit."),
+            None if d.read.is_empty() => {}
+            None => line(&format!(
+                "{} locked by its commit in {}{}.",
+                plural(d.packages, "package"),
+                d.read.join(", "),
+                match d.unpinned {
+                    0 => String::new(),
+                    n => format!(", {n} without a checksum"),
+                }
+            )),
+        }
+        if !d.unread.is_empty() {
+            line(&format!("Not read: {}.", d.unread.join(", ")));
+        }
+        if let Some(n) = d.not_in_sbom.filter(|n| *n > 0) {
+            line(&format!("Not in its SBOM: {}.", plural(n, "package")));
+        }
+    }
+    if let Some(checked) = &r.checked {
+        let hours = crate::retention::now().saturating_sub(checked.at) / 3600;
+        line(&format!(
+            "Checked against OSV {}: {}.{}",
+            match hours {
+                0 => "less than an hour ago".to_owned(),
+                h if h < 48 => format!("{} ago", plural(h as usize, "hour")),
+                h => format!("{} days ago", h / 24),
+            },
+            match checked.findings.len() {
+                0 => "nothing known".to_owned(),
+                n => plural(n, "finding"),
+            },
+            if hours < 48 {
+                ""
+            } else {
+                " It is old: more may be known since."
+            }
+        ));
+        if !checked.findings.is_empty() {
+            out.push_str("<ul class=\"list\">");
+            for f in &checked.findings {
+                let bad = f.malicious || matches!(&*f.severity, "critical" | "high");
+                let kind = if f.malicious {
+                    "malicious"
+                } else {
+                    &f.severity
+                };
+                let _ = write!(out, "<li class=\"card\"><div class=\"row\">");
+                badge(&mut out, (if bad { "bad" } else { "warn" }, kind));
+                let _ = write!(
+                    out,
+                    "<span class=\"name\">{}</span></div><p class=\"meta\">{}{}</p></li>",
+                    esc(&f.package),
+                    esc(&f.ids.join(" ")),
+                    if f.fixed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · fixed in {}", esc(&f.fixed.join(", ")))
+                    }
+                );
+            }
+            out.push_str("</ul>");
+        }
+    }
+    out
 }
 
 /// The checksums of a release, for a signed-in person.

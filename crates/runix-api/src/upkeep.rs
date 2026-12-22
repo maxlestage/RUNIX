@@ -171,6 +171,10 @@ pub(crate) fn used(server: &Server) -> BTreeMap<String, Used> {
                 );
                 add(store.object(&asset.sha256, Some(asset.size)), by, false);
             }
+            if let Some(list) = release.dependencies.as_ref().and_then(|d| d.list.as_ref()) {
+                let by = format!("release {}: the packages of its commit", release.version);
+                add(store.object(list, None), by, false);
+            }
         }
         for c in &inner.crates {
             let (name, version) = (&c.entry.name, c.entry.vers.to_string());

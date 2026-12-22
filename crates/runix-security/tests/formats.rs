@@ -462,7 +462,9 @@ const PACKAGE: &str = r#"{"name":"demo","version":"1.0.0","dependencies":{"fast"
 fn the_tools_of_npm_packages_lock_the_same_project() {
     let berry = PACKAGE.replace("\"name\"", "\"packageManager\":\"yarn@4.6.0\",\"name\"");
     let mut read_by: BTreeMap<&str, Vec<Component>> = BTreeMap::new();
-    let tools: [(&str, &str, &[(&str, &str)], &[&str]); 4] = [
+    // Its name, its lockfile, the files of the project and the command that locks it.
+    type Tool<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+    let tools: [Tool; 4] = [
         (
             "npm",
             "package-lock.json",

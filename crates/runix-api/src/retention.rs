@@ -115,7 +115,10 @@ pub(crate) async fn collect(server: &Server) -> Collection {
         let released: HashSet<String> = inner
             .releases
             .iter()
-            .flat_map(|r| r.assets.iter().map(|a| a.sha256.clone()))
+            .flat_map(|r| {
+                let list = r.dependencies.iter().filter_map(|d| d.list.clone());
+                r.assets.iter().map(|a| a.sha256.clone()).chain(list)
+            })
             .collect();
         let mut expire = |pipeline: &mut crate::Pipeline, job: usize, index: usize, why: &str| {
             let artifact = pipeline.jobs[job].artifacts.remove(index);

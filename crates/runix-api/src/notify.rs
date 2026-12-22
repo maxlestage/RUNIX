@@ -182,6 +182,72 @@ fn events(
             }
         }
     }
+    // What OSV says now of a release already published, that the policies refuse.
+    for r in &inner.releases {
+        let mut told: std::collections::BTreeMap<u64, Vec<&runix_runner::protocol::Flaw>> =
+            Default::default();
+        for f in r.checked.iter().flat_map(|c| &c.findings) {
+            if inner.refusing.refuses(f) {
+                told.entry(f.since).or_default().push(f);
+            }
+        }
+        if told.is_empty() {
+            continue;
+        }
+        let runs: Vec<&str> = inner
+            .environments
+            .iter()
+            .filter(|e| e.active.as_deref() == Some(r.version.as_str()))
+            .map(|e| e.name.as_str())
+            .collect();
+        for (since, flaws) in told {
+            let named: Vec<String> = flaws
+                .iter()
+                .map(|f| {
+                    let kind = if f.malicious {
+                        "malicious"
+                    } else {
+                        &f.severity
+                    };
+                    let id = f.ids.first().map_or("", String::as_str);
+                    let fixed = match f.fixed.first() {
+                        Some(first) => format!(", fixed in {first}"),
+                        None => String::new(),
+                    };
+                    format!("{kind} {id} ({}{fixed})", f.package)
+                })
+                .collect();
+            let malicious = flaws.iter().any(|f| f.malicious);
+            out.push((
+                format!("flaw:{}:{since}", r.version),
+                Notification {
+                    event: "security",
+                    title: format!(
+                        "release {}: {}{}",
+                        r.version,
+                        if malicious {
+                            "a malicious package"
+                        } else {
+                            "a known vulnerability"
+                        },
+                        if runs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", in service on {}", runs.join(", "))
+                        }
+                    ),
+                    text: crate::compliance::first(&named, 10),
+                    link: link(format!(
+                        "/releases/{}",
+                        runix_runner::protocol::encode(&r.version)
+                    )),
+                    pipeline: None,
+                    branch: None,
+                    environment: None,
+                },
+            ));
+        }
+    }
     for d in &inner.deployments {
         let word = match d.state {
             DeploymentState::Succeeded => "succeeded",
@@ -471,6 +537,10 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
                 None if key.starts_with("deployment:") || key.starts_with("incident:") => {
                     Some("/environments".to_owned())
                 }
+                None if key.starts_with("flaw:") => key
+                    .split(':')
+                    .nth(1)
+                    .map(|v| format!("/releases/{}", runix_runner::protocol::encode(v))),
                 None => key
                     .strip_prefix("runner-offline:")
                     .or_else(|| key.strip_prefix("runner-online:"))

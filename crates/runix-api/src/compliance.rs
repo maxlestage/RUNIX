@@ -68,6 +68,12 @@ pub(crate) fn refused(findings: &[Finding], level: Severity, shown: usize) -> Op
     (!said.is_empty()).then(|| said.join("; "))
 }
 
+/// The findings nobody accepted.
+pub(crate) fn left(rules: &Rules, mut findings: Vec<Finding>) -> Vec<Finding> {
+    findings.retain(|f| !crate::policies::accepted(&rules.exceptions, &f.ids, f.malicious));
+    findings
+}
+
 /// An SBOM that names nothing satisfies no policy: a tool run where there was nothing to
 /// read writes the same.
 pub(crate) const SAYS_NOTHING: &str =
@@ -271,7 +277,8 @@ impl Check {
                         &scan.findings,
                         scan.uncovered.len() + unidentified,
                     ));
-                    refusals.extend(refused(&scan.findings, level, 10));
+                    let left = left(rules, scan.findings);
+                    refusals.extend(refused(&left, level, 10));
                 }
             }
         }

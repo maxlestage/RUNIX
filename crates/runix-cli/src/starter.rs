@@ -200,6 +200,12 @@ pub fn workflow(template: Template, dir: &Path) -> String {
         out
     };
     let main = Some("branch == \"main\"");
+    // What is built is what the lockfile says: a job that would change it fails.
+    let locked = if exists("Cargo.lock") {
+        " --locked"
+    } else {
+        ""
+    };
     let body = match template {
         Template::Rust => [
             job(
@@ -209,17 +215,19 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 "rust",
                 &[
                     run("cargo fmt --all --check"),
-                    run("cargo clippy --workspace --all-targets -- -D warnings"),
+                    run(&format!(
+                        "cargo clippy{locked} --workspace --all-targets -- -D warnings"
+                    )),
                 ],
             ),
-            job("tests", Some("lint"), None, "rust", &[run("cargo test --workspace")]),
+            job("tests", Some("lint"), None, "rust", &[run(&format!("cargo test{locked} --workspace"))]),
             job(
                 "release",
                 Some("tests"),
                 main,
                 "rust",
                 &[
-                    run("cargo build --release"),
+                    run(&format!("cargo build{locked} --release")),
                     "        - artifact:\n            upload: target/release\n            name: release-build\n".into(),
                 ],
             ),

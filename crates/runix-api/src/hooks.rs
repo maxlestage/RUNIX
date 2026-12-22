@@ -1246,15 +1246,20 @@ pub(crate) fn fetch_within(
         .args(["-c", "protocol.ext.allow=never"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // A file left in the repository, too large, is not fetched when it is asked for.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .envs(
             prepared
                 .iter()
                 .flat_map(|p| p.environment().iter().map(|(k, v)| (k, v))),
         );
     // The refs of a very large repository, or one of its files: never without an end.
+    const MOST: u64 = 64 << 20;
     let (end, said, errors) =
-        runix_executor::run_read(git, std::time::Instant::now() + limit, 64 << 20);
+        runix_executor::run_read(git, std::time::Instant::now() + limit, MOST);
     match end {
+        // Its first part would pass for all of it.
+        _ if said.len() as u64 >= MOST => Err("Git says too much".into()),
         End::Exited(0) => Ok(String::from_utf8_lossy(&said).into_owned()),
         End::TimedOut => Err(format!("Git did not end within {} s", limit.as_secs())),
         End::Error(e) => Err(format!("git: {e}")),

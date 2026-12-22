@@ -78,6 +78,11 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
             .cloned()
             .ok_or("the release is gone")?;
         said = checked(inner, &env, &d, &release)?;
+        let harm = harmless(inner, &env, &d, &release)?;
+        said = said
+            .into_iter()
+            .chain(harm)
+            .reduce(|a, b| format!("{a}; {b}"));
         (
             runix_deploy::workflow(&env, &d.version, d.kind),
             Source {
@@ -176,6 +181,33 @@ fn checked(
     Ok(Some(unsure))
 }
 
+/// Whether nothing of a release is known to be malicious, as OSV was last asked. One that
+/// is, is not deployed; going back to it is let through, and said: production may wait for
+/// it, and what runs now may be worse.
+fn harmless(
+    inner: &mut Inner,
+    env: &Environment,
+    d: &Deployment,
+    release: &runix_runner::protocol::Release,
+) -> Result<Option<String>, String> {
+    let Some(flaw) = inner.refusing.malicious(release.checked.as_ref()) else {
+        return Ok(None);
+    };
+    let why = format!(
+        "release {} holds a malicious package: {} ({})",
+        release.version,
+        flaw.package,
+        flaw.ids.first().map_or("", String::as_str)
+    );
+    if d.kind != Kind::Rollback {
+        return Err(format!("{why}: nothing was deployed"));
+    }
+    let what = format!("rollback #{}: {why}", d.id);
+    let opens = Some((d.id, d.version.as_str(), d.from.clone()));
+    incident(inner, &env.name, what, opens);
+    Ok(Some(why))
+}
+
 /// The environment a pipeline deploys to, when it is the pipeline of a deployment or a
 /// rollback: its secrets go to it. A preview, from a pull request, is not given them.
 pub(crate) fn deploying(deployments: &[Deployment], pipeline: u64) -> Option<&str> {
@@ -242,8 +274,8 @@ fn start_or_fail(inner: &mut Inner, index: usize) {
 }
 
 /// Adds to the timeline of the incident open on `env`; when there is none and
-/// `opens` gives the deployment that failed (its id, version and the version before),
-/// opens one. Whether there is one now.
+/// `opens` gives the deployment that failed, or went back to a malicious package (its id,
+/// version and the version before), opens one. Whether there is one now.
 fn incident(
     inner: &mut Inner,
     env: &str,

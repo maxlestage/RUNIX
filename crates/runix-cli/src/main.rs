@@ -205,6 +205,11 @@ enum Command {
         /// Pass although some lockfiles of the project were not read: they are named.
         #[arg(long)]
         allow_unread: bool,
+        /// A vulnerability accepted until a day, included (`GHSA-…=2027-01-31`): it is
+        /// shown, and fails again the day after. A malicious package, by its `MAL-` id
+        /// only. As many times as needed.
+        #[arg(long = "except", value_name = "ID=DATE", value_parser = exception)]
+        exceptions: Vec<runix_security::vulns::Exception>,
         /// The OSV API (or RUNIX_OSV_URL).
         #[arg(long)]
         osv: Option<String>,
@@ -872,6 +877,11 @@ enum Command {
         /// The OSV API the vulnerabilities are checked against.
         #[arg(long, default_value = "https://api.osv.dev")]
         osv: String,
+        /// How often the releases in service are checked again, under
+        /// --block-vulnerabilities: those that run in an environment, and those published
+        /// for less than 90 days.
+        #[arg(long, value_name = "DURATION", default_value = "24h")]
+        recheck_every: String,
         /// Policy: a release is not published when a credential of a known service was
         /// found in its files.
         #[arg(long)]
@@ -1405,6 +1415,11 @@ pub(crate) enum ReleaseCommand {
     },
     /// The releases of a server.
     List {
+        /// Only those that hold this package, named by their SBOM or locked by their
+        /// commit, and where they run: `pkg:npm/chalk@5.6.1`, or `pkg:npm/chalk` for every
+        /// version.
+        #[arg(long, value_name = "PURL")]
+        package: Option<String>,
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
@@ -2049,6 +2064,14 @@ pub(crate) enum TokenCommand {
     },
 }
 
+/// `GHSA-…=2027-01-31`.
+fn exception(text: &str) -> Result<runix_security::vulns::Exception, String> {
+    let (id, until) = text
+        .split_once('=')
+        .ok_or("an id and its last day: GHSA-…=2027-01-31")?;
+    runix_security::vulns::Exception::new(id, until)
+}
+
 /// `on` or `off`.
 fn switch(text: &str) -> Result<bool, String> {
     match text {
@@ -2065,6 +2088,26 @@ pub(crate) enum PolicyCommand {
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Accept a known vulnerability until a day, included (the `policies` permission):
+    /// the policy on them lets it through until then, and blocks again the day after. A
+    /// malicious package is accepted by its `MAL-` id only.
+    Except {
+        /// `GHSA-…`, `CVE-…`, `RUSTSEC-…`, `MAL-…`.
+        id: String,
+        /// Its last day, UTC: `2027-01-31`.
+        #[arg(long, value_name = "DATE", required_unless_present = "remove")]
+        until: Option<String>,
+        /// Why: kept with it, and in the audit trail.
+        #[arg(long, required_unless_present = "remove")]
+        reason: Option<String>,
+        /// Accept it no more.
+        #[arg(long, conflicts_with_all = ["until", "reason"])]
+        remove: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -3937,6 +3980,7 @@ fn vulns(
     sbom: Option<&Path>,
     fail_on: &str,
     allow_unread: bool,
+    exceptions: &[runix_security::vulns::Exception],
     osv: Option<String>,
     json: bool,
     paint: &Paint,
@@ -4021,7 +4065,16 @@ fn vulns(
     };
     uncovered.extend(unidentified);
     let incomplete = threshold.is_some() && !allow_unread && !unread.is_empty();
-    let failing = incomplete || threshold.is_some_and(|t| findings.iter().any(|f| f.blocks(t)));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let accepted = |f: &runix_security::vulns::Finding| {
+        exceptions
+            .iter()
+            .any(|e| e.accepts(&f.ids, f.malicious, now))
+    };
+    let failing = incomplete
+        || threshold.is_some_and(|t| findings.iter().any(|f| f.blocks(t) && !accepted(f)));
     // Beside the list, on the error output with --json.
     let mut beside: Vec<String> = unread.iter().map(|f| format!("not read: {f}")).collect();
     if !uncovered.is_empty() {
@@ -4057,6 +4110,7 @@ fn vulns(
                     "score": f.score,
                     "fixed": f.fixed,
                     "malicious": f.malicious,
+                    "accepted": accepted(f),
                 })
             })
             .collect();
@@ -4082,7 +4136,7 @@ fn vulns(
                 .map(|from| paint.dim(&format!(" · from {from}")))
                 .unwrap_or_default();
             println!(
-                "{mark} {} {} {}{}{elsewhere}",
+                "{mark} {} {} {}{}{elsewhere}{}",
                 f.purl,
                 f.ids.join(" "),
                 f.summary,
@@ -4092,6 +4146,11 @@ fn vulns(
                     paint.dim(" · no fixed version")
                 } else {
                     paint.dim(&format!(" · fixed in {}", f.fixed.join(", ")))
+                },
+                if accepted(f) {
+                    paint.dim(" · accepted for now")
+                } else {
+                    String::new()
                 }
             );
         }
@@ -4140,7 +4199,7 @@ fn vulns(
 }
 
 /// The first `shown` of a list, and how many more.
-fn first_of(list: &[String], shown: usize) -> String {
+pub(crate) fn first_of(list: &[String], shown: usize) -> String {
     let more = list.len().saturating_sub(shown);
     let named = list[..list.len().min(shown)].join(", ");
     if more == 0 {
@@ -5577,6 +5636,7 @@ fn main() -> ExitCode {
             sbom,
             fail_on,
             allow_unread,
+            exceptions,
             osv,
             json,
         } => vulns(
@@ -5585,6 +5645,7 @@ fn main() -> ExitCode {
             sbom.as_deref(),
             &fail_on,
             allow_unread,
+            &exceptions,
             osv,
             json,
             &paint,
@@ -6026,6 +6087,7 @@ fn main() -> ExitCode {
             require_sbom,
             block_vulnerabilities,
             osv,
+            recheck_every,
             block_leaks,
             allow_licenses,
             deny_licenses,
@@ -6104,6 +6166,7 @@ fn main() -> ExitCode {
                 require_sbom,
                 block_vulnerabilities,
                 osv,
+                recheck_every,
                 block_leaks,
                 allow_licenses,
                 deny_licenses,

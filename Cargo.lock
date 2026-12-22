@@ -2964,6 +2964,7 @@ dependencies = [
 name = "runix-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "clap_complete",
  "rcgen",

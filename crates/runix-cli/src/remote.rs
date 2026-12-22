@@ -59,6 +59,8 @@ pub struct ServerOptions {
     pub require_sbom: bool,
     pub block_vulnerabilities: Option<String>,
     pub osv: String,
+    /// `--recheck-every`.
+    pub recheck_every: String,
     pub block_leaks: bool,
     /// `--allow-licenses`, `--deny-licenses`.
     pub allow_licenses: Vec<String>,
@@ -171,6 +173,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         require_sbom,
         block_vulnerabilities,
         osv,
+        recheck_every,
         block_leaks,
         allow_licenses,
         deny_licenses,
@@ -288,10 +291,21 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let recheck_every = match runix_workflow::units::parse_duration(&recheck_every) {
+        Ok(seconds) if seconds > 0 => Duration::from_secs(seconds),
+        Ok(_) | Err(_) => {
+            eprintln!(
+                "{} --recheck-every: `{recheck_every}` is not a duration (24h, 7d)",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let policy = runix_api::Policy {
         require_sbom,
         block_vulnerabilities: block,
         osv,
+        recheck_every,
         block_leaks,
         licenses,
         min_tests: min_tests.filter(|n| *n > 0),
@@ -3501,6 +3515,92 @@ fn print_release(r: &protocol::Release, paint: &Paint) {
     );
 }
 
+/// What a release depends on, as the server read it, and what is known of it now.
+fn print_dependencies(r: &protocol::Release, paint: &Paint) {
+    if let Some(d) = &r.dependencies {
+        match &d.failed {
+            Some(why) => println!(
+                "dependencies: {}",
+                paint.wrap("33", &format!("not read, {why}"))
+            ),
+            None if d.read.is_empty() && d.unread.is_empty() => {
+                println!("dependencies: no lockfile in its commit");
+            }
+            None => {
+                let mut said = crate::plural(d.packages, "package");
+                if !d.read.is_empty() {
+                    said += &format!(" in {}", d.read.join(", "));
+                }
+                if d.unpinned > 0 {
+                    said += &format!(" · {} without a checksum", d.unpinned);
+                }
+                println!("dependencies: {said}");
+            }
+        }
+        if !d.unread.is_empty() {
+            println!(
+                "{}",
+                paint.wrap("33", &format!("not read: {}", d.unread.join(", ")))
+            );
+        }
+        if let Some(n) = d.not_in_sbom.filter(|n| *n > 0) {
+            println!(
+                "not in its SBOM: {} ({})",
+                crate::plural(n, "package"),
+                crate::first_of(&d.missing, 5)
+            );
+        }
+    }
+    let Some(checked) = &r.checked else {
+        return;
+    };
+    for f in &checked.findings {
+        let kind = if f.malicious {
+            "MALICIOUS"
+        } else {
+            &f.severity
+        };
+        println!(
+            "{} {} {}{}",
+            if f.malicious || matches!(&*f.severity, "critical" | "high") {
+                paint.err(kind)
+            } else {
+                paint.wrap("33", kind)
+            },
+            f.package,
+            f.ids.join(" "),
+            if f.fixed.is_empty() {
+                String::new()
+            } else {
+                paint.dim(&format!(" · fixed in {}", f.fixed.join(", ")))
+            }
+        );
+    }
+    let old = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_sub(checked.at)
+        / 3600;
+    println!(
+        "checked against OSV {}: {}{}",
+        match old {
+            0 => "less than an hour ago".to_owned(),
+            hours if hours < 48 => format!("{} ago", crate::plural(hours as usize, "hour")),
+            hours => format!("{} days ago", hours / 24),
+        },
+        match checked.findings.len() {
+            0 => "nothing known".to_owned(),
+            1 => "1 finding".to_owned(),
+            n => format!("{n} findings"),
+        },
+        if old >= 48 {
+            paint.wrap("33", " · old: more may be known since")
+        } else {
+            String::new()
+        }
+    );
+}
+
 /// The files of the paths given (folders walked), sorted.
 fn walk_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -3591,8 +3691,12 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 }
             };
             answer(
+                // It reads the lockfiles of the commit, in its repository.
                 http()
                     .post(format!("{server}{}", protocol::RELEASES))
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(300)))
+                    .build()
                     .header("Authorization", &auth)
                     .send_json(protocol::NewRelease {
                         version,
@@ -3605,6 +3709,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             .map(|r| {
                 print_release(&r, paint);
                 println!("{}", r.notes);
+                print_dependencies(&r, paint);
             })
         }
         C::Publish { version, .. } | C::Unpublish { version, .. } => {
@@ -3612,34 +3717,63 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             answer(
                 http()
                     .post(format!("{server}{}/{action}", protocol::release(&version)))
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(300)))
+                    .build()
                     .header("Authorization", &auth)
                     .send_empty(),
             )
             .and_then(|t| serde_json::from_str::<protocol::Release>(&t).map_err(|e| e.to_string()))
             .map(|r| print_release(&r, paint))
         }
-        C::List { json: true, .. } => answer(
-            http()
-                .get(format!("{server}{}", protocol::RELEASES))
-                .header("Authorization", &auth)
-                .call(),
-        )
-        .and_then(print_json),
-        C::List { .. } => answer(
-            http()
-                .get(format!("{server}{}", protocol::RELEASES))
-                .header("Authorization", &auth)
-                .call(),
-        )
-        .and_then(|t| serde_json::from_str::<Vec<protocol::Release>>(&t).map_err(|e| e.to_string()))
-        .map(|list| {
-            if list.is_empty() {
-                println!("no release");
-            }
-            for r in &list {
-                print_release(r, paint);
-            }
-        }),
+        C::List { json, package, .. } => {
+            let get = |path: String| {
+                answer(
+                    http()
+                        .get(format!("{server}{path}"))
+                        .config()
+                        .timeout_global(Some(Duration::from_secs(300)))
+                        .build()
+                        .header("Authorization", &auth)
+                        .call(),
+                )
+            };
+            let query = package
+                .as_deref()
+                .map(|p| format!("?package={}", protocol::encode(p)))
+                .unwrap_or_default();
+            get(format!("{}{query}", protocol::RELEASES)).and_then(|text| {
+                if json {
+                    return print_json(text);
+                }
+                let list: Vec<protocol::Release> = parse(text)?;
+                match &package {
+                    None if list.is_empty() => println!("no release"),
+                    None => list.iter().for_each(|r| print_release(r, paint)),
+                    Some(package) => {
+                        // Where they run: what to act on first.
+                        let environments: Vec<runix_deploy::Environment> =
+                            parse(get(protocol::ENVIRONMENTS.to_owned())?)?;
+                        for r in &list {
+                            print_release(r, paint);
+                            let runs: Vec<&str> = environments
+                                .iter()
+                                .filter(|e| e.active.as_deref() == Some(r.version.as_str()))
+                                .map(|e| e.name.as_str())
+                                .collect();
+                            if !runs.is_empty() {
+                                println!(
+                                    "  {}",
+                                    paint.wrap("33", &format!("runs on {}", runs.join(", ")))
+                                );
+                            }
+                        }
+                        println!("{} with {package}", crate::plural(list.len(), "release"));
+                    }
+                }
+                Ok(())
+            })
+        }
         C::Key { pem: true, .. } => answer(
             http()
                 .get(format!("{server}{}", protocol::SIGNING_KEY_PEM))
@@ -3916,6 +4050,8 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             print_release(&r, paint);
             println!("\n{}\n", r.notes);
             print!("{}", r.sha256sums());
+            println!();
+            print_dependencies(&r, paint);
         }),
         _ => unreachable!(),
     };
@@ -4490,13 +4626,13 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
-/// `runix policy list|set`.
+/// `runix policy list|set|except`.
 pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
     use crate::PolicyCommand as C;
     let (server, token) = match &command {
-        C::List { server, token, .. } | C::Set { server, token, .. } => {
-            (server.clone(), token.clone())
-        }
+        C::List { server, token, .. }
+        | C::Set { server, token, .. }
+        | C::Except { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
@@ -4547,6 +4683,12 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             or_off(p.min_agent_version.clone())
         );
         println!("offline-jobs              {}", ids(&p.offline_jobs));
+        for e in &p.exceptions {
+            println!(
+                "except                    {} until {} ({})",
+                e.id, e.until, e.reason
+            );
+        }
     };
     let result = match command {
         C::List { json: true, .. } => api.get(protocol::POLICIES).and_then(print_json),
@@ -4554,6 +4696,50 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             .get(protocol::POLICIES)
             .and_then(parse::<protocol::Policies>)
             .map(|p| show(&p)),
+        C::Except {
+            id,
+            until,
+            reason,
+            remove,
+            ..
+        } => api
+            .get(protocol::POLICIES)
+            .and_then(parse::<protocol::Policies>)
+            .and_then(|p| {
+                let mut exceptions = p.exceptions;
+                let before = exceptions.len();
+                exceptions.retain(|e| !e.id.eq_ignore_ascii_case(id.trim()));
+                if remove && exceptions.len() == before {
+                    return Err(format!("{id} has no exception"));
+                }
+                if let (Some(until), Some(reason)) = (until, reason) {
+                    // One that ended already would accept nothing.
+                    let one = runix_security::vulns::Exception::new(&id, &until)?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    if !one.holds(now) {
+                        return Err(format!(
+                            "{until} is over: the exception would accept nothing"
+                        ));
+                    }
+                    exceptions.push(protocol::Exception {
+                        id: one.id,
+                        until: until.trim().to_owned(),
+                        reason: reason.trim().to_owned(),
+                    });
+                }
+                let set = protocol::SetPolicies {
+                    exceptions: Some(exceptions),
+                    ..Default::default()
+                };
+                api.put(protocol::POLICIES, &set)
+            })
+            .and_then(parse::<protocol::Policies>)
+            .map(|p| {
+                println!("{} policies changed", paint.ok("✓"));
+                show(&p);
+            }),
         C::Set {
             require_sbom,
             block_vulnerabilities,
@@ -4618,6 +4804,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                 runner_capabilities: names(runner_capabilities),
                 min_agent_version,
                 offline_jobs: names(offline_jobs),
+                exceptions: None,
             };
             if set == protocol::SetPolicies::default() {
                 eprintln!(

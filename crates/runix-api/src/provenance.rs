@@ -311,38 +311,21 @@ impl Comparing {
     /// Reads the workflow at the commit: is it the one submitted?
     fn origin(&self, found: &Found, credential: Option<&GitCredential>) -> Result<Origin, String> {
         scratch(|dir| {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let git = |args: &[&str], credential| fetch_within(dir, args, credential, READING);
-            git(&["init", "--quiet"], None)?;
             let (url, commit) = (&self.source.repository, &self.source.revision);
-            let get = |what: &str| {
-                git(
-                    &[
-                        "fetch",
-                        "--quiet",
-                        "--depth",
-                        "1",
-                        // The workflow only is read: not the large files.
-                        "--filter=blob:limit=1m",
-                        "--",
-                        url,
-                        what,
-                    ],
-                    credential,
-                )
-            };
-            // By its hash; a repository that only gives what it names, by its name.
-            get(commit).or_else(|e| match &found.name {
-                Some(name) => get(name),
-                None => Err(e),
-            })?;
-            let head = git(&["rev-parse", "FETCH_HEAD^{commit}"], None)?;
-            if head.trim() != commit {
-                return Err(format!("it moved on from {commit}"));
-            }
+            // The workflow only is read: not the large files.
+            crate::dependencies::fetched(
+                dir,
+                url,
+                commit,
+                found.name.as_deref(),
+                "1m",
+                credential,
+                READING,
+            )?;
             // A commit without a workflow is not where this one comes from. What is not
             // text is never the same as a text.
-            let there = git(&["show", &format!("{commit}:{WORKFLOW}")], None).ok();
+            let show = format!("{commit}:{WORKFLOW}");
+            let there = fetch_within(dir, &["show", &show], None, READING).ok();
             Ok(match there {
                 Some(text) if text == self.text && !text.contains('\u{fffd}') => {
                     if found.referenced {

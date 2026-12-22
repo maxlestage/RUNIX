@@ -1188,7 +1188,8 @@ the newest first (a token limited to some projects sees those of their pipelines
 
 Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job waits
 for one), `deployment` (a deployment succeeded or failed, rollbacks included),
-`security` (a credential found in a log or an artifact), `stuck` (a job no online
+`security` (a credential found in a log or an artifact; a package of a published release
+declared malicious or vulnerable since), `stuck` (a job no online
 machine can run, for `stuck_after`, 10 minutes by default), `slow` (a job that runs for
 `slow_after`, an hour by default), both checked even when nobody asks anything,
 `runner` (an agent went offline, not heard from for `--offline-after`, with when it was
@@ -1326,6 +1327,43 @@ is not published.
 
 None of these policies is on by default: until one is asked for, a release is published
 whatever its packages are, malicious ones included.
+
+```sh
+runix release show 1.2.0 --server http://127.0.0.1:7878
+runix release list --package pkg:npm/chalk@5.6.1 --server http://127.0.0.1:7878
+runix server --block-vulnerabilities critical --recheck-every 12h
+```
+
+An SBOM says what a job wrote. When a release is made, the server also reads the
+lockfiles of its commit itself, in the repository, as Git objects: nothing is checked out,
+a link is not followed, and at most 500 lockfiles of 32 MB (128 MB together) are read
+within a minute. `runix release show` and the page of the release say how many packages they lock,
+the lockfiles that were not read, how many packages have no checksum, and those that are
+not in the SBOM. A malicious package found there stops the release under
+`--block-vulnerabilities`, even when its SBOM does not name it; a vulnerability found only
+there does not, since a repository may hold several applications. A release without an SBOM
+is given one (`attached/sbom.cdx.json`) when at least one lockfile was read and none was
+left out. When the repository cannot be read, the release is made all the same and says so.
+
+A package may be declared malicious after a release was published. Under
+`--block-vulnerabilities`, the releases that run in an environment, and those published
+for less than 90 days, are checked against OSV again every day (`--recheck-every`; in a
+cluster, by the leader). What the policy refuses is told once to the channels that take `security`,
+with the environments where the release runs. A release that holds a malicious package
+is not deployed any more; going back to it is let through, said in the reason of the
+deployment, and opens an incident. When OSV does not answer, its last answer stays, with
+its date, shown as old after two days. `runix release list --package` names the releases that hold a
+package, at one version or at any, and where they run.
+
+```sh
+runix policy except GHSA-xvch-5gv4-984h --until 2027-01-31 --reason "not reachable" --server http://127.0.0.1:7878
+runix policy except GHSA-xvch-5gv4-984h --remove --server http://127.0.0.1:7878
+```
+
+An exception accepts one vulnerability until a day, included (UTC): the policy lets it
+through until then and stops it again the day after. The release still shows it. A
+malicious package is accepted by its `MAL-` id only. `runix vulns --except ID=DATE` does
+the same in a pipeline.
 
 ```sh
 runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only,AGPL-3.0-only

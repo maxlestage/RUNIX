@@ -26,6 +26,7 @@ mod control;
 mod cron;
 mod debug;
 mod deliverables;
+mod dependencies;
 mod deploys;
 mod diagnose;
 mod events;
@@ -57,6 +58,7 @@ pub use policies::parse_version;
 mod projects;
 mod provenance;
 mod pypi;
+mod recheck;
 mod registry;
 mod releases;
 mod replay;
@@ -152,6 +154,8 @@ pub struct Policy {
     pub block_vulnerabilities: Option<runix_security::vulns::Severity>,
     /// The OSV API.
     pub osv: String,
+    /// How often the releases in service are checked again, under that policy.
+    pub recheck_every: Duration,
     /// Nor with a credential of a known service in its files.
     pub block_leaks: bool,
     /// Nor with a package of its SBOM whose licence this refuses (`allow`: only those;
@@ -308,6 +312,7 @@ impl Default for Policy {
             require_sbom: false,
             block_vulnerabilities: None,
             osv: "https://api.osv.dev".into(),
+            recheck_every: Duration::from_secs(86_400),
             block_leaks: false,
             licenses: runix_security::licenses::Policy::default(),
             min_tests: None,
@@ -920,6 +925,8 @@ struct Inner {
     /// The jobs that get no network, whatever their workflow says: patterns of their ids
     /// (`test*`), as the policies of the server are now.
     offline_jobs: Vec<String>,
+    /// The vulnerabilities refused, as the policies say.
+    refusing: policies::Refusing,
     /// The keys a release is signed with when it may be deployed.
     trust: keys::Trust,
     /// The last write to the database failed: it is away.
@@ -1070,6 +1077,7 @@ pub fn router(config: Config) -> Router {
         quotas: config.policy.quotas.clone(),
         make_room_after: config.policy.make_room_after,
         offline_jobs: config.policy.offline_jobs.clone(),
+        refusing: policies::Rules::of(&config.policy).refusing(),
         trust: trust.clone(),
         ..Inner::default()
     };
@@ -1223,6 +1231,7 @@ async fn open_with(
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
     inner.offline_jobs = rules.offline_jobs.clone();
+    inner.refusing = rules.refusing();
     // The quotas changed while it ran win over those it starts with.
     for (organisation, jobs) in db.quotas().await? {
         with_quota(
@@ -1444,6 +1453,7 @@ pub(crate) fn there(server: &std::sync::Weak<Server>) -> Option<Shared> {
 fn routes(server: Server) -> Router {
     let server = Arc::new(server);
     retention::schedule(Arc::downgrade(&server));
+    recheck::schedule(Arc::downgrade(&server));
     upkeep::schedule(&server);
     backups::schedule(Arc::downgrade(&server));
     notify::schedule(Arc::downgrade(&server));
@@ -1595,7 +1605,7 @@ fn routes(server: Server) -> Router {
         )
         .route(
             protocol::RELEASES,
-            get(releases::list).post(releases::create),
+            get(recheck::list).post(releases::create),
         )
         .route("/api/v1/releases/{version}", get(releases::get))
         .route(protocol::SIGNING_KEY, get(releases::signing_key))

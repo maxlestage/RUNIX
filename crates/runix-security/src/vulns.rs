@@ -148,10 +148,7 @@ impl Finding {
     /// Whether it is refused at `level`: a malicious package at any; a flaw nobody rated
     /// at the lowest, which asks for none; what is no flaw at none.
     pub fn blocks(&self, level: Severity) -> bool {
-        self.malicious
-            || !self.informational
-                && (self.severity >= level
-                    || self.severity == Severity::Unknown && level <= Severity::Low)
+        self.malicious || !self.informational && blocks(self.severity, false, level)
     }
 
     /// The id to name it by: that of the malicious package first.
@@ -173,8 +170,81 @@ impl Finding {
     }
 }
 
+/// Whether a flaw, or a malicious package, is refused at `level` ([`Finding::blocks`]).
+pub fn blocks(severity: Severity, malicious: bool, level: Severity) -> bool {
+    malicious || severity >= level || severity == Severity::Unknown && level <= Severity::Low
+}
+
 /// The start of the ids of the malicious packages.
 const MALICIOUS: &str = "MAL-";
+
+/// A finding accepted until a day, included (UTC).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exception {
+    /// An id of the vulnerability.
+    pub id: String,
+    /// The days since 1970 of its last day.
+    pub until: i64,
+}
+
+impl Exception {
+    /// From an id and a date (`2027-01-31`).
+    pub fn new(id: &str, until: &str) -> Result<Exception, String> {
+        let id = id.trim();
+        let known = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
+        if id.is_empty() || id.len() > 100 || !id.chars().all(known) {
+            return Err(format!("`{id}` is not the id of a vulnerability"));
+        }
+        let until = day(until.trim())
+            .ok_or_else(|| format!("`{until}` is not a date: YEAR-MONTH-DAY, 2027-01-31"))?;
+        Ok(Exception {
+            id: id.to_owned(),
+            until,
+        })
+    }
+
+    /// Whether it still holds `now` (seconds since 1970).
+    pub fn holds(&self, now: u64) -> bool {
+        i64::try_from(now / 86_400).is_ok_and(|today| today <= self.until)
+    }
+
+    /// Whether it accepts a finding, by any of its ids; a malicious package only by the
+    /// id that says it is one: accepting a flaw of a package is not accepting that.
+    pub fn accepts(&self, ids: &[String], malicious: bool, now: u64) -> bool {
+        self.holds(now)
+            && ids
+                .iter()
+                .filter(|i| !malicious || i.starts_with(MALICIOUS))
+                .any(|i| i.eq_ignore_ascii_case(&self.id))
+    }
+}
+
+/// The days since 1970 of `YEAR-MONTH-DAY`.
+fn day(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let mut next = |digits: usize| {
+        let part = parts.next().filter(|p| p.len() == digits)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse::<i64>().ok())?
+    };
+    let (year, month, day) = (next(4)?, next(2)?, next(2)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if parts.next().is_some() || !(1..=last).contains(&day) {
+        return None;
+    }
+    // The days of the civil calendar, the year starting in March.
+    let year = if month <= 2 { year - 1 } else { year };
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    Some(year * 365 + year / 4 - year / 100 + year / 400 + of_year - 719_468)
+}
 
 /// Whether a record tells of no flaw: a crate nobody maintains, a notice. An unsound one
 /// (`informational` too) is a fault of its memory.
@@ -524,6 +594,43 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exception_has_an_end() {
+        for (date, days) in [
+            ("1970-01-01", 0),
+            ("2000-02-29", 11_016),
+            ("2026-12-22", 20_809),
+            ("2027-03-01", 20_878),
+        ] {
+            assert_eq!(day(date), Some(days), "{date}");
+        }
+        for wrong in [
+            "2026-02-29",
+            "2026-13-01",
+            "26-01-01",
+            "2026-1-1",
+            "2026-01-01-",
+            "",
+        ] {
+            assert_eq!(day(wrong), None, "{wrong}");
+        }
+        assert!(Exception::new("GHSA x", "2027-01-31").is_err());
+        let one = Exception::new("ghsa-1", "1970-01-02").unwrap();
+        let ids = ["CVE-1".to_owned(), "GHSA-1".to_owned()];
+        // The whole of its last day, and no more.
+        assert!(one.accepts(&ids, false, 2 * 86_400 - 1));
+        assert!(!one.accepts(&ids, false, 2 * 86_400));
+        assert!(!one.accepts(&ids[..1], false, 0));
+        // A malicious package has to be named as such.
+        let ids = ["GHSA-1".to_owned(), "MAL-1".to_owned()];
+        assert!(!one.accepts(&ids, true, 0));
+        assert!(
+            Exception::new("MAL-1", "1970-01-02")
+                .unwrap()
+                .accepts(&ids, true, 0)
+        );
+    }
 
     #[test]
     fn cvss_scores_as_the_specification_computes_them() {

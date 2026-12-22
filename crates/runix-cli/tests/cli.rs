@@ -6573,6 +6573,16 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
         text(&out.stdout),
         "✓ created .runix/pipeline.yml · rust (Cargo.toml)\n  also python (requirements.txt): runix init --force --template python\n"
     );
+    // What the lockfile says is what is built, once there is one.
+    let locked = |dir: &Path| {
+        let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+        workflow.matches(" --locked ").count()
+    };
+    assert_eq!(locked(&dir), 0);
+    std::fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+    assert!(runix(&dir, &["init", "--force"]).status.success());
+    assert_eq!(locked(&dir), 3);
+    std::fs::remove_file(dir.join("Cargo.lock")).unwrap();
     let out = runix(&dir, &["init", "--force", "--template", "python"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(
@@ -7926,6 +7936,8 @@ fn a_release_is_verified_for_the_version_asked_and_while_it_is_published() {
             signed_by: Some(key.public()),
             sbom: None,
             attested: None,
+            dependencies: None,
+            checked: None,
         };
         release.signature = Some(key.sign(&release.statement()));
         release

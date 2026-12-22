@@ -455,10 +455,22 @@ async fn releases_are_kept_and_updated() {
             "envelope": { "payload": "e30=", "payloadType": "t", "signatures": [{ "sig": "AA==" }] },
         }))
         .unwrap(),
+        dependencies: serde_json::from_value(serde_json::json!({
+            "packages": 2, "list": "abc", "read": ["Cargo.lock"], "unread": ["bun.lock"],
+            "not_in_sbom": 1, "missing": ["pkg:npm/chalk@5.6.1"], "unpinned": 1,
+        }))
+        .unwrap(),
+        checked: None,
     };
     db.save_release(&release).await.unwrap();
     release.state = runix_runner::protocol::ReleaseState::Published;
     release.published_at = Some(20);
+    release.checked = serde_json::from_value(serde_json::json!({
+        "at": 30,
+        "findings": [{ "package": "pkg:npm/chalk@5.6.1", "ids": ["MAL-1"], "severity": "unknown",
+            "malicious": true, "since": 25 }],
+    }))
+    .unwrap();
     db.save_release(&release).await.unwrap();
     assert_eq!(db.releases().await.unwrap(), vec![release]);
 }

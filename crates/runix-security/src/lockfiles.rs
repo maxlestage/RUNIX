@@ -2,7 +2,10 @@
 //! that are not, which are named rather than passed over. A project read only in part is
 //! not one without a known flaw.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+use crate::Component;
 
 /// Those that are read ([`crate::read`]).
 pub const READ: [&str; 8] = [
@@ -81,9 +84,83 @@ pub struct Lockfiles {
     pub unread: Vec<String>,
 }
 
-/// A `requirements.txt` that pins versions is what others call a lockfile.
+/// The start of a `requirements.txt`, which is what others call a lockfile when it pins
+/// versions.
+fn requirements(name: &str) -> bool {
+    name.starts_with("requirements") && name.ends_with(".txt")
+}
+
 fn pinned(path: &Path) -> bool {
     std::fs::read(path).is_ok_and(|text| text.windows(2).any(|two| two == b"=="))
+}
+
+/// What the lockfiles of the files of a commit say ([`of_files`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    /// Every third-party package, once.
+    pub packages: Vec<Component>,
+    pub read: Vec<String>,
+    /// Those that are not read, each with why when it is not its format:
+    /// `web/yarn.lock (it is empty)`.
+    pub unread: Vec<String>,
+}
+
+/// [`crate::everything`], for files that are not on a disk: `files` are the paths of the
+/// regular ones, and `text` gives one of them, or why it does not. One that cannot be read
+/// does not hide the others.
+pub fn of_files(files: &[String], mut text: impl FnMut(&str) -> Result<String, String>) -> Said {
+    let split = |path: &str| -> (usize, String) {
+        let at = path.rfind('/').map_or(0, |i| i + 1);
+        (at, path[at..].to_owned())
+    };
+    let all: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let built: Vec<&str> = files
+        .iter()
+        .filter_map(|f| f.strip_suffix("CACHEDIR.TAG").filter(|d| d.ends_with('/')))
+        .collect();
+    let mut said = Said::default();
+    for path in files {
+        let (at, name) = split(path);
+        let folder = &path[..at];
+        if folder.split('/').any(|f| PASSED.contains(&f))
+            || built.iter().any(|b| folder.starts_with(b))
+        {
+            continue;
+        }
+        if UNREAD.contains(&&*name) {
+            said.unread.push(path.clone());
+        } else if requirements(&name) {
+            if text(path).map_or(true, |t| t.contains("==")) {
+                said.unread.push(path.clone());
+            }
+        } else if READ.contains(&&*name) {
+            let sum = format!("{folder}go.sum");
+            let packages = text(path).and_then(|t| {
+                if name == "go.mod" && !crate::formats::go_mod_is_whole(&t) {
+                    return Err("before Go 1.17: it names a part of its modules".into());
+                }
+                let sum = (name == "go.mod" && all.contains(&*sum))
+                    .then(|| text(&sum).ok())
+                    .flatten();
+                crate::parse(&name, &t, sum.as_deref())
+            });
+            match packages {
+                Ok(packages) => {
+                    said.packages.extend(packages);
+                    said.read.push(path.clone());
+                }
+                Err(why) => {
+                    let why = why.strip_prefix(&format!("{name}: ")).unwrap_or(&why);
+                    said.unread.push(format!("{path} ({why})"));
+                }
+            }
+        }
+    }
+    said.packages.sort();
+    said.packages.dedup_by(|a, b| a.purl == b.purl);
+    said.read.sort();
+    said.unread.sort();
+    said
 }
 
 /// Whether a lockfile names every package: a `go.mod` of before Go 1.17 names a part of
@@ -124,8 +201,7 @@ pub fn find(project: &Path) -> Result<Lockfiles, String> {
                 &mut found.read
             } else if partial
                 || UNREAD.contains(&&*name)
-                || (name.starts_with("requirements") && name.ends_with(".txt"))
-                    && pinned(&project.join(&path))
+                || requirements(&name) && pinned(&project.join(&path))
             {
                 &mut found.unread
             } else {

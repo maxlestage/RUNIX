@@ -826,6 +826,68 @@ pub struct Release {
     /// later does not change it. Left out of the lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attested: Option<runix_provenance::Signed>,
+    /// What the server read itself in the lockfiles of its commit, when it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<Dependencies>,
+    /// Its packages checked against OSV: when it was published, then once a day while it
+    /// is in service, under a policy on the known vulnerabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
+}
+
+/// The dependencies of a commit, from its lockfiles as the server read them in the
+/// repository: whatever the SBOM of a job says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependencies {
+    /// The third-party packages they lock.
+    pub packages: usize,
+    /// The list of them, an SBOM the server wrote: its SHA-256 among its files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
+    /// The lockfiles read.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Those that are not: nothing is known of their packages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<String>,
+    /// How many of the packages are in no SBOM of the release, when it has one, and the
+    /// first of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_in_sbom: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// The packages whose lockfile has no checksum.
+    #[serde(default)]
+    pub unpinned: usize,
+    /// Why nothing of it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+/// What OSV said of the packages of a release.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checked {
+    /// The last time it answered, in seconds since 1970.
+    pub at: u64,
+    pub findings: Vec<Flaw>,
+}
+
+/// A known vulnerability of a package of a release, or a malicious package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flaw {
+    /// The package, as its package URL.
+    pub package: String,
+    /// The first one names it.
+    pub ids: Vec<String>,
+    /// `critical`, `high`, `medium`, `low`, `unknown`.
+    pub severity: String,
+    #[serde(default)]
+    pub malicious: bool,
+    /// The versions that fix it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed: Vec<String>,
+    /// When it was first found in this release.
+    pub since: u64,
 }
 
 /// The SBOM of a release.
@@ -1395,6 +1457,20 @@ pub struct Policies {
     /// their workflow says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline_jobs: Vec<String>,
+    /// The vulnerabilities accepted until a day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<Exception>,
+}
+
+/// A known vulnerability accepted until a day, included (UTC): the policy on them lets it
+/// through until then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exception {
+    /// `GHSA-…`, `CVE-…`, `RUSTSEC-…`; for a malicious package, its `MAL-…`.
+    pub id: String,
+    /// `2027-01-31`.
+    pub until: String,
+    pub reason: String,
 }
 
 /// A change of the security policies: only those it names change.
@@ -1436,6 +1512,9 @@ pub struct SetPolicies {
     /// The patterns of the jobs kept off the network; an empty list: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_jobs: Option<Vec<String>>,
+    /// The vulnerabilities accepted: all of them, those that stay included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exceptions: Option<Vec<Exception>>,
 }
 
 /// The quota of an organisation, set while the server runs (`PUT

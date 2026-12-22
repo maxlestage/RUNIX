@@ -95,6 +95,7 @@ runix sbom --format spdx --output sbom.spdx.json
 runix sbom --licenses --output sbom.cdx.json
 runix vulns
 runix vulns --fail-on high --json
+runix vulns --except GHSA-xvch-5gv4-984h=2027-01-31
 runix vulns --image alpine:3.19.0
 runix vulns --image app.tar --fail-on high
 runix vulns --sbom bom.cdx.json --fail-on high
@@ -336,6 +337,8 @@ runix policy set --min-tests 0 --min-coverage 70 --server http://127.0.0.1:7878
 runix policy set --approve-forks off --server http://127.0.0.1:7878
 runix policy set --runner-capabilities docker --min-agent-version off --server http://127.0.0.1:7878
 runix policy set --offline-jobs none --server http://127.0.0.1:7878
+runix policy except GHSA-xvch-5gv4-984h --until 2027-01-31 --reason "not reachable" --server http://127.0.0.1:7878
+runix policy except GHSA-xvch-5gv4-984h --remove --server http://127.0.0.1:7878
 runix org quota acme 6 --server http://127.0.0.1:7878
 runix org quota acme --none --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org
@@ -724,6 +727,7 @@ runix release create --server http://127.0.0.1:7878 --pipeline 12 --version 1.2.
 runix release publish 1.2.0 --server http://127.0.0.1:7878
 runix release unpublish 1.2.0 --server http://127.0.0.1:7878
 runix release list --server http://127.0.0.1:7878
+runix release list --package pkg:npm/chalk@5.6.1 --server http://127.0.0.1:7878
 runix release show 1.2.0 --server http://127.0.0.1:7878
 runix release key --server http://127.0.0.1:7878
 runix release key --pem --server http://127.0.0.1:7878 > runix.pem
