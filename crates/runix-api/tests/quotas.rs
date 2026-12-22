@@ -254,6 +254,7 @@ fn an_organisation_runs_no_more_jobs_at_once_than_its_quota() {
                 running: 1,
                 held: 1,
                 quota: Some(1),
+                agents: Vec::new(),
             },
             OrganisationView {
                 name: "other".into(),
@@ -262,6 +263,7 @@ fn an_organisation_runs_no_more_jobs_at_once_than_its_quota() {
                 running: 1,
                 held: 0,
                 quota: Some(2),
+                agents: Vec::new(),
             },
         ]
     );

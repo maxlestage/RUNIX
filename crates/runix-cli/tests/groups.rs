@@ -426,7 +426,7 @@ fn what_was_set_is_still_there_after_a_restart_of_the_server() {
 /// of acme sees and pauses its own, and those of the other work on.
 #[test]
 fn an_organisation_keeps_its_own_machines() {
-    let mut fleet = Fleet::new("organisations", None);
+    let fleet = Fleet::new("organisations", None);
     let said = fleet.does(&[
         "token",
         "create",
