@@ -74,7 +74,8 @@ impl Api {
                 .put(url)
                 .header("Authorization", auth)
                 .send_json(body),
-            _ => Api::http().delete(url).header("Authorization", auth).call(),
+            "DELETE" => Api::http().delete(url).header("Authorization", auth).call(),
+            _ => Api::http().get(url).header("Authorization", auth).call(),
         })
     }
 
