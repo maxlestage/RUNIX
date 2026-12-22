@@ -852,7 +852,7 @@ mod tests {
             let error = planned(cache).unwrap_err().to_string();
             assert!(
                 error.contains(
-                    "job `a`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift"
+                    "job `a`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme"
                 ),
                 "{error}"
             );

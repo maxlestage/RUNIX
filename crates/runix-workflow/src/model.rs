@@ -193,8 +193,8 @@ pub struct Service {
 
 /// The tools whose downloads a job can keep by their name alone (`cache: cargo`): the
 /// executor knows which folders, which variables and which lockfiles are theirs.
-pub const CACHED_TOOLS: [&str; 8] = [
-    "cargo", "npm", "pnpm", "yarn", "python", "maven", "gradle", "swift",
+pub const CACHED_TOOLS: [&str; 9] = [
+    "cargo", "npm", "pnpm", "yarn", "python", "maven", "gradle", "swift", "rythme",
 ];
 
 /// `cache: true`, or `cache: { inputs: ['src/**', Cargo.lock] }`: the files the job

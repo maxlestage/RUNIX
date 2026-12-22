@@ -132,7 +132,7 @@ fn the_plan_says_what_is_kept_for_the_tools_of_a_job() {
     assert!(!out.status.success());
     assert!(
         text(&out.stderr).contains(
-            "job `build`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift"
+            "job `build`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme"
         ),
         "{out:?}"
     );

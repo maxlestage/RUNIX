@@ -345,13 +345,14 @@ jobs:
 | `maven` | the local repository, and the Maven that `mvnw` downloads | `pom.xml`, `.mvn/extensions.xml`, `maven-wrapper.properties` | `MAVEN_OPTS` (`-Dmaven.repo.local=…`), `MAVEN_USER_HOME` |
 | `gradle` | its caches, the Gradle that `gradlew` downloads, and the JDKs it downloads for a toolchain | `*.gradle`, `*.gradle.kts`, `gradle.lockfile`, `gradle/*.versions.toml`, `gradle-wrapper.properties` | `GRADLE_USER_HOME`, `GRADLE_OPTS` (`-Dorg.gradle.daemon=false`) |
 | `swift` | the `.build` of SwiftPM next to each `Package.resolved` of a package, or `Package.swift` that is under none (not what Xcode keeps for a project of its own): the dependencies it cloned, and what it built | `Package.resolved` | none |
+| `rythme` | the packages `rythme install` downloads (from the registry or from Git) | `rythme.lock` | `RYTHME_HOME` |
 
 - **Key.** It is made of all these files in the project, those of its sub-folders too (a
   monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
   added to them. They are read, as those of `key:`, in the commit the job runs for,
   before its first step: a lockfile that a step writes does not count. The lockfiles of
-  npm, pnpm and Yarn say all there is in what is kept: it is kept once for each key, and
-  again only when a job downloaded more files than were put back. What the other tools
+  npm, pnpm, Yarn and Rythme say all there is in what is kept: it is kept once for each
+  key, and again only when a job downloaded more files than were put back. What the other tools
   keep changes without them (`target`, a plugin of Maven) and is kept again after each
   run that changed it, only the pieces that changed being added.
 - **Where.** The downloads are in `.runix-cache`, at the root of the workspace, which
@@ -368,7 +369,7 @@ jobs:
   `pip.conf`…) are read as ever; when one of them names a folder too, the tool decides
   between it and the variable. The settings of the user of the machine that the variables
   would hide (`config.toml` and `credentials.toml` of Cargo, `gradle.properties` and the
-  init scripts of Gradle) are linked where the tool now looks for them, except for a job
+  init scripts of Gradle, `credentials.toml` of Rythme) are linked where the tool now looks for them, except for a job
   kept apart (`runix agent run --isolate`); they are never kept. `cargo install` still
   installs where it did.
 - **Build output.** `target` and `.build` are looked for where the tool puts them unless

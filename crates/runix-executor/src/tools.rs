@@ -78,7 +78,7 @@ const COREPACK: Downloads = Downloads {
     kept: &[],
 };
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 9] = [
     Tool {
         name: "cargo",
         locks: &["**/Cargo.lock"],
@@ -284,6 +284,26 @@ const TOOLS: [Tool; 8] = [
             ]),
         }),
         config: None,
+        asked: None,
+    },
+    Tool {
+        name: "rythme",
+        locks: &["**/rythme.lock"],
+        pinned: true,
+        downloads: &[Downloads {
+            variables: &["RYTHME_HOME"],
+            option: None,
+            folder: "rythme",
+            // Not its copy of a package index, that its lockfile does without.
+            kept: &["packages"],
+        }],
+        output: None,
+        // What `rythme login` writes.
+        config: Some(Config {
+            home: ".rythme",
+            files: &["credentials.toml"],
+            install: None,
+        }),
         asked: None,
     },
 ];
@@ -991,6 +1011,19 @@ mod tests {
     }
 
     #[test]
+    fn rythme_keeps_its_packages_and_never_its_credentials() {
+        let files = [("api/rythme.toml", ""), ("api/rythme.lock", "")];
+        let kit = kit_of("rythme", &files, "    cache: rythme\n");
+        assert_eq!(kit.directories, [".runix-cache/rythme/packages"]);
+        assert_eq!(kit.key, ["api/rythme.lock"]);
+        assert!(kit.pinned);
+        assert_eq!(
+            kit.notes,
+            ["cache rythme: RYTHME_HOME in .runix-cache/rythme; key: api/rythme.lock"]
+        );
+    }
+
+    #[test]
     fn a_lockfile_that_says_all_is_kept_once() {
         let lock = [("package-lock.json", "")];
         assert!(kit_of("npm", &lock, "    cache: npm\n").pinned);
@@ -1032,7 +1065,11 @@ mod tests {
         let whole = kit_of("whole", &files, whole);
         assert_eq!(whole.directories, [".runix-cache", "target/"]);
         // But not the settings of the user, that may hold credentials.
-        for setting in ["cargo/credentials.toml", "gradle/init.d/one.gradle"] {
+        for setting in [
+            "cargo/credentials.toml",
+            "gradle/init.d/one.gradle",
+            "rythme/credentials.toml",
+        ] {
             assert!(is_setting(&Path::new(FOLDER).join(setting)), "{setting}");
         }
         for other in [".runix-cache/cargo/registry", "cargo/config.toml"] {
