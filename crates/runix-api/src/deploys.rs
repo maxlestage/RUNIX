@@ -29,6 +29,7 @@ use runix_executor::{Outcome, Status};
 use runix_runner::protocol::{JobState, Release, ReleaseState, Source};
 use runix_workflow::Context;
 
+use crate::keys::Judged;
 use crate::{Inner, Refusal, Shared, refuse, view};
 
 fn now() -> u64 {
@@ -47,6 +48,7 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
         .find(|e| e.name == d.environment)
         .cloned()
         .ok_or("the environment is gone")?;
+    let mut said = None;
     let (text, source, context) = if matches!(d.kind, Kind::Preview | Kind::Teardown) {
         if env.preview.is_none() {
             return Err(format!("{} no longer makes previews", env.name));
@@ -75,6 +77,7 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
             .find(|r| r.version == d.version)
             .cloned()
             .ok_or("the release is gone")?;
+        said = checked(inner, &env, &d, &release)?;
         (
             runix_deploy::workflow(&env, &d.version, d.kind),
             Source {
@@ -93,6 +96,7 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
     let d = &mut inner.deployments[index];
     d.pipeline = Some(pipeline);
     d.state = DeploymentState::Running;
+    d.reason = said;
     if env.strategy == runix_deploy::Strategy::BlueGreen
         && d.kind != Kind::Preview
         && d.kind != Kind::Teardown
@@ -101,6 +105,72 @@ fn start(inner: &mut Inner, index: usize) -> Result<(), String> {
     }
     inner.deploys_changed = true;
     Ok(())
+}
+
+/// Whether `release` may still go to `env`, looked at when its deployment starts: hours can
+/// have gone by since it was asked, waiting for an approval. Its signature protects its
+/// commit, which is what the deployment runs. A broken one is refused, and opens an
+/// incident: somebody changed the release. Going back to a version whose key this server
+/// does not know is let through, and said: production may wait for it.
+fn checked(
+    inner: &mut Inner,
+    env: &Environment,
+    d: &Deployment,
+    release: &runix_runner::protocol::Release,
+) -> Result<Option<String>, String> {
+    let version = &release.version;
+    let back = d.kind == Kind::Rollback;
+    if release.state != ReleaseState::Published && env.published_only && !back {
+        return Err(format!(
+            "{} only takes published releases, and {version} is not any more",
+            env.name
+        ));
+    }
+    let unsure = match &release.signature {
+        // It was asked for on an environment that takes them.
+        None if release.state == ReleaseState::Draft => return Ok(None),
+        None => format!("release {version} was published without a signature"),
+        Some(signature) => {
+            match inner.trust.judge(
+                &release.statement(),
+                signature,
+                release.signed_by.as_deref(),
+            ) {
+                Judged::Holds => return Ok(None),
+                Judged::Unknown(key) => format!(
+                    "release {version} is signed with a key this server does not know \
+                     (if it was its own: runix release key --trust-former {key})"
+                ),
+                Judged::Unchecked(e) => {
+                    format!("the signature of release {version} cannot be checked: {e}")
+                }
+                Judged::Broken(e) => {
+                    let why = format!("the signature of release {version} does not hold ({e})");
+                    incident(
+                        inner,
+                        &env.name,
+                        format!(
+                            "{} #{} refused: {why}",
+                            if back { "rollback" } else { "deployment" },
+                            d.id
+                        ),
+                        Some((d.id, version, d.from.clone())),
+                    );
+                    return Err(format!("{why}: nothing was deployed"));
+                }
+            }
+        }
+    };
+    if !back {
+        return Err(format!("{unsure}: nothing was deployed"));
+    }
+    incident(
+        inner,
+        &env.name,
+        format!("rollback #{}: {unsure}", d.id),
+        None,
+    );
+    Ok(Some(unsure))
 }
 
 /// The environment a pipeline deploys to, when it is the pipeline of a deployment or a
@@ -143,6 +213,15 @@ fn record(
     });
     inner.deploys_changed = true;
     inner.deployments.len() - 1
+}
+
+/// What the incident is told of a rollback: `how` it came, or that it could not start.
+fn asked(d: &Deployment, how: &str) -> String {
+    let what = format!("rollback #{} to {} {how}", d.id, d.version);
+    match (&d.state, &d.reason) {
+        (DeploymentState::Failed, Some(why)) => format!("{what}, and refused: {why}"),
+        _ => what,
+    }
 }
 
 /// Starts it, or says why it could not.
@@ -359,13 +438,8 @@ pub(crate) fn progress(inner: &mut Inner) {
         let env = inner.environments[e].clone();
         let index = record(inner, &env, &previous, Kind::Rollback, Some(id));
         start_or_fail(inner, index);
-        let rollback = inner.deployments[index].id;
-        incident(
-            inner,
-            &env.name,
-            format!("rollback #{rollback} to {previous} started by itself"),
-            None,
-        );
+        let what = asked(&inner.deployments[index], "started by itself");
+        incident(inner, &env.name, what, None);
     }
     expire(inner);
 }
@@ -890,13 +964,8 @@ pub(crate) fn rollback(inner: &mut Inner, name: &str) -> Result<Deployment, Refu
         .ok_or_else(|| refuse(StatusCode::CONFLICT, format!("no version before on {name}")))?;
     let index = record(inner, &env, &previous, Kind::Rollback, None);
     start_or_fail(inner, index);
-    let rollback = inner.deployments[index].id;
-    incident(
-        inner,
-        name,
-        format!("rollback #{rollback} to {previous} asked by hand"),
-        None,
-    );
+    let what = asked(&inner.deployments[index], "asked by hand");
+    incident(inner, name, what, None);
     Ok(inner.deployments[index].clone())
 }
 

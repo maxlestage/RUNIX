@@ -167,7 +167,7 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         | "/api/v1/releases/{version}/unpublish"
         | "/releases/{version}/{action}" => Release,
         "/api/v1/secrets/{name}" => Secrets,
-        protocol::POLICIES => Policies,
+        protocol::POLICIES | "/api/v1/signing-keys/{key}" => Policies,
         // Forgetting the folders kept costs only the time to make them again.
         protocol::CACHES => Run,
         // Publishing a crate (or yanking one) is releasing it.

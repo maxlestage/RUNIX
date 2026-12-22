@@ -634,3 +634,185 @@ fn a_release_keeps_its_provenance_when_a_job_runs_again_and_after_a_restart() {
     assert_eq!(of_pipeline(&place), second);
     assert_eq!(of_release(&place), first);
 }
+
+/// Asks for `version` on `prod`, by a deployment (approved at once unless `waits`) or a
+/// rollback, and gives its id.
+fn deploy(place: &Place, version: &str, waits: bool) -> u64 {
+    let (code, said) = place.post(
+        "/api/v1/environments/prod/deploy",
+        &serde_json::json!({ "version": version }),
+    );
+    assert_eq!(code, 201, "{said}");
+    let id = said["deployment"]["id"].as_u64().unwrap();
+    if !waits {
+        approve(place, id);
+    }
+    id
+}
+
+fn approve(place: &Place, id: u64) {
+    let (code, said) = place.post(
+        &format!("/api/v1/deployments/{id}/approve"),
+        &serde_json::json!({}),
+    );
+    assert_eq!(code, 200, "{said}");
+}
+
+/// The state of deployment `id` once it is over, and its reason.
+fn over(place: &Place, id: u64) -> (String, String) {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let text = place.get(&format!("/api/v1/deployments/{id}")).1;
+        let d: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let state = d["deployment"]["state"].as_str().unwrap().to_owned();
+        if state != "running" && state != "waiting_approval" {
+            let why = d["deployment"]["reason"].as_str().unwrap_or_default();
+            return (state, why.to_owned());
+        }
+        assert!(Instant::now() < until, "{text}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Changes the releases in the database, as somebody who can write there would.
+fn change(url: &str, change: impl Fn(&mut runix_runner::protocol::Release)) {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = runix_db::Db::connect(url).await.unwrap();
+        for mut release in db.releases().await.unwrap() {
+            change(&mut release);
+            db.save_release(&release).await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn only_a_release_signed_with_a_key_of_the_server_is_deployed() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let database = ["--database", postgres.url.as_str()];
+    let mut place = Place::new("keys", &database);
+    let id = place.submit(WORKFLOW, "main", serde_json::json!({ "branch": "main" }));
+    place.provenance(id).unwrap();
+    for version in ["1.0.0", "1.1.0"] {
+        place.release(version, id);
+    }
+    let mut put = http()
+        .put(format!("{}/api/v1/environments/prod", place.address))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({
+            "name": "prod", "strategy": "rolling", "instances": 1, "runner": "linux",
+            "deploy": "cat version", "approval": true, "published_only": true,
+        }))
+        .unwrap();
+    let said = put.body_mut().read_to_string().unwrap();
+    assert!(put.status().is_success(), "{said}");
+    for version in ["1.0.0", "1.1.0"] {
+        let id = deploy(&place, version, false);
+        assert_eq!(over(&place, id).0, "succeeded", "{version}");
+    }
+    let incidents = |place: &Place| place.get("/api/v1/incidents").1;
+    assert_eq!(incidents(&place).trim(), "[]");
+    let verify = |place: &Place, version: &str| {
+        let out = place.cli(&["release", "verify", version, "--server", &place.address]);
+        (out.status.success(), format!("{out:?}"))
+    };
+
+    // The commit of a release changed while its deployment waits for an approval.
+    let waiting = deploy(&place, "1.1.0", true);
+    place.server.take();
+    let commit = git(&place.app(), &["rev-parse", "HEAD"]);
+    let evil = "0".repeat(40);
+    let set = |to: &str| {
+        change(&postgres.url, |r| {
+            if r.version == "1.1.0" {
+                r.provenance.commit = to.to_owned();
+            }
+        })
+    };
+    set(&evil);
+    place.start(&database);
+    approve(&place, waiting);
+    let (state, why) = over(&place, waiting);
+    assert_eq!(state, "failed");
+    assert!(why.contains("does not hold"), "{why}");
+    assert!(why.contains("nothing was deployed"), "{why}");
+    assert!(
+        incidents(&place).contains("refused"),
+        "{}",
+        incidents(&place)
+    );
+    place.server.take();
+    set(&commit);
+
+    // Another key: what the former one signed holds, and is deployed.
+    let key = place.dir.join("data/signing.key");
+    std::fs::remove_file(&key).unwrap();
+    place.start(&database);
+    let all = |place: &Place, more: &[&str]| {
+        let out = place.cli(&[&["release", "key"], more, &["--server", &place.address]].concat());
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let (ok, keys) = all(&place, &["--all"]);
+    assert!(ok, "{keys}");
+    let former = keys.lines().find(|l| l.ends_with(" former")).unwrap();
+    let former = former.split(' ').next().unwrap().to_owned();
+    let current = keys.lines().find(|l| l.ends_with(" current")).unwrap();
+    let current = current.split(' ').next().unwrap().to_owned();
+    let (ok, said) = verify(&place, "1.0.0");
+    assert!(ok, "{said}");
+    let id = deploy(&place, "1.0.0", false);
+    assert_eq!(over(&place, id).0, "succeeded");
+    // 1.1.0 again, so that there is a version to go back to.
+    let id = deploy(&place, "1.1.0", false);
+    assert_eq!(over(&place, id).0, "succeeded");
+
+    // It was stolen: nothing it signed holds. The one in use cannot be distrusted.
+    let (ok, said) = all(&place, &["--distrust", &current]);
+    assert!(
+        !ok && said.contains("the server signs with this key"),
+        "{said}"
+    );
+    let (ok, said) = all(&place, &["--distrust", &former]);
+    assert!(
+        ok && said.contains(&format!("{former} distrusted")),
+        "{said}"
+    );
+    let (ok, said) = verify(&place, "1.0.0");
+    assert!(!ok && said.contains("distrusted"), "{said}");
+    let id = deploy(&place, "1.0.0", false);
+    let (state, why) = over(&place, id);
+    assert_eq!(state, "failed");
+    assert!(why.contains("distrusted"), "{why}");
+    assert!(place.get("/api/v1/audit").1.contains("signing-key.set"));
+
+    // A server that never knew it: refused, but going back is let through, and said.
+    place.server.take();
+    std::fs::remove_file(place.dir.join("data/signing-keys.pub")).unwrap();
+    place.start(&database);
+    let id = deploy(&place, "1.0.0", false);
+    let (state, why) = over(&place, id);
+    assert_eq!(state, "failed");
+    assert!(why.contains(&format!("--trust-former {former}")), "{why}");
+    let (code, said) = place.post("/api/v1/environments/prod/rollback", &serde_json::json!({}));
+    assert!(code < 300, "{said}");
+    let (state, why) = over(&place, said["deployment"]["id"].as_u64().unwrap());
+    assert_eq!(state, "succeeded");
+    assert!(why.contains("a key this server does not know"), "{why}");
+    // Told of it, as the message says.
+    assert!(all(&place, &["--trust-former", &former]).0);
+    assert!(verify(&place, "1.0.0").0);
+    let id = deploy(&place, "1.1.0", false);
+    assert_eq!(over(&place, id), ("succeeded".into(), String::new()));
+}

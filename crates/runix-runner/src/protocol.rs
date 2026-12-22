@@ -1122,6 +1122,14 @@ pub const SIGNING_KEY: &str = "/api/v1/signing-key";
 /// `runix verify`.
 pub const SIGNING_KEY_PEM: &str = "/api/v1/signing-key.pem";
 
+/// `GET`: the public keys the server knows (a list of [`KnownKey`]).
+pub const SIGNING_KEYS: &str = "/api/v1/signing-keys";
+
+/// `PUT` ([`TrustKey`]): a public key, in hexadecimal, trusted or not any more.
+pub fn signing_key(key: &str) -> String {
+    format!("{SIGNING_KEYS}/{key}")
+}
+
 /// `GET`: the provenance of what a pipeline that passed built, signed: a DSSE envelope,
 /// or with `?format=sigstore` a Sigstore bundle.
 pub fn provenance(pipeline: u64) -> String {
@@ -1134,6 +1142,30 @@ pub struct SigningKeyView {
     pub algorithm: String,
     /// In hexadecimal.
     pub public_key: String,
+}
+
+/// What the server makes of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyState {
+    /// It signs with it.
+    Current,
+    /// It signed with it, or was told to trust it: what it signed holds.
+    Former,
+    /// Nothing it signed holds.
+    Distrusted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownKey {
+    /// In hexadecimal.
+    pub public_key: String,
+    pub state: KeyState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustKey {
+    pub trusted: bool,
 }
 
 /// `GET`: the environments (a list of `runix_deploy::Environment`).

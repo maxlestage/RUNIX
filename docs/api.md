@@ -147,6 +147,8 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/releases/{version}/lineage` | token | Its lineage: commit, pipeline, jobs and tests, artifacts and their signatures, SBOM, its signature, deployments, each link checked now (`holds`) |
 | `GET` | `/api/v1/releases/{version}/compare/{other}` | token | The two releases compared, `{version}` before `{other}`: each side (commit, branch, pipeline, outcome, tests, SBOM packages, the environments it runs in now), the files added, removed or changed (SHA-256 and size before and after; the others counted), the jobs whose result or tests differ, the tools whose version differs; 404 if either is not there |
 | `GET` | `/api/v1/signing-key.pem` | none | The same key as a PEM file, for `runix verify`, cosign and openssl |
+| `GET` | `/api/v1/signing-keys` | token | The public keys the server knows: `current`, `former` (what they signed still holds), `distrusted` |
+| `PUT` | `/api/v1/signing-keys/{key}` | token (`policies`) | `{"trusted": true}`: a key the server had before (hexadecimal), what it signed holds; `{"trusted": false}`: a stolen one, nothing it signed holds any more (409 for the one in use) |
 | `GET` | `/api/v1/signing-key` | token | The public key the releases are signed with (Ed25519, in hexadecimal) |
 | `POST` | `/api/v1/releases/{version}/publish` | token | Publish it |
 | `POST` | `/api/v1/releases/{version}/unpublish` | token | Unpublish it |

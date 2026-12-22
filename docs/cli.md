@@ -793,7 +793,9 @@ a release against it, and that the files given are files of the release, byte fo
 byte (exit code 1 otherwise). The server must answer the version asked for, and a release
 withdrawn since is refused; the repository is said, for you to check. A `signing.key` that
 is there but cannot be read stops the signing: a server never makes another key in its
-place.
+place. Once it is changed, what the former one signed still holds; `runix release key
+--all` lists them, and `--distrust` is for one that was stolen
+([provenance.md](provenance.md#when-the-key-changes-or-is-stolen)).
 
 `runix verify` checks files against their [provenance](provenance.md), without a server or
 a network: signed by this key, built from this repository, and for this tag, at this commit

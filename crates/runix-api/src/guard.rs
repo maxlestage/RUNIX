@@ -178,6 +178,7 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("DELETE", "/api/v1/secrets/{name}") => ("secret.delete".to_owned(), on("secret")),
         ("POST", protocol::TOKENS) => ("token.create".to_owned(), None),
         ("PUT", protocol::POLICIES) => ("policy.set".to_owned(), None),
+        ("PUT", "/api/v1/signing-keys/{key}") => ("signing-key.set".to_owned(), on("signing key")),
         (
             "POST",
             "/api/v1/agents/{agent}/pause"

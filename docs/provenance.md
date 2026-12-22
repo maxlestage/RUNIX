@@ -8,11 +8,7 @@ pipeline that passes and keeps an artifact. There is nothing to write in the wor
 ## Check a file
 
 ```sh
-runix verify ./app \
-  --provenance provenance.sigstore.json \
-  --key runix.pem \
-  --source https://github.com/acme/app \
-  --tag v1.2.0
+runix verify ./app --provenance provenance.sigstore.json --key runix.pem --source https://github.com/acme/app --tag v1.2.0
 ```
 
 Every file given (or found in a folder given) must be in the provenance. `--source` is
@@ -23,11 +19,7 @@ when something cannot be read. `--json` gives the whole statement.
 The same with [cosign](https://github.com/sigstore/cosign), which knows nothing of RUNIX:
 
 ```sh
-cosign verify-blob-attestation ./app \
-  --bundle provenance.sigstore.json \
-  --key runix.pem \
-  --type slsaprovenance1 \
-  --insecure-ignore-tlog=true
+cosign verify-blob-attestation ./app --bundle provenance.sigstore.json --key runix.pem --type slsaprovenance1 --insecure-ignore-tlog=true
 ```
 
 `--insecure-ignore-tlog=true` is needed because RUNIX writes to no public log: nobody
@@ -116,5 +108,29 @@ depends on how you run it (the agents on machines of their own, not a workstatio
 job able to read the `signing.key` of the server, so no agent running as the user of the
 server on its machine without `--isolate`). L3 is not met: the isolation of the jobs is
 optional, and folders stay from one job to the next.
+
+## When the key changes, or is stolen
+
+Put another key in the place of `signing.key` (or `RUNIX_SIGNING_KEY`) and start the
+server again. It keeps the public key it had, in `signing-keys.pub` beside it (in the
+backups too): what it signed still holds.
+
+```sh
+runix release key --all --server https://ci.example.org
+runix release key --trust-former HEX --server https://ci.example.org
+runix release key --distrust HEX --server https://ci.example.org
+```
+
+`--trust-former` adds a key the server had before it kept them. `--distrust` is for a key
+that was stolen: nothing it signed holds any more on this server, whatever its date, and
+publishing the releases again (`runix release unpublish`, then `publish`) signs them with
+the new key (with `--require-signed-artifacts`, their pipelines have to run again first).
+The server cannot take back a key others keep: tell them.
+
+A release is deployed only when its signature holds, looked at when the deployment starts,
+even hours after it was asked for: a release changed in the database is refused, and opens
+an incident. Going back to a version signed with a key the server does not know is let
+through, and said. The signature protects the commit, which is what a deployment runs: not
+the files its commands may fetch elsewhere.
 
 A pipeline that ran before the server signed any has no provenance, and never gets one.

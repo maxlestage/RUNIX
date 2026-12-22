@@ -37,6 +37,7 @@ mod guard;
 mod hooks;
 mod idempotency;
 mod invitations;
+mod keys;
 mod lab;
 mod levels;
 mod maven;
@@ -919,6 +920,8 @@ struct Inner {
     /// The jobs that get no network, whatever their workflow says: patterns of their ids
     /// (`test*`), as the policies of the server are now.
     offline_jobs: Vec<String>,
+    /// The keys a release is signed with when it may be deployed.
+    trust: keys::Trust,
     /// The last write to the database failed: it is away.
     unwritten: bool,
     /// When this state was last free to be asked ([`pulse`]).
@@ -959,6 +962,7 @@ struct Server {
     external: Option<external::Vault>,
     /// The key the releases are signed with, or why there is none.
     signing: Result<runix_secrets::SigningKey, String>,
+    trust: keys::Trust,
     /// The repositories read for the pipelines submitted, a few at once.
     reading: tokio::sync::Semaphore,
     config: Config,
@@ -1061,10 +1065,12 @@ fn files(config: &Config) -> (runix_artifacts::Store, runix_artifacts::Mirror) {
 
 /// The routes of the API, with the state in memory only.
 pub fn router(config: Config) -> Router {
+    let (signing, trust) = keys::open(&config.data);
     let inner = Inner {
         quotas: config.policy.quotas.clone(),
         make_room_after: config.policy.make_room_after,
         offline_jobs: config.policy.offline_jobs.clone(),
+        trust: trust.clone(),
         ..Inner::default()
     };
     let (store, registry_files) = files(&config);
@@ -1082,7 +1088,8 @@ pub fn router(config: Config) -> Router {
             store.clone(),
         ))),
         store,
-        signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        signing,
+        trust,
         reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
@@ -1120,9 +1127,11 @@ async fn open_with(
     guard: Arc<std::sync::Mutex<guard::Guard>>,
     retired: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Router, runix_db::Error> {
+    let (signing, trust) = keys::open(&config.data);
     let mut inner = Inner {
         quotas: config.policy.quotas.clone(),
         make_room_after: config.policy.make_room_after,
+        trust: trust.clone(),
         ..Inner::default()
     };
     // Before the agents, which are set up with them.
@@ -1371,7 +1380,8 @@ async fn open_with(
             store.clone(),
         ))),
         store,
-        signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        signing,
+        trust,
         reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notified),
@@ -1590,6 +1600,8 @@ fn routes(server: Server) -> Router {
         .route("/api/v1/releases/{version}", get(releases::get))
         .route(protocol::SIGNING_KEY, get(releases::signing_key))
         .route(protocol::SIGNING_KEY_PEM, get(provenance::public_key))
+        .route(protocol::SIGNING_KEYS, get(keys::list))
+        .route("/api/v1/signing-keys/{key}", axum::routing::put(keys::set))
         .route(
             "/api/v1/pipelines/{pipeline}/provenance",
             get(provenance::get),

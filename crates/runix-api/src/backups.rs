@@ -24,7 +24,7 @@ use runix_artifacts::{Copies, Mirror, Recorded, Store};
 use crate::Server;
 
 /// The files of a server worth keeping: its artifacts and its keys.
-pub const KEYS: [&str; 2] = ["secrets.key", "signing.key"];
+pub const KEYS: [&str; 3] = ["secrets.key", "signing.key", crate::keys::FILE];
 
 /// Copies the files under `from` into `to`, keeping their paths; how many, and bytes.
 pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<(u64, u64)> {

@@ -3646,6 +3646,41 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 .call(),
         )
         .map(|pem| print!("{pem}")),
+        C::Key {
+            all,
+            trust_former,
+            distrust,
+            ..
+        } if all || trust_former.is_some() || distrust.is_some() => {
+            let trusted = trust_former.is_some();
+            match trust_former.or(distrust) {
+                None => answer(
+                    http()
+                        .get(format!("{server}{}", protocol::SIGNING_KEYS))
+                        .header("Authorization", &auth)
+                        .call(),
+                ),
+                Some(key) => answer(
+                    http()
+                        .put(format!("{server}{}", protocol::signing_key(key.trim())))
+                        .header("Authorization", &auth)
+                        .send_json(protocol::TrustKey { trusted }),
+                ),
+            }
+            .and_then(|t| {
+                serde_json::from_str::<Vec<protocol::KnownKey>>(&t).map_err(|e| e.to_string())
+            })
+            .map(|keys| {
+                for key in keys {
+                    let state = match key.state {
+                        protocol::KeyState::Current => paint.ok("current"),
+                        protocol::KeyState::Former => paint.dim("former"),
+                        protocol::KeyState::Distrusted => paint.wrap("31", "distrusted"),
+                    };
+                    println!("{} {state}", key.public_key);
+                }
+            })
+        }
         C::Key { .. } => answer(
             http()
                 .get(format!("{server}{}", protocol::SIGNING_KEY))
@@ -3688,9 +3723,9 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                     text.trim().to_lowercase()
                 }
                 None => {
-                    let view: protocol::SigningKeyView = answer(
+                    let keys: Vec<protocol::KnownKey> = answer(
                         http()
-                            .get(format!("{server}{}", protocol::SIGNING_KEY))
+                            .get(format!("{server}{}", protocol::SIGNING_KEYS))
                             .header("Authorization", &auth)
                             .call(),
                     )
@@ -3699,7 +3734,17 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                         "{} the key comes from the server itself: pass --key with a key you trust",
                         paint.wrap("33", "!")
                     );
-                    view.public_key
+                    // The one it says, if the server still trusts it: its own, or one before.
+                    match keys.iter().find(|k| k.public_key == *signed_by) {
+                        Some(k) if k.state == protocol::KeyState::Distrusted => {
+                            return Err(format!(
+                                "release {version} is signed by a key distrusted since ({}…)",
+                                &signed_by[..signed_by.len().min(16)]
+                            ));
+                        }
+                        Some(k) => k.public_key.clone(),
+                        None => String::new(),
+                    }
                 }
             };
             if *signed_by != key {

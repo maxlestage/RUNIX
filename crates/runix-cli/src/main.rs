@@ -1430,6 +1430,18 @@ pub(crate) enum ReleaseCommand {
         /// As a PEM file, for `runix verify`, cosign and openssl.
         #[arg(long)]
         pem: bool,
+        /// Every key the server knows: the current one, those it had before (what they
+        /// signed still holds), and those distrusted.
+        #[arg(long, conflicts_with = "pem")]
+        all: bool,
+        /// A key the server had before it kept them: what it signed holds again (the
+        /// `policies` permission).
+        #[arg(long, value_name = "HEX", conflicts_with_all = ["pem", "all"])]
+        trust_former: Option<String>,
+        /// A key that was stolen: nothing it signed holds any more (the `policies`
+        /// permission). The server must sign with another one first.
+        #[arg(long, value_name = "HEX", conflicts_with_all = ["pem", "all", "trust_former"])]
+        distrust: Option<String>,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]

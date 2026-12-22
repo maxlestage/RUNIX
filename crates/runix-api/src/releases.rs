@@ -17,6 +17,7 @@ use runix_runner::protocol::{
     Provenance, Release, ReleaseState, Source, StoredArtifact,
 };
 
+use crate::keys::Judged;
 use crate::{Pipeline, Refusal, Shared, refuse, view};
 
 /// `1.2.0`, `v1.2.0`, `2.0.0-beta.1`, `1.0.0+build.5`: a semantic version.
@@ -929,16 +930,25 @@ fn trace(server: &crate::Server, held: Held) -> Lineage {
     });
 
     // Its own signature, over all of the above.
-    let check = match (&release.signature, &server.signing) {
-        (None, _) if release.state == ReleaseState::Draft => {
+    let check = match &release.signature {
+        None if release.state == ReleaseState::Draft => {
             LinkCheck::Unchecked("a draft: signed when it is published".into())
         }
-        (None, _) => LinkCheck::Broken("published without a signature".into()),
-        (Some(_), Err(e)) => LinkCheck::Unchecked(format!("the key of the server: {e}")),
-        (Some(signature), Ok(key)) => {
-            match runix_secrets::verify(&key.public(), &release.statement(), signature) {
-                Ok(()) => LinkCheck::Holds,
-                Err(e) => LinkCheck::Broken(format!("it no longer holds ({e})")),
+        None => LinkCheck::Broken("published without a signature".into()),
+        Some(signature) => {
+            match server.trust.judge(
+                &release.statement(),
+                signature,
+                release.signed_by.as_deref(),
+            ) {
+                Judged::Holds => LinkCheck::Holds,
+                Judged::Unknown(key) => {
+                    LinkCheck::Broken(format!("this server does not know the key {key}"))
+                }
+                Judged::Broken(e) => LinkCheck::Broken(format!("it no longer holds ({e})")),
+                Judged::Unchecked(e) => {
+                    LinkCheck::Unchecked(format!("the keys of the server: {e}"))
+                }
             }
         }
     };

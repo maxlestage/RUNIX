@@ -24,7 +24,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   encrypted under a key derived from it; a new key only means their jobs start without
   them). And the key the releases are signed with,
   `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
-  makes new signatures, and the old releases then check only with the old public key.
+  makes new signatures, and the public key it had stays in `signing-keys.pub`, so that
+  what it signed still holds ([a key changed or stolen](provenance.md#when-the-key-changes-or-is-stolen)).
   And `folders.json`: the archives of the folders jobs keep (`cache: cargo`, or
   `cache: { directories }`), shared between the machines, the three newest of each job
   and branch; their pieces, and the list of them for each, are in the store with the

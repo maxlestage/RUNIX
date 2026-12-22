@@ -889,6 +889,13 @@ impl SigningKey {
     }
 }
 
+/// Whether `text` is a public key, in hexadecimal.
+pub fn public_key(text: &str) -> Result<(), String> {
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes_of::<32>(text)?)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Checks the signature (hexadecimal) of a text with a public key (hexadecimal).
 pub fn verify(public: &str, text: &str, signature: &str) -> Result<(), String> {
     let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes_of::<32>(public)?)
