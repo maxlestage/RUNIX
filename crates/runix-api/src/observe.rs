@@ -1124,6 +1124,13 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
             summary: format!("{}: {}", check.service, check.detail),
         });
     }
+    if let Some(why) = server.backup_failed.lock().ok().and_then(|f| f.clone()) {
+        alerts.push(Alert {
+            name: "backup-failed".into(),
+            severity: "critical".into(),
+            summary: why,
+        });
+    }
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();

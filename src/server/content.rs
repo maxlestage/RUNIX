@@ -2517,6 +2517,8 @@ pub struct NextPhase {
     pub title: L,
     /// P0 (critical) to P3.
     pub priority: &'static str,
+    /// Some of it is built; the others are planned.
+    pub started: bool,
     pub goal: Option<L>,
     pub items: &'static [L],
     /// The test that proves it, or what to know of it.
@@ -2531,6 +2533,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Fiabilidad y resiliencia del servidor",
         ),
         priority: "P0",
+        started: true,
         goal: Some(L(
             "Lose no data and no job.",
             "Empêcher toute perte de données ou de jobs.",
@@ -2606,6 +2609,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Seguridad avanzada de los runners",
         ),
         priority: "P0",
+        started: false,
         goal: Some(L(
             "The most important work for a public CI: protect the machines and the jobs from hostile code.",
             "Le chantier le plus important pour une CI publique : protéger les machines et les jobs du code hostile.",
@@ -2691,6 +2695,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Caché universal y almacenamiento distribuido",
         ),
         priority: "P1",
+        started: false,
         goal: Some(L(
             "Turn the cache and the artifacts into a fast distributed system.",
             "Transformer le cache et les artefacts en système distribué performant.",
@@ -2767,6 +2772,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "RUNIX FLEET: gestión de las máquinas",
         ),
         priority: "P1",
+        started: false,
         goal: Some(L(
             "Where RUNIX becomes a truly distributed platform.",
             "C'est ici que RUNIX devient réellement une plateforme distribuée.",
@@ -2848,6 +2854,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Builds reproducibles y cadena de suministro",
         ),
         priority: "P1",
+        started: false,
         goal: Some(L(
             "Guarantee that the software produced is verifiable and trustworthy.",
             "Garantir que les logiciels produits sont vérifiables et fiables.",
@@ -2916,6 +2923,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Observabilidad y alta disponibilidad",
         ),
         priority: "P2",
+        started: false,
         goal: None,
         items: &[
             L(
@@ -2990,6 +2998,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Inteligencia del motor de CI",
         ),
         priority: "P2",
+        started: false,
         goal: Some(L(
             "Make RUNIX smarter than the usual CI platforms.",
             "Rendre RUNIX plus intelligent que les plateformes CI classiques.",
@@ -3060,6 +3069,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Ecosistema y experiencia del desarrollador",
         ),
         priority: "P3",
+        started: false,
         goal: None,
         items: &[
             L("Rust SDK", "SDK Rust", "SDK de Rust"),

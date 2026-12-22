@@ -17,6 +17,7 @@
 mod access;
 mod artifacts;
 mod assistant;
+pub mod backups;
 mod badge;
 mod changes;
 mod cluster;
@@ -196,6 +197,8 @@ pub struct Policy {
     /// How often each agent renews its secret (`--renew-agent-credentials`), between
     /// two jobs; none: it keeps the one of its registration.
     pub renew_agent_credentials: Option<Duration>,
+    /// The backups the server makes of itself (`--backup-dir`), with a database.
+    pub backups: Option<backups::Backups>,
 }
 
 /// How often the agents renew their secret, unless the server is told otherwise.
@@ -309,6 +312,7 @@ impl Default for Policy {
             quotas: Vec::new(),
             artifact_hashes: Vec::new(),
             renew_agent_credentials: Some(RENEW_AGENT_CREDENTIALS),
+            backups: None,
         }
     }
 }
@@ -798,6 +802,8 @@ struct Server {
     /// The `Idempotency-Key` of the requests that created a pipeline; held while one
     /// with a key is answered, so the same request sent twice at once makes one.
     idempotent: Mutex<idempotency::Keys>,
+    /// Why the last backup it made of itself failed, if it did.
+    backup_failed: std::sync::Mutex<Option<String>>,
 }
 
 type Shared = Arc<Server>;
@@ -873,6 +879,7 @@ pub fn router(config: Config) -> Router {
         oidc: Default::default(),
         github: Default::default(),
         idempotent: Default::default(),
+        backup_failed: Default::default(),
         config,
     })
 }
@@ -1148,12 +1155,14 @@ pub async fn open(config: Config, db: Db) -> Result<Router, runix_db::Error> {
         oidc: Default::default(),
         github: Default::default(),
         idempotent: Mutex::new(idempotent),
+        backup_failed: Default::default(),
     }))
 }
 
 fn routes(server: Server) -> Router {
     let server = Arc::new(server);
     retention::schedule(Arc::downgrade(&server));
+    backups::schedule(Arc::downgrade(&server));
     notify::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));

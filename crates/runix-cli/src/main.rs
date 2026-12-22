@@ -787,6 +787,19 @@ enum Command {
         /// (they are then kept forever).
         #[arg(long, default_value = "never")]
         audit_retention: String,
+        /// A backup of the server itself in this folder, every --backup-every, while it
+        /// runs: its database and its files, as `runix backup`, checked once written
+        /// (`runix restore --check`). On another disk, it survives this one. Needs a
+        /// database; in a cluster, the leader makes them.
+        #[arg(long, value_name = "DIR")]
+        backup_dir: Option<PathBuf>,
+        /// How often: 24h, 6h… A server started again counts from its last backup.
+        #[arg(long, default_value = "24h", requires = "backup_dir")]
+        backup_every: String,
+        /// How many of these backups are kept: beyond, the oldest go once a new one is
+        /// there.
+        #[arg(long, default_value_t = 7, requires = "backup_dir", value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        backup_keep: u32,
         /// What the audit trail keeps of the address of each action: `full`, `masked`
         /// (its network: /24, /48) or `none`.
         #[arg(long, default_value = "full")]
@@ -5456,6 +5469,9 @@ fn main() -> ExitCode {
             cache_quota,
             audit_retention,
             audit_addresses,
+            backup_dir,
+            backup_every,
+            backup_keep,
             otlp_endpoint,
             require_sbom,
             block_vulnerabilities,
@@ -5529,6 +5545,9 @@ fn main() -> ExitCode {
                 cache_quota,
                 audit_retention,
                 audit_addresses,
+                backup_dir,
+                backup_every,
+                backup_keep,
                 otlp_endpoint,
                 require_sbom,
                 block_vulnerabilities,
@@ -6390,9 +6409,16 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
                     action: None,
                     peers,
                     git_credentials,
+                    backup_dir,
                     ..
                 },
         }) => {
+            if let Some(dir) = backup_dir.filter(|d| d.is_relative()) {
+                return Err(format!(
+                    "--backup-dir {}: the service starts elsewhere, give the path from /",
+                    dir.display()
+                ));
+            }
             let mut names = Vec::new();
             for (option, path) in [("--peers", peers), ("--git-credentials", git_credentials)] {
                 let Some(path) = path else {
