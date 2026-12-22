@@ -1504,6 +1504,7 @@ fn the_vulnerabilities_of_a_container_image() {
             "score": 5.5,
             "fixed": ["1.36.1-r17"],
             "malicious": false,
+            "accepted": false,
         }])
     );
     // Neither an archive nor an image.
@@ -7818,9 +7819,23 @@ fn a_malicious_package_fails_at_every_level_but_never() {
         assert_eq!(
             text(&out.stdout),
             "MALICIOUS pkg:npm/chalk@5.6.1 MAL-2025-46969 Malicious code in chalk (npm) · remove it, and change what it could read\n\
+             without a checksum in its lockfile: 1 package (pkg:npm/chalk@5.6.1)\n\
              ✗ 1 malicious package, 0 vulnerabilities in 1 packages (web/package-lock.json)\n"
         );
     }
+    // Accepted until a day, by the id that says it is malicious, and by no other.
+    let except = |id: &str| runix(&dir, &["vulns", "--osv", &osv, "--except", id]);
+    let out = except("MAL-2025-46969=2999-12-31");
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains("could read · accepted for now\n"));
+    for no in [
+        "MAL-2025-46969=2020-01-01",
+        "GHSA-2v46-p5h4-248w=2999-12-31",
+    ] {
+        assert!(!except(no).status.success(), "{no}");
+    }
+    let out = except("MAL-2025-46969=soon");
+    assert!(text(&out.stderr).contains("`soon` is not a date"));
     let out = runix(
         &dir,
         &["vulns", "--osv", &osv, "--fail-on", "never", "--json"],
@@ -7839,7 +7854,7 @@ fn a_project_read_in_part_is_not_a_clean_one() {
     let osv = osv_of_chalk();
     std::fs::write(
         dir.join("package-lock.json"),
-        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/ms":{"version":"2.1.3"}}}"#,
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/ms":{"version":"2.1.3","integrity":"sha512-AAAA"}}}"#,
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("api")).unwrap();
