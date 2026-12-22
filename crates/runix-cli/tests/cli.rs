@@ -7763,3 +7763,211 @@ fn the_vulnerabilities_of_an_sbom_npm_wrote() {
             .success()
     );
 }
+
+/// chalk 5.6.1 as OSV knows it: malicious, and rated by nobody.
+fn osv_of_chalk() -> String {
+    stand_in(move |path, body| {
+        if path == "/v1/querybatch" {
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let results: Vec<serde_json::Value> = body["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| match q["package"]["purl"].as_str().unwrap() {
+                    "pkg:npm/chalk@5.6.1" => {
+                        serde_json::json!({ "vulns": [{ "id": "MAL-2025-46969" }] })
+                    }
+                    _ => serde_json::json!({}),
+                })
+                .collect();
+            (200, serde_json::json!({ "results": results }))
+        } else {
+            let id = "MAL-2025-46969";
+            let summary = "Malicious code in chalk (npm)";
+            (200, serde_json::json!({ "id": id, "summary": summary }))
+        }
+    })
+}
+
+#[test]
+fn a_malicious_package_fails_at_every_level_but_never() {
+    let dir = folder("malicious");
+    let lock = |version: &str| {
+        format!(
+            r#"{{"lockfileVersion":3,"packages":{{"":{{}},"node_modules/chalk":{{"version":"{version}"}}}}}}"#
+        )
+    };
+    // In a sub-folder: read all the same.
+    std::fs::create_dir_all(dir.join("web")).unwrap();
+    std::fs::write(dir.join("web/package-lock.json"), lock("5.6.1")).unwrap();
+    let osv = osv_of_chalk();
+    for level in ["critical", "low"] {
+        let out = runix(&dir, &["vulns", "--osv", &osv, "--fail-on", level]);
+        assert!(!out.status.success(), "{level}");
+        assert_eq!(
+            text(&out.stdout),
+            "MALICIOUS pkg:npm/chalk@5.6.1 MAL-2025-46969 Malicious code in chalk (npm) · remove it, and change what it could read\n\
+             ✗ 1 malicious package, 0 vulnerabilities in 1 packages (web/package-lock.json)\n"
+        );
+    }
+    let out = runix(
+        &dir,
+        &["vulns", "--osv", &osv, "--fail-on", "never", "--json"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let found: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(found[0]["malicious"], true);
+    std::fs::write(dir.join("web/package-lock.json"), lock("5.6.2")).unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv]);
+    assert!(out.status.success(), "{}", text(&out.stdout));
+}
+
+#[test]
+fn a_project_read_in_part_is_not_a_clean_one() {
+    let dir = folder("in-part");
+    let osv = osv_of_chalk();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/ms":{"version":"2.1.3"}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("api")).unwrap();
+    std::fs::write(dir.join("api/uv.lock"), "version = 1\n").unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv]);
+    assert!(!out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        "not read: api/uv.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
+    );
+    assert!(
+        text(&out.stderr).contains("nothing is known of the packages of api/uv.lock"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Accepted, or only shown: it passes, and says it still.
+    for accepted in [["--allow-unread"].as_slice(), &["--fail-on", "never"]] {
+        let args = [["vulns", "--osv", &osv].as_slice(), accepted].concat();
+        let out = runix(&dir, &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).starts_with("not read: api/uv.lock\n✓"));
+    }
+    // The SBOM of the project does not hold them, and says so beside it.
+    let out = runix(&dir, &["sbom"]);
+    assert!(out.status.success());
+    assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok());
+    assert!(
+        text(&out.stderr).contains("not in this SBOM: the packages of api/uv.lock"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Nothing it reads: what there is is named.
+    std::fs::remove_file(dir.join("package-lock.json")).unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("no lockfile it reads (Cargo.lock, package-lock.json, npm-shrinkwrap.json), but api/uv.lock"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// What OSV would answer nothing about, as if it had no flaw.
+#[test]
+fn the_packages_osv_does_not_cover_are_counted() {
+    let dir = folder("uncovered");
+    std::fs::write(
+        dir.join("bom.json"),
+        r#"{"bomFormat":"CycloneDX","components":[
+            {"type":"library","name":"ms","purl":"pkg:npm/ms@2.1.3"},
+            {"type":"library","name":"openssl","purl":"pkg:generic/openssl@1.0.1"},
+            {"type":"library","name":"zlib"}]}"#,
+    )
+    .unwrap();
+    let out = runix(
+        &dir,
+        &["vulns", "--sbom", "bom.json", "--osv", &osv_of_chalk()],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "not covered by OSV: 2 packages (pkg:generic/openssl@1.0.1, zlib)\n\
+         ✓ 0 vulnerabilities in 2 packages (bom.json: CycloneDX)\n"
+    );
+}
+
+/// A server may lie: the signature of a release is true for that release alone.
+#[test]
+fn a_release_is_verified_for_the_version_asked_and_while_it_is_published() {
+    use runix_executor::Outcome;
+    use runix_runner::protocol::{Provenance, Release, ReleaseState};
+    let dir = folder("verify-lies");
+    let key = runix_secrets::SigningKey::open(&dir.join("signing.key")).unwrap();
+    let signed = |state: ReleaseState| {
+        let mut release = Release {
+            version: "1.0.0".into(),
+            state,
+            simulated: false,
+            notes: String::new(),
+            assets: Vec::new(),
+            provenance: Provenance {
+                repository: "https://git.example/acme/app".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                branch: None,
+                tag: None,
+                pipeline: 7,
+                pipeline_name: "main".into(),
+                outcome: Outcome::Passed,
+                jobs: Vec::new(),
+            },
+            created_at: 1,
+            published_at: Some(2),
+            signature: None,
+            signed_by: Some(key.public()),
+            sbom: None,
+        };
+        release.signature = Some(key.sign(&release.statement()));
+        release
+    };
+    // It answers 1.0.0 whatever is asked, but 0.9.0, which was withdrawn.
+    let published = serde_json::to_value(signed(ReleaseState::Published)).unwrap();
+    let mut withdrawn = signed(ReleaseState::Unpublished);
+    withdrawn.version = "0.9.0".into();
+    withdrawn.signature = Some(key.sign(&withdrawn.statement()));
+    let withdrawn = serde_json::to_value(withdrawn).unwrap();
+    let server = stand_in(move |path, _| {
+        if path.ends_with("/0.9.0") {
+            (200, withdrawn.clone())
+        } else {
+            (200, published.clone())
+        }
+    });
+    let verify = |version: &str| {
+        let public = key.public();
+        let args = ["release", "verify", version, "--key", &public];
+        let args = [args.as_slice(), &["--server", &server, "--token", "token"]].concat();
+        runix(&dir, &args)
+    };
+    let out = verify("1.0.0");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).starts_with("✓ release 1.0.0 of https://git.example/acme/app signed by "),
+        "{}",
+        text(&out.stdout)
+    );
+    for (version, said) in [
+        (
+            "2.0.0",
+            "the server answered release 1.0.0 when asked for 2.0.0",
+        ),
+        ("0.9.0", "release 0.9.0 is not published any more"),
+    ] {
+        let out = verify(version);
+        assert_eq!(out.status.code(), Some(1), "{version}");
+        assert!(
+            text(&out.stderr).contains(said) && out.stdout.is_empty(),
+            "{version}: {}{}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+    }
+}

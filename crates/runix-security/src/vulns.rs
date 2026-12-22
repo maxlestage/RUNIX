@@ -3,7 +3,8 @@
 //! Alpine, Debian and Ubuntu for the packages of a container image. One finding per
 //! vulnerability and package (the same flaw under several ids counts once), with its
 //! severity (from its CVSS v3 vector, or the severity its database gives) and the
-//! versions that fix it.
+//! versions that fix it. A package published to do harm is not one with a flaw, whose
+//! severity would be weighed: it is told apart, and always refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -136,6 +137,57 @@ pub struct Finding {
     pub score: Option<f64>,
     /// The versions that fix it, for this package.
     pub fixed: Vec<String>,
+    /// The package was made to do harm, by who wrote it or who took it over (a `MAL-` id,
+    /// the malicious packages of the OpenSSF).
+    pub malicious: bool,
+    /// Not a flaw: its database tells that nobody maintains it any more, or a notice.
+    pub informational: bool,
+}
+
+impl Finding {
+    /// Whether it is refused at `level`: a malicious package at any; a flaw nobody rated
+    /// at the lowest, which asks for none; what is no flaw at none.
+    pub fn blocks(&self, level: Severity) -> bool {
+        self.malicious
+            || !self.informational
+                && (self.severity >= level
+                    || self.severity == Severity::Unknown && level <= Severity::Low)
+    }
+
+    /// The id to name it by: that of the malicious package first.
+    pub fn id(&self) -> &str {
+        self.ids
+            .iter()
+            .find(|i| self.malicious && i.starts_with(MALICIOUS))
+            .or(self.ids.first())
+            .map_or("", String::as_str)
+    }
+
+    /// `critical`, or `malicious`.
+    pub fn rating(&self) -> &'static str {
+        if self.malicious {
+            "malicious"
+        } else {
+            self.severity.name()
+        }
+    }
+}
+
+/// The start of the ids of the malicious packages.
+const MALICIOUS: &str = "MAL-";
+
+/// Whether a record tells of no flaw: a crate nobody maintains, a notice. An unsound one
+/// (`informational` too) is a fault of its memory.
+fn informational(record: &Value) -> bool {
+    record["affected"].as_array().is_some_and(|affected| {
+        !affected.is_empty()
+            && affected.iter().all(|a| {
+                matches!(
+                    a["database_specific"]["informational"].as_str(),
+                    Some("unmaintained" | "notice")
+                )
+            })
+    })
 }
 
 /// The severity of an OSV record: its CVSS v3 vector, or what its database says.
@@ -262,17 +314,53 @@ fn fixed(record: &Value, purl: &str) -> Vec<String> {
     out
 }
 
-/// Asks OSV about the components: `base` is its API (`https://api.osv.dev`).
-pub fn scan(base: &str, components: &[Component]) -> Result<Vec<Finding>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
-        .build()
-        .into();
-    let base = base.trim_end_matches('/');
-    // Which vulnerabilities, package by package (at most 1000 a request).
-    let mut ids_of: Vec<Vec<String>> = Vec::new();
-    for chunk in components.chunks(1000) {
-        let queries: Vec<Value> = chunk.iter().map(|c| query(&c.purl)).collect();
+/// What OSV knows of some packages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scan {
+    /// The malicious packages first, then the most serious vulnerabilities.
+    pub findings: Vec<Finding>,
+    /// The packages OSV has no answer about, whatever they are (their kind is none it
+    /// knows, their version is not said): not without a flaw, not looked at.
+    pub uncovered: Vec<String>,
+}
+
+/// Whether OSV knows the kind of this package. Asked about another, it answers as about
+/// one without a flaw.
+fn covered(purl: &str) -> bool {
+    let Some((kind, rest)) = purl.strip_prefix("pkg:").and_then(|p| p.split_once('/')) else {
+        return false;
+    };
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let versioned = path
+        .rsplit_once('@')
+        .is_some_and(|(n, v)| !n.is_empty() && !v.is_empty());
+    versioned
+        && match kind {
+            "cargo" | "npm" | "pypi" | "maven" | "golang" | "gem" | "nuget" | "composer"
+            | "pub" | "hex" | "hackage" | "cran" | "swift" | "bitnami" => true,
+            // By the release of their distribution, or those it knows by their address.
+            "apk" => {
+                distro_package(purl).is_some()
+                    || ["wolfi/", "chainguard/"]
+                        .iter()
+                        .any(|d| path.starts_with(d))
+            }
+            "deb" => distro_package(purl).is_some(),
+            "rpm" => path.starts_with("redhat/"),
+            _ => false,
+        }
+}
+
+/// A server that always says there is more is not followed for ever.
+const PAGES: usize = 100;
+
+/// The ids of the vulnerabilities of packages, asked together (1000 at most).
+fn ask(agent: &ureq::Agent, base: &str, purls: &[&str]) -> Result<Vec<Vec<String>>, String> {
+    let mut ids: Vec<Vec<String>> = vec![Vec::new(); purls.len()];
+    // Which package, and where its answer goes on.
+    let mut left: Vec<(usize, Value)> = (0..purls.len()).map(|i| (i, query(purls[i]))).collect();
+    for _ in 0..PAGES {
+        let queries: Vec<&Value> = left.iter().map(|(_, q)| q).collect();
         let answer: Value = agent
             .post(format!("{base}/v1/querybatch"))
             .send_json(json!({ "queries": queries }))
@@ -281,23 +369,50 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Vec<Finding>, String
             .read_json()
             .map_err(|e| format!("OSV: {e}"))?;
         let results = answer["results"].as_array().cloned().unwrap_or_default();
-        if results.len() != chunk.len() {
+        if results.len() != left.len() {
             return Err(format!(
                 "OSV: {} answers for {} packages",
                 results.len(),
-                chunk.len()
+                left.len()
             ));
         }
-        for result in results {
-            ids_of.push(
+        let mut more = Vec::new();
+        for ((i, mut query), result) in left.into_iter().zip(results) {
+            ids[i].extend(
                 result["vulns"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|v| v["id"].as_str().map(str::to_owned))
-                    .collect(),
+                    .filter_map(|v| v["id"].as_str().map(str::to_owned)),
             );
+            // Its answer is cut: the rest is asked for.
+            if let Some(token) = result["next_page_token"].as_str().filter(|t| !t.is_empty()) {
+                query["page_token"] = json!(token);
+                more.push((i, query));
+            }
         }
+        if more.is_empty() {
+            return Ok(ids);
+        }
+        left = more;
+    }
+    Err(format!("OSV: an answer of more than {PAGES} pages"))
+}
+
+/// Asks OSV about the components: `base` is its API (`https://api.osv.dev`).
+pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+    let base = base.trim_end_matches('/');
+    let (components, others): (Vec<&Component>, Vec<&Component>) =
+        components.iter().partition(|c| covered(&c.purl));
+    // Which vulnerabilities, package by package.
+    let mut ids_of: Vec<Vec<String>> = Vec::new();
+    for chunk in components.chunks(1000) {
+        let purls: Vec<&str> = chunk.iter().map(|c| c.purl.as_str()).collect();
+        ids_of.extend(ask(&agent, base, &purls)?);
     }
     // Each record once.
     let mut records: BTreeMap<String, Value> = BTreeMap::new();
@@ -349,6 +464,7 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Vec<Finding>, String
                 .collect();
             let (mut level, mut score) = severity(record);
             let mut fixes = fixed(record, &component.purl);
+            let mut no_flaw = informational(record);
             for other in &group {
                 seen.insert((*other).clone());
                 let (l, s) = severity(&records[*other]);
@@ -359,6 +475,7 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Vec<Finding>, String
                     score = s;
                 }
                 fixes.extend(fixed(&records[*other], &component.purl));
+                no_flaw &= informational(&records[*other]);
                 if !all.contains(other) {
                     all.push((*other).clone());
                 }
@@ -367,13 +484,16 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Vec<Finding>, String
             fixes.dedup();
             // The package's own database first (RUSTSEC for crates, the distribution's for
             // its packages), then GHSA, CVE.
+            // One it was made to do harm with, before all.
             all.sort_by_key(|i| match i.split('-').next() {
+                Some("MAL") => -1,
                 Some("RUSTSEC" | "ALPINE" | "DEBIAN" | "UBUNTU") => 0,
                 Some("GHSA") => 1,
                 Some("CVE") => 2,
                 _ => 3,
             });
             all.dedup();
+            let all_malicious = all.iter().any(|i| i.starts_with(MALICIOUS));
             findings.push(Finding {
                 purl: component.purl.clone(),
                 ids: all,
@@ -385,11 +505,20 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Vec<Finding>, String
                 severity: level,
                 score,
                 fixed: fixes,
+                malicious: all_malicious,
+                informational: no_flaw && level == Severity::Unknown,
             });
         }
     }
-    findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.purl.cmp(&b.purl)));
-    Ok(findings)
+    findings.sort_by(|a, b| {
+        (b.malicious, b.severity)
+            .cmp(&(a.malicious, a.severity))
+            .then(a.purl.cmp(&b.purl))
+    });
+    Ok(Scan {
+        findings,
+        uncovered: others.into_iter().map(|c| c.purl.clone()).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -413,6 +542,81 @@ mod tests {
         assert_eq!(Severity::of_score(9.8), Severity::Critical);
         assert_eq!(Severity::of_score(7.2), Severity::High);
         assert_eq!(Severity::parse("MODERATE"), Some(Severity::Medium));
+    }
+
+    #[test]
+    fn what_blocks_at_a_level() {
+        let finding = |severity, malicious, informational| Finding {
+            purl: "pkg:npm/a@1.0.0".into(),
+            ids: vec!["GHSA-1".into(), "MAL-1".into()],
+            summary: String::new(),
+            severity,
+            score: None,
+            fixed: Vec::new(),
+            malicious,
+            informational,
+        };
+        let levels = [
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ];
+        let at = |f: &Finding| levels.map(|l| f.blocks(l));
+        let malicious = finding(Severity::Unknown, true, false);
+        assert_eq!(at(&malicious), [true; 4]);
+        assert_eq!((malicious.rating(), malicious.id()), ("malicious", "MAL-1"));
+        // Not rated: any known vulnerability is what the lowest level asks about.
+        let unrated = finding(Severity::Unknown, false, false);
+        assert_eq!(at(&unrated), [true, false, false, false]);
+        assert_eq!((unrated.rating(), unrated.id()), ("unknown", "GHSA-1"));
+        assert_eq!(
+            at(&finding(Severity::High, false, false)),
+            [true, true, true, false]
+        );
+        assert_eq!(at(&finding(Severity::Unknown, false, true)), [false; 4]);
+    }
+
+    #[test]
+    fn a_crate_nobody_maintains_has_no_flaw_and_an_unsound_one_does() {
+        let of = |kinds: &[Option<&str>]| {
+            let affected: Vec<Value> = kinds
+                .iter()
+                .map(|k| json!({ "database_specific": { "informational": k } }))
+                .collect();
+            informational(&json!({ "affected": affected }))
+        };
+        assert!(of(&[Some("unmaintained")]) && of(&[Some("notice"), Some("unmaintained")]));
+        assert!(!of(&[Some("unsound")]) && !of(&[None]) && !of(&[]));
+        assert!(!of(&[Some("unmaintained"), None]));
+    }
+
+    #[test]
+    fn the_kinds_of_packages_osv_knows() {
+        for purl in [
+            "pkg:cargo/time@0.1.43",
+            "pkg:npm/%40babel/traverse@7.0.0",
+            "pkg:golang/golang.org/x/net@v0.1.0",
+            "pkg:apk/alpine/busybox@1.37.0-r18?distro=alpine-3.22.2",
+            "pkg:apk/wolfi/openssl@3.0.7-r0",
+            "pkg:rpm/redhat/openssl@1.1.1k-6.el8_5",
+        ] {
+            assert!(covered(purl), "{purl}");
+        }
+        for purl in [
+            "pkg:generic/openssl@1.0.1",
+            "pkg:conan/openssl@1.0.1",
+            "pkg:cocoapods/AFNetworking@2.5.1",
+            "pkg:rpm/fedora/openssl@3.0.7",
+            // Its release is not said, or its version.
+            "pkg:deb/debian/openssl@1.1.1k-1",
+            "pkg:npm/lodash",
+            "pkg:npm/%40babel/traverse",
+            "pkg:npm/lodash@",
+            "lodash",
+        ] {
+            assert!(!covered(purl), "{purl}");
+        }
     }
 
     #[test]

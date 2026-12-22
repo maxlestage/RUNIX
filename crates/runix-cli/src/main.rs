@@ -180,9 +180,12 @@ enum Command {
     /// The known vulnerabilities of the packages of the project (its lockfiles), from
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
     /// severity, its ids and the versions that fix it. Exit code 1 when one is at least
-    /// as serious as --fail-on: a step that blocks a release. With --image, those of the
-    /// packages installed in a container image (Alpine, Debian, Ubuntu); with --sbom,
-    /// those an SBOM lists.
+    /// as serious as --fail-on: a step that blocks a release. A package known to be
+    /// malicious fails at every level but never, and a vulnerability nobody rated at low.
+    /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
+    /// (yarn.lock, uv.lock…) is named, and fails as well: nothing is known of its packages.
+    /// With --image, those of the packages installed in a container image (Alpine, Debian,
+    /// Ubuntu); with --sbom, those an SBOM lists.
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
@@ -198,6 +201,9 @@ enum Command {
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "critical")]
         fail_on: String,
+        /// Pass although some lockfiles of the project were not read: they are named.
+        #[arg(long)]
+        allow_unread: bool,
         /// The OSV API (or RUNIX_OSV_URL).
         #[arg(long)]
         osv: Option<String>,
@@ -3047,7 +3053,8 @@ enum PipelineCommand {
     },
     /// Replay a pipeline of a RUNIX server at the same commit with the same plan, then
     /// compare it with the original, job by job (result, artifacts by SHA-256, tools).
-    /// Exit code with --wait: 0 reproducible, 1 not.
+    /// Exit code with --wait: 0 reproducible, 1 not, 5 when no file of the two could be
+    /// compared (no job kept one, or not of the same build).
     Replay {
         /// The pipeline to replay.
         pipeline: u64,
@@ -3848,25 +3855,17 @@ fn vulns(
     image: Option<&str>,
     sbom: Option<&Path>,
     fail_on: &str,
+    allow_unread: bool,
     osv: Option<String>,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
     use runix_security::vulns::Severity;
-    let threshold = match fail_on {
-        "never" => None,
-        other => match Severity::parse(other) {
-            Some(s) => Some(s),
-            None => {
-                eprintln!(
-                    "{} --fail-on: critical, high, medium, low or never",
-                    paint.err("✗")
-                );
-                return ExitCode::FAILURE;
-            }
-        },
+    let Some(threshold) = threshold_of(fail_on, paint) else {
+        return ExitCode::FAILURE;
     };
-    // The packages, and what they were read from.
+    // The packages, what they were read from, those nothing can be asked about, and the
+    // lockfiles that were not read.
     let read = match (image, sbom) {
         (_, Some(sbom)) => std::fs::read_to_string(sbom)
             .map_err(|e| format!("{}: {e}", sbom.display()))
@@ -3878,26 +3877,48 @@ fn vulns(
                     )
                 })
             })
-            .map(|(format, components)| {
-                let format = if format == "cyclonedx" {
+            .map(|read| {
+                let format = if read.format == "cyclonedx" {
                     "CycloneDX"
                 } else {
                     "SPDX"
                 };
-                (components, format!("{}: {format}", sbom.display()))
+                (
+                    read.packages,
+                    format!("{}: {format}", sbom.display()),
+                    read.unidentified,
+                    Vec::new(),
+                )
             }),
         (Some(image), None) => image_packages(image).map(|i| {
             let mut name = format!("{} {}", i.distro.id, i.distro.version);
             if let Some(tag) = i.tags.first().filter(|t| t.as_str() != image) {
                 name = format!("{tag}, {name}");
             }
-            (i.components, format!("{image}: {name}"))
+            (
+                i.components,
+                format!("{image}: {name}"),
+                Vec::new(),
+                Vec::new(),
+            )
         }),
-        (None, None) => {
-            runix_security::inventory(project).map(|i| (i.components, i.lockfiles.join(", ")))
-        }
+        (None, None) => runix_security::everything(project).and_then(|(components, found)| {
+            if found.read.is_empty() {
+                return Err(format!(
+                    "{}: no lockfile it reads ({}){}",
+                    project.display(),
+                    runix_security::lockfiles::READ.join(", "),
+                    if found.unread.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", but {}", found.unread.join(", "))
+                    }
+                ));
+            }
+            Ok((components, found.read.join(", "), Vec::new(), found.unread))
+        }),
     };
-    let (components, origin) = match read {
+    let (components, origin, unidentified, unread) = match read {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -3907,14 +3928,29 @@ fn vulns(
     let osv = osv
         .or_else(|| std::env::var("RUNIX_OSV_URL").ok())
         .unwrap_or_else(|| "https://api.osv.dev".into());
-    let findings = match runix_security::vulns::scan(&osv, &components) {
-        Ok(f) => f,
+    let runix_security::vulns::Scan {
+        findings,
+        mut uncovered,
+    } = match runix_security::vulns::scan(&osv, &components) {
+        Ok(scan) => scan,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };
-    let failing = threshold.is_some_and(|t| findings.iter().any(|f| f.severity >= t));
+    uncovered.extend(unidentified);
+    let incomplete = threshold.is_some() && !allow_unread && !unread.is_empty();
+    let failing = incomplete || threshold.is_some_and(|t| findings.iter().any(|f| f.blocks(t)));
+    // Beside the list, on the error output with --json.
+    let mut beside: Vec<String> = unread.iter().map(|f| format!("not read: {f}")).collect();
+    if !uncovered.is_empty() {
+        beside.push(format!(
+            "not covered by OSV: {} package{} ({})",
+            uncovered.len(),
+            if uncovered.len() == 1 { "" } else { "s" },
+            first_of(&uncovered, 5)
+        ));
+    }
     if json {
         let list: Vec<serde_json::Value> = findings
             .iter()
@@ -3926,47 +3962,97 @@ fn vulns(
                     "severity": f.severity.name(),
                     "score": f.score,
                     "fixed": f.fixed,
+                    "malicious": f.malicious,
                 })
             })
             .collect();
         println!("{}", serde_json::Value::Array(list));
+        for line in &beside {
+            eprintln!("{line}");
+        }
     } else {
         for f in &findings {
             let label = f.severity.name();
             let mark = match f.severity {
+                _ if f.malicious => paint.err("MALICIOUS"),
+                _ if f.informational => paint.dim("notice"),
                 Severity::Critical | Severity::High => paint.err(label),
                 Severity::Medium => paint.wrap("33", label),
                 _ => paint.dim(label),
             };
+            // Judged by its name and version all the same: that may not be what it holds.
+            let elsewhere = components
+                .iter()
+                .find(|c| c.purl == f.purl)
+                .and_then(|c| c.from_elsewhere())
+                .map(|from| paint.dim(&format!(" · from {from}")))
+                .unwrap_or_default();
             println!(
-                "{mark} {} {} {}{}",
+                "{mark} {} {} {}{}{elsewhere}",
                 f.purl,
                 f.ids.join(" "),
                 f.summary,
-                if f.fixed.is_empty() {
+                if f.malicious {
+                    paint.dim(" · remove it, and change what it could read")
+                } else if f.fixed.is_empty() {
                     paint.dim(" · no fixed version")
                 } else {
                     paint.dim(&format!(" · fixed in {}", f.fixed.join(", ")))
                 }
             );
         }
+        for line in &beside {
+            println!("{}", paint.wrap("33", line));
+        }
         let mark = if failing {
             paint.err("✗")
         } else {
             paint.ok("✓")
         };
+        let malicious = findings.iter().filter(|f| f.malicious).count();
+        let unrated = findings
+            .iter()
+            .filter(|f| !f.malicious && !f.informational && f.severity == Severity::Unknown)
+            .count();
+        let flaws = findings.len() - malicious;
         println!(
-            "{mark} {} vulnerabilit{} in {} packages ({})",
-            findings.len(),
-            if findings.len() == 1 { "y" } else { "ies" },
+            "{mark} {}{flaws} vulnerabilit{}{} in {} packages ({origin})",
+            match malicious {
+                0 => String::new(),
+                1 => "1 malicious package, ".into(),
+                n => format!("{n} malicious packages, "),
+            },
+            if flaws == 1 { "y" } else { "ies" },
+            if unrated == 0 {
+                String::new()
+            } else {
+                format!(" ({unrated} not rated)")
+            },
             components.len(),
-            origin
+        );
+    }
+    if incomplete {
+        eprintln!(
+            "{} the project was read in part: nothing is known of the packages of {}. Check them with an SBOM their tool writes (--sbom), or pass --allow-unread",
+            paint.err("✗"),
+            first_of(&unread, 5)
         );
     }
     if failing {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// The first `shown` of a list, and how many more.
+fn first_of(list: &[String], shown: usize) -> String {
+    let more = list.len().saturating_sub(shown);
+    let named = list[..list.len().min(shown)].join(", ");
+    if more == 0 {
+        named
+    } else {
+        format!("{named} and {more} more")
     }
 }
 
@@ -4046,6 +4132,25 @@ fn sbom(
             );
         }
         None => print!("{text}"),
+    }
+    // It describes the project at its root: the lockfiles it does not hold are said.
+    match runix_security::lockfiles::find(project) {
+        Ok(found) => {
+            let others: Vec<String> = found
+                .read
+                .into_iter()
+                .filter(|l| !inventory.lockfiles.contains(l))
+                .chain(found.unread)
+                .collect();
+            if !others.is_empty() {
+                eprintln!(
+                    "{} not in this SBOM: the packages of {}",
+                    paint.wrap("33", "!"),
+                    first_of(&others, 10)
+                );
+            }
+        }
+        Err(e) => eprintln!("{} {e}", paint.wrap("33", "!")),
     }
     ExitCode::SUCCESS
 }
@@ -5367,6 +5472,7 @@ fn main() -> ExitCode {
             image,
             sbom,
             fail_on,
+            allow_unread,
             osv,
             json,
         } => vulns(
@@ -5374,6 +5480,7 @@ fn main() -> ExitCode {
             image.as_deref(),
             sbom.as_deref(),
             &fail_on,
+            allow_unread,
             osv,
             json,
             &paint,

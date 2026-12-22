@@ -47,6 +47,7 @@ jobs:
           RUNIX_REQUIRE_SSH: "1"
           RUNIX_REQUIRE_SYSTEMD: "1"
           RUNIX_REQUIRE_ARCH: x86_64
+          RUNIX_TEST_OSV: "1"
         # All of them, whatever fails first: a run says all that is wrong.
         run: cargo test --workspace --no-fail-fast
       # The runner is not root: there, the network of a job cannot be cut by a namespace
@@ -70,6 +71,8 @@ jobs:
           done < "$RUNNER_TEMP/isolation-tests"
       - name: RUNIX checks its own pipeline
         run: cargo run -p runix-cli -- validate .runix/pipeline.yml
+      - name: RUNIX checks its own packages (known vulnerabilities, malicious packages)
+        run: cargo run -p runix-cli -- vulns --fail-on critical
       - name: Browser bundle and static export
         run: |
           set -euo pipefail

@@ -1292,12 +1292,19 @@ runix server --require-sbom --block-vulnerabilities critical --block-leaks
 
 A release finds its SBOM among the files of its pipeline's artifacts (the first JSON
 file that is a CycloneDX or SPDX document: `runix sbom` writes one), and its signature
-covers it. With `--require-sbom`, a release without one is not published. With
+covers it. When there are several, the policies judge them all. With `--require-sbom`, a
+release without one is not published, nor one whose SBOM lists nothing without saying
+which lockfiles it was made from (`runix sbom` says it). With
 `--block-vulnerabilities LEVEL` (`critical`, `high`, `medium`, `low`), its packages are
 checked against OSV when it is published, and a known vulnerability at or above that
-level stops it, named in the refusal; when OSV cannot be asked, nothing is published
-(`--osv` sets the API). With `--block-leaks`, a release whose files hold a credential
+level stops it, named in the refusal; a package known to be malicious stops it at any
+level, and a vulnerability nobody rated at `low`. When OSV cannot be asked, nothing is
+published (`--osv` sets the API); the comment of a pull request says how many packages it
+does not cover. With `--block-leaks`, a release whose files hold a credential
 is not published.
+
+None of these policies is on by default: until one is asked for, a release is published
+whatever its packages are, malicious ones included.
 
 ```sh
 runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only,AGPL-3.0-only

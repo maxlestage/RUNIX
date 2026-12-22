@@ -124,18 +124,29 @@ folders of `RUNIX_PLUGIN_PATH`), each with its version, its folder and its input
 those whose manifest is wrong (exit code 1). `runix plugin check DIR` checks the
 manifest of a plugin (see [workflows](workflow.md#plugins)).
 
-`runix sbom` writes the software bill of materials of the project, from its lockfiles
-(`Cargo.lock`, `package-lock.json`): every third-party package, its exact version,
+`runix sbom` writes the software bill of materials of the project, from the lockfiles at
+its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`), which it names, as it
+names on the error output those it does not hold (in sub-folders, or of tools it does not
+read): every third-party package, its exact version,
 package URL, checksum and dependencies, as CycloneDX 1.6 (by default) or SPDX 2.3, in
 JSON. With `--licenses`, the licence of each package too, looked up as `runix licenses`
 does: its SPDX expression in CycloneDX (`licenses: [{expression}]`, or the
 licence by its name when what the package writes is not an expression), its
 `licenseDeclared` in SPDX (`NOASSERTION` for a package whose licence is not found).
 `runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm and
-other advisories) about those packages: each known vulnerability once (under all its
+other advisories) about the packages of all the lockfiles of the project, those of its
+sub-folders included: each known vulnerability once (under all its
 ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
 it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by
-default, or `high`, `medium`, `low`, `never`). With `--sbom FILE`, it reads the packages
+default, or `high`, `medium`, `low`, `never`). A package known to be malicious (a `MAL-`
+id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability
+nobody rated fails at `low`; a crate said to be unmaintained is a notice, and fails at
+none. What it cannot answer about is never passed over: a lockfile it does not read
+(`yarn.lock`, `pnpm-lock.yaml`, `uv.lock`, `poetry.lock`, `go.mod`, `Gemfile.lock`…) is
+named and fails too, unless `--allow-unread` is given, and the packages OSV does not cover
+(of a kind it does not know, or without a version) are counted and named. An npm package
+installed under another name is asked about by its own, and by the address it is
+downloaded from. With `--sbom FILE`, it reads the packages
 of an SBOM in JSON, whatever wrote it (CycloneDX, or SPDX without the subject the
 document describes), by their package URLs, so of any ecosystem OSV knows (npm, crates,
 PyPI, Maven, Go…). With `--image`, it reads the packages
@@ -603,7 +614,12 @@ Machines offline and jobs never run on the server are said.
 compares it with the original, job by job: the result, every artifact by its SHA-256,
 the tools of the machine. The toolchains of its jobs are installed at the versions the
 original was given (`node: "22"` that got 22.12.0 is replayed with 22.12.0, whatever is
-newest by then); another version is said. The manual jobs approved in the original run
+newest by then); another version is said. The machine of each is named, and whether it is
+the same one. A job that kept no file is never called reproducible: the same result says
+nothing of what it built (`no file to compare`). One answered from the cache, or whose
+files differ on another architecture, is `not comparable`. With `--wait`, the exit code is
+0 when at least one job kept files and none differs, 1 when one differs, and 5 when no
+file could be compared. The manual jobs approved in the original run
 again when the token may `approve`; otherwise they wait for an approval. An artifact that differs says where, read
 from the files the server keeps (each up to 16 MB): a text, its first line that differs
 and how many do; an archive (tar, tar.gz, zip), the entries changed, new or gone, those
@@ -771,7 +787,10 @@ A release is signed when it is published (Ed25519): the server signs its version
 repository, commit, pipeline, date of publication and the checksum of every file.
 `runix release key` prints the public key; keep it, and `runix release verify` checks
 a release against it, and that the files given are files of the release, byte for
-byte (exit code 1 otherwise).
+byte (exit code 1 otherwise). The server must answer the version asked for, and a release
+withdrawn since is refused; the repository is said, for you to check. A `signing.key` that
+is there but cannot be read stops the signing: a server never makes another key in its
+place.
 
 `runix release lineage` traces a release link by link: its commit, its pipeline, each
 job (its result, the machine and tools that ran it, its tests), each artifact (its

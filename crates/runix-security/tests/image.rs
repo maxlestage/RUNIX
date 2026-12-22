@@ -57,7 +57,7 @@ fn the_packages_of_an_alpine_image_and_their_vulnerabilities() {
     assert!(image.components.iter().all(|c| c.ecosystem == "apk"));
 
     let findings = match scan("https://api.osv.dev", &image.components) {
-        Ok(f) => f,
+        Ok(scan) => scan.findings,
         Err(e) => {
             eprintln!("skipped: OSV is not reachable here ({e})");
             return;
