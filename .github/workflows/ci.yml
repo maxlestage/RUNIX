@@ -31,6 +31,12 @@ jobs:
         run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
       - name: twine, for the tests of the Python package index
         run: pipx install twine
+      - name: cosign, which checks the provenance RUNIX signs
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/cosign" https://github.com/sigstore/cosign/releases/download/v3.0.6/cosign-linux-amd64
+          echo "c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74  $RUNNER_TEMP/cosign" | sha256sum -c
+          sudo install -m 755 "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
       - name: sshd, and a manager of systemd for the user (deployments to servers and to services)
         run: |
           sudo apt-get install -y -q openssh-server
@@ -48,6 +54,7 @@ jobs:
           RUNIX_REQUIRE_SYSTEMD: "1"
           RUNIX_REQUIRE_ARCH: x86_64
           RUNIX_TEST_OSV: "1"
+          RUNIX_REQUIRE_VERIFIERS: "1"
         # All of them, whatever fails first: a run says all that is wrong.
         run: cargo test --workspace --no-fail-fast
       # The runner is not root: there, the network of a job cannot be cut by a namespace

@@ -95,6 +95,11 @@ pub(crate) async fn start(
         status_url: None,
         comments_url: None,
         workflow: None,
+        // Its commands are typed by hand: nothing is said of what it makes.
+        proven: None,
+        attested: None,
+        sealed: false,
+        proven_saved: false,
     };
     settle(&mut pipeline);
     inner.pipelines.push(pipeline);

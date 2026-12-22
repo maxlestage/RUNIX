@@ -7925,6 +7925,7 @@ fn a_release_is_verified_for_the_version_asked_and_while_it_is_published() {
             signature: None,
             signed_by: Some(key.public()),
             sbom: None,
+            attested: None,
         };
         release.signature = Some(key.sign(&release.statement()));
         release

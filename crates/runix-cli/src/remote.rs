@@ -85,6 +85,7 @@ pub struct ServerOptions {
     pub artifact_hashes: Vec<runix_artifacts::Hash>,
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
+    pub builder_id: Option<String>,
     pub notify: Option<PathBuf>,
     /// `--oidc-issuer` and the rest.
     pub oidc: Option<runix_api::Oidc>,
@@ -188,6 +189,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         artifact_hashes,
         forge_token,
         public_url,
+        builder_id,
         notify,
         oidc,
         github,
@@ -244,6 +246,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             .or_else(|| std::env::var("RUNIX_FORGE_TOKEN").ok())
             .filter(|t| !t.is_empty()),
         public_url,
+        builder_id: builder_id.filter(|id| !id.is_empty()),
     };
     let block = match block_vulnerabilities.as_deref() {
         None => None,
@@ -2854,6 +2857,43 @@ pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
     }
 }
 
+/// `runix artifacts provenance`: the signed provenance of what a pipeline built.
+pub fn provenance(
+    server: &str,
+    token: Option<String>,
+    pipeline: u64,
+    format: &str,
+    output: Option<&std::path::Path>,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let path = format!("{}?format={format}", protocol::provenance(pipeline));
+    let said = calls.get(&path).and_then(|text| match output {
+        Some(file) => std::fs::write(file, &text)
+            .map(|()| {
+                println!(
+                    "{} the provenance of pipeline #{pipeline} is in {}",
+                    paint.ok("✓"),
+                    file.display()
+                );
+            })
+            .map_err(|e| format!("{}: {e}", file.display())),
+        None => {
+            println!("{}", text.trim_end());
+            Ok(())
+        }
+    });
+    match said {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `runix artifacts check`: the files kept reconciled with the database; with `repair`,
 /// their copies missing or damaged put back.
 pub fn check_store(
@@ -3511,7 +3551,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         | C::Unpublish { server, token, .. }
         | C::List { server, token, .. }
         | C::Show { server, token, .. }
-        | C::Key { server, token }
+        | C::Key { server, token, .. }
         | C::Lineage { server, token, .. }
         | C::Compare { server, token, .. }
         | C::Verify { server, token, .. } => {
@@ -3600,6 +3640,12 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 print_release(r, paint);
             }
         }),
+        C::Key { pem: true, .. } => answer(
+            http()
+                .get(format!("{server}{}", protocol::SIGNING_KEY_PEM))
+                .call(),
+        )
+        .map(|pem| print!("{pem}")),
         C::Key { .. } => answer(
             http()
                 .get(format!("{server}{}", protocol::SIGNING_KEY))

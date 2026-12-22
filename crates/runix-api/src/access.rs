@@ -116,6 +116,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             | protocol::ACCEPT
             // Its token may be in its address: checked where it is served.
             | "/badge.svg"
+            // A public key: for whoever checks what the server built.
+            | protocol::SIGNING_KEY_PEM
             // What the server can do, never what it holds.
             | protocol::OPENAPI
     ) {

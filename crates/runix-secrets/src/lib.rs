@@ -879,8 +879,13 @@ impl SigningKey {
 
     /// The signature of a text, in hexadecimal.
     pub fn sign(&self, text: &str) -> String {
+        hex(&self.sign_bytes(text.as_bytes()))
+    }
+
+    /// The signature of `bytes`, as it is (64 bytes).
+    pub fn sign_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         use ed25519_dalek::Signer;
-        hex(&self.0.sign(text.as_bytes()).to_bytes())
+        self.0.sign(bytes).to_bytes().to_vec()
     }
 }
 

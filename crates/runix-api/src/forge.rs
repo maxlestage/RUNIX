@@ -18,6 +18,9 @@ pub struct Forge {
     pub token: Option<String>,
     /// The address of this server as people reach it, for the link of a status.
     pub public_url: Option<String>,
+    /// How the provenance of what it builds names this server (`--builder-id`): its
+    /// address when absent, or else its key.
+    pub builder_id: Option<String>,
 }
 
 /// Where the statuses of a commit go: the `statuses_url` of a GitHub repository (a

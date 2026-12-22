@@ -26,6 +26,7 @@ runix-db = { path = "../runix-db" }
 runix-deploy = { path = "../runix-deploy" }
 runix-executor = { path = "../runix-executor" }
 runix-monorepo = { path = "../runix-monorepo" }
+runix-provenance = { path = "../runix-provenance" }
 runix-registry = { path = "../runix-registry" }
 runix-notifications = { path = "../runix-notifications" }
 runix-runner = { path = "../runix-runner" }

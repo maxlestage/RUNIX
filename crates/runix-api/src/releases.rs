@@ -188,6 +188,7 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
         signature: None,
         signed_by: None,
         sbom: None,
+        attested: pipeline.attested.clone(),
     })
 }
 
@@ -197,7 +198,11 @@ pub(crate) async fn list(State(server): State<Shared>, headers: HeaderMap) -> Re
         return refusal.into_response();
     }
     let inner = server.inner.lock().await;
-    Json(inner.releases.iter().rev().cloned().collect::<Vec<_>>()).into_response()
+    let list = inner.releases.iter().rev().map(|r| Release {
+        attested: None,
+        ..r.clone()
+    });
+    Json(list.collect::<Vec<_>>()).into_response()
 }
 
 /// `POST /api/v1/releases`.
@@ -209,6 +214,7 @@ pub(crate) async fn create(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
+    crate::provenance::compared(&server, request.pipeline).await;
     let mut inner = server.inner.lock().await;
     if inner.releases.iter().any(|r| r.version == request.version) {
         return refuse(

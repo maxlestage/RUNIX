@@ -474,6 +474,39 @@ pub fn run_quietly(
     (end, written.trim().to_owned())
 }
 
+/// Runs a command and reads what it says, stopped at the deadline with what it started:
+/// how it ended, its output and its errors, the first `most` bytes of each.
+pub fn run_read(mut cmd: Command, deadline: Instant, most: u64) -> (End, Vec<u8>, String) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return (End::Error(e.to_string()), Vec::new(), String::new()),
+    };
+    fn read(from: Option<impl Read + Send + 'static>, most: u64) -> Receiver<Vec<u8>> {
+        let (to, all) = sync_channel(1);
+        if let Some(from) = from {
+            std::thread::spawn(move || {
+                let mut said = Vec::new();
+                let _ = from.take(most).read_to_end(&mut said);
+                let _ = to.send(said);
+            });
+        }
+        all
+    }
+    let said = read(child.stdout.take(), most);
+    let errors = read(child.stderr.take(), most);
+    let (end, _) = wait(&mut child, Some(deadline), &|| false);
+    // What a program it left behind still holds open is not waited for.
+    let all = |of: Receiver<Vec<u8>>| of.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    let said = all(said);
+    let errors = String::from_utf8_lossy(&all(errors)).trim().to_owned();
+    (end, said, errors)
+}
+
 /// [`run_command`], its process group followed by the sandbox of the job; what it
 /// consumed counted in the usage of the job when it is `measured` (a step on this
 /// machine, not a command that drives a container).

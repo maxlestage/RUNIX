@@ -611,7 +611,27 @@ pub(crate) async fn release(
         }
         body.push_str("</ul></li></ul>");
     }
-    body.push_str("<h2>Provenance</h2><ul class=\"list\">");
+    body.push_str("<h2>Provenance</h2>");
+    // Its files are served only when the workflow is that of the commit.
+    if let Some(origin) = r.attested.as_ref().and_then(|a| a.statement()) {
+        let origin = origin.origin();
+        let _ = if origin == runix_provenance::Origin::Commit {
+            write!(
+                body,
+                "<p class=\"sub\">Signed: {}. <a href=\"/registry/releases/{}/{file}\">{file}</a></p>",
+                origin.says(),
+                esc(&r.version),
+                file = crate::provenance::FILES[1],
+            )
+        } else {
+            write!(
+                body,
+                "<p class=\"sub\">Not given beside the files: {}.</p>",
+                origin.says()
+            )
+        };
+    }
+    body.push_str("<ul class=\"list\">");
     for job in &p.jobs {
         let _ = write!(
             body,
@@ -1512,11 +1532,11 @@ pub(crate) async fn pipeline(
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let Some((v, plan)) = inner
+    let Some((v, plan, signed)) = inner
         .pipelines
         .iter()
         .find(|p| p.id == id)
-        .map(|p| (view(p), p.plan.clone()))
+        .map(|p| (view(p), p.plan.clone(), crate::provenance::signed(p)))
     else {
         return not_found("No such pipeline");
     };
@@ -1530,7 +1550,7 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}</p><h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}</p>{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
         // Said only when it is not the usual one.
@@ -1539,6 +1559,10 @@ pub(crate) async fn pipeline(
         } else {
             format!(" · {} priority", v.priority)
         },
+        signed.map_or_else(String::new, |origin| format!(
+            "<p class=\"sub\">Provenance signed: {}</p>",
+            origin.says()
+        )),
         graph(id, &v, &plan)
     );
     for (index, job) in v.jobs.iter().enumerate() {

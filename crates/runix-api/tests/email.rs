@@ -152,6 +152,7 @@ fn a_stuck_job_and_a_failure_arrive_by_email() {
         forge: runix_api::Forge {
             token: None,
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         notify: settings,
         oidc: None,

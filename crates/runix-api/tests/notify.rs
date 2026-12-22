@@ -79,6 +79,7 @@ fn each_channel_gets_what_it_asked_for_in_its_format() {
         forge: runix_api::Forge {
             token: None,
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         oidc: None,
         github: None,
@@ -272,6 +273,7 @@ fn a_runner_that_goes_offline_and_comes_back_is_told() {
         forge: runix_api::Forge {
             token: None,
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         oidc: None,
         github: None,

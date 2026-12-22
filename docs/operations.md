@@ -1650,7 +1650,9 @@ mvn deploy
 Every published release is served at addresses that do not move:
 `/registry/releases/VERSION/ARTIFACT/PATH` for the files of its pipeline's artifacts,
 `/registry/releases/VERSION/attached/FILE` for those attached to its draft, and
-`SHA256SUMS` beside them; `latest` instead of a version is the newest published. A
+`SHA256SUMS` beside them, with the [provenance](provenance.md) anybody checks offline
+(`provenance.sigstore.json`, `provenance.intoto.jsonl`: `runix verify`, cosign); `latest`
+instead of a version is the newest published. A
 release made from a pipeline of a Git tag (a tag pushed, through the webhook) carries the
 tag, and it is signed with it. Files are attached to a draft only (`release`
 permission), never replaced; a published release never changes, an unpublished one is

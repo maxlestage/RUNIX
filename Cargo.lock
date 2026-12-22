@@ -2889,6 +2889,7 @@ dependencies = [
  "runix-monorepo",
  "runix-notifications",
  "runix-plugin",
+ "runix-provenance",
  "runix-registry",
  "runix-runner",
  "runix-runner-agent",
@@ -2977,6 +2978,7 @@ dependencies = [
  "runix-monorepo",
  "runix-notifications",
  "runix-plugin",
+ "runix-provenance",
  "runix-registry",
  "runix-runner",
  "runix-runner-agent",
@@ -3090,6 +3092,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "runix-provenance"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "runix-registry"
 version = "0.1.0"
 dependencies = [
@@ -3116,6 +3129,7 @@ dependencies = [
  "runix-cache",
  "runix-deploy",
  "runix-executor",
+ "runix-provenance",
  "runix-runner-agent",
  "runix-secrets",
  "runix-tests",

@@ -54,6 +54,7 @@ mod pages;
 mod policies;
 pub use policies::parse_version;
 mod projects;
+mod provenance;
 mod pypi;
 mod registry;
 mod releases;
@@ -784,6 +785,15 @@ struct Pipeline {
     /// The SHA-256 of the text of its workflow; none when no workflow of its
     /// repository made it (a replay, a debug run, a deployment).
     workflow: Option<String>,
+    /// Where it comes from, as far as the server saw; none for a debug run, a deployment,
+    /// or a pipeline made before the server signed any provenance.
+    proven: Option<provenance::Proven>,
+    /// Its provenance, signed when it passed.
+    attested: Option<runix_provenance::Signed>,
+    /// Its end was looked at: its provenance is signed, or it has none.
+    sealed: bool,
+    /// The two above are in the database as they are.
+    proven_saved: bool,
 }
 
 /// Where the code of a new pipeline comes from.
@@ -805,6 +815,8 @@ pub(crate) struct Origin {
     pub(crate) comments_url: Option<String>,
     /// The SHA-256 of the text of its workflow.
     pub(crate) workflow: Option<String>,
+    /// What the server saw of it by itself, for the provenance of what it builds.
+    pub(crate) proven: Option<provenance::Proven>,
     /// The branch whose kept folders its jobs restore when theirs has none: the branch a
     /// pull request targets, or the default branch of the repository.
     pub(crate) fallback: Option<String>,
@@ -813,6 +825,14 @@ pub(crate) struct Origin {
 }
 
 impl Pipeline {
+    fn proven_row(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self.proven.as_ref()?).ok()
+    }
+
+    fn attested_row(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self.attested.as_ref()?).ok()
+    }
+
     fn row(&self) -> PipelineRow {
         PipelineRow {
             id: self.id,
@@ -829,6 +849,8 @@ impl Pipeline {
             status_url: self.status_url.clone(),
             comments_url: self.comments_url.clone(),
             workflow: self.workflow.clone(),
+            proven: self.proven_row(),
+            attested: self.attested_row(),
         }
     }
 }
@@ -937,6 +959,8 @@ struct Server {
     external: Option<external::Vault>,
     /// The key the releases are signed with, or why there is none.
     signing: Result<runix_secrets::SigningKey, String>,
+    /// The repositories read for the pipelines submitted, a few at once.
+    reading: tokio::sync::Semaphore,
     config: Config,
     inner: Mutex<Inner>,
     db: Option<Db>,
@@ -1059,6 +1083,7 @@ pub fn router(config: Config) -> Router {
         ))),
         store,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
         notices: Default::default(),
@@ -1304,6 +1329,19 @@ async fn open_with(
             status_url: stored.pipeline.status_url,
             comments_url: stored.pipeline.comments_url,
             workflow: stored.pipeline.workflow,
+            // One that ended without a provenance has none: nothing is signed afterwards.
+            sealed: jobs.iter().all(|j| matches!(j.state, JobState::Done(_)))
+                && (stored.pipeline.attested.is_some() || stored.pipeline.proven.is_none()),
+            proven_saved: true,
+            proven: stored
+                .pipeline
+                .proven
+                .and_then(|v| serde_json::from_value::<provenance::Proven>(v).ok())
+                .map(provenance::Proven::after_restart),
+            attested: stored
+                .pipeline
+                .attested
+                .and_then(|v| serde_json::from_value(v).ok()),
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
@@ -1334,6 +1372,7 @@ async fn open_with(
         ))),
         store,
         signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notified),
         notices: Default::default(),
@@ -1550,6 +1589,11 @@ fn routes(server: Server) -> Router {
         )
         .route("/api/v1/releases/{version}", get(releases::get))
         .route(protocol::SIGNING_KEY, get(releases::signing_key))
+        .route(protocol::SIGNING_KEY_PEM, get(provenance::public_key))
+        .route(
+            "/api/v1/pipelines/{pipeline}/provenance",
+            get(provenance::get),
+        )
         .route("/api/v1/releases/{version}/SHA256SUMS", get(releases::sums))
         .route("/api/v1/releases/{version}/lineage", get(releases::lineage))
         .route(
@@ -2036,6 +2080,7 @@ impl Server {
     /// agents that wait are not looked at for it, unless something else did since.
     async fn persist_quietly(&self, inner: &mut Inner) {
         self.trace(inner);
+        provenance::attest(self, inner);
         if std::mem::take(&mut inner.news) {
             self.waits.look();
         }
@@ -2094,6 +2139,7 @@ impl Server {
                 match db.add_pipeline(&pipeline.row(), &rows).await {
                     Ok(()) => {
                         pipeline.stored = true;
+                        pipeline.proven_saved = true;
                         for (job, row) in pipeline.jobs.iter_mut().zip(rows) {
                             job.saved = Some(row);
                         }
@@ -2128,6 +2174,20 @@ impl Server {
                     }
                 })
                 .collect();
+            if !pipeline.proven_saved {
+                match db
+                    .save_provenance(
+                        pipeline.id,
+                        pipeline.proven_row().as_ref(),
+                        pipeline.attested_row().as_ref(),
+                    )
+                    .await
+                {
+                    Ok(()) => pipeline.proven_saved = true,
+                    Err(e) if runix_db::away(&e) => return Some(e),
+                    Err(e) => failed = Some(e),
+                }
+            }
             let mut written = Vec::new();
             if !changes.is_empty() {
                 match db.save_jobs(pipeline.id, &changes).await {
@@ -3808,6 +3868,32 @@ async fn finish(
                 }
             }
         };
+        // A line break in a name would add a line to the checksums and the signatures,
+        // which hold one a file: no file of that job is kept.
+        let unfit = artifacts
+            .iter()
+            .flat_map(|a| std::iter::once(&a.name).chain(a.files.iter().map(|f| &f.path)))
+            .find(|name| name.chars().any(char::is_control))
+            .cloned();
+        let (status, artifacts) = match unfit {
+            Some(name) => {
+                p.jobs[job].log.push(Line::now(
+                    Stream::Runix,
+                    format!(
+                        "no artifact kept: the name {name:?} holds a control character, which its checksums cannot carry; rename the file"
+                    ),
+                ));
+                let status = match status {
+                    Status::Passed | Status::Reused(_) => Status::Failed {
+                        step: 0,
+                        code: None,
+                    },
+                    other => other,
+                };
+                (status, Vec::new())
+            }
+            None => (status, artifacts),
+        };
         // A job that failed or ran out of time keeps what tells why: only the
         // artifacts its plan keeps after a failure (`when: failure` or `always`),
         // whatever the agent sends.
@@ -4072,22 +4158,28 @@ async fn submit(
         tag: request.tag,
         event: request.event,
     };
+    // The commit it is now, for all of its jobs: a branch may move while they run.
+    let mut source = request.source;
+    let asked = provenance::Asked {
+        branch: context.branch.as_deref(),
+        tag: context.tag.as_deref(),
+        event: context.event.as_deref(),
+    };
+    let (proven, comparing) =
+        provenance::resolve(&server, &mut source, asked, &request.workflow).await;
     let origin = Origin {
         workflow: Some(runix_artifacts::sha256_of_bytes(
             request.workflow.as_bytes(),
         )),
+        proven: Some(proven),
         ..Origin::default()
     };
     let (id, count) = server
-        .create_narrowed(
-            &workflow,
-            request.source,
-            &context,
-            request.approve,
-            None,
-            origin,
-        )
+        .create_narrowed(&workflow, source, &context, request.approve, None, origin)
         .await;
+    if let Some(comparing) = comparing {
+        comparing.go(&server, id);
+    }
     let answer = Submitted {
         pipeline: id,
         jobs: count,
@@ -4207,6 +4299,10 @@ impl Inner {
             status_url: origin.status_url.clone(),
             comments_url: origin.comments_url.clone(),
             workflow: origin.workflow.clone(),
+            proven: origin.proven.clone(),
+            attested: None,
+            sealed: false,
+            proven_saved: false,
         };
         for planned in &mut pipeline.plan.jobs {
             if let Some(folders) = &mut planned.folders {

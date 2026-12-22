@@ -213,6 +213,7 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         forge: runix_api::Forge {
             token: Some("forge-token-for-comments".into()),
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         notify: runix_notifications::Settings::default(),
         oidc: None,
@@ -464,6 +465,7 @@ fn the_comment_says_whether_a_release_of_the_pipeline_would_be_published() {
         forge: runix_api::Forge {
             token: Some("forge-token-for-comments".into()),
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         notify: runix_notifications::Settings::default(),
         oidc: None,

@@ -22,6 +22,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -29,6 +30,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, KeyInit, Mac};
+use runix_executor::End;
 use runix_runner::credentials::GitCredential;
 use runix_runner::protocol::Source;
 use runix_workflow::{Context, GitEvent};
@@ -613,6 +615,8 @@ async fn proposed(server: &Shared, pr: Proposed) -> Response {
         comments_url: pr.comments_url,
         workflow: None,
         changes,
+        // Read at the commit, by `start`.
+        proven: None,
     };
     let context = Context {
         branch: Some(pr.head_reference.clone()),
@@ -1079,6 +1083,15 @@ pub(crate) async fn start(
     };
     let graph = graph.unwrap_or_default();
     origin.workflow = Some(runix_artifacts::sha256_of_bytes(text.as_bytes()));
+    // Read at the commit by the server itself, for a branch or a tag the forge signed for
+    // (or that the repository named, for a schedule).
+    origin.proven = Some(crate::provenance::Proven::read(
+        &source.revision,
+        &text,
+        &reference,
+        origin.fork,
+        context.event.clone(),
+    ));
     let (id, jobs) = server
         .create_narrowed(
             &workflow,
@@ -1118,7 +1131,7 @@ pub(crate) async fn start(
 type Found = (String, Result<runix_monorepo::Graph, String>, String);
 
 /// A temporary repository for `work`, removed after it.
-fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn scratch<T>(work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
     let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -1212,10 +1225,22 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// Git, with the credential of a private repository in its environment (never on its
 /// command line).
 fn fetch(dir: &Path, args: &[&str], credential: Option<&GitCredential>) -> Result<String, String> {
+    // Long enough for a large repository; a forge that never answers does not hold the
+    // server for ever.
+    fetch_within(dir, args, credential, Duration::from_secs(300))
+}
+
+/// [`fetch`], stopped after `limit`.
+pub(crate) fn fetch_within(
+    dir: &Path,
+    args: &[&str],
+    credential: Option<&GitCredential>,
+    limit: Duration,
+) -> Result<String, String> {
     // Over SSH, its key and the hosts it trusts, for as long as Git runs.
     let prepared = credential.map(GitCredential::prepare).transpose()?;
-    let out = Command::new("git")
-        .arg("-C")
+    let mut git = Command::new("git");
+    git.arg("-C")
         .arg(dir)
         // Only the usual transports: never `ext::`, which runs commands.
         .args(["-c", "protocol.ext.allow=never"])
@@ -1225,13 +1250,15 @@ fn fetch(dir: &Path, args: &[&str], credential: Option<&GitCredential>) -> Resul
             prepared
                 .iter()
                 .flat_map(|p| p.environment().iter().map(|(k, v)| (k, v))),
-        )
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        );
+    // The refs of a very large repository, or one of its files: never without an end.
+    let (end, said, errors) =
+        runix_executor::run_read(git, std::time::Instant::now() + limit, 64 << 20);
+    match end {
+        End::Exited(0) => Ok(String::from_utf8_lossy(&said).into_owned()),
+        End::TimedOut => Err(format!("Git did not end within {} s", limit.as_secs())),
+        End::Error(e) => Err(format!("git: {e}")),
+        _ => Err(errors),
     }
 }
 

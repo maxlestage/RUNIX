@@ -31,6 +31,7 @@ runix-executor = { path = "../runix-executor" }
 runix-monorepo = { path = "../runix-monorepo" }
 runix-notifications = { path = "../runix-notifications" }
 runix-plugin = { path = "../runix-plugin" }
+runix-provenance = { path = "../runix-provenance" }
 runix-runner = { path = "../runix-runner" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-sandbox = { path = "../runix-sandbox" }

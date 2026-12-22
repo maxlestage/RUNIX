@@ -285,6 +285,11 @@ pub(crate) async fn start(
         status_url: None,
         comments_url: None,
         workflow: None,
+        // Of the same workflow, at the same commit.
+        proven: original.proven.clone(),
+        attested: None,
+        sealed: false,
+        proven_saved: false,
     };
     settle(&mut pipeline);
     let count = pipeline.jobs.len();

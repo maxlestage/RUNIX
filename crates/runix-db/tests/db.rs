@@ -129,6 +129,8 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         status_url: None,
         comments_url: None,
         workflow: Some("ab".repeat(32)),
+        proven: None,
+        attested: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
@@ -235,6 +237,20 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
     db.set_held(pipeline.id, false, false).await.unwrap();
     let approved = &db.pipelines().await.unwrap()[0].pipeline;
     assert!(!approved.held && !approved.paused);
+
+    // Where it comes from, then what the server signed of it, and signs no longer.
+    let (proven, signed) = (
+        serde_json::json!({ "origin": "commit" }),
+        serde_json::json!({ "key": "ab" }),
+    );
+    for signed in [None, Some(&signed), None] {
+        db.save_provenance(pipeline.id, Some(&proven), signed)
+            .await
+            .unwrap();
+        let kept = &db.pipelines().await.unwrap()[0].pipeline;
+        assert_eq!(kept.proven.as_ref(), Some(&proven));
+        assert_eq!(kept.attested.as_ref(), signed);
+    }
 }
 
 #[tokio::test]
@@ -434,6 +450,11 @@ async fn releases_are_kept_and_updated() {
         signature: None,
         signed_by: None,
         sbom: None,
+        attested: serde_json::from_value(serde_json::json!({
+            "key": "ab",
+            "envelope": { "payload": "e30=", "payloadType": "t", "signatures": [{ "sig": "AA==" }] },
+        }))
+        .unwrap(),
     };
     db.save_release(&release).await.unwrap();
     release.state = runix_runner::protocol::ReleaseState::Published;
@@ -940,6 +961,8 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         status_url: None,
         comments_url: None,
         workflow: None,
+        proven: None,
+        attested: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued)])
         .await

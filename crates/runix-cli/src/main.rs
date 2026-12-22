@@ -41,6 +41,7 @@ mod profile;
 mod remote;
 mod service;
 mod starter;
+mod verify;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use runix_executor::{Event, Options, Outcome, Status, Stream};
@@ -208,6 +209,47 @@ enum Command {
         #[arg(long)]
         osv: Option<String>,
         /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check files against their provenance, offline: signed by this key, built from this
+    /// repository (and for this tag, at this commit, by this server when asked), by the
+    /// workflow of the commit. No server, no network, no account. The key must come from
+    /// elsewhere than the server that gives the files. Exit code 0 when everything holds,
+    /// 5 when something is refused (each reason said), 1 when something cannot be read.
+    Verify {
+        /// The files, or folders of them: each one must be in the provenance.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The provenance: `provenance.sigstore.json` or `provenance.intoto.jsonl`, beside
+        /// the files of a release.
+        #[arg(long, value_name = "FILE")]
+        provenance: PathBuf,
+        /// The public key of the server that built them (`runix release key --pem`); a
+        /// file that holds several accepts any of them.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// The repository they must come from.
+        #[arg(long, value_name = "REPOSITORY")]
+        source: String,
+        /// The tag they must have been built for.
+        #[arg(long)]
+        tag: Option<String>,
+        /// The branch they must have been built for.
+        #[arg(long, conflicts_with = "tag")]
+        branch: Option<String>,
+        /// The commit they must have been built at (at least its first 7 digits).
+        #[arg(long)]
+        commit: Option<String>,
+        /// The server that must have built them, as its provenance names it.
+        #[arg(long, value_name = "ID")]
+        builder: Option<String>,
+        /// Accept too a workflow the server could not tie to a branch or a tag
+        /// (`unreferenced`), that is not the one of the commit (`caller`), or that it
+        /// could not compare (`unresolved`).
+        #[arg(long, value_name = "ORIGIN", value_delimiter = ',')]
+        allow_origin: Vec<String>,
+        /// As JSON: what holds, what is refused, and the whole provenance.
         #[arg(long)]
         json: bool,
     },
@@ -907,6 +949,11 @@ enum Command {
         /// The address of this server as people reach it, for the link of a status.
         #[arg(long)]
         public_url: Option<String>,
+        /// How the provenance of what this server builds names it: an address of yours
+        /// that does not change (`https://acme.example/builder`). Its --public-url when
+        /// absent, or else its key. Whoever checks a provenance compares it.
+        #[arg(long, value_name = "URI")]
+        builder_id: Option<String>,
         /// Where notifications go: a YAML file of channels (webhook, slack, discord,
         /// teams, matrix), each with its events, pipelines, branches, environments.
         #[arg(long)]
@@ -1190,6 +1237,25 @@ pub(crate) enum ArtifactsCommand {
         #[arg(long)]
         token: Option<String>,
     },
+    /// The provenance of the artifacts of a pipeline that passed, signed by the server:
+    /// where they come from, for `runix verify` or cosign to check later without it.
+    Provenance {
+        /// The pipeline.
+        #[arg(long)]
+        pipeline: u64,
+        /// `sigstore` (a bundle, for cosign) or `dsse` (an in-toto line).
+        #[arg(long, default_value = "sigstore")]
+        format: String,
+        /// Where to write it; the standard output when absent.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Download the artifacts a job kept, or one of them: each file into
     /// DIR/ARTIFACT/PATH, checked against the SHA-256 the server recorded when it
     /// received it, never written outside DIR.
@@ -1361,6 +1427,9 @@ pub(crate) enum ReleaseCommand {
     /// The public key the server signs its releases with (Ed25519): keep it, to check
     /// the releases with it later.
     Key {
+        /// As a PEM file, for `runix verify`, cosign and openssl.
+        #[arg(long)]
+        pem: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -5385,6 +5454,16 @@ fn main() -> ExitCode {
         } => remote::collect(&server, token, &paint),
         Command::Artifacts {
             command:
+                ArtifactsCommand::Provenance {
+                    pipeline,
+                    format,
+                    output,
+                    server,
+                    token,
+                },
+        } => remote::provenance(&server, token, pipeline, &format, output.as_deref(), &paint),
+        Command::Artifacts {
+            command:
                 ArtifactsCommand::Check {
                     repair,
                     json,
@@ -5483,6 +5562,32 @@ fn main() -> ExitCode {
             allow_unread,
             osv,
             json,
+            &paint,
+        ),
+        Command::Verify {
+            files,
+            provenance,
+            key,
+            source,
+            tag,
+            branch,
+            commit,
+            builder,
+            allow_origin,
+            json,
+        } => verify::verify(
+            &verify::Asked {
+                files,
+                provenance,
+                key,
+                source,
+                tag,
+                branch,
+                commit,
+                builder,
+                allow_origin,
+                json,
+            },
             &paint,
         ),
         Command::Dast {
@@ -5914,6 +6019,7 @@ fn main() -> ExitCode {
             artifact_hashes,
             forge_token,
             public_url,
+            builder_id,
             notify,
             oidc_issuer,
             oidc_client_id,
@@ -6064,6 +6170,7 @@ fn main() -> ExitCode {
                 store_check_every,
                 store_check_rate,
                 public_url,
+                builder_id,
                 notify,
                 assistant: assistant_url.zip(assistant_model).map(|(url, model)| {
                     runix_api::Assistant {

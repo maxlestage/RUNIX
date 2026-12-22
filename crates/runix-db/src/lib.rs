@@ -111,6 +111,10 @@ pub struct PipelineRow {
     /// The SHA-256 of the text of its workflow; none for a replay, a debug run or a
     /// deployment, which no workflow of the repository made.
     pub workflow: Option<String>,
+    /// Where it comes from, as far as the server saw, and its provenance once signed:
+    /// JSON the server reads.
+    pub proven: Option<serde_json::Value>,
+    pub attested: Option<serde_json::Value>,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -430,8 +434,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -449,6 +453,8 @@ impl Db {
         .bind(&pipeline.tag)
         .bind(&pipeline.workflow)
         .bind(pipeline.held)
+        .bind(pipeline.proven.as_ref().map(Json))
+        .bind(pipeline.attested.as_ref().map(Json))
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -696,6 +702,22 @@ impl Db {
         sqlx::query("UPDATE pipelines SET approve = $2 WHERE id = $1")
             .bind(int(pipeline))
             .bind(Json(approve))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// What the server saw of where a pipeline comes from, and its signed provenance.
+    pub async fn save_provenance(
+        &self,
+        pipeline: u64,
+        proven: Option<&serde_json::Value>,
+        attested: Option<&serde_json::Value>,
+    ) -> Result<(), Error> {
+        sqlx::query("UPDATE pipelines SET proven = $2, attested = $3 WHERE id = $1")
+            .bind(int(pipeline))
+            .bind(proven.map(Json))
+            .bind(attested.map(Json))
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1600,7 +1622,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1629,6 +1651,8 @@ impl Db {
                 status_url: row.try_get("status_url")?,
                 comments_url: row.try_get("comments_url")?,
                 workflow: row.try_get("workflow")?,
+                proven: row.try_get("proven")?,
+                attested: row.try_get("attested")?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,

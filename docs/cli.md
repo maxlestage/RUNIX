@@ -718,6 +718,9 @@ runix release unpublish 1.2.0 --server http://127.0.0.1:7878
 runix release list --server http://127.0.0.1:7878
 runix release show 1.2.0 --server http://127.0.0.1:7878
 runix release key --server http://127.0.0.1:7878
+runix release key --pem --server http://127.0.0.1:7878 > runix.pem
+runix artifacts provenance --pipeline 12 --output app.sigstore.json --server http://127.0.0.1:7878
+runix verify dist/app --provenance app.sigstore.json --key runix.pem --source https://github.com/acme/app
 runix release verify 1.2.0 --key runix-release.pub dist/app --server http://127.0.0.1:7878
 runix release lineage 1.2.0 --server http://127.0.0.1:7878
 runix release lineage --file ./app --server http://127.0.0.1:7878
@@ -791,6 +794,12 @@ byte (exit code 1 otherwise). The server must answer the version asked for, and 
 withdrawn since is refused; the repository is said, for you to check. A `signing.key` that
 is there but cannot be read stops the signing: a server never makes another key in its
 place.
+
+`runix verify` checks files against their [provenance](provenance.md), without a server or
+a network: signed by this key, built from this repository, and for this tag, at this commit
+or by this server when asked, by the workflow of the commit (exit code 5 when something is
+refused). `runix artifacts provenance` gets it from a pipeline; it is also beside the files
+of a release, and cosign checks it too.
 
 `runix release lineage` traces a release link by link: its commit, its pipeline, each
 job (its result, the machine and tools that ran it, its tests), each artifact (its

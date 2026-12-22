@@ -822,6 +822,10 @@ pub struct Release {
     /// Its software bill of materials: a file of its pipeline's artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sbom: Option<Sbom>,
+    /// The provenance its pipeline had when it was made, signed: a job that runs again
+    /// later does not change it. Left out of the lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested: Option<runix_provenance::Signed>,
 }
 
 /// The SBOM of a release.
@@ -1113,6 +1117,16 @@ impl ReleaseComparison {
 
 /// `GET`: the public key the server signs its releases with ([`SigningKeyView`]).
 pub const SIGNING_KEY: &str = "/api/v1/signing-key";
+
+/// `GET`, without a token: the same key as a PEM file, for cosign, openssl and
+/// `runix verify`.
+pub const SIGNING_KEY_PEM: &str = "/api/v1/signing-key.pem";
+
+/// `GET`: the provenance of what a pipeline that passed built, signed: a DSSE envelope,
+/// or with `?format=sigstore` a Sigstore bundle.
+pub fn provenance(pipeline: u64) -> String {
+    format!("{PIPELINES}/{pipeline}/provenance")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningKeyView {
