@@ -198,6 +198,10 @@ fn label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// How long a request waited, on purpose, for something to answer ([`crate::waits`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Waited(pub(crate) Duration);
+
 /// Counts every request of a route (its method, its status, its duration) and logs it:
 /// by its route, never its path, which may hold a code or a name not to be written down.
 /// The traffic of the agents about their jobs and the scrapes of the monitoring are
@@ -215,7 +219,9 @@ pub(crate) async fn measure(
     let method = request.method().to_string();
     let started = Instant::now();
     let response = next.run(request).await;
-    let elapsed = started.elapsed();
+    // What an agent waited for a job is not what its answer took.
+    let waited = response.extensions().get::<Waited>().map(|w| w.0);
+    let elapsed = started.elapsed().saturating_sub(waited.unwrap_or_default());
     let status = response.status().as_u16();
     // Milliseconds, to the microsecond.
     let millis = (elapsed.as_secs_f64() * 1e6).round() / 1000.0;

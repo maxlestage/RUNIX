@@ -402,3 +402,58 @@ fn an_agent_forgotten_registers_again_once_the_server_answers() {
     assert_eq!(server.when(protocol::REGISTER).len(), 4, "{said:?}");
     let _ = std::fs::remove_dir_all(folder);
 }
+
+/// How long each request for a job said it accepts to wait.
+fn waits(server: &Server) -> Vec<u64> {
+    let requests = server.requests.lock().unwrap();
+    let asked = requests.iter().filter(|(_, p, _)| p == protocol::NEXT);
+    asked
+        .map(|(_, _, body)| serde_json::from_slice::<protocol::Ask>(body).unwrap().wait)
+        .collect()
+}
+
+/// A server of before answers at once that there is no job: it is asked again at the
+/// rhythm of the agent, no faster.
+#[test]
+fn a_server_that_does_not_make_requests_wait_is_not_asked_without_end() {
+    let dir = folder("before");
+    let jobs = Mutex::new(vec!["ok"]);
+    let server = serve(Arc::new(move |path: &str, _: &[u8]| usual(path, &jobs)));
+    let began = Instant::now();
+    let (ended, said) = work(&server, &dir, |_| began.elapsed() > Duration::from_secs(3));
+    let turns = began.elapsed().as_millis() as usize / 20;
+    ended.unwrap();
+    assert_eq!(server.when(&finished("ok")).len(), 1, "{said:?}");
+    let asked = server.when(protocol::NEXT).len();
+    assert!((2..=turns + 5).contains(&asked), "{asked} in {turns} turns");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A proxy that lets no request say nothing for long: the agent waits less, says so, and
+/// has its jobs; the server is not taken to be away.
+#[test]
+fn a_request_a_proxy_cuts_waits_less_the_next_time() {
+    let dir = folder("proxy");
+    let jobs = Mutex::new(vec!["ok"]);
+    let server = serve(Arc::new(move |path: &str, body: &[u8]| {
+        if path == protocol::NEXT {
+            let asked: protocol::Ask = serde_json::from_slice(body).unwrap();
+            if asked.wait > 1 {
+                std::thread::sleep(Duration::from_secs(2));
+                return (504, String::new());
+            }
+        }
+        usual(path, &jobs)
+    }));
+    let (ended, said) = work(&server, &dir, |_| !server.when(&finished("ok")).is_empty());
+    ended.unwrap();
+    let asked = waits(&server);
+    assert_eq!(asked[..2], [runix_runner::WAIT.as_secs(), 1], "{said:?}");
+    assert!(asked[2..].iter().all(|w| *w == 1), "{asked:?}");
+    assert!(
+        said.iter().any(|l| l.contains("was cut after 2 s")),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|l| l.contains("unreachable")), "{said:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -424,7 +424,7 @@ pub(crate) async fn notifications(
     };
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     drop(inner);
     let event = asked
         .event
@@ -1138,7 +1138,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     };
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     let views: Vec<PipelineView> = inner
         .pipelines
         .iter()
@@ -1512,7 +1512,7 @@ pub(crate) async fn pipeline(
     }
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     let Some((v, plan)) = inner
         .pipelines
         .iter()

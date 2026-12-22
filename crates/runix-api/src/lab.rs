@@ -194,5 +194,6 @@ pub(crate) async fn clear(State(server): State<Shared>, headers: HeaderMap) -> R
         return r.into_response();
     }
     server.inner.lock().await.faults.clear();
+    server.waits.look();
     StatusCode::NO_CONTENT.into_response()
 }

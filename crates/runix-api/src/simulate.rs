@@ -45,7 +45,7 @@ pub(crate) async fn simulate(
     let mut inner = server.inner.lock().await;
     // The machines as they are now: those gone quiet are offline.
     inner.sweep(server.config.offline_after);
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     let sidelined: Vec<bool> = (0..inner.agents.len())
         .map(|i| inner.sidelined(i))
         .collect();

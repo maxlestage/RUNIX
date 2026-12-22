@@ -93,6 +93,7 @@ pub(crate) async fn turn(
     inner.agents[i].paused = paused;
     // The jobs waiting say so at once.
     inner.explain();
+    server.waits.look();
     Ok(i)
 }
 
@@ -149,7 +150,7 @@ pub(crate) async fn show(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     let i = match find(&inner, &who, &agent) {
         Ok(i) => i,
         Err(r) => return r.into_response(),
@@ -278,6 +279,7 @@ pub(crate) async fn revoke(
         previous: gone.previous,
         left: false,
     });
+    server.waits.end(gone.seq);
     inner.explain();
     server.persist(inner).await;
     Json(view).into_response()
@@ -316,6 +318,7 @@ pub(crate) async fn leave(State(server): State<Shared>, headers: HeaderMap) -> R
         previous: gone.previous,
         left: true,
     });
+    server.waits.end(gone.seq);
     inner.explain();
     server.persist(inner).await;
     StatusCode::NO_CONTENT.into_response()

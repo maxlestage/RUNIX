@@ -20,11 +20,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use protocol::{Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
+use protocol::{Ask, Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
 use protocol::{StoredArtifact, StoredFile};
 use runix_executor::{Artifact, End, Event, JobResult, Single, Status, Stream};
 use runix_runner_agent::Profile;
@@ -43,7 +43,9 @@ pub struct Config {
     pub capacity: usize,
     /// Where the sources and logs of the jobs go while they run.
     pub work: PathBuf,
-    /// How long it waits between two requests when there is nothing to do.
+    /// How long it waits at least between two requests for a job when there is nothing to
+    /// do: each of them waits on the server until there is one ([`WAIT`]), unless that is a
+    /// server of before, which answers at once.
     pub poll: Duration,
     /// Keep the sources and working directories after the jobs.
     pub keep: bool,
@@ -95,6 +97,14 @@ impl std::fmt::Display for Error {
 
 /// The longest a request takes, its answer included; and to reach a server.
 const LIMIT: Duration = Duration::from_secs(30);
+
+/// How long an agent accepts that the server keeps its request for a job until there is
+/// one: its answer still comes well within [`LIMIT`], and before a proxy in between cuts a
+/// request that says nothing (30 seconds, for the hastiest of the usual ones).
+pub const WAIT: Duration = Duration::from_secs(20);
+
+/// A request for a job that took this long waited on the server, which knows how to.
+const WAITED: Duration = Duration::from_secs(1);
 
 /// The longest a transfer goes without a byte passing.
 const STALLED: Duration = Duration::from_secs(60);
@@ -232,34 +242,39 @@ impl Client {
         machine: Option<protocol::MachineLoad>,
         log: Vec<Line>,
     ) -> Result<protocol::Beat, Error> {
-        self.post::<_, protocol::Beat>(
-            protocol::HEARTBEAT,
-            &Heartbeat {
-                running,
-                machine,
-                log,
-                stopping: false,
-            },
-        )
-        .map(Option::unwrap_or_default)
+        self.beat(&Heartbeat {
+            running,
+            machine,
+            log,
+            stopping: false,
+        })
+    }
+
+    fn beat(&self, beat: &Heartbeat) -> Result<protocol::Beat, Error> {
+        self.post::<_, protocol::Beat>(protocol::HEARTBEAT, beat)
+            .map(Option::unwrap_or_default)
     }
 
     /// The last word of an agent that stops, its jobs done: the others need not wait for
     /// the server to see that it says nothing any more.
     pub fn stopping(&self) -> Result<(), Error> {
-        self.post::<_, protocol::Beat>(
-            protocol::HEARTBEAT,
-            &Heartbeat {
-                stopping: true,
-                ..Heartbeat::default()
-            },
-        )
+        self.beat(&Heartbeat {
+            stopping: true,
+            ..Heartbeat::default()
+        })
         .map(|_| ())
     }
 
     /// The next job for this machine, if there is one.
     pub fn next(&self) -> Result<Option<Assignment>, Error> {
-        self.post(protocol::NEXT, &serde_json::json!({}))
+        self.next_within(Duration::ZERO)
+    }
+
+    /// The next job for this machine, waited for on the server up to `wait` (in whole
+    /// seconds, [`WAIT`] at most).
+    pub fn next_within(&self, wait: Duration) -> Result<Option<Assignment>, Error> {
+        let wait = wait.min(WAIT).as_secs();
+        self.post(protocol::NEXT, &Ask { wait })
     }
 
     pub fn lines(&self, task: Task, lines: &[Line]) -> Result<(), Error> {
@@ -612,9 +627,92 @@ fn paced(mut send: impl FnMut() -> Result<Result<u64, Duration>, Error>) -> Resu
     }
 }
 
+/// Rung by the threads of an agent as they end: its loop turns at once.
+#[derive(Default)]
+struct Bell {
+    rung: Mutex<bool>,
+    heard: Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        if let Ok(mut rung) = self.rung.lock() {
+            *rung = true;
+        }
+        self.heard.notify_all();
+    }
+
+    /// Waits until it rings, or up to `limit`; less when `stop` is set, which rings
+    /// nothing.
+    fn wait(&self, limit: Duration, stop: Option<&AtomicBool>) {
+        let until = Instant::now() + limit;
+        let Ok(mut rung) = self.rung.lock() else {
+            return std::thread::sleep(limit.min(Duration::from_millis(5)));
+        };
+        while !*rung && !stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            rung = match self.heard.wait_timeout(rung, left.min(STOPS)) {
+                Ok((rung, _)) => rung,
+                Err(_) => return,
+            };
+        }
+        *rung = false;
+    }
+}
+
+/// How often an agent that waits looks whether it is asked to stop.
+const STOPS: Duration = Duration::from_millis(200);
+
+/// Something done on a thread of its own, which rings once it is over.
+struct Aside<T> {
+    handle: JoinHandle<T>,
+    over: Arc<AtomicBool>,
+    since: Instant,
+}
+
+/// Dropped as the thread ends, a panic included.
+struct Ringer(Arc<Bell>, Arc<AtomicBool>);
+
+impl Drop for Ringer {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Release);
+        self.0.ring();
+    }
+}
+
+impl<T: Send + 'static> Aside<T> {
+    fn start(bell: &Arc<Bell>, what: impl FnOnce() -> T + Send + 'static) -> Aside<T> {
+        let over = Arc::new(AtomicBool::new(false));
+        let ringer = Ringer(bell.clone(), over.clone());
+        Aside {
+            handle: std::thread::spawn(move || {
+                let _ringer = ringer;
+                what()
+            }),
+            over,
+            since: Instant::now(),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.over.load(Ordering::Acquire)
+    }
+
+    /// What it gave, once it is over; an error when it panicked.
+    fn join(self) -> std::thread::Result<T> {
+        self.handle.join()
+    }
+}
+
+/// A request for a job, on its way or waiting on the server.
+type Asking = Aside<Result<Option<Assignment>, Error>>;
+
 /// A job running on this machine.
 struct Running {
-    handle: JoinHandle<JobResult>,
+    run: Aside<JobResult>,
     attempt: u32,
     /// The lines it printed that the server has not received yet.
     lines: Arc<Mutex<Vec<Line>>>,
@@ -802,15 +900,15 @@ struct Delivery {
     /// The folder of its job, in use until it is delivered.
     dir: PathBuf,
     /// The result, what happened to it, and what to say of it.
-    handle: JoinHandle<(Ended, Result<(), Error>, Vec<String>)>,
+    sending: Aside<(Ended, Result<(), Error>, Vec<String>)>,
 }
 
 impl Delivery {
-    fn start(client: Client, mut job: Ended) -> Delivery {
+    fn start(client: Client, mut job: Ended, bell: &Arc<Bell>) -> Delivery {
         Delivery {
             task: job.task,
             dir: job.dir.clone(),
-            handle: std::thread::spawn(move || {
+            sending: Aside::start(bell, move || {
                 let said = std::cell::RefCell::new(Vec::new());
                 let done = deliver(&client, &mut job, &|text| {
                     said.borrow_mut().push(text.to_owned());
@@ -821,22 +919,9 @@ impl Delivery {
     }
 }
 
-/// Waits up to `limit`, less when one of the results on their way is delivered (or is
-/// not).
-fn pause(limit: Duration, delivering: &[Delivery]) {
-    let until = Instant::now() + limit;
-    while !delivering.iter().any(|d| d.handle.is_finished()) {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return;
-        }
-        std::thread::sleep(if delivering.is_empty() {
-            left
-        } else {
-            left.min(Duration::from_millis(5))
-        });
-    }
-}
+/// How long the next job waits to be asked for the result just sent: most take a moment,
+/// and it is then asked for with that one done.
+const FIRST: Duration = Duration::from_millis(500);
 
 /// Delivers a result to the server: the files of its artifacts first, then its last
 /// lines, then the result itself.
@@ -1510,9 +1595,26 @@ fn serve_agent(
     // The results on their way.
     let mut delivering: Vec<Delivery> = Vec::new();
     let mut awake = awake::Awake::here();
+    let bell: Arc<Bell> = Arc::default();
+    // The request for the next job, one at a time, beside all this: it may wait on the
+    // server. Those left behind (their node no longer answers, their agent registered
+    // again) are listened to all the same: a job one of them gives is this agent's.
+    let mut asking: Option<Asking> = None;
+    let mut left: Vec<Asking> = Vec::new();
+    // Not asked before; how long the request accepts to wait; and how long the last one
+    // waited when it was cut, until a heartbeat says whether the server is there.
+    let mut ask_at = Instant::now();
+    let mut wait = WAIT;
+    let mut cut: Option<Duration> = None;
+    let mut leaving = false;
 
     loop {
         let stopping = stop.load(Ordering::Relaxed);
+        // The server is told at once: the request that waits there is answered.
+        if stopping && !leaving {
+            leaving = true;
+            last_beat = None;
+        }
         let step = (|| -> Result<bool, Error> {
             // What the jobs printed, and the jobs that ended.
             let mut done = Vec::new();
@@ -1533,7 +1635,7 @@ fn serve_agent(
                         // What was typed in its shell, handed to it; the end, its end of
                         // input.
                         if let Some(to) = &job.typed
-                            && !job.handle.is_finished()
+                            && !job.run.is_over()
                         {
                             let typed = match client.typed(task, job.attempt) {
                                 Err(Error::Refused(..)) => protocol::Typed::default(),
@@ -1553,13 +1655,13 @@ fn serve_agent(
                         other => other?,
                     }
                 }
-                if job.handle.is_finished() {
+                if job.run.is_over() {
                     done.push(task);
                 }
             }
             for task in done {
                 let job = running.remove(&task).expect("listed above");
-                let result = job.handle.join().unwrap_or_else(|_| JobResult {
+                let result = job.run.join().unwrap_or_else(|_| JobResult {
                     id: String::new(),
                     status: Status::Failed {
                         step: 0,
@@ -1612,29 +1714,25 @@ fn serve_agent(
             // Their results, the oldest first, on threads of their own: the agent goes on
             // saying it is alive meanwhile, and the server never gives its jobs back for
             // a file that takes long.
-            let mut started = false;
             let mut at = 0;
             while at < ended.len() && delivering.len() < DELIVERIES {
                 if ended[at].due(last_beat, config.poll) {
                     let job = ended.remove(at);
-                    delivering.push(Delivery::start(client.clone(), job));
-                    started = true;
+                    delivering.push(Delivery::start(client.clone(), job, &bell));
                 } else {
                     at += 1;
                 }
             }
-            // Most take a moment: given it, the next job is asked with this one done.
-            if started {
-                pause(Duration::from_millis(500), &delivering);
-            }
+            // The folders of those delivered: removed once the next job is asked for.
+            let mut over: Vec<PathBuf> = Vec::new();
             let mut at = 0;
             while at < delivering.len() {
-                if !delivering[at].handle.is_finished() {
+                if !delivering[at].sending.is_over() {
                     at += 1;
                     continue;
                 }
                 let delivery = delivering.remove(at);
-                let Ok((mut job, done, told)) = delivery.handle.join() else {
+                let Ok((mut job, done, told)) = delivery.sending.join() else {
                     say(&format!(
                         "a result of pipeline #{} was not delivered: its thread panicked",
                         delivery.task.pipeline
@@ -1644,6 +1742,8 @@ fn serve_agent(
                 for text in told {
                     say(&text);
                 }
+                // Its place is free: the next job is asked for now.
+                ask_at = Instant::now();
                 match done {
                     Ok(()) => {}
                     // Never taken as it is: the server gives the job back. (403: this
@@ -1684,7 +1784,7 @@ fn serve_agent(
                     let _ = std::fs::remove_file(Ended::file(queue, job.task, job.attempt));
                 }
                 if !config.keep {
-                    let _ = runix_executor::remove(&job.dir);
+                    over.push(job.dir);
                 }
             }
             // While jobs run, often enough to stop a cancelled one quickly.
@@ -1705,16 +1805,22 @@ fn serve_agent(
                     .unwrap_or_default();
                 // The jobs it runs, and those that ended whose result the server does
                 // not have yet: none of them is an orphan.
-                let beat = client.heartbeat_with(
-                    running
+                let beat = client.beat(&Heartbeat {
+                    running: running
                         .keys()
                         .copied()
                         .chain(ended.iter().map(|e| e.task))
                         .chain(delivering.iter().map(|d| d.task))
                         .collect(),
-                    Some(machine),
-                    log.clone(),
-                );
+                    machine: Some(machine),
+                    log: log.clone(),
+                    // Said as soon as it is known: it takes no other job.
+                    stopping,
+                });
+                // The server is away: that is what cut the request, not a proxy.
+                if beat.is_err() {
+                    cut = None;
+                }
                 // Not received: given again with the next one.
                 if beat.is_err()
                     && let Ok(mut lines) = outbox.lock()
@@ -1743,6 +1849,16 @@ fn serve_agent(
                     }
                 }
                 last_beat = Some(Instant::now());
+                // The server answers, and the request that waited was cut: by a proxy in
+                // between, for all we know. The next ones wait less.
+                if let Some(waited) = cut.take() {
+                    wait = Duration::from_secs(waited.as_secs() / 2);
+                    say(&format!(
+                        "a request for a job was cut after {} s, by a proxy before the server or by its restart: the next ones wait {} s at most",
+                        waited.as_secs(),
+                        wait.as_secs()
+                    ));
+                }
             }
             // Its secret renewed when due, between two jobs: those running use the one
             // they started with. Kept before it is used: a renewal not kept is not used,
@@ -1774,13 +1890,40 @@ fn serve_agent(
                     }
                 }
             }
-            let mut took = false;
-            while !stopping && running.len() < config.capacity.max(1) && !(once && taken > 0) {
-                let Some(assignment) = client.next()? else {
-                    break;
-                };
+            // The jobs the server gave. A server of before answers at once that there is
+            // none: it is not asked again before a while.
+            let mut given = Vec::new();
+            for old in std::mem::take(&mut left) {
+                if !old.is_over() {
+                    left.push(old);
+                } else if let Ok(Ok(Some(assignment))) = old.join() {
+                    given.push(assignment);
+                }
+            }
+            if let Some(asked) = asking.take_if(|asked| asked.is_over()) {
+                let since = asked.since;
+                let waited = since.elapsed();
+                match asked.join() {
+                    Ok(Ok(Some(assignment))) => {
+                        ask_at = Instant::now();
+                        given.push(assignment);
+                    }
+                    Ok(Ok(None)) if waited >= WAITED => ask_at = Instant::now(),
+                    Ok(Ok(None)) => ask_at = since + rhythm(config.poll, &running),
+                    // It waited, and was cut: whether the server is there is for a
+                    // heartbeat to say, now.
+                    Ok(Err(Error::Unreachable(_))) if waited >= WAITED => {
+                        cut = Some(waited);
+                        last_beat = None;
+                        return Ok(true);
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => ask_at = Instant::now() + config.poll,
+                }
+            }
+            let took = !given.is_empty();
+            for assignment in given {
                 last_beat = Some(Instant::now());
-                took = true;
                 taken += 1;
                 say(&format!(
                     "{} · {} (attempt {})",
@@ -1830,16 +1973,16 @@ fn serve_agent(
                         task.pipeline, task.job, before.attempt
                     ));
                 }
-                let handle = {
+                let run = {
                     let lines = lines.clone();
                     let dir = dir.clone();
                     let keep = config.keep;
                     let play = play.clone();
                     let cancel = cancel.clone();
                     let client = client.clone();
-                    std::thread::spawn(move || {
+                    Aside::start(&bell, move || {
                         if let Some(before) = before {
-                            let _ = before.handle.join();
+                            let _ = before.run.join();
                             if !keep {
                                 let _ = runix_executor::remove(&before.dir);
                             }
@@ -1850,7 +1993,7 @@ fn serve_agent(
                 running.insert(
                     task,
                     Running {
-                        handle,
+                        run,
                         attempt,
                         lines,
                         sent: 0,
@@ -1861,6 +2004,21 @@ fn serve_agent(
                     },
                 );
             }
+            // The next one, when there is a place for it, and nothing just sent that is
+            // about to free one.
+            if !stopping
+                && !(once && taken > 0)
+                && asking.is_none()
+                && running.len() < config.capacity.max(1)
+                && Instant::now() >= ask_at
+                && !delivering.iter().any(|d| d.sending.since.elapsed() < FIRST)
+            {
+                let client = client.clone();
+                asking = Some(Aside::start(&bell, move || client.next_within(wait)));
+            }
+            for dir in over {
+                let _ = runix_executor::remove(&dir);
+            }
             Ok(took)
         })();
         if let Some(why) = awake.hold(!running.is_empty() || !delivering.is_empty()) {
@@ -1870,7 +2028,12 @@ fn serve_agent(
             Ok(took) => {
                 failures = 0;
                 let over = stopping || (once && taken > 0);
-                if over && running.is_empty() && ended.is_empty() && delivering.is_empty() {
+                if over
+                    && running.is_empty()
+                    && ended.is_empty()
+                    && delivering.is_empty()
+                    && asking.is_none()
+                {
                     if once {
                         // Its job reported (or none taken): it leaves, for good.
                         client.leave()?;
@@ -1885,12 +2048,20 @@ fn serve_agent(
                     return Ok(());
                 }
                 if !took {
-                    let limit = if running.is_empty() {
-                        config.poll
-                    } else {
-                        config.poll.min(Duration::from_millis(200))
-                    };
-                    pause(limit, &delivering);
+                    // Less when something ends, or it is asked to stop; and until it may
+                    // ask for a job again.
+                    let mut limit = rhythm(config.poll, &running).min(Duration::from_secs(1));
+                    if asking.is_none() && running.len() < config.capacity.max(1) {
+                        limit = delivering
+                            .iter()
+                            .map(|d| FIRST.saturating_sub(d.sending.since.elapsed()))
+                            .filter(|left| !left.is_zero())
+                            .chain([limit, ask_at.saturating_duration_since(Instant::now())])
+                            .min()
+                            .unwrap_or(limit)
+                            .max(Duration::from_millis(1));
+                    }
+                    bell.wait(limit, (!stopping).then_some(stop));
                 }
             }
             Err(e)
@@ -1917,6 +2088,7 @@ fn serve_agent(
                     );
                     register.secret = secret;
                 }
+                left.extend(asking.take());
                 // Its jobs go on while the server does not answer.
                 let mut wait = config.poll.max(Duration::from_millis(200));
                 registered = loop {
@@ -1942,9 +2114,14 @@ fn serve_agent(
             }
             Err(e @ Error::Unreachable(_)) => {
                 failures += 1;
+                // Whether it answers again is for a heartbeat to say, before anything is
+                // asked; and nothing cut the request that waited but its end.
+                last_beat = None;
+                cut = None;
                 // The jobs keep running; their lines and results wait for the server, or
                 // go to another node of the cluster.
                 if client.next_server() {
+                    left.extend(asking.take());
                     say(&format!("{e}: trying {}", client.server()));
                 } else {
                     say(&format!("{e} (retrying)"));
@@ -1981,6 +2158,16 @@ fn serve_agent(
 /// The server refuses this agent for its certificate, not the one it registered with.
 fn another_certificate(e: &Error) -> bool {
     matches!(e, Error::Refused(403, why) if why.contains(protocol::BOUND))
+}
+
+/// How long an agent lets go by between two turns, or two requests for a job, when
+/// nothing calls for one: less while jobs run, whose lines are awaited.
+fn rhythm(poll: Duration, running: &HashMap<Task, Running>) -> Duration {
+    if running.is_empty() {
+        poll
+    } else {
+        poll.min(Duration::from_millis(200))
+    }
 }
 
 /// When a secret got now is to be renewed: never for 0.

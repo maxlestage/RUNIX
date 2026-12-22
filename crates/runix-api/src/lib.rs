@@ -73,6 +73,7 @@ mod tests;
 pub mod tls;
 mod ui;
 mod upkeep;
+mod waits;
 
 pub use cluster::{Node, node};
 pub use forge::Forge;
@@ -596,6 +597,8 @@ struct Job {
     received: u64,
     /// Its agent said it runs it (this attempt): it has it, whatever it printed.
     taken: bool,
+    /// Handed to a request that waited for it (this attempt): its agent may be gone.
+    waited: bool,
     /// Lines typed in its shell (a job run to be debugged) its agent has not taken yet,
     /// and whether nothing more will be.
     typed: Vec<String>,
@@ -822,6 +825,9 @@ struct Inner {
     unwritten: bool,
     /// When this state was last free to be asked ([`pulse`]).
     pulse: Option<Instant>,
+    /// An agent came back, or a job was given back: said to the agents that wait at the
+    /// next write.
+    news: bool,
 }
 
 /// An entry of the shared cache: repository, job, system (`linux`), architecture.
@@ -908,6 +914,8 @@ struct Server {
     backups: std::sync::Mutex<backups::Known>,
     /// Set once this node no longer leads (see [`cluster`]).
     retired: Arc<std::sync::atomic::AtomicBool>,
+    /// The agents that wait for a job.
+    waits: Arc<waits::Waits>,
 }
 
 type Shared = Arc<Server>;
@@ -993,6 +1001,7 @@ pub fn router(config: Config) -> Router {
         idempotent: Default::default(),
         backups: Default::default(),
         retired: Default::default(),
+        waits: Default::default(),
         config,
     })
 }
@@ -1190,6 +1199,7 @@ async fn open_with(
                 no_room_since: None,
                 received: row.received,
                 taken: false,
+                waited: false,
                 queued: row.queued_at.map(from_millis),
                 started: row.started_at.map(from_millis),
                 ended: row.ended_at.map(from_millis),
@@ -1265,6 +1275,7 @@ async fn open_with(
         idempotent: Arc::new(std::sync::Mutex::new(idempotent)),
         backups: Default::default(),
         retired,
+        waits: Default::default(),
     }))
 }
 
@@ -1302,6 +1313,7 @@ fn routes(server: Server) -> Router {
     cron::schedule(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));
     pulse(Arc::downgrade(&server));
+    waits::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::RENEW, post(renew))
@@ -1687,6 +1699,7 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::R
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
+        waits::stop();
     })
     .await
 }
@@ -1927,7 +1940,17 @@ impl Server {
     }
 
     async fn persist(&self, inner: &mut Inner) {
+        inner.news = true;
+        self.persist_quietly(inner).await;
+    }
+
+    /// [`Server::persist`], after what puts no job in the queue and frees no place: the
+    /// agents that wait are not looked at for it, unless something else did since.
+    async fn persist_quietly(&self, inner: &mut Inner) {
         self.trace(inner);
+        if std::mem::take(&mut inner.news) {
+            self.waits.look();
+        }
         notify::notify(self, inner);
         let Some(db) = &self.db else { return };
         let failed = self.write(db, inner).await;
@@ -2109,6 +2132,7 @@ impl Inner {
         }
         let agent = &mut self.agents[i];
         agent.last_seen = Instant::now();
+        self.news |= agent.stopped || !agent.online;
         agent.stopped = false;
         if !agent.online {
             agent.note("back online");
@@ -2199,6 +2223,7 @@ impl Inner {
         for agent in &mut self.agents {
             if agent.online && now.duration_since(agent.last_seen) > offline_after {
                 agent.online = false;
+                self.news = true;
                 // Online until it was last heard from.
                 let silent = u64::try_from(now.duration_since(agent.last_seen).as_millis())
                     .unwrap_or(u64::MAX);
@@ -2219,6 +2244,19 @@ impl Inner {
             }
         }
         for (task, name) in lost {
+            let waited = self
+                .pipeline(task.pipeline)
+                .is_some_and(|p| p.jobs[task.job].waited);
+            if waited
+                && self.never_started(
+                    task,
+                    format!(
+                        "agent {name} was gone before it started it: the job goes back to the queue"
+                    ),
+                )
+            {
+                continue;
+            }
             self.give_back(task, &format!("agent {name} stopped answering"));
         }
         // The reasons jobs wait are said where they are read (explain): not here, at
@@ -2283,40 +2321,19 @@ impl Inner {
         if orphans.is_empty() {
             return;
         }
+        self.news = true;
+        let agent = &mut self.agents[me];
         let name = agent.name.clone();
         agent.note(format!(
             "{} job(s) it no longer runs (it restarted, or lost them): given back",
             orphans.len()
         ));
         for task in orphans {
-            // Neither a line nor a word of this attempt was ever received: the answer that gave it was
-            // lost on the way (a server killed as it answered). Not the fault of the job,
-            // which goes back to the queue whatever its retry; not for ever, were it to
-            // end its agent each time before a word.
-            if let Some(pipeline) = self.pipeline(task.pipeline) {
-                let most = pipeline.plan.jobs[task.job]
-                    .retry
-                    .as_ref()
-                    .map_or(0, |r| r.max);
-                let job = &mut pipeline.jobs[task.job];
-                if job.state == JobState::Running
-                    && job.received == 0
-                    && !job.taken
-                    && job.attempts <= most + UNHEARD_OF
-                {
-                    job.state = JobState::Queued;
-                    job.agent = None;
-                    job.agent_id = None;
-                    job.queued_at = Some(Instant::now());
-                    job.queued = Some(SystemTime::now());
-                    job.started = None;
-                    job.log.push(Line::now(
-                        Stream::Runix,
-                        format!("agent {name} never started it: the job goes back to the queue"),
-                    ));
-                    settle(pipeline);
-                    continue;
-                }
+            if self.never_started(
+                task,
+                format!("agent {name} never started it: the job goes back to the queue"),
+            ) {
+                continue;
             }
             self.give_back(
                 task,
@@ -2922,6 +2939,10 @@ async fn heartbeat(
                 ..line
             }));
             inner.agents[me].stopped = beat.stopping;
+            // It takes no job any more: the request it left waiting is answered.
+            if beat.stopping {
+                server.waits.end(inner.agents[me].seq);
+            }
             for task in &beat.running {
                 if inner.agents[me].running.contains(task)
                     && let Some(p) = inner.pipeline(task.pipeline)
@@ -2931,7 +2952,7 @@ async fn heartbeat(
             }
             // The jobs given to it that it no longer runs: orphans, given back.
             inner.orphans(me, &beat.running);
-            server.persist(&mut inner).await;
+            server.persist_quietly(&mut inner).await;
             // The jobs it runs that were cancelled since: it stops them.
             let cancel: Vec<Task> = inner.agents[me]
                 .running
@@ -2963,23 +2984,76 @@ async fn heartbeat(
 async fn next(
     State(server): State<Shared>,
     headers: HeaderMap,
-    _body: axum::body::Bytes,
+    body: axum::body::Bytes,
 ) -> Response {
+    // An agent of before says nothing there: it is answered at once.
+    let asked: protocol::Ask = serde_json::from_slice(&body).unwrap_or_default();
+    let wait = waits::longest(asked.wait, server.config.offline_after);
+    let began = tokio::time::Instant::now();
+    let mut ask = None;
+    let mut response = loop {
+        // Without the lock of the server from here on, until it is woken.
+        if let Some(response) = hand_out(&server, &headers, &mut ask, !wait.is_zero()).await {
+            break response;
+        }
+        let Some(ask) = ask.as_ref().filter(|_| began.elapsed() < wait) else {
+            break StatusCode::NO_CONTENT.into_response();
+        };
+        ask.wait(began + wait).await;
+    };
+    // What it waited is not what it took ([`observe::measure`]).
+    if !wait.is_zero() {
+        let waited = observe::Waited(began.elapsed());
+        response.extensions_mut().insert(waited);
+    }
+    response
+}
+
+/// The answer to an agent that asks for a job (`ask`, once it is known who asks): one
+/// ready for it, or a refusal; none when there is none for now.
+async fn hand_out(
+    server: &Shared,
+    headers: &HeaderMap,
+    ask: &mut Option<waits::Ask>,
+    waits: bool,
+) -> Option<Response> {
     let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
-    inner.sweep(server.config.offline_after);
-    server.persist(inner).await;
-    let me = match inner.agent(&headers) {
-        Ok(i) => i,
-        Err(refusal) => return refusal.into_response(),
+    let waited = ask.is_some();
+    let me = match ask {
+        None => {
+            inner.sweep(server.config.offline_after);
+            server.persist_quietly(inner).await;
+            let me = match inner.agent(headers) {
+                Ok(i) => i,
+                Err(refusal) => return Some(refusal.into_response()),
+            };
+            inner.comply(&server.rules());
+            *ask = Some(server.waits.ask(inner.agents[me].seq, waits));
+            me
+        }
+        // Known by its request, not heard from again for it: it may be gone.
+        Some(ask) => match inner.agents.iter().position(|a| a.seq == ask.agent) {
+            Some(me) if !ask.over() && !server.retired() => {
+                ask.for_nothing();
+                me
+            }
+            Some(_) => return Some(StatusCode::NO_CONTENT.into_response()),
+            // Revoked meanwhile: told so.
+            None => {
+                return Some(match inner.agent(headers) {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(refusal) => refusal.into_response(),
+                });
+            }
+        },
     };
-    inner.comply(&server.rules());
     if inner.agents[me].running.len() >= inner.agents[me].capacity
         || inner.sidelined(me)
         || inner.agents[me].paused
         || inner.agents[me].noncompliant.is_some()
     {
-        return StatusCode::NO_CONTENT.into_response();
+        return None;
     }
     let faults = inner.faults().to_vec();
     // The agent that asks comes first: between machines equally loaded, it gets the job.
@@ -3156,6 +3230,7 @@ async fn next(
                     job.attempts += 1;
                     job.received = 0;
                     job.taken = false;
+                    job.waited = waited;
                     job.started = Some(SystemTime::now());
                     if let Ok(mut m) = server.metrics.lock() {
                         m.placements += 1;
@@ -3267,7 +3342,7 @@ async fn next(
                         job.started = None;
                         job.queued_at = Some(Instant::now());
                         job.no_room_since = no_room_since;
-                        return away();
+                        return Some(away());
                     }
                     // The dynamic secrets: issued by Vault for it, without holding the
                     // server meanwhile.
@@ -3275,9 +3350,9 @@ async fn next(
                         assignment
                     } else {
                         drop(guard);
-                        match issue(&server, assignment, issued).await {
+                        match issue(server, assignment, issued).await {
                             Some(assignment) => assignment,
-                            None => return StatusCode::NO_CONTENT.into_response(),
+                            None => return Some(StatusCode::NO_CONTENT.into_response()),
                         }
                     };
                     let mut response = Json(assignment).into_response();
@@ -3285,7 +3360,7 @@ async fn next(
                         agent,
                         actions: vec![("job.start", started)],
                     });
-                    return response;
+                    return Some(response);
                 }
                 Placement::On(_) => pipeline.jobs[i].waiting = None,
                 Placement::Wait(reason) | Placement::NoRoom(reason) => {
@@ -3297,8 +3372,8 @@ async fn next(
             }
         }
     }
-    server.persist(inner).await;
-    StatusCode::NO_CONTENT.into_response()
+    server.persist_quietly(inner).await;
+    None
 }
 
 /// The dynamic secrets of a job just handed out, issued by Vault and added to what it
@@ -3486,7 +3561,7 @@ async fn lines(
             }
         }
     }
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     received(&server, &inner, task)
 }
 
@@ -4332,7 +4407,7 @@ async fn notifications(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     drop(inner);
     Json(notify::noticed(&server, &who, asked.event.as_deref())).into_response()
 }
@@ -4352,7 +4427,7 @@ async fn pipelines(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     // A token limited to some projects sees their pipelines only; then the filters.
     let kept: Vec<PipelineView> = inner
         .pipelines
@@ -4565,7 +4640,7 @@ async fn pipeline(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     match inner.pipeline(id) {
         Some(p) => Json(view(p)).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
@@ -4919,7 +4994,7 @@ async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     let now = Instant::now();
     let taken = room::taken(&inner.agents, &inner.pipelines);
     Json(

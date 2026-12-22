@@ -24,7 +24,8 @@ pub const RENEW: &str = "/api/v1/agents/renew";
 pub const LEAVE: &str = "/api/v1/agents/leave";
 /// `POST`: an agent is alive. Body [`Heartbeat`], answer `204`.
 pub const HEARTBEAT: &str = "/api/v1/agents/heartbeat";
-/// `POST`: an agent asks for a job. Answer [`Assignment`], or `204` when there is none.
+/// `POST`: an agent asks for a job. Body [`Ask`], answer [`Assignment`], or `204` when
+/// there is none, after as long as it accepts to wait for one.
 pub const NEXT: &str = "/api/v1/agents/jobs/next";
 /// `POST` / `GET`: the pipelines. Body [`Submit`], answer [`Submitted`]; or the list.
 pub const PIPELINES: &str = "/api/v1/pipelines";
@@ -407,6 +408,16 @@ pub struct Renewed {
     pub renew_every: u64,
 }
 
+/// What an agent that asks for a job says ([`NEXT`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    /// How many seconds it accepts to wait for one, answered at once when a job becomes
+    /// ready for it. 0, or an agent of before, which says nothing: it does not wait. A
+    /// server of before answers at once too.
+    #[serde(default)]
+    pub wait: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Heartbeat {
     /// The jobs it is running.
@@ -418,7 +429,7 @@ pub struct Heartbeat {
     /// it took and how they ended, the server it could not reach…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<Line>,
-    /// It stops, its last heartbeat: no job is kept for it to come back.
+    /// It stops: it is given no other job, and none is kept for it to come back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopping: bool,
 }

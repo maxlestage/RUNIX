@@ -538,9 +538,9 @@ fn a_node_that_lost_the_lead_ends_what_it_had_open() {
             .iter()
             .any(|n| n.name == name && n.role == "leader" && n.online)
     };
-    let (a, _keep_a) = start(ANY, &wire.url, Some("a"), &data, 30);
+    let (a, _keep_a) = start(ANY, &wire.url, Some("a"), &data, 60);
     wait("node a leads", || leads(&a, "a"));
-    let (b, _keep_b) = start(ANY, &postgres.url, Some("b"), &data, 30);
+    let (b, _keep_b) = start(ANY, &postgres.url, Some("b"), &data, 60);
     wait("node b is there", || nodes(&b).len() == 2);
 
     // Someone follows the events, and never lets go.
@@ -560,8 +560,19 @@ fn a_node_that_lost_the_lead_ends_what_it_had_open() {
         let _ = ended.send(());
     });
     assert!(end.recv_timeout(Duration::from_secs(1)).is_err());
+    // And an agent waits there for a job, 20 seconds.
+    let agent = register(&a, "builder", 1);
+    let waiting = std::thread::spawn(move || {
+        let began = Instant::now();
+        (agent.next_within(runix_runner::WAIT), began.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!waiting.is_finished());
 
     wire.cut();
+    let (answer, waited) = waiting.join().unwrap();
+    away(answer);
+    assert!(waited < Duration::from_secs(15), "let go after {waited:?}");
     wait("node b leads", || leads(&b, "b"));
     assert!(
         end.recv_timeout(Duration::from_secs(10)).is_ok(),

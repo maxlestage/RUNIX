@@ -345,6 +345,7 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
         let mut inner = server.inner.lock().await;
         inner.comply(&rules);
         inner.offline_jobs = rules.offline_jobs.clone();
+        server.waits.look();
     }
     let changed = named
         .iter()

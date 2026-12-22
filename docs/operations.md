@@ -476,6 +476,14 @@ Without these options, a job that limits nothing may use all the machine has: se
 where the workflows are not all yours. They leave its processes as they are: 16,384 at
 once for a job on the machine that sets no `resources` itself.
 
+An agent with a free place has one request open on the server, which answers it as soon as
+there is a job for the agent, or after 20 seconds without one, and it asks again: a job
+does not wait for an agent that is idle. That is one more connection an agent on the
+server (count two, with that of its heartbeats, against its limit of open files,
+`LimitNOFILE` in a unit of systemd). A proxy in front of the server must let a request say
+nothing for that long; when one cuts it sooner, the agent says so and waits half as long
+as it could. An agent or a server older than this asks, or is asked, every second.
+
 `--capacity` is the most jobs an agent runs at once. Within it, a job that asks for
 `resources` is given only what is free: what each running job asked for is held until it
 ends (or the limit of `--job-cpus`, `--job-memory` and `--job-disk` when it asked for
