@@ -240,6 +240,8 @@ runix agent run --server http://ci.example.org:7878 --projects 'acme/mobile/*'
 runix agent run --server http://ci.example.org:7878 --tags gpu,eu-west
 runix agent run --server http://ci.example.org:7878 --isolate
 runix agent run --server http://ci.example.org:7878 --capacity 4 --job-cpus 2 --job-memory 4GB --job-disk 20GB
+runix agent register --server http://ci.example.org:7878 --job-memory 4GB --work /var/lib/runix-agent
+runix agent run --server http://ci.example.org:7878 --work /var/lib/runix-agent
 runix agent list --server http://ci.example.org:7878
 runix agent show mac-mini --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
@@ -532,7 +534,8 @@ queued, running on its agent, then done, the agents online or not, paused, their
 and what their machine uses (memory, disk, load average), and what the server notices
 (a pipeline failed or passed, an approval waits, a runner gone…); `--logs` adds the
 lines of the logs as they are written.
-It ends when its token is revoked or expires, and says so.
+It ends when its token is revoked or expires, or when the node of a cluster it follows
+no longer leads, and says so.
 With `--pipeline` it follows that one pipeline from its start (its log so far) and ends
 with it: exit code 0 when it passed, 1 when it failed or was cancelled, 3 when it waits
 for an approval. `--json` prints each event as the server sends it, a line of JSON each

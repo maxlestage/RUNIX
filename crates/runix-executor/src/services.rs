@@ -86,17 +86,13 @@ impl Services {
         output: &Output,
     ) -> Result<Services, String> {
         let network = format!("{prefix}-net");
-        let created = docker()
-            .args(["network", "create", "--label", "runix=service"])
-            .args(crate::leftovers::labels())
-            .arg(&network)
-            .output()
-            .map_err(|e| format!("the docker command is missing ({e})"))?;
-        if !created.status.success() {
-            return Err(format!(
-                "cannot create the network of the services: {}",
-                reason(&created)
-            ));
+        let mut options = vec!["--label".to_owned(), "runix=service".to_owned()];
+        options.extend(crate::leftovers::labels());
+        // A job in a container goes out through it too.
+        let note = docker::make_network(&network, &options, &docker::Usual::read())
+            .map_err(|e| format!("cannot create the network of the services: {e}"))?;
+        if let Some(note) = note {
+            output.line(Stream::Runix, &format!("note: {note}"));
         }
         let mut this = Services {
             network,

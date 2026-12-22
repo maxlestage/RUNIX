@@ -105,7 +105,7 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
-| `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, measured every second), beyond which the running step is stopped; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
+| `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d`, counted from its first step; the clone of its source may take as long again, and no longer. A step ends with its command: a program it leaves running (`npm start &`) goes on for the next steps, and what it writes is shown for 5 s more (with `resources` or `--isolate`, it is stopped with the step or the job) |
 | `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `{ directories: [...], key: [...] }`: folders of its workspace kept from one run to the next on its machine (below) |
@@ -391,6 +391,10 @@ An entry is a host, an address, or `*.` and a domain for the hosts under it
 (`*.crates.io` names `static.crates.io`, not `crates.io`). A host in `deny` is refused
 even when `allow` names it. Without `allow`, `restricted` is no network at all.
 
+A job with `network: none` or `restricted` cannot have [`services`](#services): they are
+reached through a network, and its own is cut. Such a workflow is refused when it is
+checked (`runix validate`, a run, a submission).
+
 The way out is a proxy of the job, that listens on its loopback, given to its steps in
 `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` (and in lowercase), with `NO_PROXY` for the
 loopback. It takes HTTPS and any tunnel (`CONNECT host:port`), and plain HTTP. It
@@ -438,7 +442,15 @@ daemon gives by default:
   (made by the first job that needs it, and left there), where each reaches the outside
   and none another; the services of a job are on a network of its own. A job on the
   machine itself, and the machine, do reach them. Where Docker cannot make that
-  network, the log says so.
+  network, the log says so. These networks take the largest packet (MTU) and the IPv6 of
+  the default network of Docker (`bridge`), as its daemon is set. One that is there is
+  kept as it was made: after a change of the daemon (or for its IPv6, when an earlier
+  RUNIX made it), remove it once with `docker network rm runix-jobs`, no job running;
+- what it writes to the output of its first process is not kept: only the output of its
+  steps is its log.
+
+Its steps run as the user of its image. When that is not root, the workspace is given to
+that user, with each `checkout`.
 
 A container still shares the kernel of the machine, and what the machine listens on for
 its own network is within its reach unless its `network` is `none` or `restricted`.
@@ -449,7 +461,11 @@ The services of a job start, on a network of their own, before its first step, a
 its steps start once each one is ready: its `ready` command succeeds in it or, without
 one, it runs and its ports accept connections. A service that stops or is not ready in
 time fails the job before its steps, with the last lines it wrote. Whatever the steps
-do, the services and their network are removed afterwards.
+do, the services and their network are removed afterwards. Their disk is not limited: the
+`disk` of the job counts what the job writes, not what they do. A job whose `network` is
+`none` or `restricted` cannot have any; one that a policy of its server cuts from the
+network fails before its steps in a container, and on the machine runs without reaching
+them: its log says so.
 
 The steps reach each one through `RUNIX_SERVICE_{NAME}_HOST`,
 `RUNIX_SERVICE_{NAME}_PORT` (its first port) and `RUNIX_SERVICE_{NAME}_PORT_{PORT}`: on

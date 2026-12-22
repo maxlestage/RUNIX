@@ -44,7 +44,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   release are kept as long as the release. Every ten minutes (or `runix artifacts
   collect`), the server expires what is due, writes it in the log of the job, and
   deletes the files no artifact references any more, except those received or asked
-  about in the last hour (an agent may be about to report them).
+  about in the last hour (an agent may be about to report them), and those half received
+  that nothing was written to for an hour (the server was killed as they came).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
 - **Orphan jobs**: each heartbeat lists the jobs the agent runs, and those that ended
@@ -449,9 +450,18 @@ they change, the agent registers again.
 of the machine: one that names no limit has these, whatever its workflow leaves out, and
 each of its services the same CPUs and memory; one that asks for more in its `resources`
 goes to another machine, this one saying why (`linux-01: a job gets 4 GB of memory at most
-there, this one asks for 8 GB`). Without them, a job that limits nothing may use all the
-machine has: set them where the workflows are not all yours. When they change, the agent
-registers again, as for its tags.
+there, this one asks for 8 GB`). More CPUs than Docker has count as all it has, for a
+container and a service. The disk of a service is not limited: only that of its job is.
+Without these options, a job that limits nothing may use all the machine has: set them
+where the workflows are not all yours. They leave its processes as they are: 16,384 at
+once for a job on the machine that sets no `resources` itself.
+
+The agent says the limits in force as it starts (`a job gets 2 CPUs, 4GB of memory at
+most`). Those given to `runix agent register` are kept with its identity (`agent.json`):
+`runix agent run`, resumed without a token, holds its jobs to each of them its own command
+line leaves out, and says so (`as this machine was registered`). With a token, only those
+of its command line count: one left out is lifted, for the next times too. When they
+change, the agent registers again, as for its tags.
 
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
 `runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
@@ -609,9 +619,9 @@ root), made by the program of the agent run again as its launcher:
   the sources and logs of its other jobs), the home of its user (its keys, its tokens,
   the configuration of its tools), `/etc/runix`, the key of the agent (`RUNIX_TLS_KEY`),
   the temporary folders, `/run`, the data of Docker, containerd, LXD, Incus and libvirt,
-  and every socket something listens on when the job starts (Docker, LXD, systemd, the
-  agents of keys, a database: each of them may be a way out. A job reaches a database
-  through the network, or declares it in `services:`);
+  and every socket something listens on at a path of the machine when the job starts
+  (Docker, LXD, systemd, the agents of keys, a database: each of them may be a way out. A
+  job reaches a database through the network, or declares it in `services:`);
 - its tools are still there, read-only: the folders of the `PATH` of the agent, the
   toolchains and the plugins of the machine, `~/.rustup`. A tool that keeps the rest of
   itself somewhere else in the home (`pipx`) is not: install it for the machine. As they
@@ -646,7 +656,9 @@ root and reaches no other job (see [workflows](workflow.md#what-a-container-may-
 
 What a job kept apart still shares with the machine: what its user may read outside of
 its home (as root: everything root owns outside, `/etc/shadow` included, though it changes
-nothing), the network (see `network:`), and the kernel. For code that is not trusted at
+nothing), the network (what listens on its loopback, a server of another job included,
+and the abstract sockets of Linux, which have no path to hide: `network: none` or
+`restricted` cuts both), and the kernel. For code that is not trusted at
 all, also run the agent as a user of its own that is not root, and keep the pipelines of
 forks apart (`--isolate-forks`).
 

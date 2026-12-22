@@ -667,6 +667,20 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Resumed without a token, it still gives its jobs no more than its registration said.
+    // With one, what it is told now is all there is: a limit left out is lifted.
+    let mut kept = false;
+    if token.is_empty()
+        && let Some(registered) = runix_runner::Identity::load(&identity)
+    {
+        let told = profile.most;
+        profile.most = runix_runner_agent::Most {
+            cpus: told.cpus.or(registered.most.cpus),
+            memory: told.memory.or(registered.most.memory),
+            disk: told.disk.or(registered.most.disk),
+        };
+        kept = profile.most != told;
+    }
     let config = runix_runner::Config {
         server: options.server,
         token,
@@ -715,6 +729,16 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{} {text}", paint.dim("│"));
     };
+    if let Some(most) = most_text(&profile.most) {
+        say(&format!(
+            "a job gets {most} at most{}",
+            if kept {
+                ", as this machine was registered"
+            } else {
+                ""
+            }
+        ));
+    }
     // What an agent stopped without warning left here: the processes of its jobs,
     // their containers, their folders. Nobody's; a job given again would run beside them.
     let left = runix_executor::leftovers::sweep(options.keep);
@@ -743,6 +767,23 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The limits its owner gives a job, in words: none when a job may use all the machine.
+fn most_text(most: &runix_runner_agent::Most) -> Option<String> {
+    let size = |what: &str, bytes: Option<u64>| {
+        bytes.map(|b| format!("{} of {what}", runix_workflow::units::size_text(b)))
+    };
+    let limits: Vec<String> = [
+        most.cpus
+            .map(|n| format!("{n} CPU{}", if n == 1 { "" } else { "s" })),
+        size("memory", most.memory),
+        size("disk", most.disk),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!limits.is_empty()).then(|| limits.join(", "))
 }
 
 /// `runix agent register`: this machine registered with a server, its identity kept in
@@ -798,8 +839,12 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
                 config.capacity,
                 path.display()
             );
+            if let Some(most) = most_text(&identity.most) {
+                println!("  a job gets {most} at most");
+            }
             println!(
-                "  runix agent run --work {} needs no token now",
+                "  runix agent run --server {} --work {} needs no token now",
+                config.server,
                 work.display()
             );
             ExitCode::SUCCESS

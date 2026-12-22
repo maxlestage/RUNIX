@@ -2797,7 +2797,8 @@ enum PipelineCommand {
         #[arg(long)]
         approve: Vec<String>,
         /// Follow the pipeline until it ends. Exit code: 0 passed (or hybrid), 1 failed,
-        /// 3 waiting for an approval.
+        /// 3 waiting for an approval, 4 the server no longer answers (asked for 5 minutes):
+        /// how it ends is not known here.
         #[arg(long)]
         wait: bool,
     },

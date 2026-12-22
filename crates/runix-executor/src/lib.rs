@@ -399,6 +399,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
         private: options.private.clone(),
         cloned: false,
         most: Most::default(),
+        unlimited: false,
     });
 
     loop {
@@ -784,6 +785,21 @@ fn within(job: &PlannedJob, most: &Most) -> PlannedJob {
 /// Runs one job, its retries included, and returns its result. The caller has already
 /// decided that it should run (dependencies, conditions, machine).
 pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
+    let mut most = single.most;
+    let mut held = within(job, &most);
+    // More CPUs than this Docker has are all it has: it refuses such a container. What a
+    // job asks for itself is not lowered: Docker says why it does not start.
+    if (job.container.is_some() || !job.services.is_empty())
+        && let Some(cpus) = most.cpus
+        && let Some(there) = docker::cpus()
+        && cpus > there
+    {
+        most.cpus = Some(there);
+        let asks = job.resources.as_ref().is_some_and(|r| r.cpu.is_some());
+        if job.container.is_some() && !asks {
+            held = within(job, &most);
+        }
+    }
     let context = RunContext {
         run: single.run,
         dir: single.dir.clone(),
@@ -803,9 +819,10 @@ pub fn run_one(job: &PlannedJob, single: &Single) -> JobResult {
         internal: single.internal.clone(),
         private: single.private.clone(),
         cloned: single.cloned,
-        most: single.most,
+        most,
+        unlimited: job.resources.is_none(),
     };
-    let result = run_job(&within(job, &single.most), &context);
+    let result = run_job(&held, &context);
     (context.emit)(&Event::Finished(Box::new(result.clone())));
     result
 }
@@ -834,7 +851,11 @@ struct RunContext {
     private: Option<View>,
     /// Whether its project was cloned for it ([`Single::cloned`]).
     cloned: bool,
+    /// What each of its services gets at most.
     most: Most,
+    /// Its job sets no `resources` itself: those it has are what the owner of its machine
+    /// gives it at most.
+    unlimited: bool,
 }
 
 impl RunContext {
@@ -1219,8 +1240,9 @@ pub fn plugins() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The processes at once of a job kept apart that asks for no limit of its own: it is
-/// kept from filling the machine, not from building on one of many cores.
+/// The processes at once of a job that asks for no limit of its own, kept apart or held
+/// by the owner of its machine: it is kept from filling the machine, not from building on
+/// one of many cores.
 const PROCESSES_APART: u64 = 16_384;
 
 /// Makes a folder, one only its owner enters when it is `private`; an error when there
@@ -1422,6 +1444,27 @@ fn run_attempt(
             (f, restored)
         });
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
+    // Cut from the network, by a policy of its server (a workflow that asks for it is
+    // refused): a container cannot join its services, and a job on the machine finds
+    // nothing at their address.
+    if !job.services.is_empty()
+        && let Some(network) = job
+            .resources
+            .as_ref()
+            .and_then(|r| r.network)
+            .and_then(runix_workflow::model::Network::cut)
+    {
+        let why = format!("a job with `network: {network}` cannot reach its services");
+        if job.container.is_some() {
+            output.line(Stream::Runix, &why);
+            let _ = runix_sandbox::remove(&workdir);
+            return Attempt::Failed {
+                step: 0,
+                code: None,
+            };
+        }
+        output.line(Stream::Runix, &format!("note: {why}"));
+    }
     // Its services, ready, before its steps; removed when the attempt ends.
     let running_services = if job.services.is_empty() {
         None
@@ -1490,7 +1533,7 @@ fn run_attempt(
                 &context.internal,
             );
             limits.view = view.clone();
-            if resources.is_none() {
+            if resources.is_none() || context.unlimited {
                 limits.processes = Some(PROCESSES_APART);
             }
             let sandbox = runix_sandbox::Sandbox::new(&alone, &limits);
@@ -1660,7 +1703,7 @@ fn run_attempt(
                 let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
                     .and_then(|files| match &container {
-                        Some(c) => c.copy_in(&workdir).map(|()| files),
+                        Some(c) => c.copy_in(&workdir, output).map(|()| files),
                         None => Ok(files),
                     });
                 match copied {
@@ -2143,7 +2186,7 @@ fn debug(
                 }
             }
             match container {
-                Some(c) => c.copy_in(workdir),
+                Some(c) => c.copy_in(workdir, output),
                 None => Ok(()),
             }
         });

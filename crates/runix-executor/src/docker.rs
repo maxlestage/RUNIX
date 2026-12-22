@@ -3,19 +3,20 @@
 //! `checkout` copies the project into the container, each `run` step is a `docker exec`
 //! in `/workspace`, and artifacts are copied out of it. The resources of the job are
 //! enforced by Docker: CPUs, memory (without extra swap), processes, and the network.
-//! Its disk is what the container writes (its writable layer, the workspace included),
-//! measured every [`runix_sandbox::DISK_WATCH`]: beyond the limit, the step that runs
-//! is stopped, and the log says so. Docker is driven through its command line.
+//! Its disk is what the container writes (its writable layer, the workspace included, and
+//! the volumes of its image), measured every [`runix_sandbox::DISK_WATCH`]: beyond the
+//! limit, the step that runs is stopped, with its container when nothing else stops it,
+//! and the log says so. Docker is driven through its command line.
 //!
 //! What a job runs in a container, or as a service, is held whatever the daemon gives by
 //! default: only the capabilities that installing and serving something need
 //! ([`CAPABILITIES`]), none to gain. And two jobs never reach each other: their
 //! containers are on a network where none speaks to another ([`NETWORK`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use runix_workflow::model::{Network, Resources};
@@ -57,6 +58,9 @@ const NETWORK: &str = "runix-jobs";
 const BETWEEN: &str = "com.docker.network.bridge.enable_icc";
 const MTU: &str = "com.docker.network.driver.mtu";
 
+/// The largest packet of a network of Docker told nothing.
+const USUAL_MTU: u32 = 1500;
+
 /// The `docker run` options that hold any container of a job, its services included.
 pub(crate) fn held(processes: &str) -> Vec<String> {
     let mut args = vec![
@@ -86,10 +90,82 @@ fn option(network: &str, name: &str) -> Option<String> {
     out.status.success().then_some(value)
 }
 
-/// Makes [`NETWORK`] unless it is there; an error when it does not hold.
-fn network() -> Result<(), String> {
+/// How the network containers are on when none is named is set in this Docker, by who
+/// administers its daemon: the networks made here are as it is.
+pub(crate) struct Usual {
+    /// Its largest packet, when it is not that of a network told nothing: the way out
+    /// takes no larger one.
+    mtu: Option<u32>,
+    ipv6: bool,
+}
+
+impl Usual {
+    /// Read from Docker.
+    pub(crate) fn read() -> Usual {
+        Usual::of("bridge")
+    }
+
+    fn of(network: &str) -> Usual {
+        let ipv6 = docker()
+            .args(["network", "inspect", "--format", "{{.EnableIPv6}}", network])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
+        Usual {
+            // The usual 1500 is not said again: that would win over what is set for the
+            // networks made later (`default-network-opts`).
+            mtu: option(network, MTU)
+                .and_then(|m| m.parse().ok())
+                .filter(|m| *m != USUAL_MTU),
+            ipv6,
+        }
+    }
+}
+
+/// Makes the network `name`, for the containers of jobs or for services, as the usual one
+/// is. A Docker that cannot give IPv6 to a new network makes it without: the note
+/// returned says so.
+pub(crate) fn make_network(
+    name: &str,
+    options: &[String],
+    usual: &Usual,
+) -> Result<Option<String>, String> {
+    let create = |ipv6: bool| {
+        let mut create = docker();
+        create.args(["network", "create"]).args(options);
+        if let Some(mtu) = usual.mtu {
+            create.args(["--opt", &format!("{MTU}={mtu}")]);
+        }
+        if ipv6 {
+            create.arg("--ipv6");
+        }
+        let created = create
+            .arg(name)
+            .output()
+            .map_err(|e| format!("the docker command is missing ({e})"))?;
+        if created.status.success() {
+            Ok(())
+        } else {
+            Err(reason(&created))
+        }
+    };
+    if !usual.ipv6 {
+        return create(false).map(|()| None);
+    }
+    match create(true) {
+        Ok(()) => Ok(None),
+        Err(why) => create(false).map(|()| {
+            Some(format!(
+                "no IPv6 in the network `{name}`, this Docker cannot make it with: {why}"
+            ))
+        }),
+    }
+}
+
+/// Makes [`NETWORK`] unless it is there, with what is to be said of it; an error when it
+/// does not hold.
+fn network() -> Result<Option<String>, String> {
     let there = || match option(NETWORK, BETWEEN).as_deref() {
-        Some("false") => Some(Ok(())),
+        Some("false") => Some(Ok(None)),
         Some(_) => Some(Err(format!(
             "the network `{NETWORK}` of this Docker lets its containers speak to each other"
         ))),
@@ -98,21 +174,14 @@ fn network() -> Result<(), String> {
     if let Some(known) = there() {
         return known;
     }
-    let mut create = docker();
-    create
-        .args(["network", "create", "--label", "runix=jobs"])
-        .args(["--opt", &format!("{BETWEEN}=false")]);
-    // As large a packet as on the usual network of this Docker: its daemon may have been
-    // told that the way out takes no larger one.
-    if let Some(mtu) = option("bridge", MTU).filter(|m| m.parse::<u32>().is_ok()) {
-        create.args(["--opt", &format!("{MTU}={mtu}")]);
-    }
-    let created = create.arg(NETWORK).output().map_err(|e| e.to_string())?;
-    if created.status.success() {
-        return Ok(());
-    }
-    // Another job made it meanwhile.
-    there().unwrap_or_else(|| Err(reason(&created)))
+    let options = [
+        "--label".to_owned(),
+        "runix=jobs".to_owned(),
+        "--opt".to_owned(),
+        format!("{BETWEEN}=false"),
+    ];
+    // Not made: another job made it meanwhile.
+    make_network(NETWORK, &options, &Usual::read()).or_else(|why| there().unwrap_or(Err(why)))
 }
 
 pub(crate) fn docker() -> Command {
@@ -145,6 +214,21 @@ pub fn available() -> Result<(), String> {
             reason(&output)
         ))
     }
+}
+
+/// The CPUs this Docker has, asked once: it refuses a container more of them, and its
+/// machine is not always the one of the agent. None when it does not say.
+pub(crate) fn cpus() -> Option<u32> {
+    static CPUS: OnceLock<u32> = OnceLock::new();
+    if let Some(cpus) = CPUS.get() {
+        return Some(*cpus);
+    }
+    let out = docker()
+        .args(["info", "--format", "{{.NCPU}}"])
+        .output()
+        .ok()?;
+    let cpus = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (cpus > 0).then(|| *CPUS.get_or_init(|| cpus))
 }
 
 /// The `docker run` options for so many CPUs and so much memory.
@@ -220,9 +304,54 @@ pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
 /// A running container, removed when dropped.
 pub(crate) struct Container {
     pub(crate) name: String,
+    /// The user and the group of its image, when it is not root (`1000:1000`).
+    user: Option<String>,
     disk: Option<DiskWatch>,
     /// With `network: restricted`: its way out to the hosts it may reach.
     egress: Mutex<Option<runix_sandbox::egress::Proxy>>,
+}
+
+/// The user and the group the steps of a container run as, when its image names a user
+/// that is not root.
+fn user_of(name: &str) -> Option<String> {
+    let out = docker()
+        .args(["inspect", "--format", "{{.Config.User}}", name])
+        .output()
+        .ok()?;
+    if String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+        return None;
+    }
+    let out = docker()
+        .args(["exec", name, "sh", "-c", "echo $(id -u):$(id -g)"])
+        .output()
+        .ok()?;
+    let user = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let (uid, gid) = user.split_once(':')?;
+    let known = uid.parse::<u32>().is_ok_and(|uid| uid != 0) && gid.parse::<u32>().is_ok();
+    known.then_some(user)
+}
+
+/// Gives the workspace to `user`: Docker makes it, and copies into it, as root. A link is
+/// given itself, never what it leads to.
+fn give_workspace(name: &str, user: Option<&str>, output: &Output) {
+    let Some(user) = user else {
+        return;
+    };
+    let given = docker()
+        .args(["exec", "--user", "0", name])
+        .args(["chown", "-Rh", user, WORKSPACE])
+        .output();
+    let why = match given {
+        Ok(given) if given.status.success() => return,
+        Ok(given) => reason(&given),
+        Err(e) => e.to_string(),
+    };
+    output.line(
+        Stream::Runix,
+        &format!(
+            "note: the workspace stays that of root, not of the user {user} of the image: {why}"
+        ),
+    );
 }
 
 /// The entrypoint of a container of a job: it waits for the steps.
@@ -267,11 +396,64 @@ fn listen_in(_: u32) -> Result<std::net::TcpListener, String> {
 struct DiskWatch {
     limit: u64,
     stop: Arc<AtomicBool>,
-    /// A step runs.
-    running: Arc<AtomicBool>,
-    kills: Arc<AtomicU64>,
-    seen: AtomicU64,
+    /// The step that runs, by its number; 0: none.
+    now: Arc<AtomicU64>,
+    /// The number of the last step begun.
+    last: AtomicU64,
+    stopped: Arc<Mutex<Stopped>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What was stopped in a container beyond its disk. Held while something is stopped: the
+/// end of a step then waits to know why it ended.
+#[derive(Default)]
+struct Stopped {
+    /// The last step whose processes were killed, by its number.
+    step: u64,
+    /// The container itself was.
+    container: bool,
+}
+
+/// The volumes of a container, those its image declares: what is written there is not in
+/// its writable layer.
+#[derive(Default)]
+struct Volumes {
+    /// Where they are on this machine, and what each held at first (from the image).
+    counted: Vec<(PathBuf, u64)>,
+    /// Those this agent cannot read, by their place in the container.
+    unread: Vec<String>,
+}
+
+impl Volumes {
+    fn of(name: &str) -> Volumes {
+        const EACH: &str = r#"{{range .Mounts}}{{if eq .Type "volume"}}{{.Source}}{{"\t"}}{{.Destination}}{{"\n"}}{{end}}{{end}}"#;
+        let mut volumes = Volumes::default();
+        let Ok(out) = docker().args(["inspect", "--format", EACH, name]).output() else {
+            return volumes;
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((source, place)) = line.split_once('\t') else {
+                continue;
+            };
+            // Elsewhere (Docker on another machine), or root's when the agent is not.
+            if std::fs::read_dir(source).is_ok() {
+                let source = PathBuf::from(source);
+                let first = runix_sandbox::taken(&source);
+                volumes.counted.push((source, first));
+            } else {
+                volumes.unread.push(place.to_owned());
+            }
+        }
+        volumes
+    }
+
+    /// The bytes written there since.
+    fn written(&self) -> u64 {
+        self.counted
+            .iter()
+            .map(|(source, first)| runix_sandbox::taken(source).saturating_sub(*first))
+            .sum()
+    }
 }
 
 /// The bytes a container wrote: its writable layer.
@@ -291,18 +473,35 @@ pub fn written(name: &str) -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+/// Kills what runs in a container but its first process, which waits for the steps, as
+/// its root; whether it could be: an image, or a step, may leave no `sh` there.
+fn kill_inside(name: &str) -> bool {
+    docker()
+        .args(["exec", "--user", "0", name, "sh", "-c", "kill -9 -1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Kills a container, with all that runs in it.
+fn kill(name: &str) -> bool {
+    docker()
+        .args(["kill", name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 impl DiskWatch {
-    fn start(name: &str, limit: u64) -> DiskWatch {
+    fn start(name: &str, limit: u64, volumes: Volumes) -> DiskWatch {
         let stop = Arc::new(AtomicBool::new(false));
-        let running = Arc::new(AtomicBool::new(false));
-        let kills = Arc::new(AtomicU64::new(0));
+        let now = Arc::new(AtomicU64::new(0));
+        let stopped = Arc::new(Mutex::new(Stopped::default()));
         let thread = {
-            let (stop, running, kills, name) = (
-                stop.clone(),
-                running.clone(),
-                kills.clone(),
-                name.to_owned(),
-            );
+            let (stop, now, stopped, name) =
+                (stop.clone(), now.clone(), stopped.clone(), name.to_owned());
             std::thread::Builder::new()
                 .name("runix-container-disk".into())
                 .spawn(move || {
@@ -314,20 +513,38 @@ impl DiskWatch {
                             continue;
                         }
                         waited = Duration::ZERO;
-                        if !running.load(Ordering::SeqCst)
-                            || written(&name).is_none_or(|bytes| bytes <= limit)
-                        {
+                        let step = now.load(Ordering::SeqCst);
+                        if step == 0 || written(&name).unwrap_or(0) + volumes.written() <= limit {
                             continue;
                         }
-                        // Counted first: the step is seen to end once stopped. Every
-                        // process of the container but its first (which waits for the
-                        // steps) is stopped.
-                        kills.fetch_add(1, Ordering::SeqCst);
-                        let _ = docker()
-                            .args(["exec", &name, "sh", "-c", "kill -9 -1"])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
+                        let Ok(mut stopped) = stopped.lock() else {
+                            return;
+                        };
+                        let runs = || now.load(Ordering::SeqCst) == step;
+                        if !runs() {
+                            continue;
+                        }
+                        // Its processes first: the steps that run after a failure still
+                        // have their container. Then the container, when this cannot be
+                        // done, or did not end the step.
+                        if stopped.step != step {
+                            if kill_inside(&name) {
+                                stopped.step = step;
+                                continue;
+                            }
+                            // Nothing to kill, perhaps: it was ending.
+                            for _ in 0..20 {
+                                if !runs() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        if runs() && kill(&name) {
+                            stopped.step = step;
+                            stopped.container = true;
+                            return;
+                        }
                     }
                 })
                 .ok()
@@ -335,10 +552,54 @@ impl DiskWatch {
         DiskWatch {
             limit,
             stop,
-            running,
-            kills,
-            seen: AtomicU64::new(0),
+            now,
+            last: AtomicU64::new(0),
+            stopped,
             thread,
+        }
+    }
+
+    /// A step begins; false when its container was killed.
+    fn begin(&self) -> bool {
+        if self.stopped.lock().is_ok_and(|s| s.container) {
+            return false;
+        }
+        let step = self.last.fetch_add(1, Ordering::SeqCst) + 1;
+        self.now.store(step, Ordering::SeqCst);
+        true
+    }
+
+    /// The step ended as `end`: how it did, once what was stopped is known, and said.
+    fn end(&self, end: End, output: &Output) -> End {
+        self.now.store(0, Ordering::SeqCst);
+        let Ok(stopped) = self.stopped.lock() else {
+            return end;
+        };
+        if stopped.step != self.last.load(Ordering::SeqCst) {
+            return end;
+        }
+        let may = format!("the job may write {} in it", size(self.limit));
+        match (end, stopped.container) {
+            (end, true) => {
+                output.line(
+                    Stream::Runix,
+                    &format!("container: killed for lack of disk ({may})"),
+                );
+                // Killed as it ended well: the job has no container any more.
+                match end {
+                    End::Exited(0) => End::Exited(137),
+                    end => end,
+                }
+            }
+            // It had ended: only what it left running was killed.
+            (End::Exited(0), false) => End::Exited(0),
+            (end, false) => {
+                output.line(
+                    Stream::Runix,
+                    &format!("container: stopped for lack of disk ({may})"),
+                );
+                end
+            }
         }
     }
 }
@@ -370,7 +631,10 @@ impl Container {
         // Its own network when it has one: out of the reach of the other jobs.
         if !args.iter().any(|a| a == "--network") {
             match network() {
-                Ok(()) => {
+                Ok(note) => {
+                    if let Some(note) = note {
+                        output.line(Stream::Runix, &format!("note: {note}"));
+                    }
                     run.args(["run", "--network", NETWORK]);
                 }
                 Err(e) => {
@@ -384,7 +648,10 @@ impl Container {
         } else {
             run.arg("run");
         }
+        // What a step writes to its first process is read by nobody: not kept either, on
+        // the disk of the machine (its steps are heard through `docker exec`).
         run.args(["--detach", "--name", name, "--label", "runix=job"])
+            .args(["--log-driver", "none"])
             .args(held(PIDS_LIMIT))
             .args(crate::leftovers::labels())
             .args(["--workdir", WORKSPACE])
@@ -413,16 +680,33 @@ impl Container {
             .and_then(|r| r.disk.as_deref())
             .and_then(|d| parse_size(d).ok())
             .map(|limit| {
+                let volumes = Volumes::of(name);
                 output.line(
                     Stream::Runix,
                     &format!(
-                        "disk {}: what the container writes, measured every {} s",
+                        "disk {}: what the container writes{}, measured every {} s",
                         size(limit),
+                        if volumes.counted.is_empty() {
+                            ""
+                        } else {
+                            " (its volumes included)"
+                        },
                         runix_sandbox::DISK_WATCH.as_secs()
                     ),
                 );
-                DiskWatch::start(name, limit)
+                if !volumes.unread.is_empty() {
+                    output.line(
+                        Stream::Runix,
+                        &format!(
+                            "note: what it writes in the volumes of its image is not counted, this agent cannot read them: {}",
+                            volumes.unread.join(", ")
+                        ),
+                    );
+                }
+                DiskWatch::start(name, limit, volumes)
             });
+        let user = user_of(name);
+        give_workspace(name, user.as_deref(), output);
         let hosts = resources
             .filter(|r| r.network == Some(Network::Restricted))
             .and_then(|r| r.hosts.as_ref())
@@ -455,6 +739,7 @@ impl Container {
         });
         Ok(Container {
             name: name.to_owned(),
+            user,
             disk,
             egress: Mutex::new(egress),
         })
@@ -493,6 +778,9 @@ impl Container {
         output: &Output,
         input: Option<&process::Input>,
     ) -> End {
+        if self.disk.as_ref().is_some_and(|disk| !disk.begin()) {
+            return End::Error("the container of the job was killed for lack of disk".into());
+        }
         let mut exec = docker();
         exec.args(["exec", "--workdir", WORKSPACE]);
         if input.is_some() {
@@ -511,9 +799,6 @@ impl Container {
             exec.env(key, value);
         }
         exec.args([&self.name, shell, "-c", command]);
-        if let Some(disk) = &self.disk {
-            disk.running.store(true, Ordering::SeqCst);
-        }
         let end = match input {
             Some(input) => process::run_command_fed(exec, deadline, output, input),
             None => process::run_command(exec, deadline, output),
@@ -525,35 +810,25 @@ impl Container {
                 output.line(Stream::Runix, &line);
             }
         }
-        if let Some(disk) = &self.disk {
-            disk.running.store(false, Ordering::SeqCst);
-            let kills = disk.kills.load(Ordering::SeqCst);
-            if kills > disk.seen.swap(kills, Ordering::SeqCst) {
-                output.line(
-                    Stream::Runix,
-                    &format!(
-                        "container: stopped for lack of disk (the job may write {} in it)",
-                        size(disk.limit)
-                    ),
-                );
-            }
+        match &self.disk {
+            Some(disk) => disk.end(end, output),
+            None => end,
         }
-        end
     }
 
-    /// Copies the content of `dir` into the workspace.
-    pub(crate) fn copy_in(&self, dir: &Path) -> Result<(), String> {
-        let output = docker()
+    /// Copies the content of `dir` into the workspace, given to the user of the image.
+    pub(crate) fn copy_in(&self, dir: &Path, output: &Output) -> Result<(), String> {
+        let copied = docker()
             .arg("cp")
             .arg(format!("{}/.", dir.display()))
             .arg(format!("{}:{WORKSPACE}", self.name))
             .output()
             .map_err(|e| e.to_string())?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(reason(&output))
+        if !copied.status.success() {
+            return Err(reason(&copied));
         }
+        give_workspace(&self.name, self.user.as_deref(), output);
+        Ok(())
     }
 
     /// Copies `relative` (a path of the workspace) to `target`.
@@ -598,6 +873,79 @@ impl Drop for Container {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A network of Docker, removed when the test ends.
+    struct Made(String);
+
+    impl Made {
+        fn named(what: &str) -> Made {
+            Made(format!("runix-test-{what}-{}", std::process::id()))
+        }
+
+        fn inspect(&self, format: &str) -> String {
+            let out = docker()
+                .args(["network", "inspect", "--format", format, &self.0])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", reason(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+    }
+
+    impl Drop for Made {
+        fn drop(&mut self) {
+            let _ = docker().args(["network", "rm", &self.0]).output();
+        }
+    }
+
+    /// With the real Docker: networks set as an administrator sets the usual one, and
+    /// those made on their model.
+    #[test]
+    fn a_network_is_made_as_the_usual_one_is() {
+        if let Err(e) = available() {
+            eprintln!("skipped: Docker: {e}");
+            return;
+        }
+        let label = ["--label".to_owned(), "runix=test".to_owned()];
+        // The usual size of a packet is not said, a smaller one is.
+        for (what, mtu, said) in [("small", 1400, "1400"), ("same", 1500, "")] {
+            let usual = Made::named(&format!("usual-{what}"));
+            let set = Usual {
+                mtu: Some(mtu),
+                ipv6: false,
+            };
+            assert_eq!(make_network(&usual.0, &label, &set), Ok(None));
+            let made = Made::named(what);
+            assert_eq!(
+                make_network(&made.0, &label, &Usual::of(&usual.0)),
+                Ok(None)
+            );
+            assert_eq!(option(&made.0, MTU).as_deref(), Some(said));
+            assert_eq!(made.inspect("{{index .Labels \"runix\"}}"), "test");
+        }
+        // With IPv6 when the usual one has it; without, and said, where Docker cannot.
+        let made = Made::named("six");
+        let six = Usual {
+            mtu: Some(1400),
+            ipv6: true,
+        };
+        let note = make_network(&made.0, &label, &six).unwrap();
+        assert_eq!(option(&made.0, MTU).as_deref(), Some("1400"));
+        match note {
+            None => {
+                assert_eq!(made.inspect("{{.EnableIPv6}}"), "true");
+                assert!(Usual::of(&made.0).ipv6);
+            }
+            Some(note) => {
+                assert_eq!(made.inspect("{{.EnableIPv6}}"), "false");
+                assert!(note.starts_with("no IPv6 in the network `runix-test-six-"));
+                eprintln!("{note}");
+            }
+        }
+        // One that is there already is not made again, with a reason.
+        let why = make_network(&made.0, &label, &six).unwrap_err();
+        assert!(why.contains("already exists"), "{why}");
+    }
 
     #[test]
     fn resources_become_docker_options() {

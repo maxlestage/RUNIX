@@ -481,6 +481,16 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     .to_owned(),
             );
         }
+        // Its services are on a network, and its own is cut: a container cannot join
+        // theirs, and what they publish on the machine is out of its reach.
+        if !job.services.is_empty()
+            && let Some(network) = job.resources.as_ref().and_then(|r| r.network)
+            && let Some(network) = network.cut()
+        {
+            say(format!(
+                "services: a job with `network: {network}` cannot reach them (leave out its `network`, or its `services`)"
+            ));
+        }
         for (name, service) in &job.services {
             let mut say = |m: String| say(format!("service `{name}`: {m}"));
             if name.is_empty()
@@ -973,6 +983,37 @@ mod services {
         assert_eq!(db.timeout, crate::plan::SERVICE_TIMEOUT);
         assert_eq!(services[1].timeout, 120);
         assert!(services[1].ready.is_none());
+    }
+
+    #[test]
+    fn a_job_cut_from_the_network_has_no_services() {
+        let said = "job `test`: services: a job with `network: ";
+        for container in ["", "    container: alpine:3\n"] {
+            for (network, refused) in [
+                ("none", true),
+                ("restricted\n      hosts: { allow: [example.org] }", true),
+                ("full", false),
+            ] {
+                let text = OK.replace(
+                    "    services:\n",
+                    &format!(
+                        "{container}    resources:\n      network: {network}\n    services:\n"
+                    ),
+                );
+                match crate::parse(&text) {
+                    Ok(_) => assert!(!refused, "{text}"),
+                    Err(e) => {
+                        let e = e.to_string();
+                        assert!(refused && e.contains(said), "{e}");
+                    }
+                }
+            }
+        }
+        // Without services, cut as it asks.
+        crate::parse(
+            "jobs:\n  a:\n    runner: linux\n    resources: { network: none }\n    steps: [{ run: 'true' }]\n",
+        )
+        .unwrap();
     }
 
     #[test]

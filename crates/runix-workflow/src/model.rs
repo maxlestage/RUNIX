@@ -503,6 +503,18 @@ pub enum Network {
     Full,
 }
 
+impl Network {
+    /// As a workflow names it, when it cuts a job from its machine: such a job reaches no
+    /// service either.
+    pub fn cut(self) -> Option<&'static str> {
+        match self {
+            Network::None => Some("none"),
+            Network::Restricted => Some("restricted"),
+            Network::Full => None,
+        }
+    }
+}
+
 /// Runs a failed job again, for the reasons listed.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

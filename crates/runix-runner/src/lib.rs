@@ -1075,6 +1075,10 @@ pub struct Identity {
     /// When it got its secret (seconds since 1970): renewed once `renew_every` went by.
     #[serde(default)]
     pub since: u64,
+    /// The most its owner gives a job, as it registered: what `runix agent run` holds its
+    /// jobs to when it is resumed without a token, nor these limits.
+    #[serde(default, skip_serializing_if = "runix_executor::Most::is_all")]
+    pub most: runix_executor::Most,
 }
 
 /// The file of the identity of an agent, in its working folder.
@@ -1133,6 +1137,7 @@ pub fn register_kept(config: &Config, profile: &Profile, path: &Path) -> Result<
         registered_as: Identity::fingerprint(&register),
         renew_every: registered.renew_every,
         since: protocol::now_millis() / 1000,
+        most: profile.most,
     };
     identity
         .save(path)
@@ -1249,6 +1254,10 @@ fn serve_agent(
             registered_as: fingerprint.clone(),
             renew_every: registered.renew_every,
             since: protocol::now_millis() / 1000,
+            // Without a token, those of its registration stay.
+            most: Identity::load(path)
+                .filter(|_| config.token.is_empty())
+                .map_or(profile.most, |kept| kept.most),
         };
         match kept.save(path) {
             Ok(()) => true,
@@ -2340,6 +2349,10 @@ mod identity_tests {
             registered_as: same,
             renew_every: 86_400,
             since: 1_700_000_000,
+            most: runix_executor::Most {
+                memory: Some(1 << 30),
+                ..Default::default()
+            },
         };
         let path = dir.join(IDENTITY);
         identity.save(&path).unwrap();

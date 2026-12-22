@@ -1,0 +1,511 @@
+//! What holds a job in a container, and what the owner of a machine gives a job, where
+//! they meet what images and Docker are: volumes, no `sh`, a user that is not root,
+//! fewer CPUs than given. With the real Docker; skipped, with a message, where it does
+//! not run.
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runix_executor::{
+    Event, JobResult, Most, Options, Single, Status, Stream, docker, run, run_one,
+};
+use runix_workflow::model::{Network, Resources};
+use runix_workflow::{Context, Plan, parse, plan};
+
+const IMAGE: &str = "alpine:3";
+
+fn docker_runs() -> bool {
+    match docker::available() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("skipped: Docker: {e}");
+            false
+        }
+    }
+}
+
+/// The folder of a test, removed when it ends.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let dir = std::env::temp_dir().join(format!("runix-boxes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An image made for a test, removed when it ends.
+struct Image(String);
+
+impl Image {
+    fn build(name: &str, dockerfile: &str) -> Image {
+        let context = Folder::new(&format!("image-{name}"));
+        std::fs::write(context.0.join("Dockerfile"), dockerfile).unwrap();
+        let image = Image(format!("runix-test-{name}:{}", std::process::id()));
+        let out = Command::new("docker")
+            .args(["build", "--quiet", "--tag", &image.0])
+            .arg(&context.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        image
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["image", "rm", "--force", &self.0])
+            .output();
+    }
+}
+
+type Lines = Arc<Mutex<Vec<String>>>;
+type OnEvent = Arc<dyn Fn(&Event) + Send + Sync>;
+
+/// Where the lines of a run go, what RUNIX says marked; `seen` is told each one.
+fn sink(seen: impl Fn(&str) + Send + Sync + 'static) -> (Lines, OnEvent) {
+    let lines = Lines::default();
+    let to = lines.clone();
+    let on_event = move |event: &Event| {
+        if let Event::Line { stream, text, .. } = event {
+            let mark = if *stream == Stream::Runix {
+                "runix: "
+            } else {
+                ""
+            };
+            seen(text);
+            to.lock().unwrap().push(format!("{mark}{text}"));
+        }
+    };
+    (lines, Arc::new(on_event))
+}
+
+fn planned(workflow: &str) -> Plan {
+    plan(&parse(workflow).unwrap(), &Context::default())
+}
+
+/// The only job of `plan`, as a local run runs it.
+fn alone(dir: &Path, plan: &Plan) -> (JobResult, Vec<String>) {
+    let (lines, on_event) = sink(|_| {});
+    let mut options = Options::new(dir);
+    options.on_event = on_event;
+    let report = run(plan, &options).unwrap();
+    let lines = lines.lock().unwrap().clone();
+    (report.jobs[0].clone(), lines)
+}
+
+/// The only job of `workflow`, as an agent whose owner gives `most` runs it.
+fn given(dir: &Path, workflow: &str, most: Most) -> (JobResult, Vec<String>) {
+    let (lines, on_event) = sink(|_| {});
+    let single = Single {
+        run: 1,
+        pipeline: "boxes".into(),
+        project: dir.to_path_buf(),
+        dir: dir.to_path_buf(),
+        keep: false,
+        on_event,
+        secrets: Vec::new(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cache: None,
+        source: None,
+        peers: Vec::new(),
+        input: None,
+        internal: Vec::new(),
+        private: None,
+        cloned: false,
+        most,
+    };
+    let result = run_one(&planned(workflow).jobs[0], &single);
+    let lines = lines.lock().unwrap().clone();
+    (result, lines)
+}
+
+fn said(lines: &[String], what: &str) -> bool {
+    lines.iter().any(|l| l == what)
+}
+
+fn begins(lines: &[String], what: &str) -> bool {
+    lines.iter().any(|l| l.starts_with(what))
+}
+
+#[test]
+fn what_a_job_writes_in_the_volumes_of_its_image_is_counted() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("volumes");
+    // What the image itself puts in its volume is not what the job writes.
+    let image = Image::build(
+        "volume",
+        &format!(
+            "FROM {IMAGE}\nRUN mkdir /data && head -c 25000000 /dev/urandom > /data/own\nVOLUME /data\n"
+        ),
+    );
+    let (result, lines) = alone(
+        &dir.0,
+        &planned(&format!(
+            r#"jobs:
+  volumes:
+    runner: linux
+    container: {}
+    resources: {{ disk: 20MB }}
+    steps:
+      - run: head -c 2000000 /dev/zero > /data/small && sleep 3 && echo within
+      - run: head -c 50000000 /dev/zero > /data/big && sleep 8 && echo beyond
+"#,
+            image.0
+        )),
+    );
+    assert!(said(&lines, "within"), "{lines:#?}");
+    // An agent that is not root does not read them, and says so.
+    if said(
+        &lines,
+        "runix: note: what it writes in the volumes of its image is not counted, this agent cannot read them: /data",
+    ) {
+        assert_eq!(result.status, Status::Passed, "{lines:#?}");
+        return;
+    }
+    assert!(
+        said(
+            &lines,
+            "runix: disk 20 MB: what the container writes (its volumes included), measured every 1 s"
+        ),
+        "{lines:#?}"
+    );
+    assert!(!said(&lines, "beyond"), "{lines:#?}");
+    assert!(
+        said(
+            &lines,
+            "runix: container: stopped for lack of disk (the job may write 20 MB in it)"
+        ),
+        "{lines:#?}"
+    );
+    assert!(
+        matches!(result.status, Status::Failed { step: 2, .. }),
+        "{lines:#?}"
+    );
+}
+
+/// The step that takes `sh` away, or puts there one that does nothing, is not beyond the
+/// limit for long: its container is killed, the log says only that, and what the job made
+/// is still copied out of it.
+#[test]
+fn a_container_whose_shell_is_gone_is_killed_beyond_its_disk() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("shell");
+    for shell in [
+        "rm /bin/sh",
+        "rm /bin/sh && printf '#!/bin/true\\n' > /bin/sh && chmod +x /bin/sh",
+    ] {
+        let started = Instant::now();
+        let (result, lines) = alone(
+            &dir.0,
+            &planned(&format!(
+                r#"jobs:
+  shell-less:
+    runner: linux
+    container: {IMAGE}
+    resources: {{ disk: 10MB }}
+    steps:
+      - run: |
+          echo made > made; {shell}
+          head -c 40000000 /dev/zero > big; sleep 60; echo beyond
+      - run: echo after
+        when: always
+      - artifact: {{ upload: made, name: made, when: always }}
+"#
+            )),
+        );
+        assert!(started.elapsed() < Duration::from_secs(40), "{lines:#?}");
+        assert!(
+            matches!(result.status, Status::Failed { step: 1, .. }),
+            "{lines:#?}"
+        );
+        assert!(
+            said(
+                &lines,
+                "runix: container: killed for lack of disk (the job may write 10 MB in it)"
+            ),
+            "{lines:#?}"
+        );
+        for not in ["beyond", "after", "runix: container: stopped"] {
+            assert!(!begins(&lines, not), "{not}: {lines:#?}");
+        }
+        assert!(
+            said(
+                &lines,
+                "runix: cannot start: the container of the job was killed for lack of disk"
+            ),
+            "{lines:#?}"
+        );
+        assert_eq!(result.artifacts.len(), 1, "{lines:#?}");
+    }
+}
+
+/// A step that runs after the failure still has its container, to clean or to say why,
+/// though it is still beyond its disk.
+#[test]
+fn a_step_after_the_failure_still_has_its_container() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("after");
+    let (result, lines) = alone(
+        &dir.0,
+        &planned(&format!(
+            r#"jobs:
+  after:
+    runner: linux
+    container: {IMAGE}
+    resources: {{ disk: 10MB }}
+    steps:
+      - run: head -c 40000000 /dev/zero > big; sleep 60; echo beyond
+      - run: rm big && sleep 3 && echo cleaned
+        when: failure
+"#
+        )),
+    );
+    assert!(
+        matches!(result.status, Status::Failed { step: 1, .. }),
+        "{lines:#?}"
+    );
+    assert!(said(&lines, "cleaned"), "{lines:#?}");
+    assert!(!said(&lines, "beyond"), "{lines:#?}");
+}
+
+#[test]
+fn what_a_container_says_is_not_kept_on_the_machine() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("logs");
+    let name = Arc::new(Mutex::new(String::new()));
+    let kept = Arc::new(Mutex::new(String::new()));
+    let (lines, on_event) = {
+        let kept = kept.clone();
+        sink(move |line| {
+            // `container NAME started from IMAGE`.
+            let words: Vec<&str> = line.split(' ').collect();
+            if let ["container", container, "started", ..] = words[..] {
+                *name.lock().unwrap() = container.to_owned();
+            }
+            if line == "wrote" {
+                let out = Command::new("docker")
+                    .args(["inspect", "--format"])
+                    .arg("{{.HostConfig.LogConfig.Type}} [{{.LogPath}}]")
+                    .arg(&*name.lock().unwrap())
+                    .output()
+                    .unwrap();
+                *kept.lock().unwrap() = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            }
+        })
+    };
+    let mut options = Options::new(&dir.0);
+    options.on_event = on_event;
+    let report = run(
+        &planned(&format!(
+            "jobs:\n  talks:\n    runner: linux\n    container: {IMAGE}\n    steps:\n      - run: head -c 3000000 /dev/zero | tr '\\0' 'x' > /proc/1/fd/1; echo wrote; sleep 2; echo heard\n"
+        )),
+        &options,
+    )
+    .unwrap();
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(report.jobs[0].status, Status::Passed, "{lines:#?}");
+    assert!(said(&lines, "heard"), "{lines:#?}");
+    assert_eq!(*kept.lock().unwrap(), "none []");
+}
+
+#[test]
+fn the_user_of_an_image_writes_in_the_workspace() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("user");
+    std::fs::create_dir(dir.0.join("src")).unwrap();
+    std::fs::write(dir.0.join("src/main"), "one\n").unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", dir.0.join("src/link")).unwrap();
+    let image = Image::build(
+        "user",
+        &format!("FROM {IMAGE}\nRUN adduser -D -u 1234 dev\nUSER dev\n"),
+    );
+    let (result, lines) = alone(
+        &dir.0,
+        &planned(&format!(
+            r#"jobs:
+  user:
+    runner: linux
+    container: {}
+    steps:
+      - run: touch before && echo "as $(id -un)"
+      - checkout
+      - run: echo two >> src/main && mkdir -p out/deep && cp src/main out/deep/app && echo built
+      - checkout
+      - run: echo three >> src/main && echo "again"; stat -c '%U' /etc/passwd
+      - artifact: {{ upload: out, name: out }}
+"#,
+            image.0
+        )),
+    );
+    assert_eq!(result.status, Status::Passed, "{lines:#?}");
+    for line in ["as dev", "built", "again"] {
+        assert!(said(&lines, line), "{line}: {lines:#?}");
+    }
+    // What a link of the project leads to is not given with it.
+    assert_eq!(lines.iter().filter(|l| *l == "root").count(), 1);
+    assert!(!begins(&lines, "runix: note"), "{lines:#?}");
+    assert_eq!(
+        std::fs::read_to_string(result.artifacts[0].dir.join("deep/app")).unwrap(),
+        "one\ntwo\n"
+    );
+}
+
+#[test]
+fn more_cpus_than_docker_has_are_all_it_has() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("cpus");
+    let out = Command::new("docker")
+        .args(["info", "--format", "{{.NCPU}}"])
+        .output()
+        .unwrap();
+    let there = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let most = Most {
+        cpus: Some(5000),
+        ..Most::default()
+    };
+    let services = "    services:\n      cache:\n        image: redis:7-alpine\n        ports: [6379]\n        ready: redis-cli ping\n";
+    let steps = "    steps:\n      - run: echo ran\n";
+    let container = format!("    container: {IMAGE}\n");
+    for (container, services) in [(container.as_str(), services), ("", services)] {
+        let (result, lines) = given(
+            &dir.0,
+            &format!("jobs:\n  many:\n    runner: linux\n{container}{services}{steps}"),
+            most,
+        );
+        assert_eq!(result.status, Status::Passed, "{lines:#?}");
+        assert!(said(&lines, "ran"), "{lines:#?}");
+        if !container.is_empty() {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.ends_with(&format!("started from {IMAGE} · --cpus {there}"))),
+                "{lines:#?}"
+            );
+        }
+    }
+    // What the job asks for itself is not lowered in silence.
+    let (result, lines) = given(
+        &dir.0,
+        &format!(
+            "jobs:\n  asks:\n    runner: linux\n{container}    resources: {{ cpu: 4000 }}\n{steps}"
+        ),
+        most,
+    );
+    assert_eq!(
+        result.status,
+        Status::Failed {
+            step: 0,
+            code: None
+        },
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l
+            .starts_with(&format!("runix: cannot start a container of {IMAGE}: "))
+            && l.contains(&format!("only {there} CPUs available"))),
+        "{lines:#?}"
+    );
+}
+
+/// The options of the owner of a machine hold the memory of a job that sets no
+/// `resources`, not its processes to fewer than without them.
+#[test]
+fn a_job_without_resources_keeps_its_processes_whatever_its_owner_gives() {
+    let dir = Folder::new("processes");
+    let steps = "    steps:\n      - run: i=0; while [ $i -lt 1200 ]; do sleep 20 & i=$((i+1)); done; echo \"started $i\"\n";
+    let most = Most {
+        memory: Some(4 << 30),
+        ..Most::default()
+    };
+    let (result, lines) = given(
+        &dir.0,
+        &format!("jobs:\n  many:\n    runner: linux\n{steps}"),
+        most,
+    );
+    assert_eq!(result.status, Status::Passed, "{lines:#?}");
+    assert!(said(&lines, "started 1200"), "{lines:#?}");
+    assert!(
+        begins(&lines, "runix: sandbox: memory 4 GB, 16384 processes"),
+        "{lines:#?}"
+    );
+    // One that asks for something is held to 1024, as said.
+    let (_, lines) = given(
+        &dir.0,
+        "jobs:\n  asks:\n    runner: linux\n    resources: { memory: 1GB }\n    steps: [{ run: 'true' }]\n",
+        most,
+    );
+    assert!(
+        begins(&lines, "runix: sandbox: memory 1 GB, 1024 processes"),
+        "{lines:#?}"
+    );
+}
+
+/// The network a policy of the server cuts, on a job whose workflow asks for services:
+/// what cannot be is said, not tried.
+#[test]
+fn a_job_a_policy_cuts_from_the_network_says_its_services_are_out_of_reach() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = Folder::new("policy");
+    let mut plan = planned(&format!(
+        "jobs:\n  cut:\n    runner: linux\n    container: {IMAGE}\n    services: {{ cache: {{ image: redis:7-alpine }} }}\n    steps: [{{ run: echo ran }}]\n"
+    ));
+    plan.jobs[0].resources = Some(Resources {
+        network: Some(Network::None),
+        ..Resources::default()
+    });
+    let (result, lines) = alone(&dir.0, &plan);
+    assert_eq!(
+        result.status,
+        Status::Failed {
+            step: 0,
+            code: None
+        }
+    );
+    assert_eq!(
+        lines,
+        ["runix: a job with `network: none` cannot reach its services"]
+    );
+    // On the machine itself, a step may do without them.
+    plan.jobs[0].container = None;
+    let (_, lines) = alone(&dir.0, &plan);
+    assert!(
+        said(
+            &lines,
+            "runix: note: a job with `network: none` cannot reach its services"
+        ),
+        "{lines:#?}"
+    );
+    assert!(said(&lines, "ran"), "{lines:#?}");
+}

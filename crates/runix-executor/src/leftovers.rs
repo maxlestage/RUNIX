@@ -1102,6 +1102,7 @@ mod here {
         fn only_the_processes_of_a_job_that_was_running_are_stopped() {
             let me = me().unwrap();
             let temp = temp("processes");
+            // Names no other test gives: they look at the same machine at the same time.
             let run = |workspace: &str| {
                 std::process::Command::new("sleep")
                     .arg("60")
@@ -1110,15 +1111,15 @@ mod here {
                     .unwrap()
             };
             let mut children = [
-                run("runix-4242-0-run7-build-1"),
-                run("runix-4242-1-run7-ended-1"),
+                run("runix-4243-0-run7-build-1"),
+                run("runix-4243-1-run7-ended-1"),
                 run("runix-1-0-run7-mine-1"),
             ];
             killed(
                 &temp,
                 &ended(),
-                "runix-4242-0-run7-build-1",
-                "runix-ssh-4242-0",
+                "runix-4243-0-run7-build-1",
+                "runix-ssh-4243-0",
             );
             let _mine = running(&temp, me, "runix-1-0-run7-mine-1", "runix-ssh-1-0");
             let swept = sweep_in(&temp, me, false);
