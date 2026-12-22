@@ -669,7 +669,7 @@ fn toolchains_are_declared_by_language_and_follow_the_matrix() {
 "#,
     );
     for said in [
-        "toolchains: no `cobol`: RUNIX installs node, go, rust, python, java",
+        "toolchains: no `cobol`: RUNIX installs node, go, rust, python, java, rythme",
         "toolchains: `node` wants a version",
         "toolchains: a container brings its own tools",
     ] {

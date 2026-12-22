@@ -1,0 +1,265 @@
+//! Rythme (`.ry`): one program per system, on the site of its releases, in a folder for
+//! each version (`v4.0.0`) and one for the last one published (`latest`), each with its
+//! `SHA256SUMS`. The site lists no versions, and `latest` does not say which one it is:
+//!
+//! - the version of `latest` is the one its program says, once its SHA-256 is checked and
+//!   before it is kept. That program is kept under this version only if the folder of the
+//!   version publishes the same one, or is not there: `4.0.0` is the same program on every
+//!   machine, whichever way it came;
+//! - a partial version (`4`, `4.0`) is `latest` when it matches, else the newest one kept
+//!   that does, else an error;
+//! - `latest` is known by its SHA-256: it is downloaded only when no version kept has it.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::{Holds, How, MARK, Release, agent, install, installed, kept, matches, platform, whole};
+
+/// Where Rythme publishes its releases, as its own `install.sh` reads them.
+pub(crate) const RELEASES: &str = "https://pub-557c67d3ac8344c8a14acaf22f106562.r2.dev/releases";
+
+/// The folder of the last version published.
+const LATEST: &str = "latest";
+
+/// How many times `latest` is read again when it changes while it is downloaded.
+const TRIES: usize = 3;
+
+/// `4.0.0`, or `4.1.0-beta.1`: a version that names one release.
+fn exact(version: &str) -> bool {
+    match version.split_once('-') {
+        None => whole(version),
+        Some((numbers, pre)) => {
+            whole(numbers)
+                && !pre.is_empty()
+                && pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        }
+    }
+}
+
+/// `4` or `4.0`.
+fn partial(version: &str) -> bool {
+    version
+        .split('.')
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The version of Rythme `wanted` names in `dir`, installed there from `releases` when it
+/// is not, and how it came there.
+pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String, How), String> {
+    if exact(wanted) {
+        if installed(dir, wanted) {
+            return Ok((wanted.to_owned(), How::Kept));
+        }
+        let release = published(releases, &format!("v{wanted}"))?.ok_or_else(|| {
+            format!(
+                "not published: {releases}/v{wanted}/SHA256SUMS answers 404; `latest` is the last version published"
+            )
+        })?;
+        return fetch(dir, release);
+    }
+    if !matches!(wanted, "latest" | "stable") && !partial(wanted) {
+        return Err("not a version of Rythme: a whole one (4.0.0), or latest".to_owned());
+    }
+    let newest = || kept(dir, wanted).into_iter().rfind(|v| whole(v));
+    let release = match published(releases, LATEST)
+        .and_then(|r| r.ok_or_else(|| format!("{releases}/latest/SHA256SUMS answers 404")))
+    {
+        Ok(release) => release,
+        Err(e) => return newest().map(|v| (v, How::KeptOffline(e.clone()))).ok_or(e),
+    };
+    let (version, how) = latest(releases, dir, release)?;
+    let asked = matches!(wanted, "latest" | "stable");
+    // A version published before its time (`4.1.0-beta.1`) is no `4`.
+    if asked || (!version.contains('-') && matches(&version, wanted)) {
+        return Ok((version, how));
+    }
+    match newest() {
+        Some(found) => Ok((found, How::KeptUnlisted(version))),
+        None => {
+            let mut example = wanted.to_owned();
+            while example.split('.').count() < 3 {
+                example.push_str(".0");
+            }
+            Err(format!(
+                "its latest version is {version}, and Rythme publishes no list of the others: name a whole version, like {example}"
+            ))
+        }
+    }
+}
+
+/// The last version published: kept already when a version kept is this very program.
+fn latest(releases: &str, dir: &Path, mut release: Release) -> Result<(String, How), String> {
+    for _ in 1..TRIES {
+        if let Some(version) = with_sum(dir, &release.sha256) {
+            return Ok((version, How::Kept));
+        }
+        let sha256 = release.sha256.clone();
+        let error = match fetch(dir, release) {
+            Ok(got) => return Ok(got),
+            Err(e) => e,
+        };
+        // Another version may have been published between its sum and its program: the new
+        // one is then read whole. The same sum again: the error stands.
+        match published(releases, LATEST) {
+            Ok(Some(now)) if now.sha256 != sha256 => release = now,
+            _ => return Err(error),
+        }
+    }
+    fetch(dir, release)
+}
+
+/// The version kept whose archive had this SHA-256.
+fn with_sum(dir: &Path, sha256: &str) -> Option<String> {
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|v| exact(v) && installed(dir, v))
+        .filter(|v| {
+            std::fs::read_to_string(dir.join(v).join(MARK))
+                .is_ok_and(|mark| mark.lines().nth(1) == Some(sha256))
+        })
+        .collect();
+    found.pop()
+}
+
+/// Downloads `release`, checks it and keeps it under its version.
+fn fetch(dir: &Path, release: Release) -> Result<(String, How), String> {
+    let started = Instant::now();
+    let (version, sha256, bytes) = install(dir, &release)?;
+    Ok((
+        version,
+        How::Installed {
+            url: release.url,
+            sha256,
+            bytes,
+            took: started.elapsed(),
+        },
+    ))
+}
+
+/// What the folder `tag` of `releases` publishes for this machine; none when there is no
+/// such folder.
+fn published(releases: &str, tag: &str) -> Result<Option<Release>, String> {
+    let (os, arch) = platform("rythme")?;
+    let os = if os == "darwin" { "macos" } else { os };
+    let file = format!("rythme-{os}-{arch}.tar.gz");
+    let url = format!("{releases}/{tag}/SHA256SUMS");
+    let sums = match agent().get(&url).call() {
+        Ok(mut answer) => answer
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("{url}: {e}"))?,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(e) => return Err(format!("{url}: {e}")),
+    };
+    let sha256 = sums
+        .lines()
+        .find_map(|l| {
+            let (sum, name) = l.split_once(char::is_whitespace)?;
+            // `*` before a name: `sha256sum` read it as binary.
+            (name.trim().trim_start_matches('*') == file).then(|| sum.to_ascii_lowercase())
+        })
+        .ok_or_else(|| format!("{url} names no {file}"))?;
+    Ok(Some(Release {
+        version: tag.trim_start_matches('v').to_owned(),
+        url: format!("{releases}/{tag}/{file}"),
+        sha256,
+        holds: Holds::Program,
+    }))
+}
+
+/// The version to keep a program of Rythme under: the one it says, which must be the one
+/// asked for; for `latest`, the folder of that version must not publish another program.
+pub(crate) fn version_of(bin: &Path, release: &Release) -> Result<String, String> {
+    let says = ask(&bin.join("rythme"))?;
+    let version = says
+        .strip_prefix("rythme ")
+        .filter(|v| exact(v))
+        .ok_or_else(|| {
+            format!(
+                "{}: its program says `{says}`, no version of Rythme: not installed",
+                release.url
+            )
+        })?;
+    if release.version != LATEST {
+        if version != release.version {
+            return Err(format!(
+                "{}: its program says it is Rythme {version}: not installed",
+                release.url
+            ));
+        }
+        return Ok(version.to_owned());
+    }
+    let releases = release
+        .url
+        .rsplitn(3, '/')
+        .nth(2)
+        .ok_or_else(|| format!("{}: not the address of a release", release.url))?;
+    if let Some(same) = published(releases, &format!("v{version}"))?
+        && same.sha256 != release.sha256
+    {
+        return Err(format!(
+            "{} says it is Rythme {version}, and {} is another program (SHA-256 {} and {}): not installed",
+            release.url, same.url, release.sha256, same.sha256
+        ));
+    }
+    Ok(version.to_owned())
+}
+
+/// What `program --version` says. It is given nothing of the environment of the agent,
+/// where its token may be.
+fn ask(program: &Path) -> Result<String, String> {
+    let mut tries = 0;
+    let out = loop {
+        let ran = Command::new(program)
+            .arg("--version")
+            .env_clear()
+            .stdin(Stdio::null())
+            .output();
+        match ran {
+            // A program started at this very moment by another job holds the file, still
+            // open to write, until it runs.
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ran => break ran.map_err(|e| format!("its program does not run here: {e}"))?,
+        }
+    };
+    if !out.status.success() {
+        return Err(format!(
+            "its program does not run here: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let says = String::from_utf8_lossy(&out.stdout);
+    Ok(says.lines().next().unwrap_or_default().trim().to_owned())
+}
+
+/// A version kept, published again since as another program: the new one takes its place
+/// at once, without a moment when a running job would not find it.
+pub(crate) fn again(partial: &Path, target: &Path) -> Result<(), String> {
+    for file in ["bin/rythme", MARK] {
+        std::fs::rename(partial.join(file), target.join(file))
+            .map_err(|e| format!("{}: {e}", target.join(file).display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_that_name_one_release_and_those_that_do_not() {
+        assert!(exact("4.0.0") && exact("4.1.0-beta.1"));
+        for no in ["4", "4.0", "latest", "4.0.0-", "4.0.0-a/b", "../4.0.0", ""] {
+            assert!(!exact(no), "{no}");
+        }
+        assert!(partial("4") && partial("4.0") && !partial("4.") && !partial("lts"));
+    }
+}

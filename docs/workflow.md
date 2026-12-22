@@ -430,8 +430,8 @@ them, with the names of its secrets (never their values).
 
 `toolchains:` names the version of each language its steps use, as Travis CI's
 `node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
-`python` (CPython) and `java`. Before its first step, the machine that runs the job
-resolves each version from the official index of the language, downloads it for its
+`python` (CPython), `java` and `rythme`. Before its first step, the machine that runs the
+job resolves each version from the official index of the language, downloads it for its
 system and processor (Linux or macOS, x86-64 or ARM64), and checks its SHA-256 against
 the one its source publishes: a mismatch fails the job and installs nothing.
 
@@ -442,6 +442,18 @@ the one its source publishes: a mismatch fails the job and installs nothing.
 | `rust` | `stable`, `beta`, `nightly`, `"1.84"` (the latest 1.84.x), `1.84.1` | static.rust-lang.org: its installer, run into the cache (`rustc`, `cargo`, the standard library) |
 | `python` | `"3.13"` (the latest 3.13.x), `latest`, `3.13.1` | python-build-standalone (the builds `uv` uses; python.org has none for Linux) |
 | `java` | `21` (the latest Java 21), `lts`, `latest` | Eclipse Temurin (api.adoptium.net); `JAVA_HOME` is set for the steps |
+| `rythme` | `latest`, `4.0.0`; `4` or `"4.0"` under a condition (below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
+
+Rythme publishes no index of its versions, and its `latest` does not say which one it is:
+
+- `latest` is kept under the version its program says once its SHA-256 is checked, and
+  only when the folder of that version (`releases/v4.0.0`) does not publish another
+  program. It is downloaded again only when it changed. When it changes while it is
+  downloaded, it is read again, whole;
+- `4` or `"4.0"` is `latest` when it matches, else the newest one kept on the machine that
+  does, which the log says; else the job fails and says to name a whole version. Name one
+  (`4.0.0`) for the same version on every machine;
+- a version that is not published fails the job, and says so.
 
 The downloads honour `SSL_CERT_FILE`, as curl does: behind a proxy that inspects TLS,
 the agent trusts the authorities of that bundle. It is kept in the cache of the machine

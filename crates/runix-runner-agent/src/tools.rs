@@ -161,6 +161,11 @@ pub fn detect(platform: &str) -> (Vec<Capability>, Vec<String>) {
             "java is not installed",
         ),
         capability(
+            "rythme",
+            version("rythme", &["--version"]),
+            "rythme is not installed",
+        ),
+        capability(
             "swift",
             version("swift", &["--version"]),
             "swift is not installed",
