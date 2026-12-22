@@ -2991,6 +2991,9 @@ async fn next(
     // An agent of before says nothing there: it is answered at once.
     let asked: protocol::Ask = serde_json::from_slice(&body).unwrap_or_default();
     let wait = waits::longest(asked.wait, server.config.offline_after);
+    if !wait.is_zero() {
+        waits::schedule(Arc::downgrade(&server));
+    }
     let began = tokio::time::Instant::now();
     let mut ask = None;
     let mut response = loop {

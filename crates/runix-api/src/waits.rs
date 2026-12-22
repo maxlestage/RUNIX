@@ -60,6 +60,8 @@ pub(crate) struct Waits {
     asked: AtomicU64,
     /// Something changed that a job may go to one of them for.
     changed: Notify,
+    /// A task looks for them ([`schedule`]).
+    looked_for: AtomicBool,
 }
 
 struct Waiting {
@@ -209,7 +211,9 @@ impl Drop for Ask {
     }
 }
 
-/// Looks for the agents that wait, as long as the server is there and leads.
+/// Looks for the agents that wait, as long as the server is there and leads; once, however
+/// many times it is asked. A server made before there is anything to run it on is asked
+/// again by the first agent that waits, which nothing would wake otherwise.
 pub(crate) fn schedule(server: Weak<Server>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -217,6 +221,9 @@ pub(crate) fn schedule(server: Weak<Server>) {
     let Some(waits) = server.upgrade().map(|s| s.waits.clone()) else {
         return;
     };
+    if waits.looked_for.swap(true, Ordering::Relaxed) {
+        return;
+    }
     runtime.spawn(async move {
         let mut ticked = Instant::now();
         let mut pause = TICK;

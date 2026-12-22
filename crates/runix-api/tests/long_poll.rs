@@ -32,6 +32,11 @@ fn temp(name: &str) -> PathBuf {
 
 /// A server whose agents are lost after `offline_after` without a word.
 fn start(name: &str, offline_after: Duration) -> String {
+    serve(name, offline_after, false)
+}
+
+/// The same; made before what runs it is there (`early`), or by it.
+fn serve(name: &str, offline_after: Duration, early: bool) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -51,6 +56,8 @@ fn start(name: &str, offline_after: Duration) -> String {
         github: None,
         bucket: None,
     };
+    let config = move || runix_api::router(config);
+    let made: Result<axum::Router, _> = if early { Ok(config()) } else { Err(config) };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -58,7 +65,8 @@ fn start(name: &str, offline_after: Duration) -> String {
             .unwrap()
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                axum::serve(listener, runix_api::router(config)).await
+                let router = made.unwrap_or_else(|make| make());
+                axum::serve(listener, router).await
             })
     });
     format!("http://{address}")
@@ -223,6 +231,17 @@ fn finish(client: &Client, given: &Assignment, status: Status) {
             Vec::new(),
         )
         .unwrap();
+}
+
+/// Nothing could look for the agents that wait when it was made.
+#[test]
+fn a_server_made_before_what_runs_it_wakes_them_as_well() {
+    let server = serve("early", LONG, true);
+    let one = client(&server, "one", 1);
+    let waiting = wait(&one);
+    assert!(waiting.waits());
+    submit(&server, &job("a", ""));
+    assert_eq!(waiting.job("submitted").job.id, "a");
 }
 
 #[test]
