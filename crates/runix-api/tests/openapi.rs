@@ -12,7 +12,11 @@ use runix_runner::protocol;
 const TOKEN: &str = "openapi-test-token-0123456789";
 
 fn serve() -> String {
-    let data = std::env::temp_dir().join(format!("runix-openapi-{}", std::process::id()));
+    serve_with("openapi", runix_api::Limits::default())
+}
+
+fn serve_with(name: &str, limits: runix_api::Limits) -> String {
+    let data = std::env::temp_dir().join(format!("runix-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     let config = runix_api::Config {
         tokens: vec![TOKEN.to_owned()],
@@ -20,7 +24,7 @@ fn serve() -> String {
         webhook_secret: None,
         data,
         lab: true,
-        limits: runix_api::Limits::default(),
+        limits,
         retention: runix_api::Retention::default(),
         otlp: None,
         policy: runix_api::Policy::default(),
@@ -198,4 +202,133 @@ fn the_api_describes_itself_as_openapi() {
         called += 1;
     }
     assert!(called > 20, "{called}");
+}
+
+/// What needs a credential answers nothing without one: every operation the document
+/// says needs a token, a session or the credentials of a registry, asked with none,
+/// then with a token the server does not know. Never its handler: a 401, or the way to
+/// sign in for a page of the web interface.
+#[test]
+fn nothing_that_needs_a_credential_answers_without_one() {
+    // So many refusals from one address would lock it out: not what is tested here.
+    let server = serve_with(
+        "unauthenticated",
+        runix_api::Limits {
+            per_second: 0,
+            burst: 0,
+            auth_failures: 0,
+        },
+    );
+    let document: serde_json::Value = http()
+        .get(format!("{server}{}", protocol::OPENAPI))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let mut asked = 0;
+    for (path, operations) in document["paths"].as_object().unwrap() {
+        for (method, operation) in operations.as_object().unwrap() {
+            let Some(security) = operation["security"].as_array() else {
+                continue;
+            };
+            let scheme = |name: &str| security.iter().any(|s| s.get(name).is_some());
+            // Anyone may reach it (or a server may let anyone), or it checks a credential
+            // of its own where it is handled: the secret of an agent, a code, a signature.
+            let open = security.is_empty()
+                || security
+                    .iter()
+                    .any(|s| s.as_object().is_some_and(|o| o.is_empty()))
+                || scheme("agent");
+            // Only a node of a cluster serves it (where it asks for a token itself).
+            if open || path == protocol::NODES {
+                continue;
+            }
+            let mut url = format!("{server}{path}");
+            while let (Some(from), Some(to)) = (url.find('{'), url.find('}')) {
+                url.replace_range(from..=to, "1");
+            }
+            for credential in [None, Some("Bearer not-a-token-of-this-server")] {
+                let agent = http();
+                let response = match method.as_str() {
+                    "post" | "put" | "patch" => {
+                        let request = match method.as_str() {
+                            "post" => agent.post(&url),
+                            "put" => agent.put(&url),
+                            _ => agent.patch(&url),
+                        };
+                        match credential {
+                            Some(c) => request.header("Authorization", c),
+                            None => request,
+                        }
+                        .send_json(serde_json::json!({}))
+                    }
+                    _ => {
+                        let request = match method.as_str() {
+                            "get" => agent.get(&url),
+                            "head" => agent.head(&url),
+                            "delete" => agent.delete(&url),
+                            other => panic!("{other} {path}"),
+                        };
+                        match credential {
+                            Some(c) => request.header("Authorization", c),
+                            None => request,
+                        }
+                        .call()
+                    }
+                }
+                .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+                let status = response.status().as_u16();
+                let to_login = status == 303
+                    && response
+                        .headers()
+                        .get("location")
+                        .is_some_and(|l| l == "/login");
+                let web = !path.starts_with("/api/") && scheme("session");
+                assert!(
+                    status == 401 || (web && to_login),
+                    "{method} {path} with {credential:?}: {status}"
+                );
+                asked += 1;
+            }
+        }
+    }
+    // Most of the API: a document that lost its operations would prove nothing.
+    assert!(asked > 250, "{asked}");
+
+    // And a token is held to the permission of each route, the last ones declared too.
+    let viewer: runix_auth::Created = http()
+        .post(format!("{server}{}", protocol::TOKENS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "name": "watcher", "role": "viewer" }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let bearer = format!("Bearer {}", viewer.token);
+    for (method, path) in [
+        ("post", protocol::COLLECT.to_owned()),
+        ("get", protocol::ARTIFACTS_CHECK.to_owned()),
+        ("get", "/api/v1/system/log".to_owned()),
+        ("get", "/api/v1/agents/box/log".to_owned()),
+        ("post", "/api/v1/agents/box/pause".to_owned()),
+        ("delete", "/api/v1/agents/box".to_owned()),
+        ("put", "/api/v1/organisations/acme/quota".to_owned()),
+    ] {
+        let url = format!("{server}{path}");
+        let response = match method {
+            "get" => http().get(&url).header("Authorization", &bearer).call(),
+            "delete" => http().delete(&url).header("Authorization", &bearer).call(),
+            "post" => http()
+                .post(&url)
+                .header("Authorization", &bearer)
+                .send_json(serde_json::json!({})),
+            _ => http()
+                .put(&url)
+                .header("Authorization", &bearer)
+                .send_json(serde_json::json!({ "jobs": 1 })),
+        }
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 403, "{method} {path}");
+    }
 }
