@@ -620,7 +620,7 @@ enum Command {
         command: PackageCommand,
     },
     /// The named tokens of a server and their roles (owner, admin, maintainer,
-    /// developer, viewer, runner-admin, security-admin): made, listed, revoked.
+    /// developer, viewer, runner-admin, security-admin, runner): made, listed, revoked.
     Token {
         #[command(subcommand)]
         command: TokenCommand,
@@ -1814,7 +1814,8 @@ pub(crate) enum TokenCommand {
     Create {
         /// Its name: lowercase letters, digits, `-`, `_` and `.`.
         name: String,
-        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        /// owner, admin, maintainer, developer, viewer, runner-admin, security-admin, or
+        /// runner, which registers agents and does nothing else.
         #[arg(long, required_unless_present = "team", conflicts_with = "team")]
         role: Option<String>,
         /// The team it joins: its role and projects are the team's, whatever they become.
@@ -1990,7 +1991,8 @@ pub(crate) enum TeamCommand {
     Set {
         /// Its name: lowercase letters, digits, `-`, `_` and `.`.
         name: String,
-        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        /// owner, admin, maintainer, developer, viewer, runner-admin, security-admin, or
+        /// runner, which registers agents and does nothing else.
         #[arg(long)]
         role: String,
         /// Its role holds only for the pipelines of these projects (`acme/app,acme/*`).
@@ -2071,7 +2073,8 @@ pub(crate) enum ProjectCommand {
 pub(crate) enum InviteCommand {
     /// Invite someone: a code of a role, printed this once, to hand to them.
     Create {
-        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        /// owner, admin, maintainer, developer, viewer, runner-admin, security-admin, or
+        /// runner, which registers agents and does nothing else.
         #[arg(long, required_unless_present = "team", conflicts_with = "team")]
         role: Option<String>,
         /// The team the token it gives joins, instead of a role of its own.

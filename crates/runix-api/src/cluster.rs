@@ -208,6 +208,14 @@ async fn caller(cluster: &Cluster, headers: &HeaderMap) -> Result<Identity, crat
 async fn nodes(State(cluster): State<Arc<Cluster>>, headers: HeaderMap) -> Response {
     match caller(&cluster, &headers).await {
         Err(refusal) => refusal.into_response(),
+        Ok(who) if !who.role.can(runix_auth::Permission::Read) => crate::refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the token `{}` ({}) may not read this: it needs the `read` permission",
+                who.name, who.role
+            ),
+        )
+        .into_response(),
         // The nodes belong to every project, as the agents do.
         Ok(who) if !who.projects.is_empty() => crate::refuse(
             StatusCode::FORBIDDEN,

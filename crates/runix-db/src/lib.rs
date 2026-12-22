@@ -342,34 +342,21 @@ impl Db {
     }
 
     pub async fn save_agent(&self, agent: &AgentRow) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO agents
-                 (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                  revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
-                  certificate_sha256, projects)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
-                 capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
-                 presence = $10, previous_sha256 = $11, renewed_at = $12,
-                 left_by_itself = $13, certificate_sha256 = $14, projects = $15",
-        )
-        .bind(&agent.id)
-        .bind(int(agent.seq))
-        .bind(&agent.name)
-        .bind(agent.secret.as_slice())
-        .bind(Json(&agent.profile))
-        .bind(int32(agent.capacity))
-        .bind(Json(&agent.organisations))
-        .bind(agent.paused)
-        .bind(agent.revoked_at.map(int))
-        .bind(Json(&agent.presence))
-        .bind(agent.previous.as_ref().map(|p| p.as_slice()))
-        .bind(agent.renewed_at.map(int))
-        .bind(agent.left)
-        .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
-        .bind(Json(&agent.projects))
-        .execute(&self.pool)
-        .await?;
+        upsert_agent(&self.pool, agent).await
+    }
+
+    /// An agent registered with the code of an invitation: it is kept and the invitation
+    /// is taken, both or neither.
+    pub async fn enrol(
+        &self,
+        agent: &AgentRow,
+        invitation: &runix_auth::InvitationInfo,
+        hash: &[u8],
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        upsert_agent(&mut *tx, agent).await?;
+        upsert_invitation(&mut *tx, invitation, hash).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1261,16 +1248,7 @@ impl Db {
         info: &runix_auth::InvitationInfo,
         hash: &[u8],
     ) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO invitations (id, hash, body) VALUES ($1, $2, $3)
-             ON CONFLICT (id) DO UPDATE SET body = $3, updated_at = now()",
-        )
-        .bind(&info.id)
-        .bind(hash)
-        .bind(Json(info))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        upsert_invitation(&self.pool, info, hash).await
     }
 
     /// The invitations and the SHA-256 of their codes, the oldest first.
@@ -1732,6 +1710,55 @@ async fn insert_lines<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(&texts)
     .bind(&times)
     .execute(executor)
+    .await?;
+    Ok(())
+}
+
+async fn upsert_agent(on: impl sqlx::PgExecutor<'_>, agent: &AgentRow) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO agents
+                 (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
+                  revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
+                  certificate_sha256, projects)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
+                 capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
+                 presence = $10, previous_sha256 = $11, renewed_at = $12,
+                 left_by_itself = $13, certificate_sha256 = $14, projects = $15",
+    )
+    .bind(&agent.id)
+    .bind(int(agent.seq))
+    .bind(&agent.name)
+    .bind(agent.secret.as_slice())
+    .bind(Json(&agent.profile))
+    .bind(int32(agent.capacity))
+    .bind(Json(&agent.organisations))
+    .bind(agent.paused)
+    .bind(agent.revoked_at.map(int))
+    .bind(Json(&agent.presence))
+    .bind(agent.previous.as_ref().map(|p| p.as_slice()))
+    .bind(agent.renewed_at.map(int))
+    .bind(agent.left)
+    .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
+    .bind(Json(&agent.projects))
+    .execute(on)
+    .await?;
+    Ok(())
+}
+
+async fn upsert_invitation(
+    on: impl sqlx::PgExecutor<'_>,
+    info: &runix_auth::InvitationInfo,
+    hash: &[u8],
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO invitations (id, hash, body) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET body = $3, updated_at = now()",
+    )
+    .bind(&info.id)
+    .bind(hash)
+    .bind(Json(info))
+    .execute(on)
     .await?;
     Ok(())
 }

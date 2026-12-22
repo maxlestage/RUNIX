@@ -629,10 +629,15 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     );
     // Its identity, kept in its folder: registered before, it needs no token.
     let identity = work.join(runix_runner::IDENTITY);
+    let given = options
+        .token
+        .clone()
+        .or_else(|| std::env::var("RUNIX_TOKEN").ok())
+        .filter(|t| !t.is_empty());
     let token = if !options.ephemeral
-        && options.token.is_none()
-        && std::env::var("RUNIX_TOKEN").map_or(true, |t| t.is_empty())
-        && runix_runner::Identity::load(&identity).is_some()
+        // The code of an invitation served to register it: nobody takes it twice.
+        && given.is_none_or(|t| t.starts_with(runix_auth::INVITATION_PREFIX))
+        && runix_runner::Identity::of(&identity, &options.server).is_some()
     {
         String::new()
     } else {
@@ -803,62 +808,25 @@ fn most_text(most: &runix_runner_agent::Most) -> Option<String> {
 
 /// `runix agent register`: this machine registered with a server, its identity kept in
 /// its working folder for `runix agent run`.
-pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
-    let Some(token) = token(options.token, Some(&options.server), paint) else {
+pub fn agent_register(mut options: AgentRun, paint: &Paint) -> ExitCode {
+    let Some(token) = token(options.token.take(), Some(&options.server), paint) else {
         return ExitCode::FAILURE;
     };
-    let work = options.work.unwrap_or_else(default_work);
-    if let Err(e) = std::fs::create_dir_all(&work) {
-        eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
-        return ExitCode::FAILURE;
-    }
-    let mut profile = runix_runner_agent::detect(&work);
-    profile.tags = match runix_runner_agent::tags(&options.tags) {
-        Ok(tags) => tags,
-        Err(e) => {
-            eprintln!("{} --tags: {e}", paint.err("✗"));
-            return ExitCode::FAILURE;
-        }
-    };
-    profile.most = match options.most.read() {
-        Ok(most) => most,
-        Err(e) => {
-            eprintln!("{} {e}", paint.err("✗"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let config = runix_runner::Config {
-        server: options.server,
-        token,
-        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
-        capacity: options.capacity.unwrap_or(1).max(1),
-        work: work.clone(),
-        poll: Duration::from_secs(1),
-        keep: false,
-        organisations: options.organisations,
-        projects: options.projects,
-    };
-    let path = work.join(runix_runner::IDENTITY);
-    match runix_runner::register_kept(&config, &profile, &path) {
-        Ok(identity) => {
+    let server = options.server.clone();
+    match enrol(options, token) {
+        Ok(new) => {
             println!(
-                "{} {} registered with {} as {} · {} {} · {} at a time · its identity in {}",
+                "{} {} · its identity in {}",
                 paint.ok("✓"),
-                config.name,
-                identity.server,
-                identity.agent,
-                profile.machine.platform,
-                profile.machine.architecture,
-                config.capacity,
-                path.display()
+                new.said(),
+                new.work.join(runix_runner::IDENTITY).display()
             );
-            if let Some(most) = most_text(&identity.most) {
+            if let Some(most) = most_text(&new.identity.most) {
                 println!("  a job gets {most} at most");
             }
             println!(
-                "  runix agent run --server {} --work {} needs no token now",
-                config.server,
-                work.display()
+                "  runix agent run --server {server} --work {} needs no token now",
+                new.work.display()
             );
             ExitCode::SUCCESS
         }
@@ -867,6 +835,62 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// This machine registered with a server.
+pub struct Enrolled {
+    pub identity: runix_runner::Identity,
+    /// Its folder, where its identity is kept.
+    work: PathBuf,
+    name: String,
+    capacity: usize,
+    machine: String,
+}
+
+impl Enrolled {
+    /// As what, in words.
+    pub fn said(&self) -> String {
+        format!(
+            "{} registered with {} as {} · {} · {} at a time",
+            self.name, self.identity.server, self.identity.agent, self.machine, self.capacity
+        )
+    }
+}
+
+/// Registers this machine with `token` (a token, or the code of an invitation), its
+/// identity kept in its folder.
+pub fn enrol(options: AgentRun, token: String) -> Result<Enrolled, runix_runner::Error> {
+    let wrong = |why: String| runix_runner::Error::Refused(0, why);
+    let work = options.work.unwrap_or_else(default_work);
+    std::fs::create_dir_all(&work)
+        .map_err(|e| wrong(format!("cannot use {}: {e}", work.display())))?;
+    let mut profile = runix_runner_agent::detect(&work);
+    profile.tags =
+        runix_runner_agent::tags(&options.tags).map_err(|e| wrong(format!("--tags: {e}")))?;
+    profile.most = options.most.read().map_err(wrong)?;
+    let config = runix_runner::Config {
+        server: options.server,
+        token,
+        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
+        capacity: options.capacity.unwrap_or(1).max(1),
+        work,
+        poll: Duration::from_secs(1),
+        keep: false,
+        organisations: options.organisations,
+        projects: options.projects,
+    };
+    let path = config.work.join(runix_runner::IDENTITY);
+    let identity = runix_runner::register_kept(&config, &profile, &path)?;
+    Ok(Enrolled {
+        identity,
+        machine: format!(
+            "{} {}",
+            profile.machine.platform, profile.machine.architecture
+        ),
+        work: config.work,
+        name: config.name,
+        capacity: config.capacity,
+    })
 }
 
 pub struct SubmitOptions {

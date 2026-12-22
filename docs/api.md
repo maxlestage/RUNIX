@@ -23,13 +23,14 @@ starts with are owner tokens; the others are named tokens (`/api/v1/tokens`):
 - `developer`: `read`, `run`;
 - `viewer`: `read`;
 - `runner-admin`: `read`, `runners` (registers, pauses, resumes and revokes agents);
-- `security-admin`: `read`, `audit`, `secrets`, `policies` (the security policies).
+- `security-admin`: `read`, `audit`, `secrets`, `policies` (the security policies);
+- `runner`: no permission; it registers agents, and nothing else.
 
 Every `GET` needs `read` (the audit trail: `audit`; the tokens: `admin`); starting,
 replaying, cancelling, pausing and resuming pipelines need `run`, and so does having a
 failed job explained (it sends lines of its log to the model of the server); approving or cancelling
 a deployment, `approve`; environments and deployments, `deploy`; releases, `release`;
-setting and removing secrets, `secrets`; registering an agent, `runners`; debugging a
+setting and removing secrets, `secrets`; registering an agent, `runners` or the role `runner`; debugging a
 job and typing in its shell, `debug`; anything else
 that changes something (the tokens, the faults of the lab, collecting artifacts),
 `admin`. Publishing, yanking and unyanking a crate, publishing an npm package or
@@ -74,7 +75,7 @@ everything but `/api/v1/nodes`.
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| `POST` | `/api/v1/agents/register` | registration token | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations and projects it is reserved to if any (`organisations`; `projects`, the paths of their repositories, `acme/api`, or groups of them, `acme/mobile/*`: refused with 400 when one is neither), its tags in its profile (`tags`: refused with 400 when one is not letters, digits, `.`, `_`, `-` or `:`); it gets its id and secret. With `secret`, the one it has already, it registers again: the same agent (its id, paused or not, its history, its running jobs), as it is now, with a new secret, the one it gave accepted until it uses the new one; 403 when that agent is revoked. With a token limited to projects, 403 unless it is reserved to projects the token covers (and to no organisation, unless the token covers all of it). 503 when the database does not keep it: nothing changed |
+| `POST` | `/api/v1/agents/register` | registration token, or the code of an invitation | An agent joins: its name, capacity and profile (what the machine is and can run), and the organisations and projects it is reserved to if any (`organisations`; `projects`, the paths of their repositories, `acme/api`, or groups of them, `acme/mobile/*`: refused with 400 when one is neither), its tags in its profile (`tags`: refused with 400 when one is not letters, digits, `.`, `_`, `-` or `:`); it gets its id and secret. With `secret`, the one it has already, it registers again: the same agent (its id, paused or not, its history, its running jobs), as it is now, with a new secret, the one it gave accepted until it uses the new one; 403 when that agent is revoked. With a token limited to projects, 403 unless it is reserved to projects the token covers (and to no organisation, unless the token covers all of it). With the code of an invitation (`rnxi_…`), of the role `runner` or of one with the `runners` permission, the invitation is taken by the agent, once: 401 when it is unknown, taken, revoked or expired; a refusal leaves it open. 503 when the database does not keep it: nothing changed |
 | `POST` | `/api/v1/agents/renew` | agent | The agent renews its secret (`--renew-agent-credentials`, every day by default): a new one, given once, and every how many seconds it renews it (`renew_every`); the one it used is still accepted until it uses the new one, then refused |
 | `POST` | `/api/v1/agents/leave` | agent | The agent leaves by itself (`runix runner run --ephemeral`, once it ran its job): it is no longer an agent, and its secret is refused from then on, told why (`left once it ran its job`), over a restart too; `409` while it runs a job |
 | `POST` | `/api/v1/agents/heartbeat` | agent | The agent is alive, with the jobs it runs (and those that ended whose result it has not delivered yet: a job given to it that three heartbeats in a row leave out is an orphan, given back), what its machine uses and the lines of its own log written since the last; the answer names those of them cancelled, which it stops |
@@ -172,10 +173,10 @@ everything but `/api/v1/nodes`.
 | `GET` | `/api/v1/projects` | token | The projects the token reaches: name (the path of the repository), repository, description, maker, and their pipelines |
 | `POST` | `/api/v1/projects` | token | Make one from its repository: `{ repository, description }`; `409` if it exists, `403` beyond the projects of the token |
 | `DELETE` | `/api/v1/projects/{*name}` | token | Remove one (`acme/app`); its pipelines stay |
-| `GET` | `/api/v1/invitations` | token | The invitations: id, role, projects, maker, expiry, who took them, revocation (never their codes) |
+| `GET` | `/api/v1/invitations` | token | The invitations: id, role, projects, maker, expiry, who took them (the name of the token, or the id of the agent), revocation (never their codes) |
 | `POST` | `/api/v1/invitations` | token | Invite: `{ role, projects, expires_in }` or `{ team, expires_in }` (seconds, 7 days when absent); its code is in the answer, only there |
 | `DELETE` | `/api/v1/invitations/{id}` | token | Revoke one not taken yet |
-| `POST` | `/api/v1/invitations/accept` | its code | Take one, once: `{ code, name }`; a named token of its role and projects, its value in the answer, only there |
+| `POST` | `/api/v1/invitations/accept` | its code | Take one, once: `{ code, name }` (an agent that registers takes one too: its code is its `token`); a named token of its role and projects, its value in the answer, only there |
 | `GET` | `/api/v1/nodes` | token | The nodes of a cluster, their role and address (served by any node, within the same limits per address; any token of the server, named or not; 403 for one limited to projects, as the nodes belong to every project) |
 | `GET` | `/metrics` | token | The metrics, in the Prometheus text format |
 | `GET` | `/registry/cargo/index/config.json` | token | The Cargo registry: where it downloads from and publishes to; `auth-required` |

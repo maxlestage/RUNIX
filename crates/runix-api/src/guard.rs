@@ -437,6 +437,12 @@ pub(crate) async fn limited(
 
 /// Who holds this token, without any secret.
 pub(crate) fn holder(server: &crate::Server, token: &str) -> String {
+    // The code of an invitation, even one that opens nothing any more.
+    if token.starts_with(runix_auth::INVITATION_PREFIX)
+        && let Some(invitation) = crate::invitations::of(server, token)
+    {
+        return format!("invitation:{}", invitation.id);
+    }
     match server.identity(token) {
         // A token the server started with: told apart by the start of its SHA-256.
         Some(who) if who.name == runix_auth::SERVER => {

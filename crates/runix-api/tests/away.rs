@@ -375,10 +375,21 @@ fn a_registration_the_database_does_not_keep_is_refused_and_changes_nothing() {
         .unwrap();
     let mut again = registration("studio", 4);
     again.secret = Some(first.secret.clone());
+    // Another machine has the code of an invitation: refused, it is not used up.
+    let mut other = registration("other", 1);
+    let invited: serde_json::Value = http()
+        .post(format!("{server}{}", protocol::INVITATIONS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "role": "runner" }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    other.token = invited["code"].as_str().unwrap().to_owned();
 
     wire.cut();
     std::thread::scope(|all| {
-        all.spawn(|| away(Client::new(&server).register(&registration("other", 1))));
+        all.spawn(|| away(Client::new(&server).register(&other)));
         all.spawn(|| away(Client::new(&server).register(&again)));
     });
     wire.join();
@@ -404,9 +415,13 @@ fn a_registration_the_database_does_not_keep_is_refused_and_changes_nothing() {
     // Asked again: done, and there after a restart.
     let done = Client::new(&server).register(&again).unwrap();
     assert_eq!(done.agent, "agent-1");
-    register(&server, "other", 1);
+    let done = Client::new(&server).register(&other).unwrap();
+    assert_eq!(done.agent, "agent-2");
     drop(stop);
     let (server, _stop) = start(ANY, &wire.url, None, &data, 60);
+    // Taken, after a restart too.
+    let twice = Client::new(&server).register(&other);
+    assert!(matches!(twice, Err(Error::Refused(401, _))), "{twice:?}");
     assert_eq!(
         agents(&server),
         [one("agent-1", "studio", 4), one("agent-2", "other", 1)]

@@ -304,12 +304,12 @@ fn a_named_token_is_told_the_nodes_by_each_of_them() {
     wait("node a leads", || leader(&a).as_deref() == Some("a"));
     let (b, _keep_b) = node("b", &postgres.url, &data);
     wait("node b is there", || nodes(&a).len() == 2);
-    let make = |name: &str, projects: &[&str]| -> String {
+    let make = |name: &str, role: &str, projects: &[&str]| -> String {
         let mut answer = http()
             .post(format!("{a}{}", protocol::TOKENS))
             .header("Authorization", format!("Bearer {TOKEN}"))
             .send_json(serde_json::json!({
-                "name": name, "role": "viewer", "projects": projects,
+                "name": name, "role": role, "projects": projects,
             }))
             .unwrap();
         assert_eq!(answer.status(), 201);
@@ -325,8 +325,13 @@ fn a_named_token_is_told_the_nodes_by_each_of_them() {
             .status()
             .as_u16()
     };
-    let watcher = make("watcher", &[]);
-    let limited = make("web-watcher", &["acme/web"]);
+    let watcher = make("watcher", "viewer", &[]);
+    let limited = make("web-watcher", "viewer", &["acme/web"]);
+    // It registers agents: it reads nothing, on a node that stands by either.
+    let enrol = make("enrol", "runner", &[]);
+    for node in [&a, &b] {
+        assert_eq!(asks(&enrol, node, protocol::NODES), 403);
+    }
     // As often as a script that watches the nodes: it locks nobody out.
     for _ in 0..=runix_api::Limits::default().auth_failures {
         for node in [&a, &b] {

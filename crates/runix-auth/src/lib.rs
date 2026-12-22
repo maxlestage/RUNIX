@@ -12,6 +12,7 @@
 //! | `viewer` | read |
 //! | `runner-admin` | read, runners |
 //! | `security-admin` | read, audit, secrets |
+//! | `runner` | none: it registers agents, and nothing else |
 //!
 //! The tokens given to the server when it starts are owner tokens. The others are
 //! **named tokens**, made by an owner or an admin, each with a role and, if it is
@@ -100,10 +101,12 @@ pub enum Role {
     Viewer,
     RunnerAdmin,
     SecurityAdmin,
+    /// Of a machine that registers its agent: nothing else, not even reading.
+    Runner,
 }
 
 impl Role {
-    pub const ALL: [Role; 7] = [
+    pub const ALL: [Role; 8] = [
         Role::Owner,
         Role::Admin,
         Role::Maintainer,
@@ -111,6 +114,7 @@ impl Role {
         Role::Viewer,
         Role::RunnerAdmin,
         Role::SecurityAdmin,
+        Role::Runner,
     ];
 
     pub fn name(self) -> &'static str {
@@ -122,6 +126,7 @@ impl Role {
             Role::Viewer => "viewer",
             Role::RunnerAdmin => "runner-admin",
             Role::SecurityAdmin => "security-admin",
+            Role::Runner => "runner",
         }
     }
 
@@ -139,11 +144,17 @@ impl Role {
             Role::Viewer => &[Read],
             Role::RunnerAdmin => &[Read, Runners],
             Role::SecurityAdmin => &[Read, Audit, Secrets, Policies],
+            Role::Runner => &[],
         }
     }
 
     pub fn can(self, permission: Permission) -> bool {
         self.permissions().contains(&permission)
+    }
+
+    /// Whether a token of this role registers agents.
+    pub fn registers(self) -> bool {
+        self == Role::Runner || self.can(Permission::Runners)
     }
 
     /// Whether a token of this role may make (or revoke) a token of `other`: an owner
@@ -422,7 +433,7 @@ pub const INVITATION_PREFIX: &str = "rnxi_";
 pub const INVITATION_LIFETIME: u64 = 7 * 24 * 3600;
 
 /// An invitation, as it is listed (never its code): taken once, for a named token of its
-/// role and projects, before it expires.
+/// role and projects or by a machine that registers its agent, before it expires.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitationInfo {
     /// The start of the SHA-256 of its code, in hexadecimal: what names it.
@@ -438,7 +449,7 @@ pub struct InvitationInfo {
     /// The token that made it.
     pub created_by: String,
     pub expires_at: u64,
-    /// The token it gave, once taken.
+    /// The token it gave, or the agent it registered (`agent-3`), once taken.
     #[serde(default)]
     pub accepted_by: Option<String>,
     #[serde(default)]
@@ -583,12 +594,19 @@ mod tests {
         assert!(!Role::Developer.can(Debug));
         assert!(Role::Admin.can(Debug) && Role::Owner.can(Debug));
         for role in Role::ALL {
-            assert!(role.can(Read), "{role}");
+            assert_eq!(role.can(Read), role != Role::Runner, "{role}");
             assert_eq!(Role::parse(role.name()), Some(role));
             let json = serde_json::to_string(&role).unwrap();
             assert_eq!(json, format!("\"{role}\""));
         }
         assert_eq!(Role::parse("root"), None);
+        // A machine that joins registers its agent, and does nothing else.
+        assert!(can(Role::Runner).is_empty());
+        let registers = Role::ALL.into_iter().filter(|r| r.registers());
+        assert_eq!(
+            registers.collect::<Vec<_>>(),
+            [Role::Owner, Role::Admin, Role::RunnerAdmin, Role::Runner]
+        );
     }
 
     #[test]

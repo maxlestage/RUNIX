@@ -415,6 +415,12 @@ new version. If a migration fails, the backup restores the database as it was
 (`runix restore`, with the version that made it). A server started on an older database
 applies the missing migrations itself; the upgrade does it beforehand, after a backup.
 
+The role `runner` is unknown to a RUNIX that came before it: that one does not start on a
+database with a token, an invitation or a team of this role. Going back to it takes the
+backup made before the upgrade. Its agents and the new ones work with either server: an
+older server makes a new agent of a machine that registers again, as it always did, and
+refuses the code of an invitation given to register one.
+
 ## Agents
 
 ```sh
@@ -728,7 +734,9 @@ folder) is moved there. Its name is written too, `--name` or the one the machine
 as that of a Mac may change with its network.
 
 A machine registered already (`runix agent register`) is installed without any token, and
-none is kept with its service. Otherwise the token it is given is kept, never on its
+none is kept with its service; with the code of an invitation (see [Roles and
+tokens](#roles-and-tokens)), it is registered as it is installed, and neither is one kept.
+Otherwise the token it is given is kept, never on its
 command line: in `~/.config/runix/agent.env` (Linux) or in the property list (macOS),
 readable by its owner only. With it, the machine registers again by itself when it changes,
 or when a server without a database started again and forgot its agents; without it, it
@@ -1153,8 +1161,9 @@ its SHA-256; the option is set when the server starts.
 
 The tokens given to `runix server` (`--token`, `RUNIX_TOKEN`) are owner tokens. For
 everyone and everything else, make a named token with the role it needs: `owner`,
-`admin`, `maintainer`, `developer`, `viewer`, `runner-admin` (registers agents) or
-`security-admin` (the audit trail, the secrets and the security policies); see [the API](api.md) for what each
+`admin`, `maintainer`, `developer`, `viewer`, `runner-admin` (registers and
+manages agents), `security-admin` (the audit trail, the secrets and the security
+policies) or `runner` (registers agents, and nothing else, not even reading); see [the API](api.md) for what each
 may do. An owner makes tokens of any role, an admin of the roles below admin. A token is
 shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
 restart), and refused once revoked or expired. What was opened with it ends with it: its
@@ -1170,7 +1179,7 @@ the secrets, it lists those of its projects, and sets or removes them if its rol
 (`security-admin --projects 'acme/*'` keeps the secrets of acme alone). What belongs to
 every project (agents, environments, releases, registries, tokens, the audit trail…) is
 refused to it whatever its role (403, naming its projects). With the role
-`runner-admin`, it registers only agents reserved to its projects (`runix agent run
+`runner-admin` or `runner`, it registers only agents reserved to its projects (`runix agent run
 --projects acme/app`, some of its projects or all): another would take the jobs of
 everybody, with their code and their secrets.
 
@@ -1187,6 +1196,13 @@ unknown, taken, revoked or expired is a failed authentication (401, counted with
 others). An admin invites to the roles below its own, as it makes tokens; `runix invite
 list` says which invitations are open, taken (and by which token) or revoked, and `runix
 invite revoke ID` closes one.
+
+A machine is enrolled the same way: `runix invite create --role runner --expires 1h`, then,
+on that machine, `RUNIX_TOKEN=rnxi_… runix agent install --server … --start` (or `runix agent
+register`). The code registers one agent, once, which is the one it is taken by, and gives
+nothing else; no token is ever on the machine. When the answer is lost on its way, the code
+may be used up all the same: make another one. (`runix invite accept` makes a named token
+of the role `runner` of it instead, which registers as many machines as wanted.)
 
 A team is a role and its projects that its members take: `runix team set backend --role
 developer --projects 'acme/api'`, then `runix token create alice --team backend` (or
@@ -1229,6 +1245,8 @@ runix token create ci-bot --role developer --expires 90d --server http://127.0.0
 runix token create build-machines --role runner-admin --server http://127.0.0.1:7878
 runix token create acme-ci --role developer --projects 'acme/*' --server http://127.0.0.1:7878
 runix invite create --role developer --projects 'acme/*' --expires 3d --server http://127.0.0.1:7878
+runix token create enrol --role runner --projects 'acme/*' --server http://127.0.0.1:7878
+runix invite create --role runner --expires 1h --server http://127.0.0.1:7878
 runix team set backend --role developer --projects 'acme/api' --server http://127.0.0.1:7878
 runix token create alice --team backend --server http://127.0.0.1:7878
 runix invite accept "$RUNIX_INVITATION" --name alice --server http://127.0.0.1:7878
@@ -1436,7 +1454,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
   jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
   named token, a fingerprint for a token the server started with, never the token;
-  `web` or `web:NAME`, `webhook` or `anonymous`), from which address, the route, the path,
+  `invitation:ID` for a machine registered with its code, `web` or `web:NAME`, `webhook` or
+  `anonymous`), from which address, the route, the path,
   what it was and on what (`secret.set` on `secret DEPLOY_KEY`, `token.revoke` on
   `token ci-bot`, `pipeline.cancel` on `pipeline 12`…), through what it came (`origin`:
   `api`, `cli` when the `runix` command sent it, `web`, `webhook`, `agent`), the project

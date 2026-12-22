@@ -2,7 +2,8 @@
 //! projects, that lasts 7 days unless said otherwise; the person invited takes it once,
 //! without any token, for a named token of their own. The server keeps the SHA-256 of
 //! each code only; a code that is unknown, taken, revoked or expired is a failed
-//! authentication.
+//! authentication. A machine that registers its agent takes one the same way, without
+//! any token either (see [`take`]).
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -23,6 +24,105 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// What a code that opens nothing is told.
+const CLOSED: &str = "this invitation is unknown, taken, revoked or expired";
+
+/// The invitation of `code`, whatever became of it.
+pub(crate) fn of(server: &crate::Server, code: &str) -> Option<InvitationInfo> {
+    let given = crate::hash(code);
+    let all = server.invitations.read().ok()?;
+    found(&all, &given).map(|i| all[i].info.clone())
+}
+
+/// Every code is compared, so the time taken says nothing of which matched.
+fn found(all: &[Invitation], given: &[u8; 32]) -> Option<usize> {
+    let mut found = None;
+    for (i, invitation) in all.iter().enumerate() {
+        if crate::same(&invitation.hash, given) {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// Takes the invitation of `code` for `name`, the token it gives or the agent it
+/// registers: under the lock, so once however many ask at once. Given back
+/// ([`give_back`]) when what it is for cannot be made.
+pub(crate) fn take(
+    server: &crate::Server,
+    code: &str,
+    name: &str,
+) -> Result<(InvitationInfo, [u8; 32]), crate::Refusal> {
+    let given = crate::hash(code);
+    let at = now();
+    let Ok(mut all) = server.invitations.write() else {
+        return Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the invitations are unreadable",
+        ));
+    };
+    match found(&all, &given).map(|i| &mut all[i]) {
+        Some(invitation) if invitation.info.open(at) => {
+            invitation.info.accepted_by = Some(name.to_owned());
+            invitation.info.accepted_at = Some(at);
+            Ok((invitation.info.clone(), invitation.hash))
+        }
+        _ => Err(refuse(StatusCode::UNAUTHORIZED, CLOSED)),
+    }
+}
+
+/// An invitation taken for what could not be made: open again.
+pub(crate) fn give_back(server: &crate::Server, id: &str) {
+    if let Ok(mut all) = server.invitations.write()
+        && let Some(i) = all.iter_mut().find(|i| i.info.id == id)
+    {
+        i.info.accepted_by = None;
+        i.info.accepted_at = None;
+    }
+}
+
+/// Who a machine that registers with `code` is: the role and the projects of its
+/// invitation, or those its team has now.
+pub(crate) fn machine(
+    server: &crate::Server,
+    code: &str,
+) -> Result<runix_auth::Identity, crate::Refusal> {
+    let info = of(server, code).filter(|i| i.open(now())).ok_or_else(|| {
+        // Its answer may have been lost on its way: the code is taken all the same.
+        refuse(
+            StatusCode::UNAUTHORIZED,
+            format!("{CLOSED}: a code registers one machine, once; ask for another one"),
+        )
+    })?;
+    let (role, projects) = match &info.team {
+        None => (info.role, info.projects),
+        Some(team) => server
+            .teams
+            .read()
+            .ok()
+            .and_then(|teams| {
+                teams
+                    .iter()
+                    .find(|t| t.name == *team)
+                    .map(|t| (t.role, t.projects.clone()))
+            })
+            .ok_or_else(|| no_team(team))?,
+    };
+    Ok(runix_auth::Identity {
+        name: info.id,
+        role,
+        projects,
+        team: info.team,
+    })
+}
+
+fn no_team(team: &str) -> crate::Refusal {
+    refuse(
+        StatusCode::CONFLICT,
+        format!("the team {team} of this invitation no longer exists"),
+    )
 }
 
 async fn keep(server: &Shared, info: &InvitationInfo, hash: &[u8; 32]) -> Result<(), String> {
@@ -133,7 +233,9 @@ pub(crate) async fn revoke(
         if let Some(name) = &invitation.info.accepted_by {
             return refuse(
                 StatusCode::CONFLICT,
-                format!("{id} is taken already, by the token {name}: revoke the token"),
+                format!(
+                    "{id} is taken already, by {name}: revoke that token, or that agent, instead"
+                ),
             )
             .into_response();
         }
@@ -160,44 +262,16 @@ pub(crate) async fn accept(State(server): State<Shared>, Json(taken): Json<Accep
         )
         .into_response();
     }
-    let given = crate::hash(&taken.code);
-    let at = now();
-    // Taken under the lock, so a code gives one token, however many ask at once; given
-    // back if the token cannot be made.
-    let invitation = {
-        let Ok(mut all) = server.invitations.write() else {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the invitations are unreadable",
-            )
-            .into_response();
-        };
-        // Every code is compared, so the time taken says nothing of which matched.
-        let mut found = None;
-        for (i, invitation) in all.iter().enumerate() {
-            if crate::same(&invitation.hash, &given) {
-                found = Some(i);
-            }
-        }
-        match found.map(|i| &mut all[i]) {
-            Some(invitation) if invitation.info.open(at) => {
-                invitation.info.accepted_by = Some(taken.name.clone());
-                invitation.info.accepted_at = Some(at);
-                (invitation.info.clone(), invitation.hash)
-            }
-            _ => {
-                return refuse(
-                    StatusCode::UNAUTHORIZED,
-                    "this invitation is unknown, taken, revoked or expired",
-                )
-                .into_response();
-            }
-        }
+    // Taken, so a code gives one token, however many ask at once; given back if the token
+    // cannot be made.
+    let invitation = match take(&server, &taken.code, &taken.name) {
+        Ok(i) => i,
+        Err(refusal) => return refusal.into_response(),
     };
     let token = TokenInfo {
         name: taken.name.clone(),
         role: invitation.0.role,
-        created_at: at,
+        created_at: invitation.0.accepted_at.unwrap_or_default(),
         created_by: invitation.0.created_by.clone(),
         expires_at: None,
         revoked_at: None,
@@ -211,21 +285,13 @@ pub(crate) async fn accept(State(server): State<Shared>, Json(taken): Json<Accep
             .map_or(true, |teams| !teams.iter().any(|t| t.name == **name))
     });
     let made = match gone {
-        Some(name) => Err(refuse(
-            StatusCode::CONFLICT,
-            format!("the team {name} of this invitation no longer exists"),
-        )),
+        Some(name) => Err(no_team(name)),
         None => issue(&server, token).await,
     };
     let created = match made {
         Ok(c) => c,
         Err(refusal) => {
-            if let Ok(mut all) = server.invitations.write()
-                && let Some(i) = all.iter_mut().find(|i| i.info.id == invitation.0.id)
-            {
-                i.info.accepted_by = None;
-                i.info.accepted_at = None;
-            }
+            give_back(&server, &invitation.0.id);
             return refusal.into_response();
         }
     };

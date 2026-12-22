@@ -612,6 +612,120 @@ fn a_registered_machine_is_installed_without_a_token() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+/// A machine enrolled with the code of an invitation: the code registers it, once, and
+/// neither it nor any token is kept with its service.
+#[test]
+fn a_machine_is_enrolled_with_a_code_that_serves_once() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let data = folder("code-data");
+    let (_server, address) = server(&data, Some(&postgres.url));
+    let machine = Machine::new("code-home", &address);
+    let made = machine
+        .command(
+            Some(TOKEN),
+            &["invite", "create", "--role", "runner", "--expires", "1h"],
+        )
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let code = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+    assert!(code.starts_with("rnxi_"), "{code}");
+    for path in ["/api/v1/pipelines", "/api/v1/agents"] {
+        assert_eq!(asked(&address, path, &code).0, 401, "{path}");
+    }
+
+    let said = machine.passes(
+        Some(&code),
+        &["agent", "install", "--name", "mac-mini", "--capacity", "2"],
+    );
+    assert!(
+        said.contains("mac-mini registered with") && said.contains("no token is kept"),
+        "{said}"
+    );
+    let (args, env) = service(&machine.home, "agent");
+    assert!(!env.iter().any(|(k, _)| k == "RUNIX_TOKEN"), "{env:?}");
+    // Nowhere in its home, nor in what its service is given.
+    let kept = Command::new("grep")
+        .args(["-r", "-l", "rnxi_"])
+        .arg(&machine.home)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&kept.stdout), "", "{args:?}");
+
+    // The command of its service, with what its files say alone.
+    let running = Child(machine.service().spawn().unwrap());
+    let app = repository(
+        &machine.home,
+        &format!(
+            "jobs:\n  hello:\n    runner: {}\n    steps:\n      - run: echo enrolled\n",
+            std::env::consts::OS
+        ),
+    );
+    let out = machine
+        .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let listed = agents(&address, |all| all.iter().all(|a| a["online"] == true));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(
+        (&listed[0]["id"], &listed[0]["name"], &listed[0]["capacity"]),
+        (
+            &serde_json::json!("agent-1"),
+            &serde_json::json!("mac-mini"),
+            &serde_json::json!(2)
+        )
+    );
+    drop(running);
+
+    // The same code on another machine: refused, and nothing is installed there.
+    let other = Machine::new("code-other", &address);
+    let (ok, said) = other.runix(Some(&code), &["agent", "install"]);
+    assert!(
+        !ok && said.contains("a code registers one machine, once"),
+        "{said}"
+    );
+    assert!(!other.home.join(".config/systemd").exists());
+    // On the one it registered: it is that agent still, installed again.
+    let said = machine.passes(Some(&code), &["agent", "install"]);
+    assert!(
+        said.contains("registered already as agent-1") && said.contains("no token is kept"),
+        "{said}"
+    );
+    assert!(machine.service().get_args().any(|a| a == "mac-mini"));
+    // An agent run by hand with it is the agent it registered, too.
+    let work = service(&machine.home, "agent").0;
+    let work = &work[work.iter().position(|a| a == "--work").unwrap() + 1];
+    let running = Child(
+        machine
+            .command(Some(&code), &["agent", "run", "--work", work])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let out = machine
+        .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    drop(running);
+    assert_eq!(agents(&address, |_| true).len(), 1);
+    let list = machine.passes(Some(TOKEN), &["invite", "list"]);
+    assert!(list.contains("taken by agent-1"), "{list}");
+    for made in [&machine.home, &other.home, &data] {
+        let _ = std::fs::remove_dir_all(made);
+    }
+}
+
 /// Whatever changes on a machine whose service holds a token, it is one agent for good:
 /// paused, it stays paused; revoked, it stays out. Kept over a restart of the server, and
 /// in the audit trail.

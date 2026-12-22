@@ -2635,22 +2635,30 @@ async fn register(
 async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> Response {
     // Bound to the certificate it registers with, when it presents one.
     let certificate = tls::certificate(headers);
-    let who = match server.identity(&request.token) {
-        None => {
-            return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
-        }
-        Some(who) if !access::may_register(who.role) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "the token `{}` ({}) may not register agents: it needs the `runners` permission",
-                    who.name, who.role
-                ),
-            )
-            .into_response();
-        }
-        Some(who) => who,
+    // A token, or the code of an invitation: once, for one machine.
+    let code = request.token.starts_with(runix_auth::INVITATION_PREFIX);
+    let known = if code {
+        invitations::machine(server, &request.token)
+    } else {
+        server
+            .identity(&request.token)
+            .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "invalid registration token"))
     };
+    let who = match known {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let registrant = access::registrant(&who, code);
+    if !who.role.registers() {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{registrant} ({}) may not register agents: it needs the role `runner`, or the `runners` permission",
+                who.role
+            ),
+        )
+        .into_response();
+    }
     let mut organisations = Vec::new();
     for o in &request.organisations {
         let o = o.trim().to_ascii_lowercase();
@@ -2687,7 +2695,7 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         }
     }
     projects.sort();
-    if let Err(refusal) = access::may_reserve(&who, &organisations, &projects) {
+    if let Err(refusal) = access::may_reserve(&who, &registrant, &organisations, &projects) {
         return refusal.into_response();
     }
     // Its tags, as its owner gave them: each once.
@@ -2740,10 +2748,25 @@ async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> 
         left: false,
         presence,
     };
+    // Its code is taken last, once nothing else can refuse it.
+    let taken = if code {
+        match invitations::take(server, &request.token, &id) {
+            Ok(taken) => Some(taken),
+            Err(refusal) => return refusal.into_response(),
+        }
+    } else {
+        None
+    };
     // Kept before it is told so: a machine that holds no token would be lost with it.
-    if let Some(db) = &server.db
-        && let Err(e) = db.save_agent(&row).await
-    {
+    let kept = match (&server.db, &taken) {
+        (None, _) => Ok(()),
+        (Some(db), None) => db.save_agent(&row).await,
+        (Some(db), Some((invitation, hash))) => db.enrol(&row, invitation, hash).await,
+    };
+    if let Err(e) = kept {
+        if let Some((invitation, _)) = &taken {
+            invitations::give_back(server, &invitation.id);
+        }
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("the database did not keep this registration, nothing changed: {e}"),

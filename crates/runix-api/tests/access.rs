@@ -1419,3 +1419,131 @@ fn explaining_a_failed_job_needs_run() {
     let (code, body) = explain(&dev);
     assert_eq!(code, 404, "{body}");
 }
+
+#[test]
+fn a_machine_registers_with_a_role_or_a_code_that_gives_nothing_else() {
+    let api = Api(serve(runix_api::router(plain("enrolment"))));
+    let profile = runix_runner_agent::detect(&temp("enrolled"));
+    let register = |token: &str, name: &str, projects: &[&str]| {
+        api.send(
+            "POST",
+            "",
+            protocol::REGISTER,
+            &json!({
+                "token": token, "name": name, "capacity": 1, "profile": profile,
+                "projects": projects,
+            }),
+        )
+    };
+    let invite = |body: Value| -> (String, String) {
+        let (code, body) = api.send("POST", OWNER, protocol::INVITATIONS, &body);
+        assert_eq!(code, 201, "{body}");
+        let invited: Value = serde_json::from_str(&body).unwrap();
+        (
+            invited["code"].as_str().unwrap().to_owned(),
+            invited["info"]["id"].as_str().unwrap().to_owned(),
+        )
+    };
+    let taken_by = |id: &str| -> Value {
+        let (_, list) = api.get(OWNER, protocol::INVITATIONS);
+        let list: Vec<Value> = serde_json::from_str(&list).unwrap();
+        list.iter().find(|i| i["id"] == *id).unwrap()["accepted_by"].clone()
+    };
+
+    // A token of the role `runner` registers, as many machines as wanted: nothing else.
+    let enrol = api.limited("enrol", "runner", &["acme/*"]);
+    for path in [
+        protocol::PIPELINES,
+        protocol::AGENTS,
+        protocol::WHOAMI,
+        protocol::METRICS,
+        "/registry/cargo/api/v1/crates",
+    ] {
+        let (code, body) = api.get(&enrol, path);
+        assert_eq!(code, 403, "{path}: {body}");
+    }
+    assert_eq!(api.submit(&enrol).0, 403);
+    let (code, body) = register(&enrol, "one", &[]);
+    assert!(
+        code == 403 && body.contains("add --projects 'acme/*'"),
+        "{body}"
+    );
+    assert_eq!(register(&enrol, "one", &["acme/api"]).0, 200);
+    assert_eq!(register(&enrol, "two", &["acme/*"]).0, 200);
+    let (code, body) = api.send("POST", &enrol, "/api/v1/agents/one/pause", &json!(null));
+    assert_eq!(code, 403, "{body}");
+
+    // A code: what is refused leaves it open, and it is nobody's token.
+    let (code, id) = invite(json!({ "role": "runner", "projects": ["acme/*"] }));
+    for path in [protocol::PIPELINES, protocol::AGENTS] {
+        assert_eq!(api.get(&code, path).0, 401, "{path}");
+    }
+    let (status, body) = register(&code, "three", &["other/app"]);
+    assert!(
+        status == 403 && body.contains(&format!("the invitation {id} is limited to the projects")),
+        "{body}"
+    );
+    assert_eq!(taken_by(&id), Value::Null);
+    // However many machines ask at once, one takes it.
+    let answers: Vec<u16> = std::thread::scope(|all| {
+        let asking: Vec<_> = (0..4)
+            .map(|_| all.spawn(|| register(&code, "three", &["acme/api"]).0))
+            .collect();
+        asking.into_iter().map(|a| a.join().unwrap()).collect()
+    });
+    assert_eq!(answers.iter().filter(|s| **s == 200).count(), 1);
+    assert_eq!(answers.iter().filter(|s| **s == 401).count(), 3);
+    assert_eq!(taken_by(&id), "agent-3");
+    let (status, body) = register(&code, "four", &["acme/api"]);
+    assert!(
+        status == 401 && body.contains("a code registers one machine, once; ask for another one"),
+        "{body}"
+    );
+    // Nor does it give a token any more; and it is the agent that is revoked, not it.
+    let (status, _) = api.send(
+        "POST",
+        "",
+        protocol::ACCEPT,
+        &json!({ "code": code, "name": "mallory" }),
+    );
+    assert_eq!(status, 401);
+    let (status, body) = api.send(
+        "DELETE",
+        OWNER,
+        &format!("/api/v1/invitations/{id}"),
+        &json!(null),
+    );
+    assert!(status == 409 && body.contains("by agent-3"), "{body}");
+
+    // One of a role that does not register: refused, and still open for who it is for.
+    let (viewer, id) = invite(json!({ "role": "viewer" }));
+    let (status, body) = register(&viewer, "five", &[]);
+    assert!(status == 403 && body.contains("(viewer)"), "{body}");
+    assert_eq!(taken_by(&id), Value::Null);
+    // One of a team: of the role and the projects the team has now.
+    let team = |role: &str| {
+        let (status, body) = api.send(
+            "PUT",
+            OWNER,
+            "/api/v1/teams/machines",
+            &json!({ "role": role, "projects": ["acme/*"] }),
+        );
+        assert!(status == 200 || status == 201, "{body}");
+    };
+    team("viewer");
+    let (code, _) = invite(json!({ "team": "machines" }));
+    assert_eq!(register(&code, "six", &["acme/api"]).0, 403);
+    team("runner");
+    assert_eq!(register(&code, "six", &["acme/api"]).0, 200);
+
+    // The trail says by which invitation each came.
+    let (_, trail) = api.get(OWNER, protocol::AUDIT);
+    let trail: Vec<Value> = serde_json::from_str(&trail).unwrap();
+    let three = trail
+        .iter()
+        .find(|e| e["object"] == "agent agent-3 three")
+        .unwrap_or_else(|| panic!("{trail:?}"));
+    let by = three["actor"].as_str().unwrap();
+    assert!(by.starts_with("invitation:"), "{by}");
+    assert!(!trail.iter().any(|e| e.to_string().contains(&code)));
+}

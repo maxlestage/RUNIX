@@ -614,16 +614,22 @@ pub(crate) async fn revoke(
     Json(info.0).into_response()
 }
 
-/// Whether `role` may register agents.
-pub(crate) fn may_register(role: Role) -> bool {
-    role.can(Permission::Runners)
+/// Who registers an agent, as a refusal names it: a token, or the invitation whose code a
+/// machine has.
+pub(crate) fn registrant(who: &Identity, code: bool) -> String {
+    if code {
+        format!("the invitation {}", who.name)
+    } else {
+        format!("the token `{}`", who.name)
+    }
 }
 
-/// Refused (403) when `who` is limited to projects and the agent it registers is not
+/// Refused (403) when `who`, named `registrant`, is limited to projects and the agent it registers is not
 /// reserved to them: it would take the jobs of others, with their code and their
 /// secrets.
 pub(crate) fn may_reserve(
     who: &Identity,
+    registrant: &str,
     organisations: &[String],
     projects: &[String],
 ) -> Result<(), crate::Refusal> {
@@ -645,8 +651,7 @@ pub(crate) fn may_reserve(
         Some(wrong) => Err(refuse(
             StatusCode::FORBIDDEN,
             format!(
-                "the token `{}` is limited to the projects {}: {wrong}. It registers only an agent reserved to its projects: add --projects '{}', or some of them",
-                who.name,
+                "{registrant} is limited to the projects {}: {wrong}. It registers only an agent reserved to its projects: add --projects '{}', or some of them",
                 who.projects.join(", "),
                 who.projects.join(","),
             ),

@@ -544,6 +544,31 @@ fn take_over(_: &Path, _: &str) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+/// Registers this machine with the code of an invitation, as its service will run it.
+fn enrol(
+    install: &Install,
+    work: &Path,
+    code: String,
+) -> Result<crate::remote::Enrolled, runix_runner::Error> {
+    crate::remote::enrol(
+        crate::remote::AgentRun {
+            server: install.server.clone(),
+            token: None,
+            name: install.name.clone(),
+            capacity: install.capacity,
+            work: Some(work.to_owned()),
+            keep: install.keep,
+            organisations: install.organisations.clone(),
+            projects: install.projects.clone(),
+            tags: install.tags.clone(),
+            isolate: install.isolate,
+            most: install.most.clone(),
+            ephemeral: false,
+        },
+        code,
+    )
+}
+
 /// `runix agent install`.
 pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
     let fail = |why: String| {
@@ -600,16 +625,29 @@ pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
         .or_else(|| std::env::var("RUNIX_TOKEN").ok())
         .filter(|t| !t.is_empty());
     let mut environment = Vec::new();
-    match (&kept, given) {
-        (Some(kept), None) => {
-            println!(
-                "  registered with {} as {}: no token is kept",
-                kept.server, kept.agent
-            );
-            install.name = install.name.or_else(|| kept.name.clone());
-            install.capacity = install.capacity.or(kept.capacity);
-        }
-        (_, given) => match token(given, "a registration token") {
+    let code = given
+        .as_ref()
+        .is_some_and(|t| t.starts_with(runix_auth::INVITATION_PREFIX));
+    if let Some(kept) = kept.as_ref().filter(|_| code || given.is_none()) {
+        install.name = install.name.or_else(|| kept.name.clone());
+        install.capacity = install.capacity.or(kept.capacity);
+    }
+    match (kept, given) {
+        // The code of an invitation serves once: now, not each time the service starts.
+        (kept, Some(given)) if code => match enrol(&install, &work, given) {
+            Ok(new) => println!("  {}: no token is kept", new.said()),
+            // Installed again with the code it registered with.
+            Err(runix_runner::Error::Refused(401, why)) if kept.is_some() => println!(
+                "  {why}. This machine is registered already{}: it stays as it is, and no token is kept",
+                kept.map(|k| format!(" as {}", k.agent)).unwrap_or_default()
+            ),
+            Err(e) => return fail(e.to_string()),
+        },
+        (Some(kept), None) => println!(
+            "  registered with {} as {}: no token is kept",
+            kept.server, kept.agent
+        ),
+        (_, given) => match token(given, "a registration token, or the code of an invitation,") {
             Ok(token) => environment.push(("RUNIX_TOKEN", token)),
             Err(e) => return fail(e),
         },
