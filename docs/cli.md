@@ -349,7 +349,9 @@ now; without the token it says so and stays as it was, until `runix agent regist
 token updates it. Revoked, it stops and does not come back, whatever changes on its
 machine: to make that machine a new agent on purpose, remove its `agent.json`. The server
 cannot tell a machine whose `agent.json` is gone from another one: to keep it out, revoke
-its token too (`runix token revoke`). It renews its secret
+its token too (`runix token revoke`). One agent runs on a folder at a time (it holds
+`agent.lock` there): another one is refused, and needs a folder of its own (`--work`);
+`agent.json` is of one machine, not to be copied to another. It renews its secret
 between two jobs as often as the server says (`runix server --renew-agent-credentials`,
 24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the
 one before is refused once the new one is used (the log of the agent says each renewal).

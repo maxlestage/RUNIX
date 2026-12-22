@@ -143,6 +143,11 @@ pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
     pools
 }
 
+/// The name of this machine: that of its agent, when none is given.
+pub fn host_name() -> String {
+    System::host_name().unwrap_or_else(|_| "unknown".to_owned())
+}
+
 /// What this machine is, and what it can run.
 pub fn detect(workdir: &Path) -> Profile {
     let memory = System::new().map_or(0, |mut system| {
@@ -157,7 +162,7 @@ pub fn detect(workdir: &Path) -> Profile {
     let disk_free = system::disk(workdir).map_or(0, |d| d.available);
     let mut machine = Machine {
         gpus: 0,
-        name: System::host_name().unwrap_or_else(|_| "unknown".to_owned()),
+        name: host_name(),
         platform: platform.clone(),
         execution: "real".to_owned(),
         architecture: architecture(std::env::consts::ARCH),

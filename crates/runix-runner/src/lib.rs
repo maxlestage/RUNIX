@@ -84,6 +84,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Unknown => f.write_str("the server does not know this agent"),
+            // Not an answer of the server: why this machine cannot ask.
+            Error::Refused(0, message) => f.write_str(message),
             Error::Refused(code, message) => write!(f, "refused ({code}): {message}"),
             Error::Unreachable(e) => write!(f, "server unreachable: {e}"),
         }
@@ -1093,10 +1095,58 @@ pub struct Identity {
     /// jobs to when it is resumed without a token, nor these limits.
     #[serde(default, skip_serializing_if = "runix_executor::Most::is_all")]
     pub most: runix_executor::Most,
+    /// The name and the jobs at the same time it registered with: those of
+    /// `runix agent run` resumed without a token that does not say them. None: registered
+    /// by a version that did not keep them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<usize>,
 }
 
 /// The file of the identity of an agent, in its working folder.
 pub const IDENTITY: &str = "agent.json";
+
+/// The file, beside its identity, that an agent holds locked as long as it runs.
+pub const LOCK: &str = "agent.lock";
+
+/// The identity of an agent, held by one program at a time: two agents with one secret
+/// would take each other's jobs, and refuse each other's renewals. Let go when dropped,
+/// or when its program ends, however it ends.
+pub struct Claim {
+    _file: Option<std::fs::File>,
+}
+
+/// Holds the identity kept in the folder `work`; refused while another agent does.
+pub fn claim(work: &Path) -> Result<Claim, Error> {
+    let path = work.join(LOCK);
+    let file = std::fs::create_dir_all(work)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        })
+        .map_err(|e| Error::Refused(0, format!("{}: {e}", path.display())))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Claim { _file: Some(file) }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Refused(
+            0,
+            format!(
+                "another agent runs in {}: stop it first (runix agent stop, when it is the service of this machine), or give this one a folder of its own with --work",
+                work.display()
+            ),
+        )),
+        // A file system that cannot lock: as it was before there was a lock.
+        Err(std::fs::TryLockError::Error(_)) => Ok(Claim { _file: None }),
+    }
+}
+
+/// [`claim`], for the identity kept in `path`.
+fn claim_of(path: &Path) -> Result<Claim, Error> {
+    claim(path.parent().unwrap_or(Path::new(".")))
+}
 
 impl Identity {
     /// The identity in a file, if it holds one.
@@ -1151,6 +1201,7 @@ impl Identity {
 /// `path`: `runix agent register`. Registered with it already, it is the same agent, as
 /// it is now.
 pub fn register_kept(config: &Config, profile: &Profile, path: &Path) -> Result<Identity, Error> {
+    let _claim = claim_of(path)?;
     let mut register = registration(config, profile);
     register.secret = Identity::of(path, &config.server).map(|kept| kept.secret);
     let mut client = Client::new(&config.server);
@@ -1174,6 +1225,8 @@ pub fn register_kept(config: &Config, profile: &Profile, path: &Path) -> Result<
         renew_every: registered.renew_every,
         since: protocol::now_millis() / 1000,
         most: profile.most,
+        name: Some(register.name),
+        capacity: Some(register.capacity),
     };
     identity
         .save(path)
@@ -1292,6 +1345,7 @@ fn serve_agent(
         }
     };
     let say: &dyn Fn(&str) = &say;
+    let _claim = identity.map(claim_of).transpose()?;
     let mut client = Client::new(&config.server);
     let mut register = registration(config, profile);
     let fingerprint = Identity::fingerprint(&register);
@@ -1299,6 +1353,16 @@ fn serve_agent(
     // it is.
     let keep = |client: &Client, registered: &Registered| -> bool {
         let Some(path) = identity else { return true };
+        // Without a token, what it registered with stays.
+        let before = Identity::load(path).filter(|_| config.token.is_empty());
+        let (most, name, capacity) = match before {
+            Some(kept) => (kept.most, kept.name, kept.capacity),
+            None => (
+                profile.most,
+                Some(config.name.clone()),
+                Some(config.capacity.max(1)),
+            ),
+        };
         let kept = Identity {
             server: client.server().to_owned(),
             agent: registered.agent.clone(),
@@ -1307,10 +1371,9 @@ fn serve_agent(
             registered_as: fingerprint.clone(),
             renew_every: registered.renew_every,
             since: protocol::now_millis() / 1000,
-            // Without a token, those of its registration stay.
-            most: Identity::load(path)
-                .filter(|_| config.token.is_empty())
-                .map_or(profile.most, |kept| kept.most),
+            most,
+            name,
+            capacity,
         };
         match kept.save(path) {
             Ok(()) => true,
@@ -1331,11 +1394,17 @@ fn serve_agent(
     let resumed = match known {
         Some(mut kept) if kept.registered_as == fingerprint || config.token.is_empty() => {
             if kept.registered_as == fingerprint {
-                // Registered with these limits by a version that did not keep them.
-                if kept.most != profile.most {
-                    kept.most = profile.most;
+                // Registered with these by a version that did not keep them.
+                let now = Identity {
+                    most: profile.most,
+                    name: Some(config.name.clone()),
+                    capacity: Some(config.capacity.max(1)),
+                    ..kept.clone()
+                };
+                if kept != now {
+                    kept = now;
                     if let Some(Err(e)) = identity.map(|path| kept.save(path)) {
-                        say(&format!("its limits are not kept: {e}"));
+                        say(&format!("what it registered with is not kept: {e}"));
                     }
                 }
             } else {
@@ -2425,6 +2494,8 @@ mod identity_tests {
                 memory: Some(1 << 30),
                 ..Default::default()
             },
+            name: Some("a".into()),
+            capacity: Some(4),
         };
         let path = dir.join(IDENTITY);
         identity.save(&path).unwrap();

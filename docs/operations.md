@@ -445,7 +445,7 @@ names tags is only given to a machine that has them all; the others say why it i
 theirs (`linux-01: no tag gpu (it has none)`), and `runix pipeline inspect --here` says
 it of this machine. A machine with tags still takes the jobs that name none.
 `runix agent list` and `GET /api/v1/agents` (`tags`) say the tags of each agent; when
-they change, the agent registers again.
+they change, the agent registers again, as the agent it is.
 
 `--job-cpus 2 --job-memory 4GB --job-disk 20GB` (same commands) say the most a job gets
 of the machine: one that names no limit has these, whatever its workflow leaves out, and
@@ -481,7 +481,8 @@ node changes nothing of it. `runix agent list` says it (`2/4 running · 4 of 8 C
 The agent says the limits in force as it starts (`a job gets 2 CPUs, 4GB of memory at
 most`). Those given to `runix agent register` are kept with its identity (`agent.json`):
 `runix agent run`, resumed without a token, holds its jobs to each of them its own command
-line leaves out, and says so (`as this machine was registered`). With a token, only those
+line leaves out, and says so (`as this machine was registered`); its name and `--capacity`
+are kept the same way. With a token, only those
 of its command line count: one left out is lifted, for the next times too. When they
 change, the agent registers again, as for its tags.
 
@@ -718,9 +719,20 @@ system in `/etc/systemd/system`), on a Mac a LaunchAgent of launchd
 `~/Library/Logs/runix-agent.log`), in the session of the user, where Xcode and the
 simulators are. The service runs this `runix` with the options given, and the `PATH` of
 the shell it was installed from (and its `RUNIX_PLUGIN_PATH` and
-`RUNIX_INTERNAL_NETWORKS`), so it finds the same tools and plugins. The token is never on its
+`RUNIX_INTERNAL_NETWORKS`), so it finds the same tools and plugins. Its working folder,
+where its identity is, is `--work`, or one that lasts: `~/.local/state/runix/agent` on
+Linux (`$XDG_STATE_HOME/runix/agent` when that is set), `/var/lib/runix-agent` with
+`--system`, `~/.runix/agent` on a Mac, readable by its owner only; an identity left by this
+user in the folder an agent has when it is given none (`runix-agent` in the temporary
+folder) is moved there. Its name is written too, `--name` or the one the machine has then,
+as that of a Mac may change with its network.
+
+A machine registered already (`runix agent register`) is installed without any token, and
+none is kept with its service. Otherwise the token it is given is kept, never on its
 command line: in `~/.config/runix/agent.env` (Linux) or in the property list (macOS),
-readable by its owner only. Without `--start`, it says how to start it (`systemctl
+readable by its owner only. With it, the machine registers again by itself when it changes,
+or when a server without a database started again and forgot its agents; without it, it
+stays as it was registered, and such a server refuses it until it registers again. Without `--start`, it says how to start it (`systemctl
 --user enable --now runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
 service of Linux runs when the user is logged in, or always after `loginctl
 enable-linger`. `runix agent start` and `runix agent stop` start and stop the service

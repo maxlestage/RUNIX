@@ -556,7 +556,8 @@ pub struct AgentRun {
     pub server: String,
     pub token: Option<String>,
     pub name: Option<String>,
-    pub capacity: usize,
+    /// None: what it registered with, when it is resumed without a token; else 1.
+    pub capacity: Option<usize>,
     pub work: Option<PathBuf>,
     pub keep: bool,
     /// The organisations it is reserved to; none: shared.
@@ -573,11 +574,14 @@ pub struct AgentRun {
     pub ephemeral: bool,
 }
 
+/// Where an agent works when it is not told: gone when the machine empties its temporary
+/// folder, so `runix agent install` has another one.
+pub fn default_work() -> PathBuf {
+    std::env::temp_dir().join("runix-agent")
+}
+
 pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
-    let work = options
-        .work
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("runix-agent"));
+    let work = options.work.clone().unwrap_or_else(default_work);
     if let Err(e) = std::fs::create_dir_all(&work) {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
@@ -668,12 +672,15 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Resumed without a token, it still gives its jobs no more than its registration said.
-    // With one, what it is told now is all there is: a limit left out is lifted.
+    // Resumed without a token, it still gives its jobs no more than its registration said,
+    // and goes by its name and its capacity. With one, what it is told now is all there
+    // is: a limit left out is lifted.
+    let registered = token
+        .is_empty()
+        .then_some(&identity)
+        .and_then(|path| runix_runner::Identity::of(path, &options.server));
     let mut kept = false;
-    if token.is_empty()
-        && let Some(registered) = runix_runner::Identity::load(&identity)
-    {
+    if let Some(registered) = &registered {
         let told = profile.most;
         profile.most = runix_runner_agent::Most {
             cpus: told.cpus.or(registered.most.cpus),
@@ -685,8 +692,15 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     let config = runix_runner::Config {
         server: options.server,
         token,
-        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
-        capacity: options.capacity.max(1),
+        name: options
+            .name
+            .or_else(|| registered.as_ref()?.name.clone())
+            .unwrap_or_else(|| profile.machine.name.clone()),
+        capacity: options
+            .capacity
+            .or_else(|| registered.as_ref()?.capacity)
+            .unwrap_or(1)
+            .max(1),
         work,
         poll: Duration::from_secs(1),
         keep: options.keep,
@@ -793,9 +807,7 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
     let Some(token) = token(options.token, Some(&options.server), paint) else {
         return ExitCode::FAILURE;
     };
-    let work = options
-        .work
-        .unwrap_or_else(|| std::env::temp_dir().join("runix-agent"));
+    let work = options.work.unwrap_or_else(default_work);
     if let Err(e) = std::fs::create_dir_all(&work) {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
@@ -819,7 +831,7 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
         server: options.server,
         token,
         name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
-        capacity: options.capacity.max(1),
+        capacity: options.capacity.unwrap_or(1).max(1),
         work: work.clone(),
         poll: Duration::from_secs(1),
         keep: false,

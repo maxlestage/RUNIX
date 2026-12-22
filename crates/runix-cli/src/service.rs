@@ -42,7 +42,9 @@ pub struct Install {
     pub server: String,
     pub token: Option<String>,
     pub name: Option<String>,
-    pub capacity: usize,
+    /// None: what this machine registered with, else 1.
+    pub capacity: Option<usize>,
+    /// None: a lasting folder of its own.
     pub work: Option<PathBuf>,
     pub keep: bool,
     /// The organisations it is reserved to; none: shared.
@@ -156,7 +158,7 @@ fn arguments(install: &Install, exe: &Path) -> Vec<String> {
         "--server".into(),
         install.server.clone(),
         "--capacity".into(),
-        install.capacity.to_string(),
+        install.capacity.unwrap_or(1).to_string(),
     ];
     if let Some(name) = &install.name {
         out.extend(["--name".into(), name.clone()]);
@@ -413,13 +415,15 @@ fn write(
             .contains(n)
         })
         .collect();
-    match &files.environment {
-        Some(file) => println!(
+    if !secrets.is_empty() {
+        println!(
             "  {} in {} (yours only)",
             secrets.join(", "),
-            file.display()
-        ),
-        None => println!("  {} in it (yours only)", secrets.join(", ")),
+            files
+                .environment
+                .as_ref()
+                .map_or_else(|| "it".to_owned(), |file| file.display().to_string())
+        );
     }
     let label = kind.label();
     let unit_name = kind.unit();
@@ -467,15 +471,84 @@ fn write(
     }
 }
 
+/// The folder of an agent installed for the user, or for the system, when it is given
+/// none: one that lasts, as its identity is there, and without a space in its path, which
+/// builds take badly.
+fn default_work(system: bool) -> Result<PathBuf, String> {
+    if system {
+        return Ok(PathBuf::from("/var/lib/runix-agent"));
+    }
+    if cfg!(target_os = "macos") {
+        return Ok(home()?.join(".runix/agent"));
+    }
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("runix/agent"))
+        .map_or_else(|| home().map(|h| h.join(".local/state/runix/agent")), Ok)
+}
+
+/// Makes a folder of a service, its owner's only.
+fn own_folder(path: &Path) -> Result<(), String> {
+    // Only Unix narrows its permissions: elsewhere the closure does nothing more.
+    #[cfg_attr(not(unix), allow(clippy::bind_instead_of_map))]
+    std::fs::create_dir_all(path)
+        .and_then(|()| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Takes over, in `work`, the identity this machine has for `servers` in the folder agents
+/// were given before when none was named: it stays the agent it is. Only what belongs to
+/// this user: anyone may make that folder, in the temporary one of the machine. From where
+/// it was taken, if it was.
+#[cfg(unix)]
+fn take_over(work: &Path, servers: &str) -> Result<Option<PathBuf>, String> {
+    use runix_runner::{IDENTITY, Identity};
+    use std::os::unix::fs::MetadataExt;
+
+    let to = work.join(IDENTITY);
+    let before = crate::remote::default_work();
+    let from = before.join(IDENTITY);
+    if to.exists() {
+        return Ok(None);
+    }
+    let of = |path: &Path| std::fs::symlink_metadata(path).ok();
+    let Some(me) = of(work).map(|m| m.uid()) else {
+        return Ok(None);
+    };
+    let mine = of(&before).is_some_and(|m| m.is_dir() && m.uid() == me)
+        && of(&from).is_some_and(|m| m.is_file() && m.uid() == me);
+    let Some(identity) = mine
+        .then_some(&from)
+        .and_then(|from| Identity::of(from, servers))
+    else {
+        return Ok(None);
+    };
+    // Not from under an agent that runs with it: two would share one secret.
+    let _claim = runix_runner::claim(&before).map_err(|e| e.to_string())?;
+    identity
+        .save(&to)
+        .map_err(|e| format!("{}: {e}", to.display()))?;
+    std::fs::remove_file(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+    Ok(Some(from))
+}
+
+#[cfg(not(unix))]
+fn take_over(_: &Path, _: &str) -> Result<Option<PathBuf>, String> {
+    Ok(None)
+}
+
 /// `runix agent install`.
-pub fn install(install: Install, paint: &Paint) -> ExitCode {
+pub fn install(mut install: Install, paint: &Paint) -> ExitCode {
     let fail = |why: String| {
         eprintln!("{} {why}", paint.err("✗"));
         ExitCode::FAILURE
-    };
-    let token = match token(install.token.clone(), "a registration token") {
-        Ok(t) => t,
-        Err(e) => return fail(e),
     };
     // Said now, not by a service that does not start.
     if let Err(e) = install.most.read() {
@@ -487,14 +560,70 @@ pub fn install(install: Install, paint: &Paint) -> ExitCode {
             install.server
         ));
     }
+    // Not where no service can be: before anything is made.
+    if let Err(e) = files(Kind::Agent, install.system) {
+        return fail(e);
+    }
     let exe = match current_exe() {
         Ok(e) => e,
         Err(e) => return fail(e),
     };
+    // Its folder, as the service will find it wherever it starts.
+    let (work, taken) = match install.work.take() {
+        Some(given) => match std::path::absolute(&given) {
+            Ok(work) => (work, Ok(None)),
+            Err(e) => return fail(format!("--work {}: {e}", given.display())),
+        },
+        None => {
+            let made = default_work(install.system).and_then(|w| own_folder(&w).map(|()| w));
+            match made {
+                Ok(work) => {
+                    let taken = take_over(&work, &install.server);
+                    (work, taken)
+                }
+                Err(e) => return fail(e),
+            }
+        }
+    };
+    match taken {
+        Ok(None) => {}
+        Ok(Some(from)) => println!("  its identity was in {}: moved", from.display()),
+        Err(e) => return fail(e),
+    }
+    println!("  its folder: {}", work.display());
+    // Registered already, this machine needs no token: none is kept with the service, where
+    // its jobs could read it.
+    let kept = runix_runner::Identity::of(&work.join(runix_runner::IDENTITY), &install.server);
+    let given = install
+        .token
+        .take()
+        .or_else(|| std::env::var("RUNIX_TOKEN").ok())
+        .filter(|t| !t.is_empty());
+    let mut environment = Vec::new();
+    match (&kept, given) {
+        (Some(kept), None) => {
+            println!(
+                "  registered with {} as {}: no token is kept",
+                kept.server, kept.agent
+            );
+            install.name = install.name.or_else(|| kept.name.clone());
+            install.capacity = install.capacity.or(kept.capacity);
+        }
+        (_, given) => match token(given, "a registration token") {
+            Ok(token) => environment.push(("RUNIX_TOKEN", token)),
+            Err(e) => return fail(e),
+        },
+    }
+    // The name it has now: that of a Mac may change with its network, and what the server
+    // remembers of a machine (its caches, the time its jobs take) is under its name.
+    install.name = install
+        .name
+        .or_else(|| Some(runix_runner_agent::host_name()));
+    install.work = Some(work);
     write(
         Kind::Agent,
         &arguments(&install, &exe),
-        vec![("RUNIX_TOKEN", token)],
+        environment,
         install.system,
         install.start,
         paint,
@@ -537,18 +666,8 @@ pub fn install_server(install: ServerInstall, paint: &Paint) -> ExitCode {
         },
         Err(e) => return fail(e),
     };
-    // Only Unix narrows its permissions: elsewhere the closure does nothing more.
-    #[cfg_attr(not(unix), allow(clippy::bind_instead_of_map))]
-    let created = std::fs::create_dir_all(&data).and_then(|()| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    });
-    if let Err(e) = created {
-        return fail(format!("{}: {e}", data.display()));
+    if let Err(e) = own_folder(&data) {
+        return fail(e);
     }
     let exe = match current_exe() {
         Ok(e) => e,
@@ -654,7 +773,7 @@ mod tests {
             server: "https://ci.example.org".into(),
             token: None,
             name: Some("mac mini \"2\"".into()),
-            capacity: 2,
+            capacity: Some(2),
             work: Some(PathBuf::from("/var/runix 100%")),
             keep: true,
             organisations: vec!["acme".into(), "other".into()],

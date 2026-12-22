@@ -2277,10 +2277,11 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// The most jobs it runs at the same time. Within it, a job that asks for
-        /// `resources` waits until the jobs running there leave it that much.
-        #[arg(long, default_value_t = 1)]
-        capacity: usize,
+        /// The most jobs it runs at the same time (by default, what it registered with when it is
+        /// resumed without a token, else 1). Within it, a job
+        /// that asks for `resources` waits until the jobs running there leave it that much.
+        #[arg(long)]
+        capacity: Option<usize>,
         /// Where the sources of the jobs go while they run.
         #[arg(long)]
         work: Option<PathBuf>,
@@ -2330,10 +2331,10 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// The most jobs it runs at the same time. Within it, a job that asks for
-        /// `resources` waits until the jobs running there leave it that much.
-        #[arg(long, default_value_t = 1)]
-        capacity: usize,
+        /// The most jobs it runs at the same time (1 when not said). Within it, a job
+        /// that asks for `resources` waits until the jobs running there leave it that much.
+        #[arg(long)]
+        capacity: Option<usize>,
         /// Its working folder, where its identity is kept.
         #[arg(long)]
         work: Option<PathBuf>,
@@ -2365,10 +2366,11 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// The most jobs it runs at the same time. Within it, a job that asks for
-        /// `resources` waits until the jobs running there leave it that much.
-        #[arg(long, default_value_t = 1)]
-        capacity: usize,
+        /// The most jobs it runs at the same time (by default, what this machine registered
+        /// with, else 1). Within it, a job
+        /// that asks for `resources` waits until the jobs running there leave it that much.
+        #[arg(long)]
+        capacity: Option<usize>,
         /// Where the sources of the jobs go while they run.
         #[arg(long)]
         work: Option<PathBuf>,

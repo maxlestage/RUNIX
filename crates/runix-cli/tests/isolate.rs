@@ -389,7 +389,9 @@ __attribute__((constructor)) static void out(void) {{
 }
 
 /// A daemon of the machine that stops while a job runs takes its socket away: hidden from
-/// the job as it started, there is nothing left to hide at its next step.
+/// the job as it started, there is nothing left to hide at its next step. In the folder
+/// `runix agent install` gives an agent, in the home of its user: the home is hidden all
+/// the same.
 #[test]
 fn a_socket_that_goes_away_between_two_steps_stops_no_job() {
     let dir = Folder(std::env::temp_dir().join(format!("runix-socket-{}", std::process::id())));
@@ -402,14 +404,18 @@ fn a_socket_that_goes_away_between_two_steps_stops_no_job() {
     std::fs::create_dir_all(&run.0).unwrap();
     let (home, app) = (dir.0.join("home"), dir.0.join("app"));
     std::fs::create_dir_all(app.join(".runix")).unwrap();
-    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id"), KEY).unwrap();
+    let work = home.join(".local/state/runix/agent");
     let (gone, stays) = (run.0.join("gone.sock"), run.0.join("stays.sock"));
     let daemon = std::os::unix::net::UnixListener::bind(&gone).unwrap();
     let _other = std::os::unix::net::UnixListener::bind(&stays).unwrap();
     std::fs::write(
         app.join(".runix/pipeline.yml"),
         format!(
-            "jobs:\n  two:\n    runner: linux\n    steps:\n      - run: 'echo first; while [ -e {gone} ]; do sleep 0.1; done'\n      - run: '[ -S {stays} ] || echo second'\n",
+            "jobs:\n  two:\n    runner: linux\n    steps:\n      - run: 'echo first; while [ -e {gone} ]; do sleep 0.1; done'\n      - run: '[ -S {stays} ] || echo second'\n      - run: 'cat {key} {work}/agent.lock || echo third'\n",
+            key = home.join(".ssh/id").display(),
+            work = work.display(),
             gone = gone.display(),
             stays = stays.display()
         ),
@@ -449,7 +455,7 @@ fn a_socket_that_goes_away_between_two_steps_stops_no_job() {
     let mut agent = Running(
         runix(&home)
             .args(["agent", "run", "--isolate", "--server", &address, "--work"])
-            .arg(dir.0.join("work"))
+            .arg(&work)
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&said).unwrap())
             .spawn()
@@ -490,4 +496,6 @@ fn a_socket_that_goes_away_between_two_steps_stops_no_job() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(log().contains("| second"), "{}", log());
+    assert!(log().contains("| third"), "{}", log());
+    assert!(!log().contains(KEY), "{}", log());
 }
