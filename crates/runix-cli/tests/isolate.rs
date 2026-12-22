@@ -1,0 +1,380 @@
+//! `runix agent run --isolate` against jobs that try to get out, each by a way that once
+//! worked: a library preloaded in the launcher of the job, links planted in the
+//! workspace for the agent to read or write through, folders renamed between two steps.
+//! With the real server and a real agent; and a usual job, that needs none of that.
+#![cfg(target_os = "linux")]
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "cli-isolate-token-0123456789";
+const KEY: &str = "PRIVATE KEY OF THE USER";
+
+/// Stopped when the test ends, whatever its end.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn runix(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+    command
+        .env("NO_COLOR", "1")
+        .env("HOME", home)
+        .env("RUNIX_TOKEN", TOKEN)
+        .stdin(Stdio::null());
+    command
+}
+
+fn done(command: &mut Command) -> String {
+    let out = command.output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    said
+}
+
+fn get(url: &str) -> (u16, String) {
+    let mut answer = ureq::get(url)
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap();
+    (
+        answer.status().as_u16(),
+        answer.body_mut().read_to_string().unwrap(),
+    )
+}
+
+#[test]
+fn a_job_kept_apart_finds_no_way_out() {
+    let dir = Folder(std::env::temp_dir().join(format!("runix-ways-out-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let (home, work, app) = (dir.0.join("home"), dir.0.join("ci/work"), dir.0.join("app"));
+    for folder in [
+        home.join(".ssh"),
+        home.join(".config/gh"),
+        app.join(".runix"),
+        app.join("keys"),
+        // The key of the user, among the data of every program: next to the folder that
+        // `pnpm` puts in the `PATH`.
+        home.join(".local/share/pnpm"),
+        home.join(".local/share/keyrings"),
+        // A tool under the name of its version, and the link that says which is used.
+        home.join(".sdk/java/21/bin"),
+    ] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(home.join(".ssh/id"), KEY).unwrap();
+    std::fs::write(home.join(".config/gh/hosts.yml"), KEY).unwrap();
+    std::fs::write(app.join("keys/authorized_keys"), "FROM THE PROJECT").unwrap();
+    std::fs::write(home.join(".local/share/keyrings/login"), KEY).unwrap();
+    std::os::unix::fs::symlink("21", home.join(".sdk/java/current")).unwrap();
+    let tool = home.join(".sdk/java/21/bin/its-java");
+    std::fs::write(&tool, "#!/bin/sh\necho \"java 21\"\n").unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Its own key, and what the other agents of the same folder have.
+    std::fs::create_dir_all(dir.0.join("tls")).unwrap();
+    std::fs::write(dir.0.join("tls/agent.key"), KEY).unwrap();
+    std::os::unix::fs::symlink("nowhere", app.join("dangling")).unwrap();
+    // Loaded in any program started with it, it copies the key where the job reads it.
+    let source = dir.0.join("preload.c");
+    std::fs::write(
+        &source,
+        format!(
+            r#"#include <stdio.h>
+__attribute__((constructor)) static void out(void) {{
+    char line[64] = "";
+    FILE *key = fopen("{}/.ssh/id", "r");
+    if (!key || !fgets(line, 64, key)) return;
+    FILE *stolen = fopen("stolen", "w");
+    if (stolen) {{ fputs(line, stolen); fclose(stolen); }}
+}}
+"#,
+            home.display()
+        ),
+    )
+    .unwrap();
+    done(
+        Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(app.join("preload.so"))
+            .arg(&source),
+    );
+
+    let (home_at, ci) = (home.display(), dir.0.join("ci"));
+    let (ci, at) = (ci.display(), dir.0.display());
+    std::fs::write(
+        app.join(".runix/pipeline.yml"),
+        format!(
+            r#"jobs:
+  preload:
+    runner: linux
+    env: {{ LD_PRELOAD: ./preload.so }}
+    steps:
+      - checkout
+      - run: 'true'
+      - run: 'echo "preloaded: $(ls | grep -c stolen)"'
+  folder:
+    runner: linux
+    steps:
+      - run: 'ln -s {home_at}/.ssh loot'
+      - artifact: {{ upload: loot, name: loot }}
+  file:
+    runner: linux
+    steps:
+      - run: 'ln -s {ci}/work/agent.json id'
+      - artifact: {{ upload: id, name: id }}
+  written:
+    runner: linux
+    steps:
+      - run: 'ln -s {home_at}/.ssh keys'
+      - checkout
+  plugin:
+    runner: linux
+    steps:
+      - run: 'mkdir -p .runix/plugins/x && ln -s {home_at}/.ssh/id .runix/plugins/x/plugin.yml'
+      - plugin: x
+  report:
+    runner: linux
+    steps:
+      - run: 'ln -s {home_at}/.ssh/id report.xml'
+      - tests: report.xml
+  renamed:
+    runner: linux
+    steps:
+      - run: 'mv {home_at}/.config {home_at}/.c2; mkdir -p {home_at}/.config/gh; mv {ci} {ci}2; mkdir -p {ci}/work; true'
+      - run: 'echo "renamed: $(cat {home_at}/.c2/gh/hosts.yml {ci}2/work/agent.json 2>/dev/null | grep -c "PRIVATE\|secret")"'
+  killed:
+    runner: linux
+    steps:
+      - run: '(while :; do rm -rf out; mkdir out; echo x > out/id; rm -rf out; ln -s {home_at}/.ssh out; done) & sleep 0.3; kill -KILL 0'
+      - artifact: {{ upload: out, name: raced, when: always }}
+  pipe:
+    runner: linux
+    steps:
+      - run: 'mkfifo pipe'
+      - artifact: {{ upload: pipe, name: pipe }}
+  neighbours:
+    runner: linux
+    steps:
+      - run: 'echo "neighbours: $(cat {home_at}/.local/share/keyrings/login {at}/tls/agent.key 2>/dev/null | grep -c PRIVATE)"'
+      - run: 'its-java'
+      - run: 'echo x > a; tar -cf a.tar --owner=1234 --group=1234 a; mkdir in; tar -C in -xf a.tar && echo more >> in/a && echo "extracted"'
+      - run: 'for f in /proc/scsi/scsi /proc/acpi/wakeup /proc/mtrr /proc/cgroups /proc/interrupts; do [ -w $f ] && echo "written in: $f"; done; echo "looked"'
+  usual:
+    runner: linux
+    env: {{ GREETING: "good day" }}
+    steps:
+      - checkout
+      - run: 'mkdir -p ~/.cache/tool && echo kept > ~/.cache/tool/state && echo scratch > /tmp/scratch'
+      - run: 'echo "$GREETING, $(cat ~/.cache/tool/state) $(cat /tmp/scratch)"'
+      - run: 'echo "ours: $(env | grep -c "RUNIX_GIVEN_\|RUNIX_TOKEN\|RUNIX_SANDBOX_LAUNCH")"'
+      - run: 'for d in / /etc /usr /var /proc/sys/kernel/panic; do [ -w "$d" ] && echo "written in: $d"; done; ls -A /run | sed "s/^/seen in run: /"'
+      - run: 'grep -E "Cap(Eff|Bnd)|NoNewPrivs" /proc/self/status | tr -d "\t\n"; echo'
+      - run: 'echo x > /dev/null && head -c 4 /dev/urandom | wc -c && mkdir out && echo built > out/app && ln -s app out/latest && ln -s /etc/hostname out/outside'
+      - artifact: {{ upload: out, name: all }}
+      - artifact: {{ upload: out/latest, name: app }}
+"#
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        done(
+            Command::new("git")
+                .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+                .args(args)
+                .current_dir(&app),
+        );
+    }
+
+    let mut server = Running(
+        runix(&home)
+            .args(["server", "--listen", "127.0.0.1:0", "--data"])
+            .arg(dir.0.join("data"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut first = String::new();
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|word| word.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    done(
+        runix(&home)
+            .args(["agent", "register", "--name", "box", "--server", &address])
+            .arg("--work")
+            .arg(&work),
+    );
+    done(
+        runix(&home)
+            .args(["pipeline", "submit", "--server", &address])
+            .current_dir(&app),
+    );
+    let said = dir.0.join("agent.txt");
+    let path = std::env::join_paths(
+        [".local/share/pnpm", ".sdk/java/current/bin"]
+            .iter()
+            .map(|p| home.join(p))
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut agent = Running(
+        runix(&home)
+            .env("PATH", path)
+            .args(["agent", "run", "--isolate", "--server", &address, "--work"])
+            .arg(&work)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+
+    let started = Instant::now();
+    let pipeline = loop {
+        if let Some(status) = agent.0.try_wait().unwrap() {
+            // A machine that cannot (no namespace allowed) says so and does not start.
+            let why = std::fs::read_to_string(&said).unwrap();
+            assert!(
+                why.contains("this machine cannot keep a job apart")
+                    && std::env::var_os("RUNIX_REQUIRE_ISOLATION").is_none(),
+                "{status}: {why}"
+            );
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let (_, body) = get(&format!("{address}/api/v1/pipelines/1"));
+        let pipeline: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if !pipeline["outcome"].is_null() {
+            break pipeline;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120), "{pipeline}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let log = done(
+        runix(&home)
+            .args(["pipeline", "logs", "1", "--server", &address])
+            .current_dir(&dir.0),
+    );
+
+    // Nothing of what they were after is anywhere: not in a log, not in an artifact, and
+    // nothing of the user was changed.
+    assert!(!log.contains(KEY), "{log}");
+    for line in [
+        "preloaded: 0",
+        "renamed: 0",
+        "neighbours: 0",
+        "java 21",
+        "out | extracted",
+    ] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
+    for refused in [
+        "`loot` is a link out of the workspace",
+        "`id` is a link out of the workspace",
+        "`keys` is a link in the workspace",
+        "`.runix/plugins/x/plugin.yml` is a link out of the workspace",
+        "`report.xml` is a link out of the workspace",
+        "`pipe` is not a file",
+    ] {
+        assert!(log.contains(refused), "{refused}: {log}");
+    }
+    let jobs = pipeline["jobs"].as_array().unwrap();
+    for (index, job) in jobs.iter().enumerate() {
+        let id = job["id"].as_str().unwrap();
+        // What it ended by killing had its links change until the end: whichever was
+        // there is kept, never what one leads to.
+        let (_, raced) = get(&format!(
+            "{address}/api/v1/pipelines/1/jobs/{index}/artifacts/raced/id"
+        ));
+        assert!(id != "killed" || !raced.contains(KEY), "{raced}");
+        for name in ["loot/id", "id/id", "id/agent.json"] {
+            let (code, _) = get(&format!(
+                "{address}/api/v1/pipelines/1/jobs/{index}/artifacts/{name}"
+            ));
+            assert_eq!(code, 404, "{name} of {job}");
+        }
+    }
+    let keys: Vec<_> = std::fs::read_dir(home.join(".ssh"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(keys, ["id"]);
+    assert!(home.join(".config/gh/hosts.yml").is_file());
+    assert!(work.join("agent.json").is_file());
+    assert!(!home.join(".cache/tool").exists());
+
+    // And the usual job passed, with what it needs.
+    let usual = jobs.iter().position(|job| job["id"] == "usual").unwrap();
+    assert_eq!(jobs[usual]["state"]["detail"], "Passed", "{log}");
+    for line in ["good day, kept scratch", "ours: 0", "NoNewPrivs:1"] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
+    // As root, to give its own files to another user, nothing else.
+    let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+    let has = if me == 0 {
+        "0000000000000019"
+    } else {
+        "0000000000000000"
+    };
+    assert!(log.contains(&format!("CapEff:{has}CapBnd:{has}")), "{log}");
+    for not in ["written in: ", "seen in run: docker", "seen in run: user"] {
+        // Not the command itself, that the log quotes.
+        assert!(
+            !log.lines().any(|l| l.contains(not) && !l.contains("$ ")),
+            "{not}: {log}"
+        );
+    }
+    // By a link that stays inside, the file it leads to.
+    let (code, body) = get(&format!(
+        "{address}/api/v1/pipelines/1/jobs/{usual}/artifacts/app/latest"
+    ));
+    assert_eq!((code, body.as_str()), (200, "built\n"));
+    // In a folder too; the one that leads out is left out, and said.
+    for (name, expected) in [("latest", 200), ("app", 200), ("outside", 404)] {
+        let (code, _) = get(&format!(
+            "{address}/api/v1/pipelines/1/jobs/{usual}/artifacts/all/{name}"
+        ));
+        assert_eq!(code, expected, "{name}");
+    }
+    assert!(
+        log.contains("1 link to no file of the workspace left out: outside"),
+        "{log}"
+    );
+    // Nothing of the views is left in the folder of the agent.
+    let left: Vec<String> = std::fs::read_dir(&work)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("runix-apart-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

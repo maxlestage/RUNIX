@@ -730,7 +730,7 @@ pub fn serve(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_with(config, profile, stop, say, real(false))
+    serve_with(config, profile, stop, say, real(None))
 }
 
 /// How an agent plays a job handed to it: its assignment, its folder, whether to keep
@@ -867,7 +867,7 @@ pub fn serve_kept(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_as(config, profile, Some(identity), stop, say, real(false))
+    serve_as(config, profile, Some(identity), stop, say, real(None))
 }
 
 /// An ephemeral agent: registered with the token of `config`, it takes one job, runs
@@ -879,7 +879,7 @@ pub fn serve_once(
     stop: &AtomicBool,
     say: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    serve_once_with(config, profile, stop, say, real(false))
+    serve_once_with(config, profile, stop, say, real(None))
 }
 
 /// [`serve_once`], each job run by `play`.
@@ -1481,60 +1481,150 @@ fn flush(
     }
 }
 
-/// Runs a job handed by the server: a fresh clone of the source at the revision, then
-/// the executor.
 /// How a real agent plays a job: with the executor. With `isolate`, a job that runs on
-/// the machine itself is kept apart from it ([`private`]), or does not run.
-pub fn real(isolate: bool) -> Play {
+/// the machine itself is kept apart from it ([`private`], with what the agent has besides
+/// to hide), or does not run.
+pub fn real(isolate: Option<Vec<PathBuf>>) -> Play {
     Arc::new(move |assignment, dir, keep, lines, cancel, input, client| {
+        let isolate = isolate.as_deref();
         execute(assignment, dir, keep, isolate, lines, cancel, input, client)
     })
 }
 
-/// What a job kept apart does not see of the machine of its agent: the folder of the
-/// agent (its identity, the results it has not delivered, the sources and the logs of
-/// its other jobs), and where its user keeps credentials (SSH and GPG keys, the tokens
-/// of RUNIX, of clouds, of Docker, of Git, of package registries), and Docker itself,
-/// which is the machine.
-pub fn private(work: &Path) -> Vec<PathBuf> {
-    let mut hide = vec![work.to_path_buf()];
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    if let Some(home) = home {
-        for kept in [
-            ".ssh",
-            ".gnupg",
-            ".aws",
-            ".azure",
-            ".kube",
-            ".docker",
-            ".config/runix",
-            ".config/gcloud",
-            ".config/gh",
-            ".netrc",
-            ".git-credentials",
-            ".npmrc",
-            ".pypirc",
-            ".cargo/credentials.toml",
-            ".cargo/credentials",
-            ".m2/settings.xml",
-            ".gem/credentials",
-        ] {
-            hide.push(home.join(kept));
-        }
+/// What a job kept apart sees of the machine of its agent: all of it, read-only, but
+/// for what is there of the agent, of its user and of the others who work there.
+///
+/// Hidden, and empty for it: the folder of the agent (its identity, the results it has
+/// not delivered, the sources and the logs of its other jobs), the home of its user
+/// (its keys, its tokens, the configuration of the tools the agent runs), where RUNIX
+/// keeps its own (its configuration, the token of its service, the data of a server),
+/// the temporary folders, and `/run`: the sockets of Docker, of systemd, of the agents
+/// of keys, each of them a way out. Shown there, read-only: the tools of its `PATH` and
+/// the toolchains RUNIX installed.
+///
+/// Hidden too: what the agent itself has besides (`more`: the folder it shares with
+/// others, its keys), the data of the daemons that are the machine for who may speak to
+/// them (Docker, LXD, Incus), and every socket something listens on.
+///
+/// An error when the home of the user is not known: there is no telling what to hide.
+pub fn private(work: &Path, more: &[PathBuf]) -> Result<runix_executor::View, String> {
+    let homes = runix_executor::homes()?;
+    let mut hide = vec![work.to_path_buf(), std::env::temp_dir()];
+    hide.extend_from_slice(more);
+    hide.extend(homes.iter().cloned());
+    for path in [
+        "/tmp",
+        "/var/tmp",
+        "/run",
+        "/var/run",
+        "/etc/runix",
+        "/var/lib/runix",
+        "/var/lib/docker",
+        "/var/lib/containerd",
+        "/var/lib/lxd",
+        "/var/lib/incus",
+        "/var/lib/libvirt",
+        "/var/snap/lxd",
+        "/var/snap/docker",
+    ] {
+        hide.push(path.into());
     }
-    hide.push(PathBuf::from("/var/run/docker.sock"));
-    hide.push(PathBuf::from("/run/docker.sock"));
-    hide
+    let folder = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    hide.extend(folder("XDG_RUNTIME_DIR"));
+    hide.extend(folder("XDG_CONFIG_HOME"));
+    hide.extend(folder("RUNIX_CONFIG"));
+    hide.extend(folder("SSH_AUTH_SOCK"));
+    // Where a server the user installed keeps its data.
+    hide.extend(folder("XDG_DATA_HOME").map(|data| data.join("runix")));
+    hide.extend(homes.iter().map(|home| home.join(".local/share/runix")));
+    // Reading only does not keep from speaking to a socket.
+    let sockets = std::fs::read_to_string("/proc/net/unix").unwrap_or_default();
+    hide.extend(listening(&sockets));
+
+    // Where RUNIX installs the toolchains: made now, so that those it installs for this
+    // job are seen by it. And the plugins of the machine.
+    let toolchains = runix_executor::toolchains();
+    // (A user without a home has nowhere to install any: a job that asks for one says so.)
+    let _ = std::fs::create_dir_all(&toolchains);
+    let mut read = vec![toolchains];
+    read.extend(runix_executor::plugins());
+    // Where names are resolved: in `/run`, on a machine with systemd-resolved.
+    read.push("/etc/resolv.conf".into());
+    // The authorities a proxy of the machine asks to trust.
+    for name in runix_executor::AUTHORITIES {
+        read.extend(folder(name));
+    }
+    let real: Vec<PathBuf> = homes
+        .iter()
+        .filter_map(|h| std::fs::canonicalize(h).ok())
+        .collect();
+    let tools = std::env::var_os("PATH").unwrap_or_default();
+    for bin in std::env::split_paths(&tools).filter(|p| p.is_absolute()) {
+        // By the name the `PATH` has for it, and by what it is.
+        let Ok(tool) = std::fs::canonicalize(&bin) else {
+            continue;
+        };
+        if let Some(whole) = real.iter().find_map(|home| whole(home, &tool)) {
+            read.push(whole);
+        }
+        read.push(bin);
+    }
+    read.extend(folder("RUSTUP_HOME"));
+    read.extend(folder("JAVA_HOME"));
+    read.extend(homes.iter().map(|h| h.join(".rustup")));
+    Ok(runix_executor::View {
+        hide,
+        read,
+        write: Vec::new(),
+        home: homes.into_iter().next(),
+        scratch: Some(work.to_path_buf()),
+    })
 }
 
+/// The sockets something listens on, by their path, of `/proc/net/unix`.
+fn listening(sockets: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    sockets.lines().skip(1).filter_map(|line| {
+        // Num RefCount Protocol Flags Type St Inode Path: `__SO_ACCEPTCON` in its flags.
+        let mut fields = line.split_whitespace();
+        let flags = u32::from_str_radix(fields.nth(3)?, 16).ok()?;
+        let path = line.find('/').map(|at| &line[at..])?;
+        // One without a path starts with `@`.
+        (flags & 0x1_0000 != 0 && fields.nth(3)?.starts_with('/')).then(|| path.into())
+    })
+}
+
+/// The whole tool a `bin` folder of the home belongs to, whose libraries are beside it
+/// (`~/.nvm/versions/node/v22.12.0` for its `bin`); none for `~/.cargo/bin`, whose
+/// neighbours hold a token, nor for a `bin` among the data of every program.
+fn whole(home: &Path, tool: &Path) -> Option<PathBuf> {
+    let inside = tool.strip_prefix(home).ok()?;
+    let parent = inside.parent()?;
+    let shared = [
+        ".local",
+        ".local/share",
+        ".local/lib",
+        ".local/state",
+        ".config",
+        ".cache",
+    ];
+    (inside.file_name()? == "bin"
+        && parent.components().count() > 1
+        && !shared.iter().any(|s| parent == Path::new(s)))
+    .then(|| home.join(parent))
+}
+
+/// Runs a job handed by the server: a fresh clone of the source at the revision, then
+/// the executor.
 #[allow(clippy::too_many_arguments)]
 fn execute(
     assignment: &Assignment,
     dir: &Path,
     keep: bool,
-    isolate: bool,
+    isolate: Option<&[PathBuf]>,
     lines: Arc<Mutex<Vec<Line>>>,
     cancel: Arc<AtomicBool>,
     input: Option<Arc<runix_executor::Input>>,
@@ -1556,12 +1646,9 @@ fn execute(
             assignment.source.repository, assignment.source.revision
         ),
     );
-    if let Err(e) = std::fs::create_dir_all(&logs)
-        .map_err(|e| e.to_string())
-        .and_then(|()| clone(&assignment.source, assignment.git.as_ref(), &source))
-    {
-        say(Stream::Runix, format!("cannot get the source: {e}"));
-        return JobResult {
+    let lost = |why: String| {
+        say(Stream::Runix, why);
+        JobResult {
             id: assignment.job.id.clone(),
             status: Status::Failed {
                 step: 0,
@@ -1576,7 +1663,13 @@ fn execute(
             cache: None,
             usage: None,
             toolchains: Vec::new(),
-        };
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&logs)
+        .map_err(|e| e.to_string())
+        .and_then(|()| clone(&assignment.source, assignment.git.as_ref(), &source))
+    {
+        return lost(format!("cannot get the source: {e}"));
     }
     let on_event: Arc<dyn Fn(&Event) + Send + Sync> = {
         let lines = lines.clone();
@@ -1589,6 +1682,12 @@ fn execute(
         })
     };
     let cache = cache_dir(dir, &assignment.source.repository);
+    // Kept apart, or not run: an agent that promised it does not run a job otherwise.
+    let view = match isolate.map(|more| private(dir.parent().unwrap_or(dir), more)) {
+        None => None,
+        Some(Ok(view)) => Some(view),
+        Some(Err(e)) => return lost(format!("its agent keeps its jobs apart (--isolate): {e}")),
+    };
     let single = Single {
         run: u32::try_from(task.pipeline).unwrap_or(u32::MAX),
         pipeline: assignment.pipeline.clone(),
@@ -1607,11 +1706,8 @@ fn execute(
         input,
         // What the agent lets its jobs reach inside, from its environment.
         internal: runix_executor::internal_networks(),
-        private: if isolate {
-            private(dir.parent().unwrap_or(dir))
-        } else {
-            Vec::new()
-        },
+        private: view,
+        cloned: true,
     };
     // The folders it keeps: from the server, when this machine has not their key.
     let shared = assignment.job.folders.as_ref().map(|folders| {
@@ -1686,6 +1782,48 @@ fn clone(
         &["checkout", "--quiet", "--detach", &source.revision],
         Some(into),
     )
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_is_shown_with_its_libraries_and_nothing_beside() {
+        let home = Path::new("/home/ci");
+        let shown = |tool: &str| whole(home, &home.join(tool));
+        let node = ".nvm/versions/node/v22.12.0";
+        assert_eq!(shown(&format!("{node}/bin")), Some(home.join(node)));
+        for tool in [
+            ".cargo/bin",
+            ".local/bin",
+            // pnpm has its folder itself in the `PATH`: its neighbours are keyrings.
+            ".local/share/pnpm",
+            ".local/share/bin",
+        ] {
+            assert_eq!(shown(tool), None, "{tool}");
+        }
+        assert_eq!(whole(home, Path::new("/usr/local/go/bin")), None);
+    }
+
+    #[test]
+    fn the_sockets_something_listens_on_are_found() {
+        let sockets = "Num       RefCount Protocol Flags    Type St Inode Path
+ffff8880: 00000002 00000000 00010000 0001 01 23456 /var/snap/lxd/common/lxd/unix.socket
+ffff8881: 00000003 00000000 00000000 0001 03 23457 /run/connected
+ffff8882: 00000002 00000000 00010000 0001 01 23458 @abstract/one
+ffff8883: 00000002 00000000 00010000 0001 01 23459 /srv/with a space.sock
+ffff8884: 00000003 00000000 00000000 0001 03 23460
+";
+        let found: Vec<PathBuf> = listening(sockets).collect();
+        assert_eq!(
+            found,
+            [
+                Path::new("/var/snap/lxd/common/lxd/unix.socket"),
+                Path::new("/srv/with a space.sock"),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

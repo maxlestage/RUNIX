@@ -579,6 +579,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
     }
+    let shared = work.clone();
     // Ephemeral: a folder of its own, removed once it leaves; registered with the token.
     let (work, mine) = if options.ephemeral {
         let mine = work.join(format!("ephemeral-{}", std::process::id()));
@@ -590,6 +591,20 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     } else {
         (work, None)
     };
+    // What it has besides that folder, hidden from the jobs it keeps apart: the folder it
+    // shares with other agents, its key and its certificate.
+    let mut besides = vec![shared];
+    besides.extend(
+        [
+            runix_runner::tls::KEY,
+            runix_runner::tls::CERT,
+            runix_runner::tls::CA,
+        ]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from),
+    );
     // Its identity, kept in its folder: registered before, it needs no token.
     let identity = work.join(runix_runner::IDENTITY);
     let token = if !options.ephemeral
@@ -609,7 +624,10 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     runix_sandbox::hide(&["RUNIX_TOKEN"]);
     // Jobs kept apart: said now, not at the first job, when this machine cannot.
     if options.isolate
-        && let Err(why) = runix_sandbox::can_keep_apart()
+        && let Err(why) = std::fs::create_dir_all(&work)
+            .map_err(|e| format!("{}: {e}", work.display()))
+            .and_then(|()| runix_runner::private(&work, &besides))
+            .and_then(|view| runix_sandbox::can_keep_apart(&view))
     {
         eprintln!(
             "{} --isolate: this machine cannot keep a job apart: {why}",
@@ -682,7 +700,7 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             left.processes, left.containers, left.folders
         ));
     }
-    let play = runix_runner::real(options.isolate);
+    let play = runix_runner::real(options.isolate.then_some(besides));
     let served = if options.ephemeral {
         runix_runner::serve_once_with(&config, &profile, &stop, &say, play)
     } else {

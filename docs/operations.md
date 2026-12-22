@@ -520,30 +520,51 @@ apart from all that. Each command of a job that runs on the machine itself start
 namespaces of its own (mounts, processes, and a user namespace when the agent is not
 root), made by the program of the agent run again as its launcher:
 
-- the folder of the agent (its identity, the results it has not delivered, the sources
-  and logs of its other jobs) is empty for it;
-- so is where its user keeps credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`,
-  `~/.kube`, `~/.docker`, `~/.config/runix`, `~/.config/gcloud`, `~/.config/gh`,
-  `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, the credentials of Cargo,
-  Maven and RubyGems; and the socket of Docker, which is the machine;
-- it has a temporary folder of its own (`/tmp`), removed with it: it sees no file
-  another job left there, and leaves none;
+- the whole machine is read-only for it, but for its workspace;
+- what is there of others is empty for it, and its own to write in for as long as the
+  job lasts: the folder of the agent (its identity, the results it has not delivered,
+  the sources and logs of its other jobs), the home of its user (its keys, its tokens,
+  the configuration of its tools), `/etc/runix`, the key of the agent (`RUNIX_TLS_KEY`),
+  the temporary folders, `/run`, the data of Docker, containerd, LXD, Incus and libvirt,
+  and every socket something listens on when the job starts (Docker, LXD, systemd, the
+  agents of keys, a database: each of them may be a way out. A job reaches a database
+  through the network, or declares it in `services:`);
+- its tools are still there, read-only: the folders of the `PATH` of the agent, the
+  toolchains and the plugins of the machine, `~/.rustup`. A tool that keeps the rest of
+  itself somewhere else in the home (`pipx`) is not: install it for the machine. As they
+  are read-only, what installs in them fails (`cargo install`, `rustup component add`,
+  a toolchain named by `rust-toolchain.toml` that is not there): install it beforehand,
+  use `toolchains:`, or say where in the job (`CARGO_INSTALL_ROOT`);
+- its `/dev` holds the usual devices only (and `kvm` or the graphics cards when there
+  are some): neither the disks nor the terminal the agent was started from;
 - it sees its own processes only, in a `/proc` of its own: not those of the machine,
-  through which (`/proc/PID/root`) the files hidden could be reached; what it leaves
-  running ends with it;
-- its workspace is there as it is, and its artifacts, caches and logs are handled by
-  the agent, outside.
+  through which (`/proc/PID/root`) the files hidden could be reached;
+- it has no privilege, even when its agent is root: no capability (as root, only those
+  to give its own files to another user, as `tar` or `cp -a` do), none to gain (`sudo`
+  does nothing), and a seccomp filter that refuses mounts and namespaces;
+- of the environment of its agent it gets `PATH`, `LANG`, the proxies and the like,
+  nothing else: `AWS_SECRET_ACCESS_KEY` set for the agent is not given to its jobs.
 
-It cannot undo it: a job of an agent that is not root has no privilege in its
-namespaces; a job of a root agent is held by the seccomp filter (no mount, no
-namespace). Its log says `kept apart (namespaces of its own)`. Where the machine cannot
-(another system than Linux, a kernel before 5.2, namespaces forbidden), the agent says
-why and does not start, and a job never runs unprotected on an agent that promised it. A
-job in a container (`container:`) is apart by its container. What a job kept apart
-still shares with the machine: the rest of the home of its user and what is installed
-there (it can write there), the network (see `network:`), and the kernel. For code that
-is not trusted at all, also run the agent as a user of its own, and keep the pipelines
-of forks apart (`--isolate-forks`).
+What it leaves in its home and in `/tmp` is there from one step to the next, and goes
+with the job. **What a step leaves running ends with that step**: a server a later step
+needs is started in the same `run`, or declared in `services:`. A job that sets no
+`resources` is held to 16,384 processes and threads at once.
+
+RUNIX itself, which reads its artifacts, its reports, its kept folders and its plugins,
+and checks out into its workspace, follows no link that leads out of it, for a job kept
+apart as for a job in a container: the step fails and says so. It reads them once
+nothing of the command before is left running.
+
+Its log says `kept apart (namespaces of its own)`. Where the machine cannot (another
+system than Linux, a kernel before 5.12, namespaces forbidden), the agent says why and
+does not start, and a job never runs unprotected on an agent that promised it. A job in
+a container (`container:`) is apart by its container.
+
+What a job kept apart still shares with the machine: what its user may read outside of
+its home (as root: everything root owns outside, `/etc/shadow` included, though it changes
+nothing), the network (see `network:`), and the kernel. For code that is not trusted at
+all, also run the agent as a user of its own that is not root, and keep the pipelines of
+forks apart (`--isolate-forks`).
 
 A job with `network: restricted` reaches only the hosts it names, and nothing inside:
 an address of a private network, of the loopback, link-local (the metadata of a cloud,

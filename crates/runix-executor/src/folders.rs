@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use runix_workflow::Folders;
 use sha2::{Digest, Sha256};
 
+use crate::inside;
+
 /// The archives kept for a job, the newest first; older ones are removed.
 const KEPT: usize = 3;
 
@@ -260,7 +262,12 @@ pub(crate) fn restore(
     (restored, line)
 }
 
-fn pack(folders: &Folders, workdir: &Path, target: &Path) -> Result<Vec<String>, String> {
+fn pack(
+    folders: &Folders,
+    workdir: &Path,
+    held: bool,
+    target: &Path,
+) -> Result<Vec<String>, String> {
     let file = File::create(target).map_err(|e| e.to_string())?;
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         file,
@@ -270,9 +277,10 @@ fn pack(folders: &Folders, workdir: &Path, target: &Path) -> Result<Vec<String>,
     let mut missing = Vec::new();
     for dir in &folders.directories {
         let dir = dir.trim().trim_end_matches('/');
-        let path = workdir.join(dir);
+        // The archive would hold what a link leads to, and the next run its files.
+        let path = inside::read(workdir, Path::new(dir), held)?;
         if path.is_dir() {
-            tar.append_dir_all(dir, &path)
+            add(&mut tar, workdir, &path, Path::new(dir), held)
                 .map_err(|e| format!("{dir}: {e}"))?;
         } else {
             missing.push(dir.to_owned());
@@ -284,8 +292,44 @@ fn pack(folders: &Folders, workdir: &Path, target: &Path) -> Result<Vec<String>,
     Ok(missing)
 }
 
+/// Adds the folder `path` to the archive as `name`, with all it holds: its links as
+/// links, its files opened inside the workspace only.
+fn add<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    workdir: &Path,
+    path: &Path,
+    name: &Path,
+    held: bool,
+) -> Result<(), String> {
+    tar.append_dir(name, path).map_err(|e| e.to_string())?;
+    let mut entries: Vec<_> = fs::read_dir(path)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let (path, name) = (entry.path(), name.join(entry.file_name()));
+        let said = |e: std::io::Error| format!("{}: {e}", name.display());
+        let kind = entry.file_type().map_err(said)?;
+        if kind.is_dir() {
+            add(tar, workdir, &path, &name, held)?;
+        } else if kind.is_symlink() {
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&entry.metadata().map_err(said)?);
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            let to = fs::read_link(&path).map_err(said)?;
+            tar.append_link(&mut header, &name, to).map_err(said)?;
+        } else if kind.is_file() {
+            let mut file = inside::open(workdir, &name, held)?;
+            tar.append_file(&name, &mut file).map_err(said)?;
+        }
+    }
+    Ok(())
+}
+
 /// Keeps the folders of a job that passed; a line for its log.
-pub(crate) fn keep(restored: &Restored, folders: &Folders, workdir: &Path) -> String {
+pub(crate) fn keep(restored: &Restored, folders: &Folders, workdir: &Path, held: bool) -> String {
     let key = &restored.key;
     if folders.read_only {
         return "cache directories: not kept: a pull request from a fork reads them, never writes them".into();
@@ -307,7 +351,7 @@ pub(crate) fn keep(restored: &Restored, folders: &Folders, workdir: &Path) -> St
         files: restored.files.clone(),
         directories: folders.directories.clone(),
     };
-    let done = pack(folders, workdir, &partial).and_then(|missing| {
+    let done = pack(folders, workdir, held, &partial).and_then(|missing| {
         fs::rename(&partial, &archive).map_err(|e| e.to_string())?;
         let json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
         fs::write(restored.folder.join(format!("{key}.json")), json).map_err(|e| e.to_string())?;

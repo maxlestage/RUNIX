@@ -269,9 +269,19 @@ pub fn run(
         Ok(prepared) => prepared,
         Err(end) => return end,
     };
-    cmd.current_dir(workdir)
-        .envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.current_dir(workdir);
+    given(&mut cmd, env, sandbox);
     follow(cmd, deadline, output, sandbox, None, true)
+}
+
+/// Gives a command the variables of its job, under the names its sandbox asks for.
+fn given(cmd: &mut Command, env: &[(String, String)], sandbox: Option<&runix_sandbox::Sandbox>) {
+    for (name, value) in env {
+        match sandbox {
+            Some(sandbox) => cmd.env(sandbox.variable(name), value),
+            None => cmd.env(name, value),
+        };
+    }
 }
 
 /// What a command reads: the lines a person sends it, as they come.
@@ -292,8 +302,8 @@ pub fn run_fed(
         Ok(prepared) => prepared,
         Err(end) => return end,
     };
-    cmd.current_dir(workdir)
-        .envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.current_dir(workdir);
+    given(&mut cmd, env, sandbox);
     follow(cmd, deadline, output, sandbox, Some(input), true)
 }
 
@@ -380,6 +390,10 @@ fn follow(
         }
         let (end, usage) = wait(&mut child, deadline, output);
         done.store(true, Ordering::Relaxed);
+        let end = match sandbox.map_or(Ok(()), runix_sandbox::Sandbox::settled) {
+            Ok(()) => end,
+            Err(e) => End::Error(e),
+        };
         if measured && let Some((cpu_ms, memory)) = usage {
             output.consumed(cpu_ms, memory);
         }

@@ -20,6 +20,7 @@
 //! workspace of the job, each in a folder of its name, every file checked against its
 //! SHA-256.
 
+use crate::inside;
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -383,8 +384,11 @@ fn fetch(
                 ));
             }
         };
-        let folder = request.workdir.join(name);
+        // Through no link a step made there: it is written as the user of the agent.
+        let folder =
+            inside::folder(request.workdir, Path::new(name)).map_err(|e| format!("{name}: {e}"))?;
         let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).map_err(|e| format!("{name}: {e}"))?;
         let mut bytes = 0u64;
         let files = artifact["files"].as_array().cloned().unwrap_or_default();
         for file in &files {
@@ -420,12 +424,10 @@ fn fetch(
                     response.status()
                 ));
             }
-            let target = folder.join(relative);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("{name}: {e}"))?;
-            }
+            let target =
+                inside::place(&folder, relative).map_err(|e| format!("{name}/{path}: {e}"))?;
             let mut out =
-                std::fs::File::create(&target).map_err(|e| format!("{name}/{path}: {e}"))?;
+                std::fs::File::create_new(&target).map_err(|e| format!("{name}/{path}: {e}"))?;
             let mut reader = response.body_mut().as_reader();
             let mut hasher = Sha256::new();
             let mut buffer = vec![0u8; 64 * 1024];
