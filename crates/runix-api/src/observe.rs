@@ -730,6 +730,43 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
         for (result, n) in &m.traces {
             let _ = writeln!(out, "runix_traces_total{{result=\"{result}\"}} {n}");
         }
+        if !server.notifier.is_empty() {
+            metric(
+                &mut out,
+                "runix_notifications_total",
+                "counter",
+                "Notifications, by channel (its place in the file) and what became of them: sent, lost, or tried again.",
+            );
+            for (i, (channel, counts)) in server.notifier.counts().enumerate() {
+                for (result, n) in [
+                    ("sent", counts.sent),
+                    ("lost", counts.lost),
+                    ("again", counts.again),
+                ] {
+                    let _ = writeln!(
+                        out,
+                        "runix_notifications_total{{channel=\"{}\",kind=\"{}\",result=\"{result}\"}} {n}",
+                        i + 1,
+                        channel.kind.name()
+                    );
+                }
+            }
+            metric(
+                &mut out,
+                "runix_notifications_waiting",
+                "gauge",
+                "Notifications that wait for their channel.",
+            );
+            for (i, (channel, counts)) in server.notifier.counts().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "runix_notifications_waiting{{channel=\"{}\",kind=\"{}\"}} {}",
+                    i + 1,
+                    channel.kind.name(),
+                    counts.waiting
+                );
+            }
+        }
         metric(
             &mut out,
             "runix_webhook_deliveries_total",

@@ -145,13 +145,21 @@ fn each_channel_gets_what_it_asked_for_in_its_format() {
         let stop = stop.clone();
         std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
     };
-    let wait = |count: usize| -> Vec<(String, Value)> {
+    // Each channel goes at its own pace: what they get between two waits is put in the
+    // order of the file.
+    let mut seen = Vec::new();
+    let mut wait = |count: usize| -> Vec<(String, Value)> {
         let started = Instant::now();
         loop {
             {
                 let g = got.lock().unwrap();
                 if g.len() >= count {
-                    return g.clone();
+                    let mut more = g[seen.len()..].to_vec();
+                    more.sort_by_key(|(c, _)| {
+                        ["slack", "discord", "hook"].iter().position(|k| k == c)
+                    });
+                    seen.extend(more);
+                    return seen.clone();
                 }
             }
             assert!(
@@ -355,4 +363,156 @@ fn a_runner_that_goes_offline_and_comes_back_is_told() {
     assert_eq!(got.lock().unwrap().len(), 2);
     // The channel of failures only got nothing of it.
     assert!(got.lock().unwrap().iter().all(|(c, _)| c == "hook"));
+}
+
+/// A receiver that is down at first, one that never answers, and one that refuses.
+#[test]
+fn a_webhook_of_ones_own_is_signed_and_sent_again_until_it_is_taken() {
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, StatusCode};
+    use base64::Engine;
+    use hmac::{KeyInit, Mac};
+    type Tries = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
+    let got: Tries = Arc::default();
+    let receiver = serve(
+        axum::Router::new()
+            .route(
+                "/{channel}",
+                post(
+                    |State(got): State<Tries>,
+                     UrlPath(channel): UrlPath<String>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let tries = {
+                            let mut got = got.lock().unwrap();
+                            got.push((channel.clone(), headers, body));
+                            got.iter().filter(|(c, ..)| *c == channel).count()
+                        };
+                        match channel.as_str() {
+                            "hangs" => {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                StatusCode::OK
+                            }
+                            "refuses" => StatusCode::FORBIDDEN,
+                            _ if tries < 3 => StatusCode::SERVICE_UNAVAILABLE,
+                            _ => StatusCode::NO_CONTENT,
+                        }
+                    },
+                ),
+            )
+            .with_state(got.clone()),
+    );
+    let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let notify = runix_notifications::settings(&format!(
+        "channels:\n  - kind: webhook\n    url: {receiver}/hangs\n  - kind: webhook\n    url: {receiver}/refuses\n  - kind: webhook\n    url: {receiver}/tickets\n    headers: {{ X-Team: infra }}\n    secret: {secret}\n    body:\n      fields:\n        summary: \"CI: {{{{title}}}}\"\n        branch: \"{{{{branch}}}}\"\n        labels: [ci]\n  - kind: webhook\n    url: {receiver}/plain\n    body: \"{{{{title}}}}: {{{{event}}}}\"\n"
+    ))
+    .unwrap();
+    let server = serve(runix_api::router(runix_api::Config {
+        tokens: vec![TOKEN.to_owned()],
+        offline_after: Duration::from_secs(30),
+        webhook_secret: None,
+        data: temp("own-data"),
+        lab: false,
+        limits: runix_api::Limits::default(),
+        retention: runix_api::Retention::default(),
+        otlp: None,
+        policy: runix_api::Policy::default(),
+        forge: runix_api::Forge::default(),
+        oidc: None,
+        github: None,
+        bucket: None,
+        notify,
+    }));
+    ureq::post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(Submit {
+            workflow: "name: app\njobs:\n  deploy:\n    runner: linux\n    manual: true\n    steps: [{ run: 'true' }]\n".into(),
+            source: Source {
+                repository: "https://example.org/acme/app.git".into(),
+                revision: "abc123".into(),
+            },
+            branch: Some("main".into()),
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap();
+    let tries = |channel: &str| -> Vec<(HeaderMap, Bytes)> {
+        let got = got.lock().unwrap();
+        got.iter()
+            .filter(|(c, ..)| c == channel)
+            .map(|(_, h, b)| (h.clone(), b.clone()))
+            .collect()
+    };
+    // Taken at the third try, though the first channel still answers nothing.
+    let started = Instant::now();
+    while tries("tickets").len() < 3 || tries("plain").len() < 3 {
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "{:?}",
+            tries("tickets")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let tickets = tries("tickets");
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(secret.strip_prefix("whsec_").unwrap())
+        .unwrap();
+    for (headers, body) in &tickets {
+        let of = |name: &str| headers[name].to_str().unwrap().to_owned();
+        assert_eq!(
+            serde_json::from_slice::<Value>(body).unwrap(),
+            serde_json::json!({ "fields": {
+                "summary": "CI: app #1: deploy waits for an approval",
+                "branch": "main",
+                "labels": ["ci"],
+            } })
+        );
+        assert_eq!(of("content-type"), "application/json");
+        assert_eq!(of("x-team"), "infra");
+        // The same id at each try, and a signature that holds.
+        assert_eq!(
+            of("webhook-id"),
+            tickets[0].0["webhook-id"].to_str().unwrap()
+        );
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+        mac.update(format!("{}.{}.", of("webhook-id"), of("webhook-timestamp")).as_bytes());
+        mac.update(body);
+        let signed = base64::engine::general_purpose::STANDARD
+            .decode(of("webhook-signature").strip_prefix("v1,").unwrap())
+            .unwrap();
+        mac.verify_slice(&signed).unwrap();
+    }
+    let (headers, body) = &tries("plain")[2];
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(body, "app #1: deploy waits for an approval: approval");
+    assert!(headers.get("webhook-signature").is_none());
+    // Refused: not sent again. Each channel is counted.
+    let metrics = || {
+        ureq::get(format!("{server}/metrics"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+    };
+    let started = Instant::now();
+    loop {
+        let text = metrics();
+        let all = [
+            "runix_notifications_total{channel=\"2\",kind=\"webhook\",result=\"lost\"} 1",
+            "runix_notifications_total{channel=\"2\",kind=\"webhook\",result=\"again\"} 0",
+            "runix_notifications_total{channel=\"3\",kind=\"webhook\",result=\"sent\"} 1",
+            "runix_notifications_total{channel=\"3\",kind=\"webhook\",result=\"again\"} 2",
+            "runix_notifications_waiting{channel=\"1\",kind=\"webhook\"} 1",
+            "runix_notifications_waiting{channel=\"3\",kind=\"webhook\"} 0",
+        ];
+        if all.iter().all(|line| text.contains(line)) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{text}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(tries("refuses").len(), 1);
 }

@@ -40,8 +40,12 @@
 //! many of its jobs run at once as it may), `incident` (an incident of an environment
 //! opened by a failed deployment, acknowledged or resolved), `alert` (something wrong
 //! with the server or its machines, by the rules of the alerts: raised, or over). A channel with
-//! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets them in its own format,
-//! one after the other, in the order they happened.
+//! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets
+//! them in its own format, in the order they happened, whatever the others do; what it
+//! does not take because it is down is sent again, for an hour.
+//!
+//! A channel of kind `webhook` may send a document of its own (`body:`), with its headers
+//! (`headers:`), signed (`secret:`), as Standard Webhooks has it.
 //!
 //! A channel of kind `plugin` runs a plugin (see `runix-plugin`) of the machine of the
 //! server, found in the folders of `RUNIX_PLUGIN_PATH` when the server starts: its
@@ -51,9 +55,11 @@
 //! `RUNIX_INPUT_*`, and has 30 seconds.
 
 pub mod alerts;
+mod deliver;
+mod hook;
 
-use std::sync::Mutex;
-use std::sync::mpsc::{Sender, channel};
+pub use deliver::{Counts, Notifier};
+
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -115,6 +121,20 @@ pub enum Kind {
     Email,
     /// A plugin of the machine of the server, run with the notification.
     Plugin,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Webhook => "webhook",
+            Kind::Slack => "slack",
+            Kind::Discord => "discord",
+            Kind::Teams => "teams",
+            Kind::Matrix => "matrix",
+            Kind::Email => "email",
+            Kind::Plugin => "plugin",
+        }
+    }
 }
 
 /// A value of an input of a plugin: text, a whole number or a boolean.
@@ -182,6 +202,16 @@ pub struct Channel {
     /// Plugin: its inputs.
     #[serde(default)]
     pub with: indexmap::IndexMap<String, Input>,
+    /// Webhook: what it sends instead of the document of RUNIX; `{{title}}` and the
+    /// like in its texts are what the notification says.
+    #[serde(default)]
+    pub body: Option<Value>,
+    /// Webhook: headers it adds.
+    #[serde(default)]
+    pub headers: indexmap::IndexMap<String, String>,
+    /// Webhook: what signs it (`whsec_…`).
+    #[serde(default)]
+    pub secret: Option<String>,
     /// Plugin: found by [`resolve`].
     #[serde(skip)]
     pub found: Option<Found>,
@@ -319,6 +349,20 @@ pub fn settings(text: &str) -> Result<Settings, String> {
             return Err(format!(
                 "{at}: plugin and with are for a channel of kind plugin"
             ));
+        }
+        if c.kind != Kind::Webhook
+            && (c.body.is_some() || !c.headers.is_empty() || c.secret.is_some())
+        {
+            return Err(format!(
+                "{at}: body, headers and secret are for a channel of kind webhook"
+            ));
+        }
+        if let Some(body) = &c.body {
+            hook::check(body).map_err(|e| format!("{at}: body: {e}"))?;
+        }
+        hook::check_headers(&c.headers).map_err(|e| format!("{at}: headers: {e}"))?;
+        if let Some(secret) = &c.secret {
+            hook::key(secret).map_err(|e| format!("{at}: {e}"))?;
         }
         if let Some(bad) = c.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
             return Err(format!(
@@ -494,17 +538,21 @@ fn email(channel: &Channel, n: &Notification) -> Result<lettre::Message, String>
         .map_err(|e| e.to_string())
 }
 
-fn send_email(channel: &Channel, n: &Notification) -> Result<(), String> {
+fn send_email(channel: &Channel, n: &Notification) -> Result<(), deliver::Failure> {
     use lettre::Transport;
-    let message = email(channel, n)?;
+    let message = email(channel, n).map_err(deliver::Failure::last)?;
     let transport = lettre::SmtpTransport::from_url(&channel.url)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| deliver::Failure::last(e.to_string()))?
         .timeout(Some(Duration::from_secs(15)))
         .build();
     transport
         .send(&message)
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| deliver::Failure {
+            said: e.to_string(),
+            again: !e.is_permanent(),
+            after: None,
+        })
 }
 
 impl Channel {
@@ -546,10 +594,10 @@ impl Channel {
         match self.kind {
             Kind::Webhook | Kind::Plugin => (
                 self.url.clone(),
-                json!({
-                    "event": n.event, "title": n.title, "text": n.text, "link": n.link,
-                    "pipeline": n.pipeline, "branch": n.branch, "environment": n.environment,
-                }),
+                match &self.body {
+                    Some(body) => hook::filled(body, n),
+                    None => hook::document(n),
+                },
             ),
             Kind::Slack => {
                 let mut text = format!("*{}*\n{}", n.title, n.text);
@@ -609,102 +657,6 @@ impl Channel {
                     json!({ "msgtype": "m.text", "body": text }),
                 )
             }
-        }
-    }
-}
-
-/// Sends the notifications, one after the other, in a thread of its own.
-pub struct Notifier {
-    channels: Vec<Channel>,
-    queue: Mutex<Option<Sender<(Channel, Notification)>>>,
-}
-
-impl Notifier {
-    pub fn new(channels: Vec<Channel>) -> Notifier {
-        Notifier {
-            channels,
-            queue: Mutex::new(None),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.channels.is_empty()
-    }
-
-    pub fn channels(&self) -> &[Channel] {
-        &self.channels
-    }
-
-    /// To every channel that wants it.
-    pub fn send(&self, n: &Notification) {
-        let wanted: Vec<&Channel> = self.channels.iter().filter(|c| c.wants(n)).collect();
-        self.enqueue(&wanted, n);
-    }
-
-    /// To one channel (a digest).
-    pub fn send_to(&self, index: usize, n: &Notification) {
-        if let Some(c) = self.channels.get(index) {
-            self.enqueue(&[c], n);
-        }
-    }
-
-    fn enqueue(&self, wanted: &[&Channel], n: &Notification) {
-        if wanted.is_empty() {
-            return;
-        }
-        let Ok(mut queue) = self.queue.lock() else {
-            return;
-        };
-        let tx = queue.get_or_insert_with(|| {
-            let (tx, rx) = channel::<(Channel, Notification)>();
-            std::thread::spawn(move || {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(15)))
-                    .http_status_as_error(false)
-                    .build()
-                    .into();
-                for (txn, (channel, n)) in rx.into_iter().enumerate() {
-                    if channel.kind == Kind::Email {
-                        if let Err(e) = send_email(&channel, &n) {
-                            eprintln!("notification by email not sent: {e}");
-                        }
-                        continue;
-                    }
-                    if channel.kind == Kind::Plugin {
-                        if let Err(e) = run_plugin(&channel, &n) {
-                            eprintln!("notification by plugin not sent: {e}");
-                        }
-                        continue;
-                    }
-                    let stamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_nanos() as u64)
-                        .wrapping_add(txn as u64);
-                    let (url, body) = channel.request(&n, stamp);
-                    let request = if channel.kind == Kind::Matrix {
-                        agent
-                            .put(&url)
-                            .header(
-                                "Authorization",
-                                format!("Bearer {}", channel.token.clone().unwrap_or_default()),
-                            )
-                            .send_json(&body)
-                    } else {
-                        agent.post(&url).send_json(&body)
-                    };
-                    match request {
-                        Ok(r) if r.status().is_success() => {}
-                        Ok(r) => {
-                            eprintln!("notification to {:?} refused: {}", channel.kind, r.status())
-                        }
-                        Err(e) => eprintln!("notification to {:?} not sent: {e}", channel.kind),
-                    }
-                }
-            });
-            tx
-        });
-        for c in wanted {
-            let _ = tx.send(((*c).clone(), n.clone()));
         }
     }
 }
@@ -851,6 +803,9 @@ mod tests {
             digest: None,
             plugin: None,
             with: Default::default(),
+            body: None,
+            headers: Default::default(),
+            secret: None,
             found: None,
         };
         let (_, slack) = channel(Kind::Slack).request(&n, 1);
@@ -879,5 +834,17 @@ mod tests {
         let (_, hook) = channel(Kind::Webhook).request(&n, 1);
         assert_eq!(hook["event"], "failed");
         assert_eq!(hook["branch"], "main");
+        let own = "channels:\n  - kind: webhook\n    url: https://x\n    body: { summary: \"{{title}}\" }\n    headers: { X-Team: infra }\n    secret: whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n";
+        let (_, hook) = parse(own).unwrap()[0].request(&n, 1);
+        assert_eq!(hook, json!({ "summary": "app #3 failed" }));
+        for (from, to, why) in [
+            ("webhook", "slack", "are for a channel of kind webhook"),
+            ("{{title}}", "{{name}}", "`{{name}}` is not one of event,"),
+            ("X-Team", "Host", "`Host` is set by RUNIX"),
+            ("whsec_M", "M", "openssl rand -base64 32"),
+        ] {
+            let e = parse(&own.replace(from, to)).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
     }
 }

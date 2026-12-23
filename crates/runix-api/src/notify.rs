@@ -637,7 +637,7 @@ fn digests(server: &Server, inner: &Inner) {
     let Ok(mut last) = server.digests.lock() else {
         return;
     };
-    for (index, channel) in server.notifier.channels().iter().enumerate() {
+    for (index, channel) in server.notifier.channels().enumerate() {
         let Some(period) = server
             .config
             .notify

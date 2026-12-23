@@ -3073,13 +3073,16 @@ dependencies = [
 name = "runix-notifications"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "globset",
+ "hmac",
  "indexmap",
  "lettre",
  "runix-plugin",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2",
  "ureq",
 ]
 

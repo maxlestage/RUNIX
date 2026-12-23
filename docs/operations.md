@@ -1273,7 +1273,39 @@ that wait for an approval. Each kind
 gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflows
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
-happened.
+happened, whatever the other channels do. What a channel does not take because it cannot
+be reached or is down (408, 429, a 5xx, a passing refusal of the mail server) is sent
+again, after a second, then two, a minute at the most (or what its `Retry-After` says),
+for an hour; what it refuses otherwise is lost, and written in the log of the server.
+`/metrics` counts them (`runix_notifications_total` by channel, `sent`, `lost` and
+`again`; `runix_notifications_waiting`). They wait in the memory of the server: those
+that still do when it stops are lost.
+
+A webhook may send a document of its own, for a tool that expects its own words, with
+the headers it wants, signed:
+
+```yaml
+channels:
+  - kind: webhook
+    url: https://tickets.example.org/api/issues
+    events: [failed, incident]
+    headers:
+      Authorization: Bearer abc
+    secret: whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw
+    body:
+      summary: "CI: {{title}}"
+      description: "{{text}}"
+      link: "{{link}}"
+      labels: [ci]
+```
+
+In the texts of `body`, `{{event}}`, `{{title}}`, `{{text}}`, `{{link}}`,
+`{{pipeline}}`, `{{branch}}` and `{{environment}}` are what the notification says; a text
+that is one of them alone is `null` when there is none. A `body` that is a text is sent
+as `text/plain`. Each webhook has the headers `webhook-id`, the same when it is sent
+again, and `webhook-timestamp`; with a `secret` (`echo whsec_$(openssl rand -base64 32)`
+makes one), `webhook-signature` too, as [Standard
+Webhooks](https://www.standardwebhooks.com) has it: its libraries check it.
 
 A channel of kind `plugin` sends them where RUNIX has no channel of its own: it runs a
 [plugin](workflow.md#plugins) of the machine of the server, found in the folders of
