@@ -100,7 +100,7 @@ impl Services {
             env: Vec::new(),
         };
         for service in services {
-            this.start_one(service, prefix, in_container, most, output)?;
+            this.start_one(service, prefix, in_container, most, deadline, output)?;
         }
         for service in services {
             this.wait(service, prefix, in_container, deadline, output)?;
@@ -114,9 +114,10 @@ impl Services {
         prefix: &str,
         in_container: bool,
         most: &Most,
+        deadline: Option<Instant>,
         output: &Output,
     ) -> Result<(), String> {
-        docker::pull(&service.image, None, output)?;
+        docker::pull(&service.image, None, deadline, output)?;
         let name = format!("{prefix}-{}", service.name);
         let mut run = docker();
         run.args(["run", "--detach", "--name", &name])

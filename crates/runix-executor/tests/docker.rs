@@ -3,10 +3,13 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use runix_executor::{Event, Options, Outcome, Report, Status, Stream, docker, run};
+use runix_executor::{
+    Event, Most, Options, Outcome, Report, Single, Status, Stream, docker, run, run_one,
+};
 use runix_workflow::{Context, parse, plan};
 
 const IMAGE: &str = "alpine:3";
@@ -401,4 +404,175 @@ fn a_container_reaches_neither_another_job_nor_what_root_does() {
             "{not}: {lines:#?}"
         );
     }
+}
+
+/// A registry that holds one image, `docker save`d here, under `/v2/again/one:1`; for a
+/// while after its first request, it only answers 503.
+fn registry(image: &str, bad_for: Duration) -> u16 {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let dir = project("registry");
+    let tar = dir.join("image.tar");
+    let done = |command: &mut Command| {
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    done(
+        Command::new("docker")
+            .args(["save", "-o"])
+            .arg(&tar)
+            .arg(image),
+    );
+    done(Command::new("tar").arg("xf").arg(&tar).arg("-C").arg(&dir));
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
+    let top = index["manifests"][0]["digest"].as_str().unwrap().to_owned();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut good_at = None;
+        for mut stream in listener.incoming().flatten() {
+            let mut asked = String::new();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            let _ = lines.read_line(&mut asked);
+            let mut header = String::new();
+            while lines.read_line(&mut header).is_ok_and(|n| n > 2) {
+                header.clear();
+            }
+            let mut asked = asked.split(' ');
+            let (method, path) = (asked.next().unwrap(), asked.next().unwrap_or_default());
+            let good_at = *good_at.get_or_insert_with(|| Instant::now() + bad_for);
+            let name = path.rsplit('/').next().unwrap();
+            let digest = if name == "1" { top.as_str() } else { name };
+            let blob = digest
+                .strip_prefix("sha256:")
+                .and_then(|hash| std::fs::read(dir.join("blobs/sha256").join(hash)).ok());
+            let (code, kind, body) = if Instant::now() < good_at {
+                ("503 Service Unavailable", "text/plain".to_owned(), vec![])
+            } else if path == "/v2/" {
+                ("200 OK", "application/json".to_owned(), b"{}".to_vec())
+            } else if let Some(blob) = blob {
+                let kind = serde_json::from_slice::<serde_json::Value>(&blob)
+                    .ok()
+                    .and_then(|m| m["mediaType"].as_str().map(str::to_owned))
+                    .unwrap_or("application/octet-stream".to_owned());
+                ("200 OK", kind, blob)
+            } else {
+                ("404 Not Found", "text/plain".to_owned(), vec![])
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nDocker-Content-Digest: {digest}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if method != "HEAD" {
+                let _ = stream.write_all(&body);
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn a_registry_that_fails_for_now_is_asked_again() {
+    if !docker_runs() {
+        return;
+    }
+    let dir = project("again");
+    // Here, for sure.
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  a:\n    runner: linux\n    container: {IMAGE}\n    steps: [{{ run: 'true' }}]\n"
+        ),
+    );
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    let port = registry(IMAGE, Duration::from_millis(1500));
+    let image = format!("127.0.0.1:{port}/again/one:1");
+    let (report, lines) = go(
+        &dir,
+        &format!(
+            "jobs:\n  again:\n    runner: linux\n    container: {image}\n    steps: [{{ run: 'echo pulled' }}]\n"
+        ),
+    );
+    let _ = Command::new("docker").args(["rmi", &image]).output();
+    assert_eq!(report.outcome, Outcome::Passed, "{lines:#?}");
+    for line in [
+        "runix: the registry fails for now: asked again in 1 s",
+        "pulled",
+    ] {
+        assert!(lines.contains(&line.to_owned()), "{line}: {lines:#?}");
+    }
+    assert_eq!(report.jobs[0].attempts, 1);
+    assert_eq!(leftover_containers("again"), "");
+}
+
+/// A registry that takes the connection and never answers holds a job no longer than its
+/// timeout, nor once it is cancelled.
+#[test]
+fn an_image_that_never_comes_ends_with_the_job() {
+    if !docker_runs() {
+        return;
+    }
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let image = format!("127.0.0.1:{}/never:1", silent.local_addr().unwrap().port());
+    let workflow = |more: &str| {
+        format!(
+            "jobs:\n  a:\n    runner: linux\n    container: {image}\n{more}    steps: [{{ run: 'true' }}]\n"
+        )
+    };
+    let began = Instant::now();
+    let (report, lines) = go(&project("never"), &workflow("    timeout: 2s\n"));
+    assert_eq!(
+        report.jobs[0].status,
+        Status::TimedOut { step: 0 },
+        "{lines:#?}"
+    );
+    assert!(
+        lines.contains(&format!("runix: cannot pull {image}: out of time: stopped")),
+        "{lines:#?}"
+    );
+    assert!(began.elapsed() < Duration::from_secs(20));
+
+    // Cancelled: said so, and not tried again, whatever its `retry`.
+    let dir = project("never-cancelled");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            cancel.store(true, Ordering::Relaxed);
+        })
+    };
+    let single = Single {
+        run: 1,
+        pipeline: "never".into(),
+        project: dir.clone(),
+        dir,
+        keep: false,
+        on_event: Arc::new(|_| {}),
+        secrets: Vec::new(),
+        cancel,
+        cache: None,
+        source: None,
+        peers: Vec::new(),
+        input: None,
+        internal: Vec::new(),
+        private: None,
+        cloned: false,
+        most: Most::default(),
+    };
+    let began = Instant::now();
+    let planned = plan(
+        &parse(&workflow("    retry: { max: 2 }\n")).unwrap(),
+        &Context::default(),
+    );
+    let result = run_one(&planned.jobs[0], &single);
+    assert!(
+        matches!(result.status, Status::Cancelled(_)),
+        "{:?}",
+        result.status
+    );
+    assert_eq!(result.attempts, 1);
+    assert!(began.elapsed() < Duration::from_secs(20));
+    stop.join().unwrap();
 }

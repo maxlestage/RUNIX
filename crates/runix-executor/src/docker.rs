@@ -25,7 +25,7 @@ use runix_workflow::units::parse_size;
 
 use crate::ending::Ending;
 use crate::process::{self, End};
-use crate::{Output, Stream};
+use crate::{Output, Stream, again};
 
 /// Where the job works, inside its container.
 pub const WORKSPACE: &str = "/workspace";
@@ -362,8 +362,14 @@ fn architecture(arch: &str) -> &str {
 }
 
 /// Pulls the image, unless it is here already; for `arch` when the job names one: a tag
-/// is here for one architecture at a time, perhaps another one, pulled by hand.
-pub(crate) fn pull(image: &str, arch: Option<&str>, output: &Output) -> Result<(), String> {
+/// is here for one architecture at a time, perhaps another one, pulled by hand. Asked
+/// again while its registry fails, until the deadline or the end of the job.
+pub(crate) fn pull(
+    image: &str,
+    arch: Option<&str>,
+    deadline: Option<Instant>,
+    output: &Output,
+) -> Result<(), String> {
     // Never an option of the docker command (`--privileged`).
     if !image.starts_with(|c: char| c.is_ascii_alphanumeric()) {
         return Err(format!("`{image}` is not an image name"));
@@ -382,15 +388,35 @@ pub(crate) fn pull(image: &str, arch: Option<&str>, output: &Output) -> Result<(
                 None => format!("$ docker pull {image}"),
             },
         );
-        let mut pull = docker();
-        pull.args(["pull", "--quiet"]).args(platform).arg(image);
-        match process::run_command(pull, None, output) {
-            End::Exited(0) => {}
-            End::Exited(code) => return Err(format!("cannot pull {image} (exit code {code})")),
-            End::Killed | End::TimedOut | End::Cancelled => {
-                return Err(format!("cannot pull {image}"));
-            }
-            End::Error(e) => return Err(format!("cannot pull {image}: {e}")),
+        let mut tries = 0;
+        loop {
+            let mut pull = docker();
+            pull.args(["pull", "--quiet"]).args(&platform).arg(image);
+            let (end, said) = process::run_command_heard(pull, deadline, output);
+            let why = match end {
+                End::Exited(0) => break,
+                End::Exited(code) => match again::wait(&said, tries) {
+                    Some(wait) => {
+                        tries += 1;
+                        let s = wait.as_secs();
+                        output.line(
+                            Stream::Runix,
+                            &format!("the registry fails for now: asked again in {s} s"),
+                        );
+                        again::pause(wait, &|| over(deadline, output));
+                        continue;
+                    }
+                    None if tries > 0 => {
+                        format!(" (exit code {code}, asked {} times)", tries + 1)
+                    }
+                    None => format!(" (exit code {code})"),
+                },
+                End::TimedOut => ": out of time: stopped".to_owned(),
+                End::Cancelled => ": cancelled: stopped".to_owned(),
+                End::Killed => String::new(),
+                End::Error(e) => format!(": {e}"),
+            };
+            return Err(format!("cannot pull {image}{why}"));
         }
     }
     let used = used(image);
@@ -764,7 +790,7 @@ impl Container {
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Container, String> {
-        pull(image, arch, output)?;
+        pull(image, arch, deadline, output)?;
         let (args, notes) = limits(resources);
         for note in notes {
             output.line(Stream::Runix, &format!("note: {note}"));

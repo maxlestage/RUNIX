@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
+use runix_executor::again;
 use runix_toolchains::lock::{self, FILE, Image, Lock, Locked};
 use runix_workflow::Context;
 
@@ -163,12 +164,26 @@ fn digest(image: &str) -> Result<String, String> {
     if !lock::is_image(image) {
         return Err(format!("`{image}` is not the name of an image"));
     }
+    // Asked again while its registry fails.
     let docker = |args: &[&str]| {
-        Command::new("docker")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("image {image}: its digest is asked with Docker, not here ({e})"))
+        let mut tries = 0;
+        loop {
+            let out = Command::new("docker")
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| {
+                    format!("image {image}: its digest is asked with Docker, not here ({e})")
+                })?;
+            let again = (!out.status.success())
+                .then(|| again::wait(&String::from_utf8_lossy(&out.stderr), tries))
+                .flatten();
+            let Some(wait) = again else {
+                return Ok::<_, String>(out);
+            };
+            std::thread::sleep(wait);
+            tries += 1;
+        }
     };
     let found = |text: &[u8]| {
         String::from_utf8_lossy(text)

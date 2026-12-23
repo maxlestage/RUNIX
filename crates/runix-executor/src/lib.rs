@@ -10,6 +10,7 @@
 //! and its result says so, a job that needs another operating system is reported as
 //! unavailable, and a job waiting for an approval waits.
 
+pub mod again;
 mod checkout;
 pub mod docker;
 mod ending;
@@ -1680,10 +1681,7 @@ fn run_attempt(
             Err(e) => {
                 output.line(Stream::Runix, &e);
                 let _ = runix_sandbox::remove(&workdir);
-                return Attempt::Failed {
-                    step: 0,
-                    code: None,
-                };
+                return not_begun(output, deadline);
             }
         }
     };
@@ -1703,10 +1701,7 @@ fn run_attempt(
                 Err(e) => {
                     output.line(Stream::Runix, &e);
                     let _ = runix_sandbox::remove(&workdir);
-                    return Attempt::Failed {
-                        step: 0,
-                        code: None,
-                    };
+                    return not_begun(output, deadline);
                 }
             }
         }
@@ -1764,10 +1759,7 @@ fn run_attempt(
     {
         output.line(Stream::Runix, &e);
         let _ = runix_sandbox::remove(&workdir);
-        return Attempt::Failed {
-            step: 0,
-            code: None,
-        };
+        return not_begun(output, deadline);
     }
     let workspace = if container.is_some() {
         docker::WORKSPACE.to_owned()
@@ -1872,10 +1864,7 @@ fn run_attempt(
                         sandbox.stop_all();
                     }
                     let _ = runix_sandbox::remove(&workdir);
-                    return Attempt::Failed {
-                        step: 0,
-                        code: None,
-                    };
+                    return not_begun(output, deadline);
                 }
             }
         }
@@ -2547,6 +2536,21 @@ fn units_text(seconds: u64) -> String {
         text.push_str(&format!("{s}s"));
     }
     text
+}
+
+/// How an attempt ends whose container, services or toolchains could not be had: a job
+/// cancelled meanwhile, or out of time, did not fail.
+fn not_begun(output: &Output, deadline: Option<Instant>) -> Attempt {
+    if output.cancelled() {
+        Attempt::Cancelled { step: 0 }
+    } else if deadline.is_some_and(|d| Instant::now() >= d) {
+        Attempt::TimedOut { step: 0 }
+    } else {
+        Attempt::Failed {
+            step: 0,
+            code: None,
+        }
+    }
 }
 
 /// How a command of a step ended, when it did not pass.
