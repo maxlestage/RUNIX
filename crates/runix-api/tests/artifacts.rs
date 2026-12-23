@@ -597,6 +597,116 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
     let _ = std::fs::remove_dir_all(data);
 }
 
+/// The files of a job are read by the server when it ends, for the credentials in them:
+/// large ones take seconds, during which the others are answered.
+#[test]
+fn the_server_answers_while_it_reads_the_files_of_a_job() {
+    let data = temp("reads");
+    let server = start(data.clone(), Vec::new());
+    let mut agent = runix_runner::Client::new(&server);
+    let mut profile = runix_runner_agent::detect(&data);
+    profile.machine.platform = "linux".into();
+    profile.pools = runix_runner_agent::pools("linux", |_| false);
+    agent
+        .register(&protocol::Register {
+            token: TOKEN.into(),
+            name: "a".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            projects: Vec::new(),
+            profile,
+            secret: None,
+        })
+        .unwrap();
+    let submitted: protocol::Submitted = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(protocol::Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - artifact: { upload: out, name: out }\n"
+                .into(),
+            source: protocol::Source {
+                repository: "r".into(),
+                revision: "v".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let given = agent.next().unwrap().expect("its job");
+    // 16 MB of text, and a credential at the end of one file.
+    let files: Vec<protocol::StoredFile> = (0..4)
+        .map(|n| {
+            let mut text = format!("file {n}: a line of a long log, as there are so many\n");
+            text = text.repeat((4 << 20) / text.len());
+            if n == 2 {
+                text.push_str(&format!("key {}{}\n", "AKIA", "Z7QWERTYUIOPASDF"));
+            }
+            let sha256 = runix_artifacts::sha256_of_bytes(text.as_bytes());
+            let size = text.len() as u64;
+            agent.upload_bytes(&sha256, text.into_bytes()).unwrap();
+            serde_json::from_value(serde_json::json!({
+                "path": format!("{n}.log"), "sha256": sha256, "size": size,
+            }))
+            .unwrap()
+        })
+        .collect();
+    let artifact: protocol::StoredArtifact =
+        serde_json::from_value(serde_json::json!({ "name": "out", "files": files })).unwrap();
+    let result = runix_executor::JobResult {
+        id: "build".into(),
+        status: runix_executor::Status::Passed,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: None,
+        usage: None,
+        toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
+    };
+    let sending = {
+        let task = given.task;
+        std::thread::spawn(move || {
+            let from = std::time::Instant::now();
+            agent
+                .report_cached(task, given.attempt, result, vec![artifact], None)
+                .unwrap();
+            from.elapsed()
+        })
+    };
+    let mut longest = Duration::ZERO;
+    let mut asked = 0;
+    while !sending.is_finished() {
+        let from = std::time::Instant::now();
+        view(&server, submitted.pipeline);
+        longest = longest.max(from.elapsed());
+        asked += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = sending.join().unwrap();
+    assert!(
+        asked > 5 && longest < took / 2,
+        "{asked} answers, {longest:?} at the most, in {took:?}"
+    );
+    // Read all the same.
+    let build = &view(&server, submitted.pipeline).jobs[0];
+    assert_eq!(build.artifacts[0].files.len(), 4);
+    let leaks = &build.artifacts[0].leaks;
+    assert!(
+        leaks.len() == 1 && leaks[0].starts_with("2.log:"),
+        "{leaks:?}"
+    );
+    let _ = std::fs::remove_dir_all(data);
+}
+
 /// A job that fails sends the artifacts that tell why (`when: failure` or `always`),
 /// and the server keeps them, as it keeps those of a job that passed.
 #[test]

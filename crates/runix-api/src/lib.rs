@@ -4150,14 +4150,24 @@ async fn finish(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((pipeline, job)): Path<(u64, usize)>,
-    Json(Finish {
+    Json(result): Json<Finish>,
+) -> Response {
+    // To its end, even when the agent stops waiting for the answer: it sends its result
+    // again, and is told that it is here already.
+    let received = tokio::spawn(receive(server, headers, Task { pipeline, job }, result));
+    received.await.unwrap_or_else(|e| {
+        refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+    })
+}
+
+async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish) -> Response {
+    let Task { pipeline, job } = task;
+    let Finish {
         result,
         attempt,
         artifacts,
         cache,
-    }): Json<Finish>,
-) -> Response {
-    let task = Task { pipeline, job };
+    } = finish;
     // Only for the job of the agent that says so: what follows reads the files it names.
     {
         let mut inner = server.inner.lock().await;
@@ -4171,9 +4181,13 @@ async fn finish(
             Err(refusal) => return refusal.into_response(),
         }
     }
-    // The hashes the policy asks for, from the bytes the server holds: without the lock,
-    // a large file takes time.
-    let hashed = artifacts::hash(&server, &artifacts).await;
+    // Its files, as the server holds them: without the lock, many or large ones take time.
+    let looked = match artifacts::look(&server, &artifacts).await {
+        Ok(looked) => looked,
+        Err(e) => {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+    };
     let mut inner = server.inner.lock().await;
     let me = match running_on(&mut inner, &headers, task, attempt) {
         // A machine cut off by a fault of the lab: its result is lost.
@@ -4299,7 +4313,7 @@ async fn finish(
             artifacts
         };
         if status == Status::Passed || failed {
-            let mut kept = artifacts::accept(&server, artifacts, &hashed, &mut p.jobs[job].log);
+            let mut kept = artifacts::accept(&server, artifacts, &looked, &mut p.jobs[job].log);
             let at = retention::now();
             for artifact in &mut kept {
                 artifact.kept_at = Some(at);

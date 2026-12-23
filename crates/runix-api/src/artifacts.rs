@@ -3,6 +3,8 @@
 //! their SHA-256 and serves them, checked, to the people and tools allowed to read the
 //! pipeline.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -224,42 +226,95 @@ fn put_error(e: PutError) -> Response {
     refuse(code, e.to_string()).into_response()
 }
 
-/// The artifacts an agent reports, kept only when every file is in the store with the
-/// size announced; the others are dropped, and the log says so.
-/// The SHA-256 of the files of `artifacts`, each with the other hashes the policy asks
-/// for, computed from the bytes the server holds (none asked: nothing read).
-pub(crate) async fn hash(server: &crate::Server, artifacts: &[StoredArtifact]) -> Hashed {
-    let wanted = server.config.policy.artifact_hashes.clone();
-    if wanted.is_empty() {
-        return Hashed::new();
-    }
-    let all: std::collections::BTreeSet<String> = artifacts
-        .iter()
-        .flat_map(|a| a.files.iter().map(|f| f.sha256.clone()))
-        .collect();
-    let store = server.store.clone();
-    tokio::task::spawn_blocking(move || {
-        all.into_iter()
-            .filter_map(|sha256| {
-                let local = store.checked(&sha256).ok()?;
-                let mut file = std::fs::File::open(local).ok()?;
-                let (read, _, hashes) = runix_artifacts::digests(&mut file, &wanted).ok()?;
-                (read == sha256).then_some((sha256, hashes))
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
+/// What the server sees of the files of the artifacts of a job: read before its result is
+/// received, apart from the lock.
+#[derive(Default)]
+pub(crate) struct Looked {
+    /// The hashes the policy asks for besides, by SHA-256.
+    hashes: HashMap<String, BTreeMap<String, String>>,
+    /// The size of those it holds, by SHA-256.
+    sizes: HashMap<String, u64>,
+    /// The credentials found in each, by its SHA-256 and its path.
+    leaks: HashMap<(String, String), Vec<String>>,
 }
 
-/// The other hashes of the files, by their SHA-256.
-pub(crate) type Hashed =
-    std::collections::HashMap<String, std::collections::BTreeMap<String, String>>;
+/// Looks at the files of `artifacts`, as the server holds them: their sizes, the other
+/// hashes the policy asks for, the credentials in them. Reading many of them, or large
+/// ones, takes seconds, during which the server answers everyone else.
+pub(crate) async fn look(
+    server: &crate::Server,
+    artifacts: &[StoredArtifact],
+) -> Result<Looked, tokio::task::JoinError> {
+    /// Read at the same time: the server has other things to do.
+    const TOGETHER: usize = 4;
+    let files: Vec<(String, String)> = artifacts
+        .iter()
+        .flat_map(|a| a.files.iter().map(|f| (f.sha256.clone(), f.path.clone())))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if files.is_empty() {
+        return Ok(Looked::default());
+    }
+    let wanted = server.config.policy.artifact_hashes.clone();
+    let store = server.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let some = || {
+            let mut looked = Looked::default();
+            while let Some((sha256, path)) =
+                files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                if !wanted.is_empty()
+                    && !looked.hashes.contains_key(sha256)
+                    && let Some(hashes) = hashes(&store, sha256, &wanted)
+                {
+                    looked.hashes.insert(sha256.clone(), hashes);
+                }
+                let found = leaks(&store, sha256, path);
+                if !found.is_empty() {
+                    looked.leaks.insert((sha256.clone(), path.clone()), found);
+                }
+                if let Some(size) = store.size(sha256) {
+                    looked.sizes.insert(sha256.clone(), size);
+                }
+            }
+            looked
+        };
+        std::thread::scope(|scope| {
+            let looks: Vec<_> = (0..files.len().min(TOGETHER))
+                .map(|_| scope.spawn(some))
+                .collect();
+            let mut all = Looked::default();
+            for look in looks {
+                let looked = look.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                all.hashes.extend(looked.hashes);
+                all.sizes.extend(looked.sizes);
+                all.leaks.extend(looked.leaks);
+            }
+            all
+        })
+    })
+    .await
+}
 
+/// The other hashes of a file, from the bytes the server holds.
+fn hashes(
+    store: &runix_artifacts::Store,
+    sha256: &str,
+    wanted: &[runix_artifacts::Hash],
+) -> Option<BTreeMap<String, String>> {
+    let mut file = std::fs::File::open(store.checked(sha256).ok()?).ok()?;
+    let (read, _, hashes) = runix_artifacts::digests(&mut file, wanted).ok()?;
+    (read == sha256).then_some(hashes)
+}
+
+/// The artifacts an agent reports, kept only when every file is in the store with the
+/// size announced; the others are dropped, and the log says so.
 pub(crate) fn accept(
     server: &crate::Server,
     artifacts: Vec<StoredArtifact>,
-    hashed: &Hashed,
+    looked: &Looked,
     log: &mut crate::joblog::Log,
 ) -> Vec<StoredArtifact> {
     let wanted = &server.config.policy.artifact_hashes;
@@ -269,7 +324,7 @@ pub(crate) fn accept(
             let missing: Vec<&StoredFile> = artifact
                 .files
                 .iter()
-                .filter(|f| server.store.size(&f.sha256) != Some(f.size))
+                .filter(|f| looked.sizes.get(&f.sha256) != Some(&f.size))
                 .collect();
             if missing.is_empty() {
                 true
@@ -291,7 +346,7 @@ pub(crate) fn accept(
         .map(|mut artifact| {
             // Its other hashes are those the server computed, never what the agent says.
             for file in &mut artifact.files {
-                file.hashes = hashed.get(&file.sha256).cloned().unwrap_or_default();
+                file.hashes = looked.hashes.get(&file.sha256).cloned().unwrap_or_default();
             }
             if !wanted.is_empty() {
                 let labels: Vec<&str> = wanted.iter().map(|h| h.label()).collect();
@@ -317,7 +372,13 @@ pub(crate) fn accept(
                     },
                 ));
             }
-            artifact.leaks = leaks(server, &artifact);
+            artifact.leaks = artifact
+                .files
+                .iter()
+                .filter_map(|f| looked.leaks.get(&(f.sha256.clone(), f.path.clone())))
+                .flatten()
+                .cloned()
+                .collect();
             if !artifact.leaks.is_empty() {
                 log.push(Line::now(
                     Stream::Runix,
@@ -334,28 +395,26 @@ pub(crate) fn accept(
         .collect()
 }
 
-/// The credentials of known services in the text files of an artifact (up to 5 MB each).
-fn leaks(server: &crate::Server, artifact: &StoredArtifact) -> Vec<String> {
-    let mut out = Vec::new();
-    for file in artifact.files.iter().filter(|f| f.size <= 5 << 20) {
-        let Ok(path) = server.store.checked(&file.sha256) else {
-            continue;
-        };
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        for leak in runix_security::leaks::in_text(&file.path, &text) {
-            out.push(format!(
-                "{}:{} {} {}",
-                leak.file, leak.line, leak.rule, leak.excerpt
-            ));
-        }
+/// The credentials of known services in a file of an artifact, `path`, when it is a text
+/// of 5 MB at most.
+fn leaks(store: &runix_artifacts::Store, sha256: &str, path: &str) -> Vec<String> {
+    if store.size(sha256).is_none_or(|size| size > 5 << 20) {
+        return Vec::new();
     }
-    out
+    let Some(bytes) = store
+        .checked(sha256)
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+    else {
+        return Vec::new();
+    };
+    if bytes.contains(&0) {
+        return Vec::new();
+    }
+    runix_security::leaks::in_text(path, &String::from_utf8_lossy(&bytes))
+        .into_iter()
+        .map(|leak| format!("{}:{} {} {}", leak.file, leak.line, leak.rule, leak.excerpt))
+        .collect()
 }
 
 /// Why the signature the server made of an artifact when it received it does not hold
