@@ -535,6 +535,57 @@ versions of the day, and `runix lock --check`, in a job, fails when the file is 
 the workflow. The cached result of a job is not reused when the toolchain or the image it
 is locked to changes.
 
+### Built twice
+
+Does this source give this file? `reproducible: true` on a job answers it: once the job has
+passed, the server queues it again, alone, at the same commit, on another agent when one can
+run it, and compares the files of the two byte for byte.
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    reproducible: true
+    steps:
+      - checkout
+      - run: gcc -g -ffile-prefix-map=$PWD=. main.c -o app
+      - artifact: { upload: app, name: app }
+```
+
+RUNIX removes the differences it would cause itself. Both builds start from nothing (the
+`cache:` of the job is ignored), with `SOURCE_DATE_EPOCH` and `RUNIX_COMMIT_DATE` at the date
+of the commit, `TZ=UTC`, `LC_ALL=C`, umask 022, and the files of the checkout dated as the
+commit with the modes Git knows. A variable of the workflow keeps its value.
+
+The rest is up to the tools of the project, and RUNIX changes none of their options. When the
+files differ, the page of the second build and `runix pipeline replay` say where, and why when
+the files show it, with the usual cure:
+
+- they name the folder they were built in, which changes with the temporary folder of the
+  agent (never in a container, where it is `/workspace`): `--remap-path-prefix` for Rust,
+  `-trimpath` for Go, `-ffile-prefix-map` for C and C++;
+- they say when they were built: take `$SOURCE_DATE_EPOCH`;
+- an archive keeps the dates or the order of its files: `tar --sort=name
+  --mtime=@$SOURCE_DATE_EPOCH --owner=0 --group=0 --numeric-owner`, `gzip -n`.
+
+A file that is a program in one and not in the other differs too.
+
+What to know:
+
+- The pipeline does not wait for the second build, which goes after the other jobs (priority
+  `low`) and within the quota. With one agent only, it runs there, and that is said.
+- One build asks for one other, no more: not a replay, a debug run, nor the pipeline of a
+  fork. No release is made from it.
+- It doubles the work of the job and gives up its cache: keep it for the job that makes what
+  is released. A step that publishes would publish twice.
+- `runix validate` refuses it on a job with `secrets:`, `manual:` or a `federate` step.
+- An agent of an earlier version does not know this key, and the verdict is then `not
+  comparable`, never `identical`. An earlier `runix` refuses the workflow.
+- Both builds are told by one server, on machines of one owner: they show that the source
+  gives these files, not that two parties who do not know each other agree.
+
+Every job of an agent also has `RUNIX_COMMIT`, the commit it runs at.
+
 ### Shell
 
 The steps of a job run in `sh`, unless it names its shell with `shell:`. On Windows,

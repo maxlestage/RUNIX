@@ -561,7 +561,8 @@ pub(crate) fn previews_for(inner: &mut Inner, id: u64) {
     let Some(number) = p.pull_request else {
         return;
     };
-    if p.fork || view(p).outcome != Some(Outcome::Passed) {
+    // One of its jobs built again alone is not the pull request.
+    if p.fork || p.alone() || view(p).outcome != Some(Outcome::Passed) {
         return;
     }
     let (repository, commit, comments_url) = (

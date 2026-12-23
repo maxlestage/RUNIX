@@ -506,6 +506,7 @@ fn an_agent_acts_only_on_the_jobs_it_runs() {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     };
     let not_its_job = |refused: Result<(), Error>, what: &str| match refused {
         Err(Error::Refused(409, why)) => {
@@ -1186,6 +1187,7 @@ fn an_ephemeral_runner_leaves_once_it_ran_its_job_and_is_refused_from_then_on() 
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     };
     one.report(job.task, job.attempt, result, Vec::new())
         .unwrap();
@@ -1309,6 +1311,7 @@ fn a_machine_that_registers_again_is_the_same_agent() {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     };
     Client::resume(&server, &secret)
         .report(job.task, job.attempt, result, Vec::new())

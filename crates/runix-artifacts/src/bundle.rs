@@ -21,6 +21,8 @@ pub struct Member {
     pub size: u64,
     /// Its other hashes, by name: listed too when every file has them.
     pub hashes: BTreeMap<String, String>,
+    /// A program: it keeps its x mode.
+    pub executable: bool,
 }
 
 /// `SHA256SUMS` of `members`.
@@ -57,7 +59,7 @@ pub fn write_zip<W: Write>(members: &[Member], out: W) -> std::io::Result<()> {
     for m in members {
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(0o644)
+            .unix_permissions(if m.executable { 0o755 } else { 0o644 })
             .large_file(m.size >= u64::from(u32::MAX));
         zip.start_file(m.name.as_str(), options)?;
         std::io::copy(&mut std::fs::File::open(&m.local)?, &mut zip)?;
@@ -144,10 +146,10 @@ pub fn write_tar_gz<W: Write>(members: &[Member], out: W) -> std::io::Result<()>
 /// `members`, then their manifests, as a TAR written to `out`, given back once whole.
 fn tar_into<W: Write>(members: &[Member], out: W) -> std::io::Result<W> {
     let mut tar = tar::Builder::new(out);
-    let add = |tar: &mut tar::Builder<_>, name: &str, size: u64, from: &mut dyn Read| {
+    let add = |tar: &mut tar::Builder<_>, name: &str, size: u64, mode: u32, from: &mut dyn Read| {
         let mut header = tar::Header::new_gnu();
         header.set_size(size);
-        header.set_mode(0o644);
+        header.set_mode(mode);
         header.set_cksum();
         tar.append_data(&mut header, name, from)
     };
@@ -156,11 +158,18 @@ fn tar_into<W: Write>(members: &[Member], out: W) -> std::io::Result<W> {
             &mut tar,
             &m.name,
             m.size,
+            if m.executable { 0o755 } else { 0o644 },
             &mut std::fs::File::open(&m.local)?,
         )?;
     }
     for (name, text) in manifests(members) {
-        add(&mut tar, name, text.len() as u64, &mut text.as_bytes())?;
+        add(
+            &mut tar,
+            name,
+            text.len() as u64,
+            0o644,
+            &mut text.as_bytes(),
+        )?;
     }
     tar.into_inner()
 }
@@ -322,6 +331,7 @@ mod tests {
                 size,
                 local,
                 hashes,
+                executable: i == 0,
             }
         })
         .collect()

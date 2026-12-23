@@ -70,8 +70,9 @@ pub(crate) async fn badge(
                     .as_ref()
                     .is_none_or(|who| who.covers(&p.source.repository))
             })
-            // A job run to be debugged says nothing of its branch.
+            // A job run to be debugged, or built again alone, says nothing of its branch.
             .filter(|p| !p.plan.jobs.iter().any(|j| j.debug))
+            .filter(|p| !p.alone())
             .filter(|p| branch.is_none_or(|b| p.branch.as_ref() == Some(b)))
             .filter(|p| name.is_none_or(|n| &p.plan.name == n))
             .find_map(|p| view(p).outcome)

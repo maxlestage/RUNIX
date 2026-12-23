@@ -230,6 +230,10 @@ pub struct PlannedJob {
     /// in `$RUNIX_STEPS`). Its `timeout` is how long the shell may stay open.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub debug: bool,
+    /// Built from nothing (no cache, the date of its commit, the same names of folders),
+    /// then again elsewhere and compared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reproducible: bool,
     /// What the server changed in it by its policy, said at the start of its log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy: Vec<String>,
@@ -663,22 +667,27 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                         None => None,
                     },
                     _ => None,
-                },
-                folders: job.cache.as_ref().and_then(|cache| {
-                    let (directories, key) = match cache {
-                        crate::model::Cache::Spec(s) => (s.directories.clone(), s.key.clone()),
-                        _ => Default::default(),
-                    };
-                    let tools = cache.tools();
-                    (!tools.is_empty() || !directories.is_empty()).then(|| Folders {
-                        tools,
-                        directories,
-                        key,
-                        read_only: false,
-                        branch: context.branch.clone(),
-                        fallback: None,
-                    })
-                }),
+                }
+                .filter(|_| !job.reproducible),
+                folders: job
+                    .cache
+                    .as_ref()
+                    .filter(|_| !job.reproducible)
+                    .and_then(|cache| {
+                        let (directories, key) = match cache {
+                            crate::model::Cache::Spec(s) => (s.directories.clone(), s.key.clone()),
+                            _ => Default::default(),
+                        };
+                        let tools = cache.tools();
+                        (!tools.is_empty() || !directories.is_empty()).then(|| Folders {
+                            tools,
+                            directories,
+                            key,
+                            read_only: false,
+                            branch: context.branch.clone(),
+                            fallback: None,
+                        })
+                    }),
                 matrix: values,
                 allow_failure,
                 needs: Vec::new(),
@@ -686,6 +695,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 target,
                 execution,
                 manual: job.manual,
+                reproducible: job.reproducible,
                 skip,
             });
         }

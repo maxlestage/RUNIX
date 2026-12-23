@@ -660,6 +660,25 @@ pub(crate) async fn release(
     page(StatusCode::OK, &r.version, false, true, &body)
 }
 
+/// What the second build of a `reproducible:` job gave.
+fn built_again(rebuilt: Option<&runix_runner::protocol::Rebuilt>) -> String {
+    let Some(r) = rebuilt else {
+        return String::new();
+    };
+    let mut out = String::from("<h2>Built twice</h2><div class=\"card\"><div class=\"row\">");
+    let _ = write!(
+        out,
+        "<span class=\"name\"><a href=\"/pipelines/{0}\">#{0}</a>{1}</span>",
+        r.pipeline,
+        r.agent
+            .as_ref()
+            .map_or(String::new(), |a| format!(" on {}", esc(a)))
+    );
+    badge(&mut out, crate::rebuild::word(r.verdict));
+    out.push_str("</div><p class=\"meta\">Built a second time from nothing at the same commit, and its files compared. This server vouches for both builds: it is no second opinion from someone else.</p></div>");
+    out
+}
+
 /// The toolchains and the images a job was given, as its agent says them.
 fn built_with(job: &crate::Job) -> String {
     if job.toolchains.is_empty() && job.images.is_empty() {
@@ -1646,12 +1665,14 @@ pub(crate) async fn pipeline(
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let Some((v, plan, signed)) = inner
-        .pipelines
-        .iter()
-        .find(|p| p.id == id)
-        .map(|p| (view(p), p.plan.clone(), crate::provenance::signed(p)))
-    else {
+    let Some((v, plan, signed, rebuilt)) = inner.pipelines.iter().find(|p| p.id == id).map(|p| {
+        (
+            view(p),
+            p.plan.clone(),
+            crate::provenance::signed(p),
+            crate::rebuild::of(&inner, p),
+        )
+    }) else {
         return not_found("No such pipeline");
     };
     let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a>");
@@ -1714,6 +1735,15 @@ pub(crate) async fn pipeline(
                 end.unwrap_or_else(now_ms).saturating_sub(start),
             )));
         }
+        if let Some(Some(r)) = rebuilt.get(index) {
+            meta.push(format!(
+                "built again{}: {}",
+                r.agent
+                    .as_ref()
+                    .map_or(String::new(), |a| format!(" on {}", esc(a))),
+                crate::rebuild::word(r.verdict).1
+            ));
+        }
         if !meta.is_empty() {
             let _ = write!(body, "<p class=\"meta\">{}</p>", meta.join(" · "));
         }
@@ -1766,20 +1796,16 @@ pub(crate) async fn pipeline(
         );
         body.push_str("</div><ul class=\"files\">");
         for job in &c.jobs {
-            let (class, word) = match job.verdict {
-                runix_runner::protocol::Verdict::Identical => ("ok", "identical"),
-                runix_runner::protocol::Verdict::Different => ("bad", "different"),
-                runix_runner::protocol::Verdict::NothingToCompare => ("off", "no file to compare"),
-                runix_runner::protocol::Verdict::NotComparable => ("off", "not comparable"),
-                runix_runner::protocol::Verdict::Pending => ("off", "pending"),
-            };
             let _ = write!(body, "<li><span class=\"name\">{}</span> ", esc(&job.id));
-            badge(&mut body, (class, word));
+            badge(&mut body, crate::rebuild::word(job.verdict));
             if let Some(on) = job.on() {
                 let _ = write!(body, "<p class=\"meta\">{}</p>", esc(&on));
             }
             for difference in &job.differences {
                 let _ = write!(body, "<p class=\"why\">{}</p>", esc(difference));
+            }
+            for cause in &job.causes {
+                let _ = write!(body, "<p class=\"meta\">{}</p>", esc(cause));
             }
             body.push_str("</li>");
         }
@@ -1803,9 +1829,9 @@ pub(crate) async fn replay(
     let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
         return to_login();
     };
-    match crate::replay::start(&server, id, &who).await {
-        Some((new, _)) => Redirect::to(&format!("/pipelines/{new}")).into_response(),
-        None => not_found("No such pipeline"),
+    match crate::replay::start(&server, id, &Default::default(), &who).await {
+        Ok((new, _)) => Redirect::to(&format!("/pipelines/{new}")).into_response(),
+        Err(_) => not_found("No such pipeline"),
     }
 }
 
@@ -2485,6 +2511,7 @@ pub(crate) async fn job(
         body.push_str("</ul>");
     }
     body.push_str(&built_with(job));
+    body.push_str(&built_again(crate::rebuild::of(&inner, p)[index].as_ref()));
     if !job.tests.is_empty() {
         let s = runix_tests::summary(&job.tests);
         let _ = write!(

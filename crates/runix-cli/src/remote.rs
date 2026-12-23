@@ -1585,16 +1585,28 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
 }
 
 /// `runix pipeline replay`.
-pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &Paint) -> ExitCode {
+pub fn replay(
+    id: u64,
+    server: &str,
+    token: Option<String>,
+    wait: bool,
+    asked: &protocol::Replaying,
+    paint: &Paint,
+) -> ExitCode {
     let Some(token) = self::token(token, Some(server), paint) else {
         return ExitCode::FAILURE;
     };
     let server = server.trim_end_matches('/');
     let auth = format!("Bearer {token}");
-    let started = http()
+    let request = http()
         .post(format!("{server}{}", protocol::replay(id)))
-        .header("Authorization", &auth)
-        .send_empty();
+        .header("Authorization", &auth);
+    // Nothing asked: as before, for an older server.
+    let started = if *asked == protocol::Replaying::default() {
+        request.send_empty()
+    } else {
+        request.send_json(asked)
+    };
     let submitted: Submitted = match started {
         Ok(mut r) if r.status() == 201 => match r.body_mut().read_json() {
             Ok(s) => s,
@@ -1663,6 +1675,9 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
         println!("{mark} {}{}", job.id, paint.dim(&beside));
         for difference in &job.differences {
             println!("    {}", paint.dim(difference));
+        }
+        for cause in &job.causes {
+            println!("    {} {cause}", paint.wrap("33", "why:"));
         }
     }
     let replay = comparison.pipeline;
@@ -7854,6 +7869,14 @@ pub fn download_artifacts(
                         }
                     })
                     .and_then(|()| {
+                        // A program runs as it did where it was built.
+                        #[cfg(unix)]
+                        if file.executable == Some(true) {
+                            use std::os::unix::fs::PermissionsExt;
+                            let runs = std::fs::Permissions::from_mode(0o755);
+                            std::fs::set_permissions(&partial, runs)
+                                .map_err(|e| format!("{}: {e}", partial.display()))?;
+                        }
                         std::fs::rename(&partial, &target)
                             .map_err(|e| format!("{}: {e}", target.display()))
                     });
@@ -8031,6 +8054,7 @@ mod download_tests {
             sha256: runix_artifacts::sha256_of(&local).unwrap(),
             size: 3,
             hashes: Default::default(),
+            executable: None,
         };
         assert_eq!(other_hashes(&local, &file), Ok(()));
         file.hashes.insert(

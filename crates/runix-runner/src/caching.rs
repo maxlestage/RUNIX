@@ -257,6 +257,8 @@ mod tests {
             usage: None,
             toolchains: Vec::new(),
             images: Vec::new(),
+            clean: false,
+            rebuilt: None,
         }
     }
 
@@ -271,6 +273,7 @@ mod tests {
             outcome: None,
             jobs,
             replay_of: None,
+            rebuild: None,
             pull_request: None,
             fork: false,
             paused: false,

@@ -261,6 +261,7 @@ fn passed(id: &str) -> JobResult {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     }
 }
 

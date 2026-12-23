@@ -94,6 +94,8 @@ pub struct PipelineRow {
     pub tag: Option<String>,
     /// The pipeline it replays.
     pub replay_of: Option<u64>,
+    /// How it was asked for, for a replay in part or on machines chosen for it.
+    pub rebuild: Option<runix_runner::protocol::Rebuild>,
     pub plan: Plan,
     pub approve: Vec<String>,
     /// None of its jobs is handed out.
@@ -138,6 +140,8 @@ pub struct JobRow {
     pub toolchains: Vec<runix_executor::UsedToolchain>,
     /// The images it ran.
     pub images: Vec<runix_executor::UsedImage>,
+    /// Built from nothing, for a `reproducible:` job.
+    pub clean: bool,
     /// Lines of its log received from the agent of its current attempt (to take a batch
     /// sent again only once).
     pub received: u64,
@@ -436,8 +440,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -457,6 +461,7 @@ impl Db {
         .bind(pipeline.held)
         .bind(pipeline.proven.as_ref().map(Json))
         .bind(pipeline.attested.as_ref().map(Json))
+        .bind(pipeline.rebuild.as_ref().map(Json))
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -1624,7 +1629,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1655,10 +1660,14 @@ impl Db {
                 workflow: row.try_get("workflow")?,
                 proven: row.try_get("proven")?,
                 attested: row.try_get("attested")?,
+                rebuild: row
+                    .try_get::<Option<serde_json::Value>, _>("rebuild")?
+                    .map(|v| decode("rebuild", v))
+                    .transpose()?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,
-                        cache, usage, toolchains, images, queued_at, started_at, ended_at
+                        cache, usage, toolchains, images, clean, queued_at, started_at, ended_at
                  FROM jobs WHERE pipeline = $1 ORDER BY index",
             )
             .bind(id)
@@ -1709,6 +1718,7 @@ impl Db {
                             .map(|v| decode("images", v))
                             .transpose()?
                             .unwrap_or_default(),
+                        clean: job.try_get("clean")?,
                         received: u64::try_from(job.try_get::<i64, _>("received")?).unwrap_or(0),
                         queued_at: millis(job.try_get("queued_at")?),
                         started_at: millis(job.try_get("started_at")?),
@@ -1867,13 +1877,13 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     job: &JobRow,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = $4, agent_id = $5, agent_name = $6, attempts = $7, waiting = $8,
            artifacts = $9, tools = $10, tests = $11, received = $12, coverage = $13,
            queued_at = $14, started_at = $15, ended_at = $16, cache = $17, usage = $18,
-           toolchains = $19, images = $20, updated_at = now()",
+           toolchains = $19, images = $20, clean = $21, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(int32(index))
@@ -1895,6 +1905,7 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(job.usage.as_ref().map(Json))
     .bind((!job.toolchains.is_empty()).then_some(Json(&job.toolchains)))
     .bind((!job.images.is_empty()).then_some(Json(&job.images)))
+    .bind(job.clean)
     .execute(executor)
     .await?;
     Ok(())

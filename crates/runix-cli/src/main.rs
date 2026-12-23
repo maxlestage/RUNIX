@@ -3203,6 +3203,16 @@ enum PipelineCommand {
         /// Wait for the replay, then print the comparison.
         #[arg(long)]
         wait: bool,
+        /// Only this job (its name, or its full id for a job of a matrix), without those it
+        /// needs.
+        #[arg(long)]
+        job: Option<String>,
+        /// On this agent only.
+        #[arg(long, value_name = "AGENT", conflicts_with = "elsewhere")]
+        on: Option<String>,
+        /// On another agent than the first time, when one can run it.
+        #[arg(long)]
+        elsewhere: bool,
     },
     /// Cancel a pipeline of a RUNIX server (or one of its jobs, with --job): what had
     /// not ended ends cancelled, and the agents stop what they run of it.
@@ -5950,8 +5960,18 @@ fn main() -> ExitCode {
                     server,
                     token,
                     wait,
+                    job,
+                    on,
+                    elsewhere,
                 },
-        } => remote::replay(pipeline, &server, token, wait, &paint),
+        } => remote::replay(
+            pipeline,
+            &server,
+            token,
+            wait,
+            &runix_runner::protocol::Replaying { job, on, elsewhere },
+            &paint,
+        ),
         Command::Pipeline {
             command:
                 PipelineCommand::Logs {

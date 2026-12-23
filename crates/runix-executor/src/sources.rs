@@ -114,6 +114,45 @@ pub(crate) fn settle(
     (checked, knew)
 }
 
+/// Gives the `files` a checkout has just put in `workdir`, and their folders, the date
+/// `at` of their commit and the modes Git knows: what an archive of them says is then the
+/// same on every machine.
+pub(crate) fn date(files: &[PathBuf], workdir: &Path, held: bool, at: u64) {
+    let at = UNIX_EPOCH + Duration::from_secs(at);
+    let mut folders = std::collections::BTreeSet::new();
+    for file in files {
+        // A link has no date nor mode of its own that matters.
+        if let Some(handle) = open(workdir, file, held)
+            && !workdir.join(file).is_symlink()
+        {
+            #[cfg(unix)]
+            if let Ok(about) = handle.metadata() {
+                use std::os::unix::fs::PermissionsExt;
+                let runs = about.permissions().mode() & 0o100 != 0;
+                let mode = if runs { 0o755 } else { 0o644 };
+                let _ = handle.set_permissions(std::fs::Permissions::from_mode(mode));
+            }
+            let _ = handle.set_modified(at);
+        }
+        folders.extend(file.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    // The deepest first; the workspace itself is the empty path. Just made by the
+    // checkout, before any step: none of them is a link.
+    #[cfg(unix)]
+    for folder in folders.iter().rev() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(handle) = File::open(workdir.join(folder)) {
+            // Nobody else may enter the workspace itself.
+            if !folder.as_os_str().is_empty() {
+                let _ = handle.set_permissions(std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = handle.set_modified(at);
+        }
+    }
+    #[cfg(not(unix))]
+    drop(folders);
+}
+
 impl Checked {
     /// Whether `path` is one of them.
     pub(crate) fn has(&self, path: &Path) -> bool {

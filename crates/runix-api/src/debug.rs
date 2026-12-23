@@ -80,6 +80,7 @@ pub(crate) async fn start(
         approve: Vec::new(),
         jobs: vec![Job::queued()],
         replay_of: None,
+        rebuild: None,
         stored: false,
         done: false,
         created: std::time::SystemTime::now(),

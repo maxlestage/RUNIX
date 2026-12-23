@@ -418,6 +418,7 @@ fn pipeline(size: &Size, name: &str) -> Report {
                                     usage: None,
                                     toolchains: Vec::new(),
                                     images: Vec::new(),
+                                    clean: false,
                                 };
                                 if client.finish(assignment.task, finished).is_err() {
                                     failed.fetch_add(1, Ordering::Relaxed);

@@ -695,6 +695,12 @@ pub struct JobView {
     /// The images its container and its services were started from, with their digests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<runix_executor::UsedImage>,
+    /// A `reproducible:` job, built from nothing as its agent says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
+    /// Its second build, for a `reproducible:` job (in the view of its pipeline alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt: Option<Rebuilt>,
     /// Its failure does not fail the pipeline, nor stop the jobs that depend on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_failure: bool,
@@ -1785,7 +1791,7 @@ pub fn compare(id: u64) -> String {
 }
 
 /// Whether a job of a replay did the same as in the original.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// The same result and the same artifacts, byte for byte.
@@ -1807,6 +1813,10 @@ pub struct JobComparison {
     pub verdict: Verdict,
     /// What differs: the result, the artifacts (by SHA-256), the tools and system.
     pub differences: Vec<String>,
+    /// Why its files differ, and the usual cure, when they show it: the folder they were
+    /// built in, a date.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<String>,
     /// The machine of the original, then that of the replay, when both are known. The same
     /// machine giving the same bytes twice says less than another one doing so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1822,6 +1832,47 @@ impl JobComparison {
             _ => None,
         }
     }
+}
+
+/// What a replay is asked: nothing, for the whole pipeline wherever it goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replaying {
+    /// This job alone, by its id or its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// On this agent, by its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Each job on another agent than the first time, when one can run it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
+}
+
+/// What a replay in part, or on machines chosen for it, is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebuild {
+    /// The job it runs again, by its index in the original; all of them otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<usize>,
+    /// The only agent its jobs go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// The agent each of its jobs goes to last: the one of the first time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub away_from: Vec<Option<String>>,
+    /// Queued by the server, for a `reproducible:` job that passed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
+}
+
+/// The second build of a `reproducible:` job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebuilt {
+    pub pipeline: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub verdict: Verdict,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1856,6 +1907,9 @@ pub struct PipelineView {
     /// The pipeline it replays.
     #[serde(default)]
     pub replay_of: Option<u64>,
+    /// How a replay was asked for, when it is not of the whole pipeline wherever it goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<Rebuild>,
     /// The pull request it tests.
     #[serde(default)]
     pub pull_request: Option<u64>,

@@ -61,6 +61,7 @@ fn job(state: JobState) -> JobRow {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: true,
     }
 }
 
@@ -123,6 +124,12 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         branch: Some("main".into()),
         tag: Some("v1.0.0".into()),
         replay_of: None,
+        rebuild: Some(runix_runner::protocol::Rebuild {
+            job: Some(1),
+            on: None,
+            away_from: vec![Some("mac-mini".into())],
+            automatic: true,
+        }),
         paused: false,
         held: true,
         pull_request: None,
@@ -181,6 +188,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             digest: Some("sha256:ab".into()),
             locked: false,
         }],
+        clean: true,
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![
@@ -207,6 +215,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             name: "logs".into(),
             files: vec![runix_runner::protocol::StoredFile {
                 hashes: Default::default(),
+                executable: None,
                 path: "build/report.txt".into(),
                 sha256: "ab".repeat(32),
                 size: 42,
@@ -975,6 +984,7 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         branch: None,
         tag: None,
         replay_of: None,
+        rebuild: None,
         paused: false,
         held: false,
         pull_request: None,

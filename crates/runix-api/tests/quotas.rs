@@ -213,6 +213,7 @@ fn passed() -> runix_executor::JobResult {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     }
 }
 

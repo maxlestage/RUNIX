@@ -350,6 +350,7 @@ fn a_loaded_machine_that_holds_the_cache_comes_after_an_idle_one() {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     };
     submit();
     let given = busy.next().unwrap().expect("the first job");

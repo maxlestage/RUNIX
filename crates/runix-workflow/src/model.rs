@@ -135,6 +135,10 @@ pub struct Job {
     /// it is shown, as allowed to fail.
     #[serde(default)]
     pub allow_failure: bool,
+    /// What it keeps is built twice, from nothing, on two machines when there are two,
+    /// and compared: the same source gives the same files, or why not.
+    #[serde(default)]
+    pub reproducible: bool,
     #[serde(default)]
     pub steps: Vec<Step>,
     #[serde(default)]

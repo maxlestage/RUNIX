@@ -138,6 +138,12 @@ pub(crate) fn claims(
         let (slots, agents) = &serving[those];
         let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
         let need = Need::of(planned);
+        // A replay for some machines only: nothing is held for it on another.
+        if let Some((_, those, _)) = crate::rebuild::chosen(p, i, &need, slots, agents)
+            && those.len() != agents.len()
+        {
+            continue;
+        }
         let known = inner.history.known(&job_key(p, i), &names);
         let alike = (those, need, known);
         let agent = match found.iter().find(|(a, _)| *a == alike) {

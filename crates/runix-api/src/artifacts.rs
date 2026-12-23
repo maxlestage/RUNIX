@@ -580,6 +580,7 @@ pub(crate) async fn archive(
                         file.sha256.clone(),
                         file.size,
                         file.hashes.clone(),
+                        file.executable == Some(true),
                     ));
                 }
             }
@@ -599,13 +600,14 @@ pub(crate) async fn archive(
         listed
             .into_iter()
             .map(
-                |(name, sha256, size, hashes)| match store.checked(&sha256) {
+                |(name, sha256, size, hashes, executable)| match store.checked(&sha256) {
                     Ok(local) => Ok(runix_artifacts::bundle::Member {
                         name,
                         local,
                         sha256,
                         size,
                         hashes,
+                        executable,
                     }),
                     Err(e) => Err(format!("{name}: {e}")),
                 },

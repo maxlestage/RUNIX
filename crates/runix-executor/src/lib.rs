@@ -128,6 +128,10 @@ pub struct JobResult {
     /// The images its container and its services were started from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<UsedImage>,
+    /// A `reproducible:` job that was built from nothing, as its agent says: an older one,
+    /// that does not know the word, does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
 }
 
 /// A toolchain a job was given: its language, the version its workflow asked for
@@ -457,6 +461,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         usage: None,
                         toolchains: Vec::new(),
                         images: Vec::new(),
+                        clean: false,
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -495,6 +500,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         usage: None,
                         toolchains: Vec::new(),
                         images: Vec::new(),
+                        clean: false,
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -558,6 +564,7 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             })
         })
         .collect();
@@ -930,6 +937,8 @@ struct Output {
     toolchains: Mutex<Vec<UsedToolchain>>,
     /// The images it ran.
     images: Mutex<Vec<UsedImage>>,
+    /// What its steps create has the usual modes (a job built twice).
+    plain: bool,
 }
 
 impl Output {
@@ -1009,6 +1018,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             usage: Mutex::new(None),
             toolchains: Mutex::new(Vec::new()),
             images: Mutex::new(Vec::new()),
+            plain: job.reproducible,
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -1032,6 +1042,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             };
         }
     };
@@ -1056,6 +1067,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             };
         }
     };
@@ -1092,6 +1104,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             usage: None,
                             toolchains: Vec::new(),
                             images: Vec::new(),
+                            clean: false,
                         };
                     }
                     Err(cause) => note = Some(runix_cache::Note::miss(cause)),
@@ -1183,6 +1196,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .lock()
             .map(|mut i| std::mem::take(&mut *i))
             .unwrap_or_default(),
+        clean: job.reproducible && date_of(&context.project).is_some(),
     }
 }
 
@@ -1522,6 +1536,25 @@ impl Place<'_> {
     }
 }
 
+/// The commit checked out in `project`, when Git says it plainly (a clone of an agent):
+/// read there, no command is run for it.
+fn commit_of(project: &Path) -> Option<String> {
+    let head = fs::read_to_string(project.join(".git/HEAD")).ok()?;
+    let head = head.trim();
+    let whole = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    whole.then(|| head.to_owned())
+}
+
+/// The date of the commit of `project`, in seconds since 1970.
+fn date_of(project: &Path) -> Option<u64> {
+    let out = std::process::Command::new("git")
+        .args(["-c", "log.showSignature=false", "log", "-1", "--format=%ct"])
+        .current_dir(project)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Runs an attempt of `job`. When it does not pass, `diagnostics` gets the artifacts
 /// it kept all the same (those of its steps `when: failure` or `always`).
 fn run_attempt(
@@ -1566,7 +1599,7 @@ fn run_attempt(
     };
     // Its marker is removed last, once nothing it lists is there any more.
     let made = fs::create_dir_all(std::env::temp_dir()).and_then(|()| {
-        if job.folders.is_some() && job.container.is_none() && !context.keep {
+        if (job.folders.is_some() || job.reproducible) && job.container.is_none() && !context.keep {
             place.same(&context.identity(), &job.id)
         } else {
             place.make(&name)
@@ -1749,6 +1782,33 @@ fn run_attempt(
         ("RUNIX_WORKSPACE".into(), workspace),
         (leftovers::ATTEMPT.into(), name),
     ];
+    if let Some(commit) = commit_of(&context.project) {
+        env.push(("RUNIX_COMMIT".into(), commit));
+    }
+    // The same for its two builds; the variables of the workflow win.
+    let dated = if job.reproducible {
+        date_of(&context.project)
+    } else {
+        None
+    };
+    if job.reproducible {
+        env.extend([("TZ", "UTC"), ("LC_ALL", "C")].map(|(k, v)| (k.into(), v.into())));
+        match dated {
+            Some(at) => {
+                for name in ["RUNIX_COMMIT_DATE", "SOURCE_DATE_EPOCH"] {
+                    env.push((name.into(), at.to_string()));
+                }
+                output.line(
+                    Stream::Runix,
+                    "reproducible: built from nothing, no cache, SOURCE_DATE_EPOCH and the files at the date of the commit",
+                );
+            }
+            None => output.line(
+                Stream::Runix,
+                "reproducible: this project has no commit, whose date its files would have",
+            ),
+        }
+    }
     // The variables of its workflow.
     env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     // Those that put the downloads of its tools in the folders it keeps: none of the
@@ -1899,6 +1959,9 @@ fn run_attempt(
                 let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
                     .and_then(|files| {
+                        if let Some(at) = dated {
+                            sources::date(&files, &workdir, held, at);
+                        }
                         let dated = kept
                             .as_mut()
                             .and_then(|kept| kept.checked_out(&files, &workdir, held));
@@ -2637,6 +2700,15 @@ fn keep_artifact(
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut to = fs::File::create_new(&target).map_err(failed)?;
+        // A program stays one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if from.metadata().map_err(failed)?.permissions().mode() & 0o100 != 0 {
+                to.set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(failed)?;
+            }
+        }
         let mut hash = Sha256::new();
         let mut buffer = vec![0; 128 * 1024];
         loop {
@@ -2727,6 +2799,7 @@ mod tests {
             usage: Mutex::default(),
             toolchains: Mutex::default(),
             images: Mutex::default(),
+            plain: false,
         };
         output.line(Stream::Stdout, "one");
         output.line(Stream::Runix, "with hunter22");

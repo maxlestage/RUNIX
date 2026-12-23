@@ -185,6 +185,7 @@ fn play() -> Play {
             usage: None,
             toolchains: Vec::new(),
             images: Vec::new(),
+            clean: false,
         }
     })
 }

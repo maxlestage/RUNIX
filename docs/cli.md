@@ -553,6 +553,8 @@ runix pipeline submit ci/pipeline.yml --server http://127.0.0.1:7878 --branch ma
 runix pipeline simulate --server http://127.0.0.1:7878
 runix pipeline simulate ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --json
 runix pipeline replay 12 --server http://127.0.0.1:7878 --wait
+runix pipeline replay 12 --job build --elsewhere --server http://127.0.0.1:7878 --wait
+runix pipeline replay 12 --job build --on builder-2 --server http://127.0.0.1:7878 --wait
 runix pipeline pause 12 --server http://127.0.0.1:7878
 runix pipeline resume 12 --server http://127.0.0.1:7878
 runix pipeline approve 12 --server http://127.0.0.1:7878
@@ -645,7 +647,10 @@ original was given (`node: "22"` that got 22.12.0 is replayed with 22.12.0, what
 newest by then); another version is said. The machine of each is named, and whether it is
 the same one. A job that kept no file is never called reproducible: the same result says
 nothing of what it built (`no file to compare`). One answered from the cache, or whose
-files differ on another architecture, is `not comparable`. With `--wait`, the exit code is
+files differ on another architecture, is `not comparable`; the replay itself takes nothing
+from a cache. `--job` runs one job alone (its name, or its full id for a job of a matrix),
+`--on` on that agent, `--elsewhere` on another agent than the first time when one can run
+it. `reproducible: true` asks for this by itself (see [workflows](workflow.md#built-twice)). With `--wait`, the exit code is
 0 when at least one job kept files and none differs, 1 when one differs, and 5 when no
 file could be compared. The manual jobs approved in the original run
 again when the token may `approve`; otherwise they wait for an approval. An artifact that differs says where, read

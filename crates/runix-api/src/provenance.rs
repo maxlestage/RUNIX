@@ -53,6 +53,11 @@ pub(crate) struct Proven {
 }
 
 impl Proven {
+    /// Its commit, whole, when the server saw it.
+    pub(crate) fn commit(&self) -> Option<&str> {
+        self.commit.as_deref()
+    }
+
     /// Its workflow was read at the commit by the server; `reference` was named by the
     /// repository, or by its forge in a message it signed. A pull request of a fork is on
     /// no branch of the repository.

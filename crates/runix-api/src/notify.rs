@@ -138,6 +138,9 @@ fn events(
             Some(Outcome::Cancelled) => Some("cancelled"),
             _ => None,
         };
+        // The second build of a job is nobody's push: only its failure is news.
+        let ended =
+            ended.filter(|e| *e == "failed" || p.rebuild.as_ref().is_none_or(|r| !r.automatic));
         if let Some(event) = ended {
             let jobs: Vec<String> = p
                 .jobs

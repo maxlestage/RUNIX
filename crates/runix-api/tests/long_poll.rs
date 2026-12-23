@@ -228,6 +228,7 @@ fn finish(client: &Client, given: &Assignment, status: Status) {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             },
             Vec::new(),
         )

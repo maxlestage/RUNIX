@@ -285,6 +285,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     };
     // One passes, one fails, one waits for a Mac no one has.
     submit("linux");
@@ -489,6 +490,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();
@@ -683,6 +685,7 @@ fn a_failed_job_runs_again_from_its_page() {
         usage: None,
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     };
     let first = agent.next().unwrap().unwrap();
     // While it runs, nothing to run again.
@@ -794,6 +797,7 @@ fn the_page_of_a_job_shows_its_history() {
                     usage: None,
                     toolchains: Vec::new(),
                     images: Vec::new(),
+                    clean: false,
                 },
             )
             .unwrap();
@@ -960,6 +964,7 @@ fn the_page_of_a_job_shows_what_it_consumed() {
                 }),
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();
@@ -1075,6 +1080,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();
@@ -1807,6 +1813,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
         }),
         toolchains: Vec::new(),
         images: Vec::new(),
+        clean: false,
     };
     // One passes, its result reused; one fails, run because its steps changed; one waits
     // for a Mac no one has.
@@ -2174,6 +2181,7 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();

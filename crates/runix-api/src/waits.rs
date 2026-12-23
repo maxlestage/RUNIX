@@ -348,6 +348,11 @@ impl Inner {
                     None => (&machines.slots, &machines.agents),
                 };
                 let need = Need::of(planned);
+                let picked = crate::rebuild::chosen(pipeline, i, &need, slots, agents);
+                let (slots, agents): (&[Slot], &[&Agent]) = match &picked {
+                    Some((slots, agents, _)) => (slots, agents),
+                    None => (slots, agents),
+                };
                 let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
                 let known = self.history.known(&job_key(pipeline, i), &names);
                 let task = Task {
@@ -356,18 +361,24 @@ impl Inner {
                 };
                 let before = room::before(&claims, task, pipeline.plan.priority);
                 let placement = match machines.placed.iter().find(|(n, k, o, b, _)| {
-                    *n == need && *k == known && *o == organisation && *b == before.len()
+                    picked.is_none()
+                        && *n == need
+                        && *k == known
+                        && *o == organisation
+                        && *b == before.len()
                 }) {
                     Some((_, _, _, _, placement)) => placement.clone(),
                     None => {
                         let placement = room::place(&need, slots, agents, &known, before);
-                        machines.placed.push((
-                            need,
-                            known,
-                            organisation.clone(),
-                            before.len(),
-                            placement.clone(),
-                        ));
+                        if picked.is_none() {
+                            machines.placed.push((
+                                need,
+                                known,
+                                organisation.clone(),
+                                before.len(),
+                                placement.clone(),
+                            ));
+                        }
                         placement
                     }
                 };

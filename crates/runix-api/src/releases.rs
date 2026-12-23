@@ -70,6 +70,18 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
             ),
         ));
     }
+    if let (Some(of), Some(_)) = (
+        pipeline.replay_of,
+        pipeline.rebuild.as_ref().and_then(|r| r.job),
+    ) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "pipeline #{} only builds a job of #{of} again, to compare: the release is made from #{of}",
+                pipeline.id
+            ),
+        ));
+    }
     let v = view(pipeline);
     let simulated = match v.outcome {
         None => {

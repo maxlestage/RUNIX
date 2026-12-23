@@ -1021,6 +1021,20 @@ struct Sent {
     wire: u64,
 }
 
+/// Whether a file is a program that runs, where files say it.
+fn runs(about: &std::fs::Metadata) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(about.permissions().mode() & 0o100 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = about;
+        None
+    }
+}
+
 /// Sends the files of the artifacts the server does not have yet; the artifacts as
 /// the server keeps them, and what went.
 fn upload(client: &Client, artifacts: &[Artifact]) -> Result<(Vec<StoredArtifact>, Sent), Error> {
@@ -1030,12 +1044,13 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<(Vec<StoredArtifact
         let mut files = Vec::new();
         for (path, sha256) in &artifact.files {
             let full = artifact.dir.join(path);
-            let size = std::fs::metadata(&full)
-                .map_err(|e| Error::Refused(0, format!("{}: {e}", full.display())))?
-                .len();
+            let about = std::fs::metadata(&full)
+                .map_err(|e| Error::Refused(0, format!("{}: {e}", full.display())))?;
+            let size = about.len();
             paths.insert(sha256.clone(), full);
             files.push(StoredFile {
                 hashes: Default::default(),
+                executable: runs(&about),
                 path: path.clone(),
                 sha256: sha256.clone(),
                 size,
@@ -1700,6 +1715,7 @@ fn serve_agent(
                     usage: None,
                     toolchains: Vec::new(),
                     images: Vec::new(),
+                    clean: false,
                 });
                 say(&format!("{}: {:?}", result.id, result.status));
                 let mut result = result;
@@ -2572,6 +2588,7 @@ fn execute(
             usage: None,
             toolchains: Vec::new(),
             images: Vec::new(),
+            clean: false,
         }
     };
     // Git and what it starts are found by the next agent if this one is killed (they
@@ -2997,6 +3014,7 @@ mod transfer_tests {
             usage: None,
             toolchains: Vec::new(),
             images: Vec::new(),
+            clean: false,
         };
         assert!(matches!(
             client.report(TASK, 1, result, Vec::new()),

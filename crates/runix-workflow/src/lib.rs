@@ -553,6 +553,22 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 }
             }
         }
+        // Its second build is made by the server alone, of the same source: what it could
+        // not have twice is refused.
+        if job.reproducible {
+            if !job.secrets.is_empty() {
+                say("reproducible: a job with secrets is not built again: build in this job, and use the secrets in one that needs it".into());
+            }
+            if job.manual {
+                say("reproducible: a manual job waits for someone, its second build would too: build in this job, approve in one that needs it".into());
+            }
+            if job.steps.iter().any(|s| matches!(s, Step::Federate(_))) {
+                say(
+                    "reproducible: a `federate` step runs elsewhere, it is not built again here"
+                        .into(),
+                );
+            }
+        }
         for (index, step) in job.steps.iter().enumerate() {
             let n = index + 1;
             match step {

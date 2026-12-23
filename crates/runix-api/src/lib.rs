@@ -58,6 +58,7 @@ pub use policies::parse_version;
 mod projects;
 mod provenance;
 mod pypi;
+mod rebuild;
 mod recheck;
 mod registry;
 mod releases;
@@ -665,6 +666,8 @@ struct Job {
     toolchains: Vec<runix_executor::UsedToolchain>,
     /// The images it ran.
     images: Vec<runix_executor::UsedImage>,
+    /// Its agent built it from nothing.
+    clean: bool,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -733,6 +736,7 @@ impl Job {
             usage: self.usage,
             toolchains: self.toolchains.clone(),
             images: self.images.clone(),
+            clean: self.clean,
             received: self.received,
             queued_at: self.queued.map(epoch_millis),
             started_at: self.started.map(epoch_millis),
@@ -760,8 +764,9 @@ struct Pipeline {
     branch: Option<String>,
     /// The Git tag it runs for, if any: its releases carry it.
     tag: Option<String>,
-    /// The pipeline it replays.
+    /// The pipeline it replays, and how, when it is not the whole of it.
     replay_of: Option<u64>,
+    rebuild: Option<protocol::Rebuild>,
     plan: Plan,
     approve: Vec<String>,
     jobs: Vec<Job>,
@@ -835,6 +840,11 @@ pub(crate) struct Origin {
 }
 
 impl Pipeline {
+    /// One of the jobs of another built again alone: it stands for none of its branch.
+    fn alone(&self) -> bool {
+        self.rebuild.as_ref().is_some_and(|r| r.job.is_some())
+    }
+
     fn proven_row(&self) -> Option<serde_json::Value> {
         serde_json::to_value(self.proven.as_ref()?).ok()
     }
@@ -850,6 +860,7 @@ impl Pipeline {
             branch: self.branch.clone(),
             tag: self.tag.clone(),
             replay_of: self.replay_of,
+            rebuild: self.rebuild.clone(),
             plan: self.plan.clone(),
             approve: self.approve.clone(),
             paused: self.paused,
@@ -1321,6 +1332,7 @@ async fn open_with(
                 usage: row.usage,
                 toolchains: row.toolchains.clone(),
                 images: row.images.clone(),
+                clean: row.clean,
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
                 no_room_since: None,
                 received: row.received,
@@ -1341,6 +1353,7 @@ async fn open_with(
             branch: stored.pipeline.branch,
             tag: stored.pipeline.tag,
             replay_of: stored.pipeline.replay_of,
+            rebuild: stored.pipeline.rebuild,
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
             paused: stored.pipeline.paused,
@@ -1540,7 +1553,10 @@ fn routes(server: Server) -> Router {
             "/api/v1/pipelines/{pipeline}/jobs/{job}/retry",
             post(control::retry),
         )
-        .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
+        .route(
+            "/api/v1/pipelines/{pipeline}/compare",
+            get(replay::compared),
+        )
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route("/api/v1/pipelines/{pipeline}/log", get(pipeline_log))
         .route(
@@ -2596,12 +2612,29 @@ impl Inner {
                         job: i,
                     };
                     let before = room::before(&claims, task, pipeline.plan.priority);
+                    let machines = if simulation { &simulated } else { &real };
+                    let picked = rebuild::chosen(pipeline, i, &need, &machines.0, &machines.1);
+                    if let Some((slots, agents, why)) = picked {
+                        let (placement, _) =
+                            place_for(&need, &slots, &agents, &organisation, before);
+                        pipeline.jobs[i].waits_for_room(&placement);
+                        pipeline.jobs[i].waiting = match placement {
+                            Placement::On(_) => None,
+                            Placement::Wait(reason) | Placement::NoRoom(reason) => {
+                                Some(format!("{why}; {reason}"))
+                            }
+                            Placement::Nowhere(reasons) => {
+                                Some(format!("{why}; {}", reasons.join("; ")))
+                            }
+                        };
+                        continue;
+                    }
                     let (placement, held) = match placed.iter().find(|(sim, n, o, b, _)| {
                         *sim == simulation && *n == need && *o == organisation && *b == before.len()
                     }) {
                         Some((_, _, _, _, p)) => p.clone(),
                         None => {
-                            let (slots, agents) = if simulation { &simulated } else { &real };
+                            let (slots, agents) = machines;
                             let p = place_for(&need, slots, agents, &organisation, before);
                             placed.push((
                                 simulation,
@@ -3372,6 +3405,20 @@ async fn hand_out(
             if runix_scheduler::fits(&need, slots[0].profile).is_err() {
                 continue;
             }
+            // A replay asked for some of them only.
+            let picked = rebuild::chosen(pipeline, i, &need, slots, agents);
+            let (slots, agents): (&[Slot], &[&Agent]) = match &picked {
+                Some((s, a, _)) if a.first().is_some_and(|a| a.seq == agents[0].seq) => (s, a),
+                Some(_) => continue,
+                None => (slots, agents),
+            };
+            let of_them: Vec<&str>;
+            let names = if picked.is_some() {
+                of_them = agents.iter().map(|a| a.name.as_str()).collect();
+                &of_them
+            } else {
+                names
+            };
             // Where its cache is, and how long it took on each machine, if it ran before.
             let known = inner.history.known(&job_key(pipeline, i), names);
             let task = Task {
@@ -3380,7 +3427,11 @@ async fn hand_out(
             };
             let before = room::before(&claims, task, pipeline.plan.priority);
             let placement = match placed.iter().find(|(n, k, o, b, _)| {
-                *n == need && *k == known && *o == organisation && *b == before.len()
+                picked.is_none()
+                    && *n == need
+                    && *k == known
+                    && *o == organisation
+                    && *b == before.len()
             }) {
                 Some((_, _, _, _, p)) => p.clone(),
                 None => {
@@ -3390,13 +3441,15 @@ async fn hand_out(
                         }
                         p => p,
                     };
-                    placed.push((
-                        need.clone(),
-                        known.clone(),
-                        organisation.clone(),
-                        before.len(),
-                        p.clone(),
-                    ));
+                    if picked.is_none() {
+                        placed.push((
+                            need.clone(),
+                            known.clone(),
+                            organisation.clone(),
+                            before.len(),
+                            p.clone(),
+                        ));
+                    }
                     p
                 }
             };
@@ -4011,6 +4064,7 @@ async fn finish(
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
             p.jobs[job].images = result.images.clone();
+            p.jobs[job].clean = result.clean;
         }
         // What a job that passed took, on this machine: where it goes next time.
         let took = (status == Status::Passed)
@@ -4068,7 +4122,12 @@ async fn finish(
             ),
         );
         let key = job_key(p, job);
+        let passed = p.jobs[job].state == JobState::Done(Status::Passed);
         settle(p);
+        if passed {
+            rebuild::queue(&mut inner, pipeline, job);
+        }
+        rebuild::ended(&mut inner, pipeline);
         if let Some(passed) = outcome {
             inner.history.record_outcome(key.clone(), passed);
             if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
@@ -4312,6 +4371,7 @@ impl Inner {
             branch: context.branch.clone(),
             tag: context.tag.clone(),
             replay_of: None,
+            rebuild: None,
             plan,
             approve,
             jobs,
@@ -4439,6 +4499,7 @@ fn view(p: &Pipeline) -> PipelineView {
                 usage: None,
                 toolchains: Vec::new(),
                 images: Vec::new(),
+                clean: false,
             }),
             _ => None,
         })
@@ -4487,9 +4548,12 @@ fn view(p: &Pipeline) -> PipelineView {
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),
                 images: job.images.clone(),
+                clean: job.clean,
+                rebuilt: None,
             })
             .collect(),
         replay_of: p.replay_of,
+        rebuild: p.rebuild.clone(),
         pull_request: p.pull_request,
         fork: p.fork,
     }
@@ -4792,7 +4856,8 @@ async fn newest(
 ) -> Result<protocol::ArtifactEntry, Refusal> {
     let inner = server.inner.lock().await;
     for p in inner.pipelines.iter().rev() {
-        if !who.covers(&p.source.repository)
+        if p.alone()
+            || !who.covers(&p.source.repository)
             || newest.project.as_deref().is_some_and(|project| {
                 runix_auth::project_of(&p.source.repository) != project.trim_matches('/')
             })
@@ -4913,8 +4978,8 @@ async fn pipeline(
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    match inner.pipeline(id) {
-        Some(p) => Json(view(p)).into_response(),
+    match inner.pipelines.iter().find(|p| p.id == id) {
+        Some(p) => Json(rebuild::view(&inner, p)).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
     }
 }

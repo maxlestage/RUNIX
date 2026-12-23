@@ -348,8 +348,27 @@ pub fn run(
     };
     cmd.current_dir(workdir);
     given(&mut cmd, env, sandbox);
+    if output.plain {
+        plain_modes(&mut cmd);
+    }
     follow(cmd, deadline, output, sandbox, None, true)
 }
+
+/// What it creates has the usual modes, whatever those of the agent.
+#[cfg(unix)]
+fn plain_modes(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: umask is async-signal-safe and only changes the process to be.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn plain_modes(_: &mut Command) {}
 
 /// Gives a command the variables of its job, under the names its sandbox asks for.
 fn given(cmd: &mut Command, env: &[(String, String)], sandbox: Option<&runix_sandbox::Sandbox>) {

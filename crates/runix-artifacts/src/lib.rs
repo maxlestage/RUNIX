@@ -41,6 +41,10 @@ pub struct StoredFile {
     /// policy of the server asks for: computed by the server from the bytes it holds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub hashes: std::collections::BTreeMap<String, String>,
+    /// Whether it is a program that runs (its `x` mode), as its agent says; not known on
+    /// Windows, nor for a file kept by an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 /// An artifact kept by the server.
