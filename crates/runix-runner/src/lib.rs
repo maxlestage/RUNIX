@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use looking::Looking;
 use protocol::{Ask, Assignment, Finish, Heartbeat, Line, Register, Registered, Task};
 use protocol::{StoredArtifact, StoredFile};
-use runix_executor::{Artifact, End, Event, JobResult, Single, Status, Stream};
+use runix_executor::{Artifact, End, Event, JobResult, Single, Status, Stream, again};
 use runix_runner_agent::Profile;
 use serde::{Deserialize, Serialize};
 
@@ -2623,6 +2623,7 @@ fn execute(
                 .timeout
                 .map(|t| started + Duration::from_secs(t)),
             &cancel,
+            &|text| say(Stream::Runix, text),
         ),
     };
     if let Err((end, why)) = cloned {
@@ -2703,7 +2704,7 @@ pub fn cache_dir(job_dir: &Path, repository: &str) -> PathBuf {
 /// `git clone` of the repository, then the revision checked out; a private repository
 /// with the credential the server gave, which Git gets through its environment. Stopped at
 /// the deadline, or once the job is cancelled: a server may take the connection and never
-/// answer.
+/// answer. One that fails for now is asked again.
 fn clone(
     source: &protocol::Source,
     credential: Option<&credentials::GitCredential>,
@@ -2711,6 +2712,7 @@ fn clone(
     into: &Path,
     deadline: Option<Instant>,
     cancel: &AtomicBool,
+    say: &dyn Fn(String),
 ) -> Result<(), (End, String)> {
     let refused = |why: String| (End::Error(String::new()), why);
     // Its key and the hosts it trusts, over SSH, removed once the clone is done.
@@ -2726,9 +2728,11 @@ fn clone(
         if let Some(prepared) = &prepared {
             cmd.envs(prepared.environment().iter().map(|(k, v)| (k, v)));
         }
-        if let Some(cwd) = cwd {
-            cmd.current_dir(cwd);
-        }
+        match cwd {
+            Some(cwd) => cmd.current_dir(cwd),
+            // Its errors are read: in English.
+            None => cmd.env("LC_ALL", "C"),
+        };
         match runix_executor::run_quietly(cmd, deadline, cancel) {
             (End::Exited(0), _) => Ok(()),
             (End::Error(e), _) => Err(refused(format!("git: {e}"))),
@@ -2738,16 +2742,37 @@ fn clone(
         }
     };
     let target = into.to_string_lossy();
-    git(
-        &[
-            "clone",
-            "--quiet",
-            "--no-checkout",
-            &source.repository,
-            &target,
-        ],
-        None,
-    )?;
+    let args = [
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        &source.repository,
+        &target,
+    ];
+    let mut tries = 0;
+    while let Err((end, why)) = git(&args, None) {
+        let wait = match end {
+            End::Exited(_) => again::wait(&why, tries),
+            _ => None,
+        };
+        let Some(wait) = wait else {
+            return Err(match tries {
+                0 => (end, why),
+                _ => (end, format!("{why} (asked {} times)", tries + 1)),
+            });
+        };
+        tries += 1;
+        say(format!(
+            "{}: asked again in {} s",
+            why.lines().last().unwrap_or_default(),
+            wait.as_secs()
+        ));
+        again::pause(wait, &|| {
+            cancel.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d)
+        });
+        // Git removes what it cloned, but when it was stopped.
+        let _ = runix_executor::remove(into);
+    }
     git(
         &["checkout", "--quiet", "--detach", &source.revision],
         Some(into),

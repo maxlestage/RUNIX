@@ -109,6 +109,7 @@ enum Outgoing {
         url: String,
         token: String,
         status: Status,
+        about: Option<About>,
     },
     /// The comment of a pipeline on its pull request: the one that carries `marker`,
     /// replaced, or a new one.
@@ -120,11 +121,136 @@ enum Outgoing {
         /// What is added to its end when its turn comes (what may take time, such as
         /// asking OSV), so the comments still go out in order.
         then: Option<Then>,
+        about: Option<About>,
     },
 }
 
+/// What the forges answered, until the server reads it.
+#[derive(Clone, Default)]
+pub(crate) struct News(std::sync::Arc<(std::sync::Mutex<Vec<Told>>, tokio::sync::Notify)>);
+
+impl News {
+    fn tell(&self, told: Told) {
+        let (list, more) = &*self.0;
+        list.lock().unwrap_or_else(|e| e.into_inner()).push(told);
+        more.notify_one();
+    }
+
+    fn take(&self) -> Vec<Told> {
+        std::mem::take(&mut *self.0.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Something was answered, or it has been so long.
+    async fn more(&self, within: Duration) {
+        let _ = tokio::time::timeout(within, self.0.1.notified()).await;
+    }
+}
+
+/// What became of what was told of the end of a pipeline.
+pub(crate) struct Told {
+    pipeline: u64,
+    /// Which of its ends: a job tried again makes another.
+    end: u32,
+    comment: bool,
+    /// Taken, or refused for good; otherwise the forge was down all along.
+    settled: bool,
+}
+
+/// The end of a pipeline something tells, and where what becomes of it is said.
+struct About {
+    pipeline: u64,
+    end: u32,
+    comment: bool,
+    news: News,
+}
+
+impl About {
+    fn became(self, settled: bool) {
+        self.news.tell(Told {
+            pipeline: self.pipeline,
+            end: self.end,
+            comment: self.comment,
+            settled,
+        });
+    }
+}
+
+/// What the forge has not taken yet of the end of a pipeline. Kept in the database: a
+/// server that stops, or a forge that is down for an hour, leaves no commit pending for
+/// ever.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Untold {
+    status: Part,
+    comment: Part,
+    end: u32,
+    /// When it was last told.
+    at: Option<std::time::Instant>,
+    /// What the database says: the status, the comment.
+    kept: (bool, bool),
+}
+
+/// The status or the comment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Part {
+    /// Taken, refused for good, or there is none.
+    #[default]
+    Settled,
+    /// To tell.
+    Due,
+    /// On its way.
+    Out,
+}
+
+impl Untold {
+    /// As the database has it.
+    pub(crate) fn kept(status: bool, comment: bool) -> Untold {
+        let mut this = Untold {
+            kept: (status, comment),
+            ..Untold::default()
+        };
+        this.ends(status, comment);
+        this
+    }
+
+    /// The pipeline ended: this is to be told.
+    pub(crate) fn ends(&mut self, status: bool, comment: bool) {
+        let part = |due| if due { Part::Due } else { Part::Settled };
+        self.status = part(status);
+        self.comment = part(comment);
+        self.end = self.end.wrapping_add(1);
+        self.at = None;
+    }
+
+    /// Nothing to tell any more: it runs again.
+    pub(crate) fn forget(&mut self) {
+        self.ends(false, false);
+    }
+
+    pub(crate) fn status(&self) -> bool {
+        self.status != Part::Settled
+    }
+
+    pub(crate) fn comment(&self) -> bool {
+        self.comment != Part::Settled
+    }
+
+    pub(crate) fn unsaved(&self) -> bool {
+        self.kept != (self.status(), self.comment())
+    }
+
+    pub(crate) fn saved(&mut self) {
+        self.kept = (self.status(), self.comment());
+    }
+
+    /// Something of it is to tell now.
+    fn due(&self) -> bool {
+        (self.status == Part::Due || self.comment == Part::Due)
+            && self.at.is_none_or(|at| at.elapsed() >= PATIENCE)
+    }
+}
+
 /// The end of a comment, made when it goes out.
-pub(crate) type Then = Box<dyn FnOnce() -> String + Send>;
+type Then = Box<dyn FnOnce() -> String + Send>;
 
 /// How long a forge that does not answer is asked again, from the first time it did not:
 /// after that, what is made for it is tried once.
@@ -175,7 +301,7 @@ fn queue(out: Outgoing) {
 fn until_taken(
     down: &mut Option<std::time::Instant>,
     mut attempt: impl FnMut() -> Result<(), Refused>,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let mut apart = Duration::from_secs(1);
     loop {
         match attempt() {
@@ -183,14 +309,14 @@ fn until_taken(
                 *down = None;
                 return Ok(());
             }
-            Err(Refused { why, later: false }) => {
+            Err(refused) if !refused.later => {
                 *down = None;
-                return Err(why);
+                return Err(refused);
             }
-            Err(Refused { why, later: true }) => {
+            Err(refused) => {
                 let since = *down.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() + apart > PATIENCE {
-                    return Err(why);
+                    return Err(refused);
                 }
             }
         }
@@ -219,14 +345,20 @@ fn answer(
 }
 
 fn deliver(agent: &ureq::Agent, out: Outgoing, down: &mut Option<std::time::Instant>) {
-    let (url, token, status) = match out {
-        Outgoing::Status { url, token, status } => (url, token, status),
+    let (url, token, status, about) = match out {
+        Outgoing::Status {
+            url,
+            token,
+            status,
+            about,
+        } => (url, token, status, about),
         Outgoing::Comment {
             url,
             token,
             marker,
             mut body,
             then,
+            about,
         } => {
             // Whatever happens to its end, the comments after it go out.
             if let Some(then) = then {
@@ -238,9 +370,10 @@ fn deliver(agent: &ureq::Agent, out: Outgoing, down: &mut Option<std::time::Inst
             let taken = until_taken(down, || {
                 deliver_comment(agent, &url, &token, &marker, &body)
             });
-            if let Err(e) = taken {
-                tracing::warn!("comment not written to {url}: {e}");
+            if let Err(e) = &taken {
+                tracing::warn!("comment not written to {url}: {}", e.why);
             }
+            settle(about, &taken);
             return;
         }
     };
@@ -288,8 +421,156 @@ fn deliver(agent: &ureq::Agent, out: Outgoing, down: &mut Option<std::time::Inst
         )
         .map(|_| ())
     });
-    if let Err(e) = taken {
-        tracing::warn!("status not reported to {url}: {e}");
+    if let Err(e) = &taken {
+        tracing::warn!("status not reported to {url}: {}", e.why);
+    }
+    settle(about, &taken);
+}
+
+/// Says what became of the end of a pipeline.
+fn settle(about: Option<About>, taken: &Result<(), Refused>) {
+    if let Some(about) = about {
+        about.became(!matches!(taken, Err(Refused { later: true, .. })));
+    }
+}
+
+/// What the forges answered since.
+pub(crate) fn heed(server: &crate::Server, inner: &mut crate::Inner) {
+    for told in server.told.take() {
+        let Some(p) = inner.pipelines.iter_mut().find(|p| p.id == told.pipeline) else {
+            continue;
+        };
+        if p.untold.end != told.end {
+            continue;
+        }
+        let part = if told.comment {
+            &mut p.untold.comment
+        } else {
+            &mut p.untold.status
+        };
+        *part = if told.settled {
+            Part::Settled
+        } else {
+            Part::Due
+        };
+    }
+}
+
+/// Tells the forge how pipeline `id` ended, or what it has not taken of it: its status, and
+/// its comment on its pull request, compared with the branch it targets. Not in the place
+/// of a later pipeline, whose status or comment is the same one: a push tested twice, or
+/// tested after the push that followed it.
+pub(crate) fn tell(server: &crate::Server, inner: &mut crate::Inner, id: u64) {
+    let forge = &server.config.forge;
+    let Some(at) = inner.pipelines.iter().position(|p| p.id == id) else {
+        return;
+    };
+    let p = &inner.pipelines[at];
+    let later = |same: &dyn Fn(&Pipeline) -> bool| {
+        inner.pipelines[at + 1..]
+            .iter()
+            .any(|q| q.plan.name == p.plan.name && same(q))
+    };
+    let about = |comment| {
+        Some(About {
+            pipeline: id,
+            end: p.untold.end,
+            comment,
+            news: server.told.clone(),
+        })
+    };
+    let (mut status, mut comment) = (p.untold.status, p.untold.comment);
+    if status == Part::Due {
+        status = Part::Settled;
+        if let (Some(url), Some(token)) = (&p.status_url, &forge.token)
+            && !later(&|q| q.status_url.as_ref() == Some(url))
+        {
+            status = Part::Out;
+            queue(Outgoing::Status {
+                url: url.clone(),
+                token: token.clone(),
+                status: status_of(forge, p),
+                about: about(false),
+            });
+        }
+    }
+    if comment == Part::Due {
+        comment = Part::Settled;
+        if let (Some(url), Some(token)) = (&p.comments_url, &forge.token)
+            && !later(&|q| q.done && q.comments_url.as_ref() == Some(url))
+        {
+            comment = Part::Out;
+            // The release policies, applied to it: decided when the comment goes out.
+            let then = crate::compliance::gather(server, p)
+                .map(|check| Box::new(move || check.run()) as Then);
+            queue(Outgoing::Comment {
+                url: url.clone(),
+                token: token.clone(),
+                marker: marker(&p.plan.name),
+                body: comment_of(forge, p, base_of(&inner.pipelines, p)),
+                then,
+                about: about(true),
+            });
+        }
+    }
+    let untold = &mut inner.pipelines[at].untold;
+    (untold.status, untold.comment) = (status, comment);
+    untold.at = Some(std::time::Instant::now());
+}
+
+/// How often what the forges have not taken is looked at, whatever they answer.
+const TICK: Duration = Duration::from_secs(30);
+
+/// How long after its end a pipeline is still told of.
+const TOLD_WITHIN: Duration = Duration::from_secs(24 * 3600);
+
+/// Tells the forges again what they have not taken, as long as the server is there: at
+/// once when it starts, then every [`PATIENCE`].
+pub(crate) fn follow(server: std::sync::Weak<crate::Server>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        loop {
+            let Some(server) = crate::there(&server) else {
+                break;
+            };
+            if server.config.forge.token.is_some() {
+                again(&server).await;
+            }
+            let news = server.told.clone();
+            drop(server);
+            news.more(TICK).await;
+        }
+    });
+}
+
+async fn again(server: &crate::Server) {
+    let mut inner = server.inner.lock().await;
+    heed(server, &mut inner);
+    let due: Vec<(u64, bool)> = inner
+        .pipelines
+        .iter()
+        .filter(|p| p.traced && p.untold.due())
+        .map(|p| {
+            let ended = p.jobs.iter().filter_map(|j| j.ended).max();
+            let old = ended.and_then(|at| at.elapsed().ok()) > Some(TOLD_WITHIN);
+            (p.id, old)
+        })
+        .collect();
+    for (id, old) in due {
+        if !old {
+            tell(server, &mut inner, id);
+        } else if let Some(p) = inner.pipelines.iter_mut().find(|p| p.id == id) {
+            p.untold.forget();
+        }
+    }
+    if inner
+        .pipelines
+        .iter()
+        .any(|p| p.stored && p.untold.unsaved())
+    {
+        server.persist_quietly(&mut inner).await;
     }
 }
 
@@ -302,22 +583,12 @@ pub(crate) fn send(forge: &Forge, url: &str, status: Status) {
         url: url.to_owned(),
         token,
         status,
+        about: None,
     });
 }
 
-/// The comment of a pipeline on its pull request, after those made before it.
+/// A comment on a pull request, after those made before it; a failure is only said.
 pub(crate) fn comment(forge: &Forge, url: &str, pipeline: &str, body: String) {
-    comment_then(forge, url, pipeline, body, None);
-}
-
-/// The same, its end made when it goes out.
-pub(crate) fn comment_then(
-    forge: &Forge,
-    url: &str,
-    pipeline: &str,
-    body: String,
-    then: Option<Then>,
-) {
     let Some(token) = forge.token.clone() else {
         return;
     };
@@ -326,7 +597,8 @@ pub(crate) fn comment_then(
         token,
         marker: marker(pipeline),
         body,
-        then,
+        then: None,
+        about: None,
     });
 }
 

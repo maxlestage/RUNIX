@@ -98,6 +98,17 @@ impl Db {
         .map_err(|e| e.to_string())
     }
 
+    async fn columns(&self, table: &str) -> Result<Vec<String>, String> {
+        sqlx::query_scalar(
+            "SELECT column_name::text FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
+        )
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     async fn migrations(&self) -> Result<Vec<i64>, String> {
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
             .fetch_all(&self.pool)
@@ -215,15 +226,30 @@ impl Db {
             let path = dir.join(format!("{table}.jsonl"));
             let file =
                 std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let insert = format!(
-                "INSERT INTO {t} SELECT * FROM json_populate_record(NULL::{t}, $1::json)",
-                t = quoted(table)
-            );
+            let mut insert = String::new();
             let mut count = 0u64;
             for line in std::io::BufReader::new(file).lines() {
                 let line = line.map_err(|e| e.to_string())?;
                 if line.trim().is_empty() {
                     continue;
+                }
+                if insert.is_empty() {
+                    // Only the columns the backup has: those of a later migration get what
+                    // it gives to the rows already there.
+                    let row: BTreeMap<String, serde::de::IgnoredAny> =
+                        serde_json::from_str(&line).map_err(|e| format!("{table}: {e}"))?;
+                    let columns: Vec<String> = self
+                        .columns(table)
+                        .await?
+                        .iter()
+                        .filter(|c| row.contains_key(*c))
+                        .map(|c| quoted(c))
+                        .collect();
+                    insert = format!(
+                        "INSERT INTO {t} ({c}) SELECT {c} FROM json_populate_record(NULL::{t}, $1::json)",
+                        t = quoted(table),
+                        c = columns.join(", ")
+                    );
                 }
                 sqlx::query(sqlx::AssertSqlSafe(insert.as_str()))
                     .bind(&line)

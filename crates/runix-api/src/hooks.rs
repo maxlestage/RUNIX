@@ -30,7 +30,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, KeyInit, Mac};
-use runix_executor::End;
+use runix_executor::{End, again};
 use runix_runner::credentials::GitCredential;
 use runix_runner::protocol::Source;
 use runix_workflow::{Context, GitEvent};
@@ -1230,7 +1230,7 @@ fn fetch(dir: &Path, args: &[&str], credential: Option<&GitCredential>) -> Resul
     fetch_within(dir, args, credential, Duration::from_secs(300))
 }
 
-/// [`fetch`], stopped after `limit`.
+/// [`fetch`], stopped after `limit`; a forge that fails for now is asked again meanwhile.
 pub(crate) fn fetch_within(
     dir: &Path,
     args: &[&str],
@@ -1239,6 +1239,37 @@ pub(crate) fn fetch_within(
 ) -> Result<String, String> {
     // Over SSH, its key and the hosts it trusts, for as long as Git runs.
     let prepared = credential.map(GitCredential::prepare).transpose()?;
+    let until = std::time::Instant::now() + limit;
+    let mut tries = 0;
+    loop {
+        let (end, said, errors) = asked(dir, args, prepared.as_ref(), until);
+        match end {
+            // Its first part would pass for all of it.
+            _ if said.len() as u64 >= MOST => return Err("Git says too much".into()),
+            End::Exited(0) => return Ok(String::from_utf8_lossy(&said).into_owned()),
+            End::TimedOut => return Err(format!("Git did not end within {} s", limit.as_secs())),
+            End::Error(e) => return Err(format!("git: {e}")),
+            _ => {}
+        }
+        match again::wait(&errors, tries) {
+            // Not when its time would be over: what it said is worth more.
+            Some(wait) if std::time::Instant::now() + wait < until => std::thread::sleep(wait),
+            _ => return Err(errors),
+        }
+        tries += 1;
+    }
+}
+
+/// The refs of a very large repository, or one of its files: never without an end.
+const MOST: u64 = 64 << 20;
+
+/// Git, once: how it ended, what it said and its errors.
+fn asked(
+    dir: &Path,
+    args: &[&str],
+    prepared: Option<&runix_runner::credentials::Prepared>,
+    until: std::time::Instant,
+) -> (End, Vec<u8>, String) {
     let mut git = Command::new("git");
     git.arg("-C")
         .arg(dir)
@@ -1248,23 +1279,14 @@ pub(crate) fn fetch_within(
         .env("GIT_TERMINAL_PROMPT", "0")
         // A file left in the repository, too large, is not fetched when it is asked for.
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Its errors are read: in English.
+        .env("LC_ALL", "C")
         .envs(
             prepared
                 .iter()
                 .flat_map(|p| p.environment().iter().map(|(k, v)| (k, v))),
         );
-    // The refs of a very large repository, or one of its files: never without an end.
-    const MOST: u64 = 64 << 20;
-    let (end, said, errors) =
-        runix_executor::run_read(git, std::time::Instant::now() + limit, MOST);
-    match end {
-        // Its first part would pass for all of it.
-        _ if said.len() as u64 >= MOST => Err("Git says too much".into()),
-        End::Exited(0) => Ok(String::from_utf8_lossy(&said).into_owned()),
-        End::TimedOut => Err(format!("Git did not end within {} s", limit.as_secs())),
-        End::Error(e) => Err(format!("git: {e}")),
-        _ => Err(errors),
-    }
+    runix_executor::run_read(git, until, MOST)
 }
 
 fn read_at(

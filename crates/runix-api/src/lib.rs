@@ -818,6 +818,15 @@ struct Pipeline {
     sealed: bool,
     /// The two above are in the database as they are.
     proven_saved: bool,
+    /// What the forge has not taken yet of its end.
+    untold: forge::Untold,
+}
+
+/// What the comment of a pull request says of it, as the database keeps it.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Proposal {
+    base: Option<String>,
+    changes: Option<crate::changes::Changes>,
 }
 
 /// Where the code of a new pipeline comes from.
@@ -862,8 +871,22 @@ impl Pipeline {
         serde_json::to_value(self.attested.as_ref()?).ok()
     }
 
+    fn proposal_row(&self) -> Option<serde_json::Value> {
+        if self.base.is_none() && self.changes.is_none() {
+            return None;
+        }
+        serde_json::to_value(Proposal {
+            base: self.base.clone(),
+            changes: self.changes.clone(),
+        })
+        .ok()
+    }
+
     fn row(&self) -> PipelineRow {
         PipelineRow {
+            proposal: self.proposal_row(),
+            untold_status: self.untold.status(),
+            untold_comment: self.untold.comment(),
             id: self.id,
             source: self.source.clone(),
             branch: self.branch.clone(),
@@ -1027,6 +1050,8 @@ struct Server {
     guard: Arc<std::sync::Mutex<guard::Guard>>,
     /// Sends the notifications.
     notifier: runix_notifications::Notifier,
+    /// What the forges answered of what they were told.
+    told: forge::News,
     /// The events already told.
     notified: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The latest events told, the oldest first, for the web interface and the API.
@@ -1131,6 +1156,7 @@ pub fn router(config: Config) -> Router {
         notified: Default::default(),
         notices: Default::default(),
         digests: Default::default(),
+        told: Default::default(),
         inner: Mutex::new(inner),
         db: None,
         metrics: Default::default(),
@@ -1361,6 +1387,11 @@ async fn open_with(
                 typed_end: false,
             });
         }
+        let proposal: Proposal = stored
+            .pipeline
+            .proposal
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
         inner.pipelines.push(Pipeline {
             id,
             source: stored.pipeline.source,
@@ -1373,8 +1404,12 @@ async fn open_with(
             paused: stored.pipeline.paused,
             held: stored.pipeline.held,
             pull_request: stored.pipeline.pull_request,
-            base: None,
-            changes: None,
+            base: proposal.base,
+            changes: proposal.changes,
+            untold: forge::Untold::kept(
+                stored.pipeline.untold_status,
+                stored.pipeline.untold_comment,
+            ),
             fork: stored.pipeline.fork,
             status_url: stored.pipeline.status_url,
             comments_url: stored.pipeline.comments_url,
@@ -1428,6 +1463,7 @@ async fn open_with(
         notified: std::sync::Mutex::new(notified),
         notices: Default::default(),
         digests: Default::default(),
+        told: Default::default(),
         config,
         inner: Mutex::new(inner),
         db: Some(db),
@@ -1491,6 +1527,7 @@ fn routes(server: Server) -> Router {
     notify::schedule(Arc::downgrade(&server));
     alerts::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
+    forge::follow(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));
     pulse(Arc::downgrade(&server));
     waits::schedule(Arc::downgrade(&server));
@@ -2063,9 +2100,10 @@ impl Server {
     /// again at the next request.
     /// Times the jobs, and sends the trace of every pipeline that ended.
     fn trace(&self, inner: &mut Inner) {
+        forge::heed(self, inner);
         let now = SystemTime::now();
         let mut ended = Vec::new();
-        let mut comments = Vec::new();
+        let mut told = Vec::new();
         for pipeline in inner.pipelines.iter_mut().filter(|p| !p.traced) {
             for job in &mut pipeline.jobs {
                 match job.state {
@@ -2081,15 +2119,15 @@ impl Server {
             if pipeline.pull_request.is_some() {
                 ended.push(pipeline.id);
             }
-            if let Some(url) = &pipeline.status_url {
-                forge::send(
-                    &self.config.forge,
-                    url,
-                    forge::status_of(&self.config.forge, pipeline),
+            // Told to the forge, below, until it takes it.
+            if self.config.forge.token.is_some()
+                && (pipeline.status_url.is_some() || pipeline.comments_url.is_some())
+            {
+                pipeline.untold.ends(
+                    pipeline.status_url.is_some(),
+                    pipeline.comments_url.is_some(),
                 );
-            }
-            if let Some(url) = &pipeline.comments_url {
-                comments.push((url.clone(), pipeline.id));
+                told.push(pipeline.id);
             }
             let Some(endpoint) = &self.config.otlp else {
                 continue;
@@ -2112,22 +2150,8 @@ impl Server {
                 }
             });
         }
-        // The comments of the pull requests, each compared with its target branch.
-        for (url, id) in comments {
-            let Some(pipeline) = inner.pipelines.iter().find(|p| p.id == id) else {
-                continue;
-            };
-            let base = forge::base_of(&inner.pipelines, pipeline);
-            // The release policies, applied to it: decided when the comment goes out.
-            let then = compliance::gather(self, pipeline)
-                .map(|check| Box::new(move || check.run()) as forge::Then);
-            forge::comment_then(
-                &self.config.forge,
-                &url,
-                &pipeline.plan.name,
-                forge::comment_of(&self.config.forge, pipeline, base),
-                then,
-            );
+        for id in told {
+            forge::tell(self, inner, id);
         }
         // A pull request whose pipeline passed: its previews.
         for id in ended {
@@ -2213,6 +2237,7 @@ impl Server {
                     Ok(()) => {
                         pipeline.stored = true;
                         pipeline.proven_saved = true;
+                        pipeline.untold.saved();
                         for (job, row) in pipeline.jobs.iter_mut().zip(rows) {
                             job.saved = Some(row);
                         }
@@ -2257,6 +2282,15 @@ impl Server {
                     .await
                 {
                     Ok(()) => pipeline.proven_saved = true,
+                    Err(e) if runix_db::away(&e) => return Some(e),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            // Before the end of its jobs: one that ended is never taken for one that was told.
+            if pipeline.untold.unsaved() {
+                let (status, comment) = (pipeline.untold.status(), pipeline.untold.comment());
+                match db.set_untold(pipeline.id, status, comment).await {
+                    Ok(()) => pipeline.untold.saved(),
                     Err(e) if runix_db::away(&e) => return Some(e),
                     Err(e) => failed = Some(e),
                 }
@@ -4446,6 +4480,7 @@ impl Inner {
             attested: None,
             sealed: false,
             proven_saved: false,
+            untold: Default::default(),
         };
         for planned in &mut pipeline.plan.jobs {
             if let Some(folders) = &mut planned.folders {

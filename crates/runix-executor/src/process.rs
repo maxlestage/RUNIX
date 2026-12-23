@@ -285,7 +285,13 @@ fn forward(reader: impl Read, stream: Stream, to: &SyncSender<Printed>) {
 
 /// Writes in the output what comes from [`forward`], until its end or `until`, once that
 /// is known; whether the end came.
-fn show(printed: &Receiver<Printed>, output: &Output, until: &Mutex<Option<Instant>>) -> bool {
+/// The errors it writes are kept in `heard` too, when it is given.
+fn show(
+    printed: &Receiver<Printed>,
+    output: &Output,
+    until: &Mutex<Option<Instant>>,
+    heard: Option<&Mutex<String>>,
+) -> bool {
     loop {
         match printed.recv_timeout(Duration::from_millis(50)) {
             Ok(Printed { stream, text, over }) => {
@@ -297,6 +303,13 @@ fn show(printed: &Receiver<Printed>, output: &Output, until: &Mutex<Option<Insta
                     text
                 };
                 output.line(stream, &text);
+                if stream == Stream::Stderr
+                    && let Some(Ok(mut heard)) = heard.map(Mutex::lock)
+                    && heard.len() < LONGEST
+                {
+                    heard.push_str(&text);
+                    heard.push('\n');
+                }
             }
             Err(RecvTimeoutError::Disconnected) => return true,
             Err(RecvTimeoutError::Timeout) => {}
@@ -351,7 +364,7 @@ pub fn run(
     if output.plain {
         plain_modes(&mut cmd);
     }
-    follow(cmd, deadline, output, sandbox, None, true)
+    follow(cmd, deadline, output, sandbox, None, true, None)
 }
 
 /// What it creates has the usual modes, whatever those of the agent.
@@ -400,7 +413,7 @@ pub fn run_fed(
     };
     cmd.current_dir(workdir);
     given(&mut cmd, env, sandbox);
-    follow(cmd, deadline, output, sandbox, Some(input), true)
+    follow(cmd, deadline, output, sandbox, Some(input), true, None)
 }
 
 /// [`run_command`], fed with `input` (see [`run_fed`]).
@@ -410,7 +423,7 @@ pub fn run_command_fed(
     output: &Output,
     input: &Input,
 ) -> End {
-    follow(cmd, deadline, output, None, Some(input), false)
+    follow(cmd, deadline, output, None, Some(input), false, None)
 }
 
 /// Writes the lines of `input` to `to`, until `done` or nothing more can come.
@@ -436,7 +449,18 @@ fn feed(mut to: std::process::ChildStdin, input: &Input, output: &Output, done: 
 /// Runs a prepared command: its lines go to the output, and it is stopped at the
 /// deadline.
 pub fn run_command(cmd: Command, deadline: Option<Instant>, output: &Output) -> End {
-    follow(cmd, deadline, output, None, None, false)
+    follow(cmd, deadline, output, None, None, false, None)
+}
+
+/// [`run_command`], and what it wrote of its errors.
+pub fn run_command_heard(
+    cmd: Command,
+    deadline: Option<Instant>,
+    output: &Output,
+) -> (End, String) {
+    let heard = Mutex::new(String::new());
+    let end = follow(cmd, deadline, output, None, None, false, Some(&heard));
+    (end, heard.into_inner().unwrap_or_default())
 }
 
 /// Runs a command of the agent itself (Git), stopped at the deadline or once `cancel` is
@@ -536,6 +560,7 @@ fn follow(
     sandbox: Option<&runix_sandbox::Sandbox>,
     input: Option<&Input>,
     measured: bool,
+    heard: Option<&Mutex<String>>,
 ) -> End {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
@@ -576,7 +601,7 @@ fn follow(
     std::thread::scope(|scope| {
         let shown = {
             let until = &until;
-            scope.spawn(move || show(&printed, output, until))
+            scope.spawn(move || show(&printed, output, until, heard))
         };
         if let (Some(to), Some(input)) = (stdin, input) {
             let done = &done;

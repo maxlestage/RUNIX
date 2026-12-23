@@ -154,6 +154,7 @@ fn requeue(pipeline: &mut Pipeline, job: usize, first: String, others: &str) {
     }
     // It ends again later: its times, its status at the forge and its trace then.
     pipeline.traced = false;
+    pipeline.untold.forget();
     for (i, j) in pipeline.jobs.iter_mut().enumerate() {
         if !again[i] {
             continue;

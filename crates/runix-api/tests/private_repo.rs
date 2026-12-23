@@ -4,11 +4,12 @@
 //! a Basic authentication that refuses whoever does not give the token. And one over
 //! SSH, served by a real sshd that knows only its deploy key.
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -56,6 +57,17 @@ struct Forge {
     root: PathBuf,
     /// Requests refused for want of the token.
     refused: Arc<AtomicUsize>,
+    /// What goes wrong with the next requests, the first one first.
+    troubles: Arc<Mutex<VecDeque<Trouble>>>,
+}
+
+/// What a forge does on a bad day.
+#[derive(Clone, Copy, PartialEq)]
+enum Trouble {
+    /// A 502 to any request.
+    Fails,
+    /// The next pack ends in its middle.
+    Cuts,
 }
 
 /// Git's smart HTTP: each request handed to `git http-backend` (CGI), once the token
@@ -79,6 +91,18 @@ async fn git_http(
             "",
         )
             .into_response();
+    }
+    let trouble = {
+        let mut troubles = forge.troubles.lock().unwrap();
+        let pack = body.windows(13).any(|w| w == b"command=fetch");
+        match troubles.front() {
+            Some(Trouble::Fails) => troubles.pop_front(),
+            Some(Trouble::Cuts) if pack => troubles.pop_front(),
+            _ => None,
+        }
+    };
+    if trouble == Some(Trouble::Fails) {
+        return StatusCode::BAD_GATEWAY.into_response();
     }
     let header = |name: &str| {
         headers
@@ -137,9 +161,11 @@ async fn git_http(
             response = response.header(name, value);
         }
     }
-    response
-        .body(axum::body::Body::from(output[split.0 + split.1..].to_vec()))
-        .unwrap()
+    let mut said = output[split.0 + split.1..].to_vec();
+    if trouble == Some(Trouble::Cuts) {
+        said.truncate(said.len() / 2);
+    }
+    response.body(axum::body::Body::from(said)).unwrap()
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -251,6 +277,106 @@ fn holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
     found
 }
 
+/// GitHub answers a 502 now and then, or cuts what it sends: neither the push nor the
+/// job is lost for it.
+#[cfg(unix)]
+#[test]
+fn a_forge_that_fails_for_now_loses_neither_a_push_nor_a_job() {
+    let os = std::env::consts::OS;
+    let work_tree = temp("bad-day-tree");
+    std::fs::create_dir_all(work_tree.join(".runix")).unwrap();
+    std::fs::write(
+        work_tree.join(".runix/pipeline.yml"),
+        format!(
+            "pipeline:\n  name: bad-day\n  trigger:\n    push:\n      branches: [main]\n  jobs:\n    build:\n      runner: {os}\n      steps:\n        - checkout\n        - run: cat said.txt\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(work_tree.join("said.txt"), "here all the same\n").unwrap();
+    git(&work_tree, &["init", "--quiet", "--initial-branch=main"]);
+    git(&work_tree, &["add", "."]);
+    git(&work_tree, &["commit", "--quiet", "-m", "one"]);
+    let sha = git(&work_tree, &["rev-parse", "HEAD"]);
+    let root = temp("bad-day-forge");
+    let from = work_tree.to_str().unwrap();
+    git(&root, &["clone", "--quiet", "--bare", from, "app.git"]);
+    let forge = Forge {
+        root,
+        refused: Arc::default(),
+        troubles: Arc::default(),
+    };
+    let address = serve(
+        axum::Router::new()
+            .fallback(git_http)
+            .with_state(forge.clone()),
+    );
+    let bad_day = || {
+        let mut troubles = forge.troubles.lock().unwrap();
+        assert!(troubles.is_empty(), "every trouble was met");
+        troubles.extend([Trouble::Fails, Trouble::Cuts]);
+    };
+    let home = server(
+        "bad-day",
+        vec![GitCredential {
+            url: format!("{address}/"),
+            username: "ci".into(),
+            token: GIT_TOKEN.into(),
+            ssh_key: None,
+            known_hosts: None,
+        }],
+    );
+
+    // The server reads the workflow.
+    bad_day();
+    let (code, answer) = signed(
+        &home,
+        "push",
+        &json!({
+            "ref": "refs/heads/main",
+            "before": "0".repeat(40),
+            "after": sha,
+            "created": true,
+            "repository": { "clone_url": format!("{address}/app.git"), "full_name": "acme/app" },
+            "commits": [],
+        }),
+    );
+    assert_eq!(code, 201, "{answer}");
+
+    // Then an agent clones the repository.
+    bad_day();
+    let work = temp("bad-day-agent");
+    let stop = Arc::new(AtomicBool::new(false));
+    let agent = {
+        let config = runix_runner::Config {
+            projects: Vec::new(),
+            server: home.clone(),
+            token: TOKEN.into(),
+            name: "machine-a".into(),
+            capacity: 1,
+            work: work.clone(),
+            poll: Duration::from_millis(50),
+            keep: false,
+            organisations: Vec::new(),
+        };
+        let profile = runix_runner_agent::detect(&work);
+        let stop = stop.clone();
+        std::thread::spawn(move || runix_runner::serve(&config, &profile, &stop, &|_| {}))
+    };
+    let (view, log) = finished(&home, answer["pipeline"].as_u64().unwrap());
+    assert_eq!(view.outcome, Some(runix_executor::Outcome::Passed), "{log}");
+    assert_eq!(view.jobs[0].attempts, 1, "one attempt: {log}");
+    for said in [
+        "error: 502: asked again in 1 s",
+        ": asked again in 2 s",
+        "  out | here all the same",
+    ] {
+        assert!(log.contains(said), "{said}: {log}");
+    }
+    assert!(forge.troubles.lock().unwrap().is_empty());
+    stop.store(true, Ordering::Relaxed);
+    let _ = agent.join().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_private_repository_is_read_and_cloned_with_its_credential() {
@@ -288,6 +414,7 @@ fn a_private_repository_is_read_and_cloned_with_its_credential() {
     let forge = Forge {
         root,
         refused: Arc::default(),
+        troubles: Arc::default(),
     };
     let address = serve(
         axum::Router::new()

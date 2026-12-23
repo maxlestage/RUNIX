@@ -196,7 +196,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   fetches the commits before and after a push and compares them, so `paths:` and the
   packages of a monorepo work the same; a new branch, compared with nothing, starts a
   pipeline only when its trigger has no `paths:`. A pull request gives its commit
-  abbreviated: the server finds the whole one.
+  abbreviated: the server finds the whole one. A forge that fails for a moment when the
+  server reads the repository (a 502, a connection cut) is asked again, for some forty
+  seconds.
 - **Status checks**: with a token of the forge allowed to set commit statuses
   (`RUNIX_FORGE_TOKEN`, or `--forge-token`), a pipeline started by a webhook reports
   `pending` on its commit when it is created, then `success`, `failure` (naming the
@@ -213,7 +215,10 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   `--public-url`
   (it wants a link). The statuses go out in the order they were made. A forge that does
   not answer, or answers 429 or 5xx, is asked again (after 1 s, 2 s, up to 30 s apart) for
-  five minutes; what another forge is sent meanwhile does not wait for it.
+  five minutes, then every five minutes for a day; what another forge is sent meanwhile
+  does not wait for it. With a database, the server keeps what the forge has not taken yet
+  of the end of a pipeline, its status and its comment: stopped or killed meanwhile, it
+  tells it when it starts again, unless a later pipeline of the same name did.
 - **Pull request comment**: with the same token, the pipeline of a pull request writes
   one comment on it when it ends, replaced (not repeated) when the pull request is
   updated: its result and how long it took, each job with its duration, its tests and
@@ -427,8 +432,9 @@ It refuses a database a later RUNIX wrote (this version is too old for it), and 
 database a RUNIX server is connected to (its connections are named `runix-server` in
 PostgreSQL): stop every server, every node of a cluster, then upgrade, then start the
 new version. If a migration fails, the backup restores the database as it was
-(`runix restore`, with the version that made it). A server started on an older database
-applies the missing migrations itself; the upgrade does it beforehand, after a backup.
+(`runix restore`, with the version that made it, or a later one). A server started on an
+older database applies the missing migrations itself; the upgrade does it beforehand,
+after a backup.
 
 The role `runner` is unknown to a RUNIX that came before it: that one does not start on a
 database with a token, an invitation or a team of this role. Going back to it takes the
@@ -701,8 +707,9 @@ Among the jobs of a pipeline that are ready, those that failed the most in their
 the order of the plan. Nothing is skipped for it. The log says it: `handed out first
 among the ready jobs: it failed 2 of its last 5 runs`.
 
-Each job gets a fresh clone of its source, with the plugins of the project in it
-(`.runix/plugins`); the plugins of the machine are those of the folders of
+Each job gets a fresh clone of its source, made again when the forge fails for a moment
+(the log says `asked again in 1 s`; after five new tries, or three when nobody answers,
+the job fails), with the plugins of the project in it (`.runix/plugins`); the plugins of the machine are those of the folders of
 `RUNIX_PLUGIN_PATH` in the environment of the agent (see
 [workflows](workflow.md#plugins)). While the server does not answer, the agent keeps running its jobs and keeps their lines and
 results, then delivers them, once, when the server is back. An agent that keeps its
