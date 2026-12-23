@@ -944,6 +944,8 @@ struct Inner {
     /// Environments, deployments or incidents changed since they were written to the
     /// database.
     deploys_changed: bool,
+    /// What the database has of them.
+    deploys_written: deploys::Written,
     /// The alerts raised, the oldest first (the last [`alerts::KEPT`]).
     alerts: std::collections::VecDeque<protocol::AlertView>,
     /// Those not written to the database yet, by number.
@@ -1279,6 +1281,7 @@ async fn open_with(
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     inner.incidents = db.incidents().await?;
+    inner.deploys_written = deploys::Written::all(&inner);
     inner.alerts = db.alerts().await?.into();
     let named = access::loaded(db.tokens().await?);
     let teams = db.teams().await?;
@@ -2379,22 +2382,34 @@ impl Server {
         }
         if inner.deploys_changed && !failed.as_ref().is_some_and(runix_db::away) {
             let mut ok = true;
+            // Only those that are not as they were written: the journal of years is long, and
+            // every request waits for this.
+            let written = &mut inner.deploys_written;
             for env in &inner.environments {
-                if let Err(e) = db.save_environment(env).await {
-                    failed = Some(e);
-                    ok = false;
+                let Some(print) = written.environments.other(&env.name, env) else {
+                    continue;
+                };
+                match db.save_environment(env).await {
+                    Ok(()) => written.environments.wrote(&env.name, print),
+                    Err(e) => (failed, ok) = (Some(e), false),
                 }
             }
             for d in &inner.deployments {
-                if let Err(e) = db.save_deployment(d).await {
-                    failed = Some(e);
-                    ok = false;
+                let Some(print) = written.deployments.other(&d.id, d) else {
+                    continue;
+                };
+                match db.save_deployment(d).await {
+                    Ok(()) => written.deployments.wrote(&d.id, print),
+                    Err(e) => (failed, ok) = (Some(e), false),
                 }
             }
             for i in &inner.incidents {
-                if let Err(e) = db.save_incident(i).await {
-                    failed = Some(e);
-                    ok = false;
+                let Some(print) = written.incidents.other(&i.id, i) else {
+                    continue;
+                };
+                match db.save_incident(i).await {
+                    Ok(()) => written.incidents.wrote(&i.id, print),
+                    Err(e) => (failed, ok) = (Some(e), false),
                 }
             }
             inner.deploys_changed = !ok;
