@@ -8,6 +8,8 @@ description = "RUNIX plugins: a step a workflow names (`plugin: NAME`), a folder
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
+flate2 = "1.1"
+tar = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

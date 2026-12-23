@@ -981,6 +981,18 @@ runs. In a container (`container:`), only a plugin of the project is there. `run
 plugin list` shows the plugins a job run here would find; `runix plugin check DIR`
 checks a manifest.
 
+#### Sharing a plugin
+
+`runix plugin push .runix/plugins/greet` puts a plugin on a server, in one file, at the
+version its manifest says: that version is never replaced, a change is a new version. It
+needs the `release` permission, as any package does (it is the generic package
+`plugin-greet` of the server). Another project takes it with `runix plugin add greet@1.2`:
+the newest version its requirement takes, checked against its SHA-256, in
+`.runix/plugins/greet`, to commit. The jobs then run the plugin of their commit: a new
+version changes nothing until it is added, reviewed and committed, and a server that is
+away stops no job. A plugin already in the project that differs is replaced only with
+`--force`. A plugin that is shared holds files and folders, no link.
+
 ### Federation
 
 A `federate` step runs a pipeline on another RUNIX, a *peer*: one of another team,

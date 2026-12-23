@@ -24,11 +24,11 @@
 //!   them is stopped (a process that leaves its group escapes this).
 //! - **memory, CPUs and processes without a group** (macOS, or a Linux that allows
 //!   none): a watcher reads the process groups of the job every [`WATCH`]; when their
-//!   resident memory, together, goes beyond the limit, or they are more processes than
-//!   allowed, they are all stopped, and the log says why; when they used more time of
-//!   CPU than their CPUs allow since the last reading, they are paused (`SIGSTOP`) until
-//!   it is made up, then resumed. It is after the fact: between two readings, a job can
-//!   go beyond its limits.
+//!   memory, together (what they share counted once), goes beyond the limit, or they are
+//!   more processes than allowed, they are all stopped, and the log says why; when they
+//!   used more time of CPU than their CPUs allow since the last reading, they are paused
+//!   (`SIGSTOP`) until it is made up, then resumed. It is after the fact: between two
+//!   readings, a job can go beyond its limits.
 //!
 //! - **disk**: the workspace of the job is measured every [`DISK_WATCH`] (the blocks its
 //!   files take); beyond the limit, what the job runs is stopped, and its log says why.
@@ -862,7 +862,11 @@ impl Watch {
                             });
                         }
                         let resident: u64 = found.iter().map(|m| m.resident).sum();
-                        let over_memory = memory.is_some_and(|limit| resident > limit);
+                        // What processes share (the pages of the same programs) is in the
+                        // resident memory of each: held against them only once it is
+                        // counted once.
+                        let over_memory =
+                            memory.is_some_and(|limit| resident > limit && own(&found) > limit);
                         let crowd = found.len() as u64 > processes;
                         if over_memory || crowd {
                             let mut alive: Vec<i32> = found.iter().map(|m| m.group).collect();
@@ -1037,6 +1041,45 @@ fn cpu_of(pid: i32) -> Option<f64> {
     // SAFETY: sysconf only reads a value of the system.
     let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     (hertz > 0).then(|| ticks / hertz as f64)
+}
+
+/// The memory these processes use together, what they share counted once. A process that
+/// does not let it be read counts for its resident memory.
+fn own(found: &[Member]) -> u64 {
+    found
+        .iter()
+        .map(|m| own_memory(m.pid).unwrap_or(m.resident))
+        .sum()
+}
+
+/// Its proportional share: a page several processes map is divided between them.
+#[cfg(target_os = "linux")]
+fn own_memory(pid: i32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    let kilobytes = text.lines().find_map(|l| l.strip_prefix("Pss:"))?;
+    let kilobytes: u64 = kilobytes.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kilobytes * 1024)
+}
+
+/// Its physical footprint, as the system holds it against a process: the pages of the
+/// libraries every process maps are not in it, those it has compressed are.
+#[cfg(target_os = "macos")]
+fn own_memory(pid: i32) -> Option<u64> {
+    // SAFETY: a structure of integers, that the call fills when it answers 0.
+    unsafe {
+        let mut usage: libc::rusage_info_v0 = std::mem::zeroed();
+        let read = libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V0,
+            std::ptr::from_mut(&mut usage).cast(),
+        );
+        (read == 0).then_some(usage.ri_phys_footprint)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn own_memory(_: i32) -> Option<u64> {
+    None
 }
 
 /// The processes of these process groups, by `ps` (not the zombies: they hold nothing,
@@ -2535,6 +2578,56 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_memory_of_a_process_is_read() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert!(own_memory(me).is_some_and(|m| m > 100_000), "nothing read");
+    }
+
+    /// A process that takes 40 MB and forks eight that share them all: 360 MB of resident
+    /// memory, some 40 MB used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_processes_share_is_held_against_them_once() {
+        use std::os::unix::process::CommandExt;
+        let job = |limit: u64| {
+            let mut child = Command::new("bash")
+                .args([
+                    "-c",
+                    "printf -v a '%*s' 40000000 ''; for i in 1 2 3 4 5 6 7 8; do (read -t 3 < <(exec sleep 9)) & done; wait",
+                ])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let group = i32::try_from(child.id()).unwrap();
+            let watch = Watch::start(
+                Arc::new(Mutex::new(vec![group])),
+                Some(limit),
+                None,
+                PROCESSES,
+            );
+            let mut most = 0;
+            let ended = loop {
+                most = most.max(members(&[group]).iter().map(|m| m.resident).sum());
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            stop_process_groups(&[group]);
+            (ended.success(), watch.memory.load(Ordering::SeqCst), most)
+        };
+        let (_, kills, most) = job(150_000_000);
+        assert!(
+            most > 250_000_000,
+            "they were never all there: {most} bytes"
+        );
+        assert_eq!(kills, 0, "stopped for what they share");
+        let (passed, kills, _) = job(20_000_000);
+        assert!(!passed && kills > 0, "not held to 20 MB");
+    }
 
     #[test]
     fn sizes_and_reports() {

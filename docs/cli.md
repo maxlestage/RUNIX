@@ -120,13 +120,19 @@ runix scripts --fail-on medium --json
 runix plugin list
 runix plugin list --json
 runix plugin check .runix/plugins/greet
+runix plugin push .runix/plugins/greet --server http://127.0.0.1:7878
+runix plugin available --server http://127.0.0.1:7878
+runix plugin add greet@1.2 --server http://127.0.0.1:7878
 ```
 
 `runix plugin list` shows the plugins a job run here would find, in the order they are
 looked for: those of the project (`.runix/plugins`), then those of this machine (the
 folders of `RUNIX_PLUGIN_PATH`), each with its version, its folder and its inputs, and
 those whose manifest is wrong (exit code 1). `runix plugin check DIR` checks the
-manifest of a plugin (see [workflows](workflow.md#plugins)).
+manifest of a plugin (see [workflows](workflow.md#plugins)). `runix plugin push DIR` puts
+a plugin on a server, `runix plugin available` lists those a server has, and `runix plugin
+add NAME@VERSION` puts one in the project (see [sharing a
+plugin](workflow.md#sharing-a-plugin)).
 
 `runix sbom` writes the software bill of materials of the project, from the lockfiles at
 its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,

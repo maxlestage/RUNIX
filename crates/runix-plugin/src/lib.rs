@@ -24,6 +24,8 @@
 //! inputs as `RUNIX_INPUT_NAME` and its own folder as `RUNIX_PLUGIN_DIR`. An input it
 //! does not declare, or a required one not given, fails the step before it runs.
 
+pub mod archive;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 
