@@ -51,7 +51,10 @@ for the same key. The key is written in PostgreSQL before the request is done: w
 cannot be, nothing is done (503 with `Retry-After`). A server stopped in the middle of
 a request does not know, once started again, whether it was done: the same key gets 409,
 which says so, and it is for the caller to look before sending it again with a new key
-(so does the key of an answer larger than 1 MiB, which is not kept). An answer given
+(so does the key of an answer larger than 1 MiB, which is not kept). But for a pipeline
+submitted or replayed: the key is written with it, all or nothing, so the server knows.
+The pipeline is there, and the same key gets the answer that was lost; or it is not, and
+the request is done. An answer given
 again is in the audit trail as `ACTION.replayed` (`pipeline.create.replayed`), on the
 same object. A simulation and an explanation change nothing: they are done again, and
 nothing of them is kept.

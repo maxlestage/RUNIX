@@ -142,6 +142,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         proposal: None,
         untold_status: false,
         untold_comment: false,
+        asked: Some(("ci".into(), "key-1".into())),
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
@@ -327,6 +328,7 @@ async fn a_backup_of_an_earlier_version_is_restored() {
         proposal: None,
         untold_status: false,
         untold_comment: false,
+        asked: None,
     };
     from.add_pipeline(&pipeline, &[job(JobState::Queued)])
         .await
@@ -353,6 +355,8 @@ async fn a_backup_of_an_earlier_version_is_restored() {
         "proposal",
         "untold_status",
         "untold_comment",
+        "asked_by",
+        "asked_key",
     ] {
         assert!(row.as_object_mut().unwrap().remove(later).is_some());
     }
@@ -1093,6 +1097,7 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         proposal: None,
         untold_status: false,
         untold_comment: false,
+        asked: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued)])
         .await
@@ -1283,6 +1288,7 @@ async fn pipelines_read_some_at_a_time_are_all_there_in_order() {
             proposal: None,
             untold_status: false,
             untold_comment: false,
+            asked: None,
         };
         let row = JobRow {
             agent: Some(format!("machine-{id}")),

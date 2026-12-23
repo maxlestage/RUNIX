@@ -9,7 +9,9 @@
 //!
 //! The key is kept before the request is done, its answer after. A server stopped in
 //! between does not know, started again, how far the request went: it says so (409) to
-//! whoever sends it again, rather than do it a second time.
+//! whoever sends it again, rather than do it a second time. But for a pipeline: the key is
+//! written with it, all or nothing ([`Asked`]). It is there, and the answer is known; or it
+//! is not, and the request is done.
 //!
 //! Where an answer holds a secret (a new token, the code of an invitation) or a request
 //! does (a secret set), the server keeps neither, and refuses the key there.
@@ -72,7 +74,39 @@ impl Kept {
     }
 }
 
-type Name = (String, String);
+/// Of a caller, a key.
+pub(crate) type Name = (String, String);
+
+/// The key of a request, for what it makes to be kept with it.
+#[derive(Clone)]
+pub(crate) struct Asked(pub(crate) Arc<Name>);
+
+/// What a route answers once it made a pipeline, when that is all it does.
+fn makes_a_pipeline(method: &Method, route: &str) -> Option<StatusCode> {
+    match route {
+        protocol::PIPELINES if method == Method::POST => Some(StatusCode::OK),
+        "/api/v1/pipelines/{pipeline}/replay" => Some(StatusCode::CREATED),
+        _ => None,
+    }
+}
+
+/// The answer to the request that made a pipeline, were it lost with the server that made
+/// it.
+async fn made(server: &Shared, name: &Name, status: StatusCode) -> Option<Answer> {
+    let inner = server.inner.lock().await;
+    let mut newest = inner.pipelines.iter().rev();
+    let made = newest.find(|p| p.asked.as_deref() == Some(name))?;
+    let body = serde_json::to_vec(&protocol::Submitted {
+        pipeline: made.id,
+        jobs: made.jobs.len(),
+    });
+    Some(Answer {
+        status: status.as_u16(),
+        content_type: "application/json".into(),
+        body: body.ok()?.into(),
+        object: Some(format!("pipeline {}", made.id)),
+    })
+}
 
 /// What is kept of one caller.
 #[derive(Default)]
@@ -337,8 +371,15 @@ pub(crate) async fn replay(State(server): State<Shared>, request: Request, next:
     hash.update(b"\n");
     hash.update(&body);
     let digest: [u8; 32] = hash.finalize().into();
-    let request = Request::from_parts(parts, Body::from(body));
-    once(server, (caller, key), digest, request, next).await
+    let name = (caller, key);
+    let mut request = Request::from_parts(parts, Body::from(body));
+    let pipeline = makes_a_pipeline(&method, &route);
+    if pipeline.is_some() {
+        request
+            .extensions_mut()
+            .insert(Asked(Arc::new(name.clone())));
+    }
+    once(server, name, digest, pipeline, request, next).await
 }
 
 /// The answer kept of a request, or the request done and its answer kept.
@@ -346,6 +387,7 @@ async fn once(
     server: Shared,
     name: Name,
     digest: [u8; 32],
+    pipeline: Option<StatusCode>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -373,6 +415,19 @@ async fn once(
             ..
         }) => return again(&answer),
         // Nobody does it now (it would have the turn): stopped or failed on the way.
+        Some(_) if let Some(status) = pipeline => {
+            if let Some(answer) = made(&server, &name, status).await {
+                let response = again(&answer);
+                let kept = Kept {
+                    request: digest,
+                    answer: Some(answer),
+                    at: now(),
+                };
+                let _ = keep(&server, &name, Some(kept)).await;
+                return response;
+            }
+            // It made none: it is done now.
+        }
         Some(_) => {
             return refuse(
                 StatusCode::CONFLICT,

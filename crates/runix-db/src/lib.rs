@@ -123,6 +123,8 @@ pub struct PipelineRow {
     /// The forge has not taken yet the status of its end, nor its comment.
     pub untold_status: bool,
     pub untold_comment: bool,
+    /// Whose request made it, and the `Idempotency-Key` it had, if any.
+    pub asked: Option<(String, String)>,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -561,8 +563,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild, proposal, untold_status, untold_comment)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild, proposal, untold_status, untold_comment, asked_by, asked_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -586,6 +588,8 @@ impl Db {
         .bind(pipeline.proposal.as_ref().map(Json))
         .bind(pipeline.untold_status)
         .bind(pipeline.untold_comment)
+        .bind(pipeline.asked.as_ref().map(|(by, _)| by))
+        .bind(pipeline.asked.as_ref().map(|(_, key)| key))
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -1919,7 +1923,7 @@ impl Db {
     /// The pipelines `from` to `to`.
     async fn pipelines_between(&self, from: i64, to: i64) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild, proposal, untold_status, untold_comment FROM pipelines WHERE id BETWEEN $1 AND $2 ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild, proposal, untold_status, untold_comment, asked_by, asked_key FROM pipelines WHERE id BETWEEN $1 AND $2 ORDER BY id",
         )
         .bind(from)
         .bind(to)
@@ -1958,6 +1962,9 @@ impl Db {
                 proposal: row.try_get("proposal")?,
                 untold_status: row.try_get("untold_status")?,
                 untold_comment: row.try_get("untold_comment")?,
+                asked: row
+                    .try_get::<Option<String>, _>("asked_by")?
+                    .zip(row.try_get("asked_key")?),
                 rebuild: row
                     .try_get::<Option<serde_json::Value>, _>("rebuild")?
                     .map(|v| decode("rebuild", v))

@@ -968,6 +968,8 @@ struct Pipeline {
     proven_saved: bool,
     /// What the forge has not taken yet of its end.
     untold: forge::Untold,
+    /// The request that made it, when it had an `Idempotency-Key`.
+    asked: Option<Arc<idempotency::Name>>,
 }
 
 /// What the comment of a pull request says of it, as the database keeps it.
@@ -1003,6 +1005,8 @@ pub(crate) struct Origin {
     pub(crate) fallback: Option<String>,
     /// What its pull request changes, when Git could tell.
     pub(crate) changes: Option<crate::changes::Changes>,
+    /// The request it is made for, when it has an `Idempotency-Key`.
+    pub(crate) asked: Option<Arc<idempotency::Name>>,
 }
 
 impl Pipeline {
@@ -1035,6 +1039,7 @@ impl Pipeline {
             proposal: self.proposal_row(),
             untold_status: self.untold.status(),
             untold_comment: self.untold.comment(),
+            asked: self.asked.as_deref().cloned(),
             id: self.id,
             source: self.source.clone(),
             branch: self.branch.clone(),
@@ -1584,6 +1589,7 @@ async fn open_with(
                     stored.pipeline.untold_status,
                     stored.pipeline.untold_comment,
                 ),
+                asked: stored.pipeline.asked.map(Arc::new),
                 fork: stored.pipeline.fork,
                 status_url: stored.pipeline.status_url,
                 comments_url: stored.pipeline.comments_url,
@@ -4638,6 +4644,7 @@ impl Learnt {
 async fn submit(
     State(server): State<Shared>,
     headers: HeaderMap,
+    with_key: Option<axum::Extension<idempotency::Asked>>,
     Json(request): Json<Submit>,
 ) -> Response {
     let who = match access::caller(&server, &headers)
@@ -4684,6 +4691,7 @@ async fn submit(
             request.workflow.as_bytes(),
         )),
         proven: Some(proven),
+        asked: with_key.map(|k| k.0.0),
         ..Origin::default()
     };
     let (id, count) = server
@@ -4817,6 +4825,7 @@ impl Inner {
             sealed: false,
             proven_saved: false,
             untold: Default::default(),
+            asked: origin.asked.clone(),
         };
         for planned in &mut Arc::make_mut(&mut pipeline.plan).jobs {
             if let Some(folders) = &mut planned.folders {

@@ -382,6 +382,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         sealed: false,
         proven_saved: false,
         untold: Default::default(),
+        asked: None,
     }
 }
 
@@ -393,6 +394,7 @@ pub(crate) async fn start(
     id: u64,
     asked: &Replaying,
     who: &runix_auth::Identity,
+    with_key: Option<crate::idempotency::Asked>,
 ) -> Result<(u64, usize), crate::Refusal> {
     let approve_forks = server.rules().approve_forks;
     let mut inner = server.inner.lock().await;
@@ -458,6 +460,7 @@ pub(crate) async fn start(
     settle(&mut pipeline);
     let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
     pipeline.id = new;
+    pipeline.asked = with_key.map(|k| k.0);
     let count = pipeline.jobs.len();
     inner.keep(pipeline);
     inner.explain();
@@ -470,6 +473,7 @@ pub(crate) async fn replay(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<u64>,
+    with_key: Option<axum::Extension<crate::idempotency::Asked>>,
     body: axum::body::Bytes,
 ) -> Response {
     let who = match crate::access::caller(&server, &headers) {
@@ -485,7 +489,7 @@ pub(crate) async fn replay(
             Err(e) => return refuse(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         }
     };
-    match start(&server, id, &asked, &who).await {
+    match start(&server, id, &asked, &who, with_key.map(|k| k.0)).await {
         Ok((pipeline, jobs)) => {
             (StatusCode::CREATED, Json(Submitted { pipeline, jobs })).into_response()
         }
