@@ -5,7 +5,7 @@
 //! token of the forge (`--forge-token`, or `RUNIX_FORGE_TOKEN`) allowed to set commit
 //! statuses.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runix_executor::Outcome;
 
@@ -146,30 +146,37 @@ impl News {
     }
 }
 
-/// What became of what was told of the end of a pipeline.
+/// What something tells the forge of.
+#[derive(Clone, Copy)]
+enum Subject {
+    /// The end of a pipeline: its comment, or its status.
+    Pipeline {
+        id: u64,
+        /// Which of its ends: a job tried again makes another.
+        end: u32,
+        comment: bool,
+    },
+    /// What became of a preview, by its deployment.
+    Preview(u64),
+}
+
+/// What became of what was told.
 pub(crate) struct Told {
-    pipeline: u64,
-    /// Which of its ends: a job tried again makes another.
-    end: u32,
-    comment: bool,
+    subject: Subject,
     /// Taken, or refused for good; otherwise the forge was down all along.
     settled: bool,
 }
 
-/// The end of a pipeline something tells, and where what becomes of it is said.
+/// What something tells of, and where what becomes of it is said.
 struct About {
-    pipeline: u64,
-    end: u32,
-    comment: bool,
+    subject: Subject,
     news: News,
 }
 
 impl About {
     fn became(self, settled: bool) {
         self.news.tell(Told {
-            pipeline: self.pipeline,
-            end: self.end,
-            comment: self.comment,
+            subject: self.subject,
             settled,
         });
     }
@@ -246,6 +253,58 @@ impl Untold {
     fn due(&self) -> bool {
         (self.status == Part::Due || self.comment == Part::Due)
             && self.at.is_none_or(|at| at.elapsed() >= PATIENCE)
+    }
+}
+
+/// What the database keeps [`Previews`] under.
+pub(crate) const PREVIEWS: &str = "previews_untold";
+
+/// The previews whose pull requests the forge has not taken the comment of yet, by
+/// deployment. Kept in the database, as [`Untold`].
+#[derive(Debug, Default)]
+pub(crate) struct Previews {
+    owed: std::collections::BTreeMap<u64, (Part, Option<std::time::Instant>)>,
+    /// What the database has.
+    kept: Vec<u64>,
+}
+
+impl Previews {
+    /// As the database has them.
+    pub(crate) fn kept(ids: Vec<u64>) -> Previews {
+        Previews {
+            owed: ids.iter().map(|id| (*id, (Part::Due, None))).collect(),
+            kept: ids,
+        }
+    }
+
+    pub(crate) fn owe(&mut self, id: u64) {
+        self.owed.insert(id, (Part::Due, None));
+    }
+
+    /// Those the database does not know as they are.
+    pub(crate) fn unsaved(&self) -> Option<Vec<u64>> {
+        (!self.owed.keys().eq(&self.kept)).then(|| self.owed.keys().copied().collect())
+    }
+
+    pub(crate) fn saved(&mut self, ids: Vec<u64>) {
+        self.kept = ids;
+    }
+
+    /// Those never told yet.
+    pub(crate) fn news(&self) -> Vec<u64> {
+        let owed = self.owed.iter();
+        owed.filter(|(_, (part, at))| *part == Part::Due && at.is_none())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Those to tell now.
+    fn due(&self) -> Vec<u64> {
+        let due = |(part, at): &(Part, Option<std::time::Instant>)| {
+            *part == Part::Due && at.is_none_or(|at| at.elapsed() >= PATIENCE)
+        };
+        let owed = self.owed.iter();
+        owed.filter(|(_, o)| due(o)).map(|(id, _)| *id).collect()
     }
 }
 
@@ -437,13 +496,26 @@ fn settle(about: Option<About>, taken: &Result<(), Refused>) {
 /// What the forges answered since.
 pub(crate) fn heed(server: &crate::Server, inner: &mut crate::Inner) {
     for told in server.told.take() {
-        let Some(p) = inner.pipelines.iter_mut().find(|p| p.id == told.pipeline) else {
+        let (id, end, comment) = match told.subject {
+            Subject::Pipeline { id, end, comment } => (id, end, comment),
+            Subject::Preview(id) if told.settled => {
+                inner.previews.owed.remove(&id);
+                continue;
+            }
+            Subject::Preview(id) => {
+                if let Some((part, _)) = inner.previews.owed.get_mut(&id) {
+                    *part = Part::Due;
+                }
+                continue;
+            }
+        };
+        let Some(p) = inner.pipelines.iter_mut().find(|p| p.id == id) else {
             continue;
         };
-        if p.untold.end != told.end {
+        if p.untold.end != end {
             continue;
         }
-        let part = if told.comment {
+        let part = if comment {
             &mut p.untold.comment
         } else {
             &mut p.untold.status
@@ -473,9 +545,11 @@ pub(crate) fn tell(server: &crate::Server, inner: &mut crate::Inner, id: u64) {
     };
     let about = |comment| {
         Some(About {
-            pipeline: id,
-            end: p.untold.end,
-            comment,
+            subject: Subject::Pipeline {
+                id,
+                end: p.untold.end,
+                comment,
+            },
             news: server.told.clone(),
         })
     };
@@ -516,6 +590,47 @@ pub(crate) fn tell(server: &crate::Server, inner: &mut crate::Inner, id: u64) {
     let untold = &mut inner.pipelines[at].untold;
     (untold.status, untold.comment) = (status, comment);
     untold.at = Some(std::time::Instant::now());
+}
+
+/// Tells a pull request what became of its preview, by the deployment that ended. Not in
+/// the place of one that ended after it for the same preview, whose comment is the same.
+pub(crate) fn tell_preview(server: &crate::Server, inner: &mut crate::Inner, id: u64) {
+    let forge = &server.config.forge;
+    let oldest = SystemTime::now()
+        .checked_sub(TOLD_WITHIN)
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let ended = |id: u64| {
+        let at = inner.deployments.iter().position(|d| d.id == id)?;
+        let d = &inner.deployments[at];
+        let (url, token) = (d.comments_url.as_ref()?, forge.token.as_ref()?);
+        let same = |o: &runix_deploy::Deployment| {
+            o.finished_at.is_some()
+                && o.environment == d.environment
+                && o.comments_url.as_ref() == Some(url)
+        };
+        // One that runs, as it did when the server was killed, is told once it ends.
+        let told = d.finished_at.is_some_and(|at| at >= oldest)
+            && !inner.deployments[at + 1..].iter().any(same);
+        told.then(|| (url.clone(), token.clone(), d))
+    };
+    let Some((url, token, d)) = ended(id) else {
+        inner.previews.owed.remove(&id);
+        return;
+    };
+    queue(Outgoing::Comment {
+        url,
+        token,
+        marker: marker(&format!("preview:{}", d.environment)),
+        body: crate::deploys::preview_comment(forge, d),
+        then: None,
+        about: Some(About {
+            subject: Subject::Preview(id),
+            news: server.told.clone(),
+        }),
+    });
+    let now = std::time::Instant::now();
+    inner.previews.owed.insert(id, (Part::Out, Some(now)));
 }
 
 /// How often what the forges have not taken is looked at, whatever they answer.
@@ -565,10 +680,14 @@ async fn again(server: &crate::Server) {
             p.untold.forget();
         }
     }
-    if inner
-        .pipelines
-        .iter()
-        .any(|p| p.stored && p.untold.unsaved())
+    for id in inner.previews.due() {
+        tell_preview(server, &mut inner, id);
+    }
+    if inner.previews.unsaved().is_some()
+        || inner
+            .pipelines
+            .iter()
+            .any(|p| p.stored && p.untold.unsaved())
     {
         server.persist_quietly(&mut inner).await;
     }
@@ -583,21 +702,6 @@ pub(crate) fn send(forge: &Forge, url: &str, status: Status) {
         url: url.to_owned(),
         token,
         status,
-        about: None,
-    });
-}
-
-/// A comment on a pull request, after those made before it; a failure is only said.
-pub(crate) fn comment(forge: &Forge, url: &str, pipeline: &str, body: String) {
-    let Some(token) = forge.token.clone() else {
-        return;
-    };
-    queue(Outgoing::Comment {
-        url: url.to_owned(),
-        token,
-        marker: marker(pipeline),
-        body,
-        then: None,
         about: None,
     });
 }

@@ -273,6 +273,16 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         assert_eq!(kept.attested.as_ref(), signed);
     }
 
+    // What the server remembers, replaced under its name.
+    for value in [serde_json::json!([1]), serde_json::json!({ "a": 2 })] {
+        db.save_state("noticed", &value).await.unwrap();
+        let states = db.states().await.unwrap();
+        assert_eq!(
+            states.into_iter().collect::<Vec<_>>(),
+            [("noticed".to_owned(), value)]
+        );
+    }
+
     // What the forge has not taken of its end, then has.
     for (status, comment) in [(true, true), (false, true), (false, false)] {
         db.set_untold(pipeline.id, status, comment).await.unwrap();

@@ -58,11 +58,11 @@ pub mod alerts;
 mod deliver;
 mod hook;
 
-pub use deliver::{Counts, Notifier};
+pub use deliver::{Counts, Notifier, Waiting};
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// What happened.
@@ -78,6 +78,65 @@ pub struct Notification {
     pub pipeline: Option<String>,
     pub branch: Option<String>,
     pub environment: Option<String>,
+}
+
+/// A [`Notification`], as it is kept.
+#[derive(Serialize, Deserialize)]
+struct Written {
+    event: String,
+    title: String,
+    text: String,
+    link: Option<String>,
+    pipeline: Option<String>,
+    branch: Option<String>,
+    environment: Option<String>,
+}
+
+impl From<Notification> for Written {
+    fn from(n: Notification) -> Written {
+        Written {
+            event: n.event.to_owned(),
+            title: n.title,
+            text: n.text,
+            link: n.link,
+            pipeline: n.pipeline,
+            branch: n.branch,
+            environment: n.environment,
+        }
+    }
+}
+
+impl Serialize for Notification {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        Written::from(self.clone()).serialize(to)
+    }
+}
+
+impl<'de> Deserialize<'de> for Notification {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Notification, D::Error> {
+        Notification::try_from(Written::deserialize(from)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TryFrom<Written> for Notification {
+    type Error = String;
+
+    fn try_from(n: Written) -> Result<Notification, String> {
+        let event = EVENTS
+            .into_iter()
+            .chain(["digest"])
+            .find(|e| *e == n.event)
+            .ok_or_else(|| format!("no event `{}`", n.event))?;
+        Ok(Notification {
+            event,
+            title: n.title,
+            text: n.text,
+            link: n.link,
+            pipeline: n.pipeline,
+            branch: n.branch,
+            environment: n.environment,
+        })
+    }
 }
 
 /// The events a channel gets when it does not say.
@@ -218,6 +277,25 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// What tells it from the others from one start of the server to the next, whatever
+    /// its place in the file: the hash of where it writes (an address may be a secret).
+    fn key(&self) -> String {
+        let place = json!([
+            self.kind.name(),
+            self.url,
+            self.room,
+            self.to,
+            self.plugin,
+            self.digest,
+            self.events,
+            self.pipelines,
+            self.branches,
+            self.environments,
+        ]);
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(place.to_string());
+        hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
     /// How often its digest goes, when it has one.
     pub fn digest_every(&self) -> Option<Duration> {
         match self.digest.as_deref() {

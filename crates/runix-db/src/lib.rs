@@ -739,6 +739,31 @@ impl Db {
         Ok(())
     }
 
+    /// What the server remembers under `name`, in place of what it did.
+    pub async fn save_state(&self, name: &str, value: &serde_json::Value) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO server_state (name, value) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        )
+        .bind(name)
+        .bind(Json(value))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// What the server remembers, by name.
+    pub async fn states(
+        &self,
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, Error> {
+        sqlx::query("SELECT name, value FROM server_state")
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|row| Ok((row.try_get("name")?, row.try_get("value")?)))
+            .collect()
+    }
+
     /// What the forge has not taken yet of the end of a pipeline: its status, its comment.
     pub async fn set_untold(
         &self,

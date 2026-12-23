@@ -1,5 +1,6 @@
-//! The end of a pipeline reaches the forge whatever happens: the binary, on PostgreSQL,
-//! killed (SIGKILL) while the forge is down, tells it once it runs again, and once only.
+//! The end of a pipeline reaches the forge and the channels whatever happens: the binary,
+//! on PostgreSQL, killed (SIGKILL) while they are down, tells them once it runs again, and
+//! once only. A weekly digest keeps its day.
 
 #![cfg(unix)]
 
@@ -49,11 +50,22 @@ struct Forge {
     statuses: Arc<Mutex<Vec<Value>>>,
     /// The comments written, one after the other: a comment changed is there again.
     comments: Arc<Mutex<Vec<String>>>,
+    /// What the channel got: its `webhook-id` and its title.
+    told: Arc<Mutex<Vec<(String, String)>>>,
+    /// The ids of what the channel was sent while it was down.
+    missed: Arc<Mutex<Vec<String>>>,
+}
+
+fn id(headers: &axum::http::HeaderMap) -> Option<String> {
+    Some(headers.get("webhook-id")?.to_str().ok()?.to_owned())
 }
 
 async fn may_be_down(State(forge): State<Forge>, request: Request, next: Next) -> Response {
     if forge.down.load(Ordering::SeqCst) {
-        forge.refused.fetch_add(1, Ordering::SeqCst);
+        match id(request.headers()) {
+            Some(id) => forge.missed.lock().unwrap().push(id),
+            None => _ = forge.refused.fetch_add(1, Ordering::SeqCst),
+        }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     next.run(request).await
@@ -79,9 +91,22 @@ fn forge() -> (String, Forge) {
         .route(
             "/repos/acme/app/issues/1/comments",
             get(|State(f): State<Forge>| async move {
-                let last = f.comments.lock().unwrap().last().cloned();
-                let list = last.map(|body| json!({ "id": 100, "body": body }));
-                Json(Value::Array(list.into_iter().collect()))
+                // The last text of each, told by its first line.
+                let mut list: Vec<String> = Vec::new();
+                for body in f.comments.lock().unwrap().iter() {
+                    match list
+                        .iter_mut()
+                        .find(|b| b.lines().next() == body.lines().next())
+                    {
+                        Some(before) => before.clone_from(body),
+                        None => list.push(body.clone()),
+                    }
+                }
+                let list = list.iter().enumerate();
+                Json::<Vec<Value>>(
+                    list.map(|(n, body)| json!({ "id": 100 + n, "body": body }))
+                        .collect(),
+                )
             })
             .post(
                 move |State(f): State<Forge>, Json(body): Json<Value>| async move {
@@ -90,10 +115,21 @@ fn forge() -> (String, Forge) {
             ),
         )
         .route(
-            "/repos/acme/app/issues/comments/100",
+            "/repos/acme/app/issues/comments/{id}",
             axum::routing::patch(
                 move |State(f): State<Forge>, Json(body): Json<Value>| async move {
                     keep(&f.comments, &body)
+                },
+            ),
+        )
+        .route(
+            "/channel",
+            post(
+                |State(f): State<Forge>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let title = body["title"].as_str().unwrap().to_owned();
+                    f.told.lock().unwrap().push((id(&headers).unwrap(), title));
                 },
             ),
         )
@@ -116,11 +152,13 @@ fn forge() -> (String, Forge) {
 }
 
 /// The server on `listen`, on the database, answering.
-fn serve(listen: &str, database: &str, data: &Path) -> Child {
+fn serve(listen: &str, database: &str, dir: &Path) -> Child {
     let server = Child(
         Command::new(env!("CARGO_BIN_EXE_runix"))
             .args(["server", "--listen", listen, "--data"])
-            .arg(data)
+            .arg(dir.join("data"))
+            .arg("--notify")
+            .arg(dir.join("notify.yml"))
             .env("RUNIX_TOKEN", TOKEN)
             .env("RUNIX_DATABASE_URL", database)
             .env("RUNIX_WEBHOOK_SECRET", HOOK)
@@ -162,22 +200,33 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-#[test]
-fn a_forge_down_when_the_server_is_killed_is_told_later_and_once() {
+/// A forge with a pull request that adds a file to `main`, and a database.
+struct World {
+    // Stopped, then removed.
+    postgres: runix_db::scratch::Postgres,
+    folder: Folder,
+    forge: Forge,
+    address: String,
+    listen: String,
+    server: String,
+    app: std::path::PathBuf,
+    sha: String,
+}
+
+fn world(name: &str) -> Option<World> {
     let postgres = match runix_db::scratch::Postgres::start() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("skipped: no PostgreSQL in Docker here ({e})");
-            return;
+            return None;
         }
     };
-    let dir = std::env::temp_dir().join(format!("runix-untold-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("runix-untold-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let folder = Folder(dir);
     let dir = &folder.0;
 
-    // A pull request that adds a file to `main`.
     let app = dir.join("app");
     std::fs::create_dir_all(app.join(".runix")).unwrap();
     let os = std::env::consts::OS;
@@ -205,77 +254,132 @@ fn a_forge_down_when_the_server_is_killed_is_told_later_and_once() {
         .port();
     let listen = format!("127.0.0.1:{port}");
     let server = format!("http://{listen}");
-    let data = dir.join("data");
-    let first = serve(&listen, &postgres.url, &data);
-    let repository = json!({
-        "clone_url": app.display().to_string(),
-        "full_name": "acme/app",
-        "statuses_url": format!("{address}/repos/acme/app/statuses/{{sha}}"),
-    });
-    let body = serde_json::to_vec(&json!({
-        "action": "opened",
-        "number": 1,
-        "pull_request": {
+    Some(World {
+        postgres,
+        folder,
+        forge,
+        address,
+        listen,
+        server,
+        app,
+        sha,
+    })
+}
+
+impl World {
+    fn dir(&self) -> &Path {
+        &self.folder.0
+    }
+
+    fn serve(&self) -> Child {
+        serve(&self.listen, &self.postgres.url, self.dir())
+    }
+
+    /// The forge says the pull request was opened.
+    fn opened(&self) {
+        let (address, app, sha, server) = (&self.address, &self.app, &self.sha, &self.server);
+        let repository = json!({
+            "clone_url": app.display().to_string(),
+            "full_name": "acme/app",
+            "statuses_url": format!("{address}/repos/acme/app/statuses/{{sha}}"),
+        });
+        let body = serde_json::to_vec(&json!({
+            "action": "opened",
             "number": 1,
-            "comments_url": format!("{address}/repos/acme/app/issues/1/comments"),
-            "head": { "ref": "feature", "sha": sha, "repo": repository },
-            "base": { "ref": "main", "sha": "0", "repo": repository },
-        },
-        "repository": repository,
-    }))
-    .unwrap();
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(HOOK.as_bytes()).unwrap();
-    mac.update(&body);
-    let signature: String = mac
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let answer = ureq::post(format!("{server}/api/v1/hooks/git"))
-        .header("X-GitHub-Event", "pull_request")
-        .header("X-Hub-Signature-256", format!("sha256={signature}"))
-        .header("Content-Type", "application/json")
-        .send(&body[..])
+            "pull_request": {
+                "number": 1,
+                "comments_url": format!("{address}/repos/acme/app/issues/1/comments"),
+                "head": { "ref": "feature", "sha": sha, "repo": repository },
+                "base": { "ref": "main", "sha": "0", "repo": repository },
+            },
+            "repository": repository,
+        }))
         .unwrap();
-    assert_eq!(answer.status(), 201);
-    let states = || -> Vec<String> {
-        let statuses = forge.statuses.lock().unwrap();
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(HOOK.as_bytes()).unwrap();
+        mac.update(&body);
+        let signature: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let answer = ureq::post(format!("{server}/api/v1/hooks/git"))
+            .header("X-GitHub-Event", "pull_request")
+            .header("X-Hub-Signature-256", format!("sha256={signature}"))
+            .header("Content-Type", "application/json")
+            .send(&body[..])
+            .unwrap();
+        assert_eq!(answer.status(), 201);
+    }
+
+    fn agent(&self) -> Child {
+        Child(
+            Command::new(env!("CARGO_BIN_EXE_runix"))
+                .args(["agent", "run", "--server", &self.server, "--work"])
+                .arg(self.dir().join("work"))
+                .env("RUNIX_TOKEN", TOKEN)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// The states the commit was told.
+    fn states(&self) -> Vec<String> {
+        let statuses = self.forge.statuses.lock().unwrap();
         let state = |s: &Value| s["state"].as_str().unwrap().to_owned();
         statuses.iter().map(state).collect()
+    }
+}
+
+#[test]
+fn who_is_down_when_the_server_is_killed_is_told_later_and_once() {
+    let Some(world) = world("end") else {
+        return;
     };
+    let (forge, postgres, server) = (&world.forge, &world.postgres, &world.server);
+    let (dir, address) = (world.dir(), &world.address);
+    let states = || world.states();
+    std::fs::write(
+        dir.join("notify.yml"),
+        format!(
+            "stuck_after: 2s\nchannels:\n  - kind: webhook\n    url: {address}/channel\n    events: [passed]\n  - kind: webhook\n    url: {address}/channel\n    digest: weekly\n"
+        ),
+    )
+    .unwrap();
+    let first = world.serve();
+    world.opened();
     until("the forge was never told of it", || {
         (states() == ["pending"]).then_some(())
     });
 
     // The forge goes down, then the pipeline ends.
     forge.down.store(true, Ordering::SeqCst);
-    let _agent = Child(
-        Command::new(env!("CARGO_BIN_EXE_runix"))
-            .args(["agent", "run", "--server", &server, "--work"])
-            .arg(dir.join("work"))
-            .env("RUNIX_TOKEN", TOKEN)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    // Its status and its comment, each on its own way.
+    let _agent = world.agent();
+    // Its status, its comment and its notification, each on its own way.
     until("the pipeline never ended", || {
-        (forge.refused.load(Ordering::SeqCst) >= 3).then_some(())
+        let missed = !forge.missed.lock().unwrap().is_empty();
+        (missed && forge.refused.load(Ordering::SeqCst) >= 3).then_some(())
     });
     drop(first);
     forge.down.store(false, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(states(), ["pending"]);
     assert!(forge.comments.lock().unwrap().is_empty());
+    assert!(forge.told.lock().unwrap().is_empty());
 
-    // Started again, it tells both, the comment as it would have been.
-    let second = serve(&listen, &postgres.url, &data);
+    // Started again, it tells all, the comment as it would have been, the notification as
+    // the one already tried.
+    let second = world.serve();
     until("the forge was not told of the end", || {
-        (states().len() == 2 && !forge.comments.lock().unwrap().is_empty()).then_some(())
+        let told = !forge.told.lock().unwrap().is_empty();
+        (told && states().len() == 2 && !forge.comments.lock().unwrap().is_empty()).then_some(())
     });
+    let missed = forge.missed.lock().unwrap()[0].clone();
+    let passed = (missed, "app #1 passed".to_owned());
+    assert_eq!(*forge.told.lock().unwrap(), std::slice::from_ref(&passed));
     assert_eq!(states(), ["pending", "success"]);
     let comment = forge.comments.lock().unwrap()[0].clone();
     for said in [
@@ -286,11 +390,93 @@ fn a_forge_down_when_the_server_is_killed_is_told_later_and_once() {
         assert!(comment.contains(said), "{said}: {comment}");
     }
 
-    // And never again.
-    std::thread::sleep(Duration::from_secs(1));
-    drop(second);
-    let _third = serve(&listen, &postgres.url, &data);
+    // And never again. A week later, whatever starts in between, the digest goes.
     std::thread::sleep(Duration::from_secs(2));
+    drop(second);
+    postgres
+        .psql(
+            "UPDATE server_state SET value = (SELECT jsonb_object_agg(key, value::bigint - 8 * 86400000::bigint) FROM jsonb_each_text(value)) WHERE name = 'digests'",
+        )
+        .unwrap();
+    let _third = world.serve();
+    until("the digest never went", || {
+        (forge.told.lock().unwrap().len() > 1).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let told = forge.told.lock().unwrap().clone();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0], passed);
+    assert_eq!(told[1].1, "RUNIX weekly digest");
+    // The page of the last events still has it.
+    let noticed: Value = ureq::get(format!("{server}/api/v1/notifications"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert!(noticed.to_string().contains("app #1 passed"), "{noticed}");
     assert_eq!(states(), ["pending", "success"]);
     assert_eq!(forge.comments.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_preview_made_while_the_forge_is_down_is_told_by_the_server_started_again() {
+    let Some(world) = world("preview") else {
+        return;
+    };
+    let forge = &world.forge;
+    std::fs::write(world.dir().join("notify.yml"), "channels: []\n").unwrap();
+    let first = world.serve();
+    let deployed = world.dir().join("deployed");
+    ureq::put(format!("{}/api/v1/environments/preview", world.server))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(json!({
+            "name": "preview", "strategy": "rolling", "instances": 1,
+            "runner": std::env::consts::OS,
+            "deploy": format!("cat new.txt > '{}'", deployed.display()),
+            "preview": { "url": "https://pr-{number}.example.org", "destroy": "true" },
+        }))
+        .unwrap();
+    world.opened();
+    until("the forge was never told of it", || {
+        (world.states() == ["pending"]).then_some(())
+    });
+
+    // The pipeline ends, then its preview, while the forge is down.
+    forge.down.store(true, Ordering::SeqCst);
+    let _agent = world.agent();
+    until("the preview was never deployed", || {
+        let previews: Value = ureq::get(format!("{}/api/v1/previews", world.server))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        (previews[0]["state"] == "succeeded").then_some(())
+    });
+    assert_eq!(std::fs::read_to_string(&deployed).unwrap(), "one\ntwo\n");
+    drop(first);
+    forge.down.store(false, Ordering::SeqCst);
+    assert!(forge.comments.lock().unwrap().is_empty());
+
+    // Started again, it tells both, each once.
+    let second = world.serve();
+    until("the pull request was not told", || {
+        (forge.comments.lock().unwrap().len() == 2).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    drop(second);
+    let _third = world.serve();
+    std::thread::sleep(Duration::from_secs(2));
+    let comments = forge.comments.lock().unwrap().clone();
+    assert_eq!(comments.len(), 2, "{comments:?}");
+    let said = format!(
+        "**Deployed**: https://pr-1.example.org at `{}`",
+        &world.sha[..12]
+    );
+    let ours: Vec<&String> = comments.iter().filter(|c| c.contains(&said)).collect();
+    assert_eq!(ours.len(), 1, "{comments:?}");
+    assert!(ours[0].starts_with("<!-- runix:preview:preview -->"));
 }
