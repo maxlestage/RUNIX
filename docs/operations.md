@@ -1909,6 +1909,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
 
 - Every client address has a budget of requests (`--rate-limit`, 200 per second by
   default, twice as many at once): beyond, 429 with `Retry-After`, which agents wait out.
+  An agent has a budget of its own, as large, once its secret was accepted: the machines
+  of an office or of a cloud often reach the server from one address.
 - An address whose authentications fail 20 times in a minute (`--auth-failures`) gets
   429 until the minute ends, wherever the credential was given: the `Authorization`
   header, `token=` in the address of a badge, the form to sign in, the registration of an

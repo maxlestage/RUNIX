@@ -876,8 +876,8 @@ enum Command {
         /// (by default http://LISTEN).
         #[arg(long)]
         advertise: Option<String>,
-        /// Requests per second one client address may make, on average (twice as many
-        /// at once); beyond, 429. 0: no limit.
+        /// Requests per second one client address, or one agent, may make, on average
+        /// (twice as many at once); beyond, 429. 0: no limit.
         #[arg(long, default_value_t = 200)]
         rate_limit: u32,
         /// Failed authentications in a minute after which an address is locked out

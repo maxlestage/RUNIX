@@ -91,6 +91,60 @@ fn an_address_that_asks_too_much_waits() {
     assert_eq!(get(&server, protocol::AGENTS, TOKEN).status(), 200);
 }
 
+fn heartbeat(server: &str, secret: &str) -> u16 {
+    http()
+        .post(format!("{server}{}", protocol::HEARTBEAT))
+        .header("Authorization", format!("Bearer {secret}"))
+        .send_json(serde_json::json!({ "running": [] }))
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// The machines of an office share its address: none is held back by the others, nor by
+/// who else asks from there.
+#[test]
+fn an_agent_that_proved_who_it_is_has_a_budget_of_its_own() {
+    let limits = runix_api::Limits {
+        per_second: 1,
+        burst: 8,
+        auth_failures: 0,
+    };
+    let server = start(move || runix_api::router(config("agents", limits)));
+    let secret = |name: &str| -> String {
+        let mut answer = http()
+            .post(format!("{server}{}", protocol::REGISTER))
+            .send_json(serde_json::json!({
+                "token": TOKEN, "name": name, "capacity": 1,
+                "profile": {
+                    "machine": {
+                        "name": name, "platform": "linux", "execution": "real",
+                        "architecture": "x86_64",
+                        "os_version": "", "cpus": 1, "memory": 1u64 << 30,
+                        "disk_free": 1u64 << 30,
+                    },
+                    "capabilities": [], "simulators": [], "pools": [],
+                },
+            }))
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+        let said: serde_json::Value = answer.body_mut().read_json().unwrap();
+        said["secret"].as_str().unwrap().to_owned()
+    };
+    let (one, two) = (secret("one"), secret("two"));
+    assert_eq!(heartbeat(&server, &one), 200);
+    assert_eq!(heartbeat(&server, &two), 200);
+    // The address asks all it may: a token, or a secret nobody has, is of no help.
+    while get(&server, protocol::AGENTS, TOKEN).status() != 429 {}
+    while heartbeat(&server, "of-nobody") != 429 {}
+    // Those that proved who they are go on, up to their own budget.
+    for _ in 0..8 {
+        assert_eq!(heartbeat(&server, &one), 200);
+    }
+    while heartbeat(&server, &one) != 429 {}
+    assert_eq!(heartbeat(&server, &two), 200);
+}
+
 #[test]
 fn failed_authentications_lock_the_address_out() {
     let limits = runix_api::Limits {
