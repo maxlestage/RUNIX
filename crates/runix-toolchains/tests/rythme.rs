@@ -39,6 +39,15 @@ struct Site {
     asked: Arc<Mutex<Vec<String>>>,
     /// Once this path is served, these files take the place of the others.
     then: Arc<Mutex<Option<(String, Files)>>>,
+    /// How it fails the next requests: an error 504, or an answer cut in its middle.
+    failing: Arc<Mutex<std::collections::VecDeque<Failing>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Failing {
+    No,
+    Gateway,
+    Cut,
 }
 
 /// The name of the archive for this machine.
@@ -126,12 +135,22 @@ impl Site {
         }
         drop(then);
         self.asked.lock().unwrap().push(path);
+        let failing = self.failing.lock().unwrap().pop_front();
+        let (status, sent) = match failing.unwrap_or(Failing::No) {
+            Failing::No => (status, &body[..]),
+            Failing::Gateway => ("504 Gateway Time-out", &body[..0]),
+            Failing::Cut => (status, &body[..body.len() / 2]),
+        };
+        let length = if status.starts_with("504") {
+            0
+        } else {
+            body.len()
+        };
         let _ = write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
+            "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
         );
-        let _ = stream.write_all(&body);
+        let _ = stream.write_all(sent);
         // Read to its end: the answer is not cut.
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let _ = reader.read_to_end(&mut Vec::new());
@@ -315,6 +334,34 @@ fn what_is_not_published_or_not_what_it_should_be_is_not_installed() {
         e.contains("says it is Rythme 4.0.0, and ") && e.contains(" is another program"),
         "{e}"
     );
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_site_that_fails_is_asked_again_unless_what_is_kept_will_do() {
+    let site = Site::default();
+    site.publish(&["v4.0.0", "latest"], &release("4.0.0", ""));
+    let releases = site.serve();
+    let home = temp("failing");
+    let get = |wanted: &str| ensure_rythme_from(&releases, &home, wanted);
+    let failing = |how: &[Failing]| *site.failing.lock().unwrap() = how.iter().copied().collect();
+    let asked = || std::mem::take(&mut *site.asked.lock().unwrap()).len();
+
+    // Its sums, then its program: each fails, then each is cut.
+    use Failing::{Cut, Gateway, No};
+    failing(&[Gateway, Cut, No, Gateway, Cut, No]);
+    assert_eq!(says(&get("4.0.0").unwrap()), "rythme 4.0.0");
+    assert_eq!(asked(), 6);
+    assert_eq!(kept(&home), ["4.0.0"]);
+    // One is kept: the job does not wait.
+    failing(&[Gateway, No]);
+    let found = get("4").unwrap();
+    assert!(matches!(found.how, How::KeptOffline(_)), "{found:?}");
+    assert_eq!(asked(), 1);
+    // What it answers for good is asked once.
+    failing(&[]);
+    assert!(get("4.0.1").unwrap_err().contains("not published"));
+    assert_eq!(asked(), 1);
     let _ = std::fs::remove_dir_all(home);
 }
 

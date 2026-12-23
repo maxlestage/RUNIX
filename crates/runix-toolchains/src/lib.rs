@@ -13,7 +13,8 @@
 //!   run into the cache), Java from Eclipse Temurin (Adoptium), CPython from
 //!   python-build-standalone (the builds `uv` uses; python.org has none for Linux),
 //!   Rythme from the site of its releases. It is **checked**: its SHA-256 must be the one
-//!   its source publishes, or nothing is installed.
+//!   its source publishes, or nothing is installed. A site that fails (a 504, an archive
+//!   cut in the middle) is asked again, for some forty seconds.
 //! - **Kept** in the cache of the machine (`~/.cache/runix/toolchains`, or
 //!   `RUNIX_TOOLCHAINS`), one folder per version: the jobs that follow, of any
 //!   pipeline, find it there. A whole version found there needs no network; a partial one
@@ -33,8 +34,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+mod again;
 pub mod lock;
 mod rythme;
+
+use again::{Fault, Haste, patiently};
 
 /// The languages a job may declare, with where they come from.
 pub const LANGUAGES: [(&str, &str); 6] = [
@@ -370,9 +374,11 @@ fn from(
             .map_err(|e| format!("toolchain rythme {wanted}: {e}"));
     }
     let none = |platform: Platform| format!("nothing for {}", platform.name);
-    let release = match here()
-        .and_then(|platform| resolve(language, &wanted, platform)?.ok_or_else(|| none(platform)))
-    {
+    let haste = Haste::when(!kept(&dir, &wanted).is_empty());
+    let found = here()
+        .and_then(|platform| resolve(language, &wanted, platform)?.ok_or_else(|| none(platform)));
+    drop(haste);
+    let release = match found {
         Ok(release) => release,
         Err(e) => {
             // Without its index, the newest kept that matches.
@@ -576,12 +582,42 @@ fn get_text(url: &str) -> Result<String, String> {
 }
 
 fn download(url: &str) -> Result<String, String> {
-    let mut r = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
-    r.body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|e| format!("{url}: {e}"))
+    patiently(|| {
+        let mut r = agent().get(url).call().map_err(|e| Fault::asked(url, &e))?;
+        r.body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|e| Fault::cut(url, &e))
+    })
+}
+
+/// Downloads `url` into the file `to`: its SHA-256 and its size.
+fn download_to(url: &str, to: &Path) -> Result<(String, u64), Fault> {
+    let mut response = agent().get(url).call().map_err(|e| Fault::asked(url, &e))?;
+    let mut reader = response.body_mut().as_reader();
+    let here = |e: std::io::Error| Fault::last(format!("{}: {e}", to.display()));
+    let mut file = std::fs::File::create(to).map_err(here)?;
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let n = reader
+            .read(&mut buffer)
+            .map_err(|e| Fault::cut(url, &ureq::Error::from(e)))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        std::io::Write::write_all(&mut file, &buffer[..n]).map_err(here)?;
+        bytes += n as u64;
+    }
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((sha256, bytes))
 }
 
 /// A system and a processor.
@@ -1004,32 +1040,7 @@ fn install(
     let archive = dir.join(format!("{unique}.tar.gz"));
     let partial = dir.join(&unique);
     let result = (|| {
-        let mut response = agent()
-            .get(&release.url)
-            .call()
-            .map_err(|e| format!("{}: {e}", release.url))?;
-        let mut reader = response.body_mut().as_reader();
-        let mut file =
-            std::fs::File::create(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0u64;
-        let mut buffer = vec![0u8; 1 << 16];
-        loop {
-            let n = reader
-                .read(&mut buffer)
-                .map_err(|e| format!("{}: {e}", release.url))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-            std::io::Write::write_all(&mut file, &buffer[..n]).map_err(|e| e.to_string())?;
-            bytes += n as u64;
-        }
-        let sha256: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let (sha256, bytes) = patiently(|| download_to(&release.url, &archive))?;
         if !sha256.eq_ignore_ascii_case(&release.sha256) {
             return Err(format!(
                 "{}: its SHA-256 is {sha256}, {} {}: not installed",

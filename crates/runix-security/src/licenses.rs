@@ -372,18 +372,19 @@ fn crates_io_license(
         "{}/api/v1/crates/{name}/{version}",
         crates.url.trim_end_matches('/')
     );
-    let answer = agent
-        .get(&url)
-        .header(
-            "User-Agent",
-            "runix-licenses (https://github.com/maxlestage/RUNIX)",
-        )
-        .call();
-    let body: Value = match answer {
-        Ok(mut response) => response
+    let answer = crate::again::patiently(|| {
+        agent
+            .get(&url)
+            .header(
+                "User-Agent",
+                "runix-licenses (https://github.com/maxlestage/RUNIX)",
+            )
+            .call()?
             .body_mut()
             .read_json()
-            .map_err(|e| format!("crates.io {name} {version}: {e}"))?,
+    });
+    let body: Value = match answer {
+        Ok(body) => body,
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
         Err(e) => return Err(format!("crates.io {name} {version}: {e}")),
     };

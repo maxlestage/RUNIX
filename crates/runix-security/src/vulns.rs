@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::Component;
+use crate::again::patiently;
 
 /// How serious a vulnerability is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -431,13 +432,14 @@ fn ask(agent: &ureq::Agent, base: &str, purls: &[&str]) -> Result<Vec<Vec<String
     let mut left: Vec<(usize, Value)> = (0..purls.len()).map(|i| (i, query(purls[i]))).collect();
     for _ in 0..PAGES {
         let queries: Vec<&Value> = left.iter().map(|(_, q)| q).collect();
-        let answer: Value = agent
-            .post(format!("{base}/v1/querybatch"))
-            .send_json(json!({ "queries": queries }))
-            .map_err(|e| format!("OSV: {e}"))?
-            .body_mut()
-            .read_json()
-            .map_err(|e| format!("OSV: {e}"))?;
+        let answer: Value = patiently(|| {
+            agent
+                .post(format!("{base}/v1/querybatch"))
+                .send_json(json!({ "queries": queries }))?
+                .body_mut()
+                .read_json()
+        })
+        .map_err(|e| format!("OSV: {e}"))?;
         let results = answer["results"].as_array().cloned().unwrap_or_default();
         if results.len() != left.len() {
             return Err(format!(
@@ -490,13 +492,14 @@ pub fn scan(base: &str, components: &[Component]) -> Result<Scan, String> {
         if records.contains_key(id) {
             continue;
         }
-        let record: Value = agent
-            .get(format!("{base}/v1/vulns/{id}"))
-            .call()
-            .map_err(|e| format!("OSV {id}: {e}"))?
-            .body_mut()
-            .read_json()
-            .map_err(|e| format!("OSV {id}: {e}"))?;
+        let record: Value = patiently(|| {
+            agent
+                .get(format!("{base}/v1/vulns/{id}"))
+                .call()?
+                .body_mut()
+                .read_json()
+        })
+        .map_err(|e| format!("OSV {id}: {e}"))?;
         records.insert(id.clone(), record);
     }
     let mut findings = Vec::new();

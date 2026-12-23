@@ -485,7 +485,9 @@ them, with the names of its secrets (never their values).
 `python` (CPython), `java` and `rythme`. Before its first step, the machine that runs the
 job resolves each version from the official index of the language, downloads it for its
 system and processor (Linux or macOS, x86-64 or ARM64), and checks its SHA-256 against
-the one its source publishes: a mismatch fails the job and installs nothing.
+the one its source publishes: a mismatch fails the job and installs nothing. A site that
+fails, or cuts an archive in its middle, is asked again for some forty seconds before the
+job fails; when a version that matches is on the machine, the job uses it without waiting.
 
 | Language | Versions | From |
 |---|---|---|
