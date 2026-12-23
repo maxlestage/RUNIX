@@ -89,6 +89,10 @@ pub const AGENTS: &str = "/api/v1/agents";
 /// `POST`: of a list of SHA-256, the files the server does not have yet (a list).
 pub const BLOBS_MISSING: &str = "/api/v1/agents/blobs/missing";
 
+/// `POST`: small files in one request, as `runix_artifacts::transfer::bundle` puts them
+/// together, each kept only if its content has the SHA-256 it is given.
+pub const BLOBS_TOGETHER: &str = "/api/v1/agents/blobs/together";
+
 /// `PUT`: a file of an artifact, its bytes as the body. The server keeps it only if its
 /// content has that SHA-256.
 pub fn blob(sha256: &str) -> String {

@@ -570,9 +570,30 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
         matches!(&refused, Err(runix_runner::Error::Refused(422, why)) if why.contains("SHA-256")),
         "{refused:?}"
     );
+    // Among others in one request too; those that are what they claim can be kept.
+    let honest = data.join("honest.txt");
+    std::fs::write(&honest, "what was announced").unwrap();
+    let good = runix_artifacts::sha256_of_bytes(b"what was announced");
+    let lot = [
+        (good.as_str(), honest.as_path()),
+        (announced.as_str(), text.as_path()),
+    ];
+    let refused = agent.upload_together(&lot);
+    assert!(
+        matches!(&refused, Err(runix_runner::Error::Refused(422, why)) if why.contains("SHA-256")),
+        "{refused:?}"
+    );
+    let both = [good.clone(), announced.clone()];
+    assert!(agent.missing(&both).unwrap().contains(&announced));
+    agent.upload_together(&lot[..1]).unwrap();
+    assert_eq!(
+        agent.missing(&both).unwrap(),
+        std::slice::from_ref(&announced)
+    );
     // An unknown agent cannot send files.
     let stranger = runix_runner::Client::resume(&server, "made-up");
     assert!(stranger.upload(&announced, &file).is_err());
+    assert!(stranger.upload_together(&lot[..1]).is_err());
     let _ = std::fs::remove_dir_all(data);
 }
 

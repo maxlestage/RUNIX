@@ -3,7 +3,7 @@
 //! delivering the others. The server is a small one of this test, which says when each
 //! request came.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -77,12 +77,12 @@ fn serve(answer: Arc<Answer>) -> Server {
                         .unwrap()
                         .push((Instant::now(), path.clone(), body.clone()));
                     let (status, text) = answer(&path, &body);
-                    let answered = write!(
-                        stream.get_mut(),
+                    // In one piece: in several, each answer waits 40 ms for the network.
+                    let answer = format!(
                         "HTTP/1.1 {status} -\r\nContent-Length: {}\r\n\r\n{text}",
                         text.len()
                     );
-                    if answered.is_err() {
+                    if stream.get_mut().write_all(answer.as_bytes()).is_err() {
                         return;
                     }
                 }
@@ -383,6 +383,85 @@ fn a_job_whose_files_never_pass_ends_all_the_same_and_says_so() {
     );
     drop(requests);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How an agent sent 1,500 small files and a large one to a server that answers `together`
+/// to those that come together: the requests of each kind, and the files they had.
+fn many_files(name: &str, together: u16) -> (Vec<usize>, Vec<String>, HashSet<String>) {
+    let dir = folder(name);
+    let jobs = Mutex::new(vec!["many"]);
+    let server = serve(Arc::new(move |path: &str, body: &[u8]| match path {
+        protocol::BLOBS_MISSING => (200, String::from_utf8_lossy(body).into_owned()),
+        protocol::BLOBS_TOGETHER => (together, String::new()),
+        _ if path.starts_with("/api/v1/agents/blobs/") => (201, String::new()),
+        _ => usual(path, &jobs),
+    }));
+    let usual_play = play();
+    let play: Play = Arc::new(move |assignment, dir, a, b, c, d, e| {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut files = Vec::new();
+        for n in 0..1501 {
+            let content = match n {
+                0 => "large".repeat(20_000),
+                n => format!("file {n}"),
+            };
+            std::fs::write(dir.join(n.to_string()), &content).unwrap();
+            let sha256 = runix_artifacts::sha256_of_bytes(content.as_bytes());
+            files.push((n.to_string(), sha256));
+        }
+        let mut result = usual_play(assignment, dir, a, b, c, d, e);
+        result.artifacts = vec![Artifact {
+            name: "dist".into(),
+            dir: dir.to_path_buf(),
+            files,
+        }];
+        result
+    });
+    let (ended, said) = work_with(&server, &dir, play, |_| {
+        !server.when(&finished("many")).is_empty()
+    });
+    ended.unwrap();
+    let requests = server.requests.lock().unwrap();
+    let mut lots = Vec::new();
+    let mut alone = Vec::new();
+    let mut all = HashSet::new();
+    for (_, path, body) in requests.iter() {
+        if path == protocol::BLOBS_TOGETHER {
+            // Compressed or not: they are read as they came.
+            let lot =
+                runix_artifacts::transfer::inflated(body, 1 << 20).unwrap_or_else(|_| body.clone());
+            let files = runix_artifacts::transfer::unbundle(&lot).unwrap();
+            lots.push(files.len());
+            all.extend(files.iter().map(|(sha256, _)| (*sha256).to_owned()));
+        } else if let Some(sha256) = path.strip_prefix("/api/v1/agents/blobs/")
+            && path != protocol::BLOBS_MISSING
+        {
+            alone.push(sha256.to_owned());
+        }
+    }
+    let finish = requests.iter().filter(|(_, p, _)| *p == finished("many"));
+    let finish: Vec<_> = finish.collect();
+    let body = String::from_utf8_lossy(&finish[0].2).into_owned();
+    assert!(body.contains("\"1500\""), "{said:?} {body:.300}");
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
+    (lots, alone, all)
+}
+
+#[test]
+fn small_files_go_together_and_one_by_one_to_a_server_that_does_not_know() {
+    let large = runix_artifacts::sha256_of_bytes("large".repeat(20_000).as_bytes());
+    let (lots, alone, all) = many_files("together", 201);
+    assert_eq!(lots, [1000, 500]);
+    assert_eq!(alone, std::slice::from_ref(&large));
+    assert_eq!(all.len(), 1500);
+
+    // A server of before: asked once, then given each.
+    let (lots, alone, _) = many_files("alone", 405);
+    assert_eq!(lots, [1000]);
+    let each: HashSet<&String> = alone.iter().collect();
+    assert_eq!((alone.len(), each.len()), (1501, 1501));
+    assert!(each.contains(&large));
 }
 
 /// A server that forgot its agent, then answers that there are too many requests, or is

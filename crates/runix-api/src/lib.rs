@@ -1741,6 +1741,10 @@ fn routes(server: Server) -> Router {
         )
         .route(protocol::BLOBS_MISSING, post(artifacts::missing))
         .route(
+            protocol::BLOBS_TOGETHER,
+            post(artifacts::together).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
             "/api/v1/agents/blobs/{sha256}",
             axum::routing::put(artifacts::put).layer(axum::extract::DefaultBodyLimit::disable()),
         )

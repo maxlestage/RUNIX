@@ -15,6 +15,7 @@ use runix_runner::protocol::{Line, StoredFile};
 
 use crate::keys::Judged;
 use crate::{Shared, refuse};
+use runix_artifacts::transfer;
 
 /// `POST /api/v1/agents/blobs/missing`: of the SHA-256 given, those not kept yet.
 pub(crate) async fn missing(
@@ -45,6 +46,12 @@ pub(crate) async fn put(
     body: Body,
 ) -> Response {
     let response = receive(&server, &headers, &sha256, body).await;
+    count(&server, &response, 1);
+    response
+}
+
+/// Counts the files a request sent, by what became of them.
+fn count(server: &crate::Server, response: &Response, files: u64) {
     let result = match response.status() {
         StatusCode::CREATED => "stored",
         StatusCode::INSUFFICIENT_STORAGE => "disk_full",
@@ -54,9 +61,85 @@ pub(crate) async fn put(
         _ => "error",
     };
     if let Ok(mut m) = server.metrics.lock() {
-        *m.uploads.entry(result).or_default() += 1;
+        *m.uploads.entry(result).or_default() += files;
     }
+}
+
+/// `POST /api/v1/agents/blobs/together`: small files in one request, each kept only if
+/// its content has the SHA-256 it is given.
+pub(crate) async fn together(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (response, files) = receive_together(&server, &headers, body).await;
+    count(&server, &response, files.max(1));
     response
+}
+
+async fn receive_together(
+    server: &crate::Server,
+    headers: &HeaderMap,
+    body: Body,
+) -> (Response, u64) {
+    let gzip = match may_send(server, headers).await {
+        Ok(gzip) => gzip,
+        Err(refusal) => return (*refusal, 0),
+    };
+    // Held in memory whole: they are small, and few enough.
+    let most = usize::try_from(transfer::LOT_MOST).unwrap_or(usize::MAX);
+    let Ok(body) = axum::body::to_bytes(body, most).await else {
+        let why = "not a whole lot of files, or too large a one";
+        return (
+            refuse(StatusCode::PAYLOAD_TOO_LARGE, why).into_response(),
+            0,
+        );
+    };
+    let store = server.store.clone();
+    // Each written to the disk for good, then sent to the bucket: not on this thread.
+    let kept = tokio::task::spawn_blocking(move || {
+        let inflated;
+        let bytes = if gzip {
+            inflated = match transfer::inflated(&body, transfer::LOT_MOST) {
+                Ok(bytes) => bytes,
+                Err(e) => return (put_error(e), 0),
+            };
+            &inflated[..]
+        } else {
+            &body[..]
+        };
+        let files = match transfer::unbundle(bytes) {
+            Ok(files) => files,
+            Err(why) => return (refuse(StatusCode::BAD_REQUEST, why).into_response(), 0),
+        };
+        let response = match store.put_all(&files) {
+            Ok(_) => StatusCode::CREATED.into_response(),
+            Err(e) => put_error(e),
+        };
+        (response, files.len() as u64)
+    });
+    kept.await.unwrap_or_else(|e| {
+        let refusal = refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        (refusal.into_response(), 0)
+    })
+}
+
+/// Whether an agent may send files now, and sends them as gzip; the refusal otherwise.
+async fn may_send(server: &crate::Server, headers: &HeaderMap) -> Result<bool, Box<Response>> {
+    // The lock is not held while they arrive.
+    let mut inner = server.inner.lock().await;
+    if let Err(refusal) = inner.agent(headers) {
+        return Err(Box::new(refusal.into_response()));
+    }
+    if server.config.lab && inner.disk_full() {
+        let why = "disk full (RUNIX LAB: fault injected)";
+        return Err(Box::new(
+            refuse(StatusCode::INSUFFICIENT_STORAGE, why).into_response(),
+        ));
+    }
+    // Sent as it is, or compressed (inflated as it arrives, checked on what it is).
+    sent_gzip(headers)
+        .map_err(|why| Box::new(refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, why).into_response()))
 }
 
 async fn receive(
@@ -65,25 +148,13 @@ async fn receive(
     sha256: &str,
     body: Body,
 ) -> Response {
-    // The lock is not held while the file arrives.
-    if let Err(refusal) = server.inner.lock().await.agent(headers) {
-        return refusal.into_response();
-    }
+    let gzip = match may_send(server, headers).await {
+        Ok(gzip) => gzip,
+        Err(refusal) => return *refusal,
+    };
     if !runix_artifacts::valid(sha256) {
         return refuse(StatusCode::BAD_REQUEST, "not a SHA-256").into_response();
     }
-    if server.config.lab && server.inner.lock().await.disk_full() {
-        return refuse(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "disk full (RUNIX LAB: fault injected)",
-        )
-        .into_response();
-    }
-    // Sent as it is, or compressed (inflated as it arrives, checked on what it is).
-    let gzip = match sent_gzip(headers) {
-        Ok(gzip) => gzip,
-        Err(why) => return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, why).into_response(),
-    };
     let incoming = match server.store.receive(sha256) {
         Ok(i) => i,
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
