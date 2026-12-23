@@ -498,6 +498,12 @@ nothing for that long; when one cuts two in a row sooner, the agent says so and 
 requests wait half as long as they could for an hour. An agent or a server older than this
 asks, or is asked, every second.
 
+What a server did for years does not slow what it does now: the pipelines that are over are
+neither looked at nor written again when an agent or a person asks for something, whatever
+their number, and a server that starts, or takes over from another, reads them from
+PostgreSQL 200 at a time. They stay in its memory, the logs of the jobs that ended
+compressed as in the database, and opened when someone reads them.
+
 An agent starts a job once the server knows that it has it: one whose network is lost just
 as it is given a job does not run it beside another agent. The lines of a job that prints
 faster than they are sent keep neither the other jobs of the agent nor its cancellation

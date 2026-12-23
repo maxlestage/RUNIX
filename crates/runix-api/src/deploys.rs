@@ -609,7 +609,7 @@ pub(crate) fn previews_for(inner: &mut Inner, id: u64) {
         return;
     };
     // One of its jobs built again alone is not the pull request.
-    if p.fork || p.alone() || view(p).outcome != Some(Outcome::Passed) {
+    if p.fork || p.alone() || crate::outcome(p) != Some(Outcome::Passed) {
         return;
     }
     let (repository, commit, comments_url) = (

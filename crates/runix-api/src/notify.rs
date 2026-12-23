@@ -11,7 +11,7 @@ use runix_executor::{Outcome, Status};
 use runix_notifications::Notification;
 use runix_runner::protocol::JobState;
 
-use crate::{Inner, Server, view};
+use crate::{Inner, Server};
 
 /// The events of the state as it is, each with its key; a pipeline over for which
 /// `known` says its end was told already is not looked at again (its log scanned).
@@ -19,13 +19,17 @@ fn events(
     public_url: Option<&str>,
     settings: &runix_notifications::Settings,
     inner: &Inner,
-    known: &dyn Fn(u64) -> bool,
+    known: &Known,
 ) -> Vec<(String, Notification)> {
     let now = std::time::SystemTime::now();
     let (stuck_after, slow_after) = (settings.stuck_after, settings.slow_after);
     let link = |path: String| public_url.map(|u| format!("{}{path}", u.trim_end_matches('/')));
     let mut out = Vec::new();
-    for p in inner.pipelines.iter().filter(|p| !(p.done && known(p.id))) {
+    for p in inner
+        .pipelines
+        .iter()
+        .filter(|p| !(p.done && known.pipelines.contains(&p.id)))
+    {
         let base = |event: &'static str, title: String, text: String| Notification {
             event,
             title,
@@ -147,7 +151,7 @@ fn events(
         if !p.done {
             continue;
         }
-        let outcome = view(p).outcome;
+        let outcome = crate::outcome(p);
         let ended = match outcome {
             Some(Outcome::Failed) => Some("failed"),
             Some(Outcome::Passed | Outcome::Hybrid) => Some("passed"),
@@ -184,11 +188,10 @@ fn events(
                 format!("pipeline:{}", p.id),
                 base(event, format!("{} #{} {event}", p.plan.name, p.id), text),
             ));
-            let leaked = p.jobs.iter().any(|j| {
-                j.log.iter().any(|l| {
-                    l.stream == runix_executor::Stream::Runix && l.text.starts_with(crate::LEAKED)
-                }) || j.artifacts.iter().any(|a| !a.leaks.is_empty())
-            });
+            let leaked = p.jobs.leaked()
+                || p.jobs
+                    .iter()
+                    .any(|j| j.artifacts.iter().any(|a| !a.leaks.is_empty()));
             if leaked {
                 out.push((
                     format!("security:{}", p.id),
@@ -268,6 +271,9 @@ fn events(
         }
     }
     for d in &inner.deployments {
+        if known.deployments.contains(&d.id) {
+            continue;
+        }
         let word = match d.state {
             DeploymentState::Succeeded => "succeeded",
             DeploymentState::Failed => "failed",
@@ -455,12 +461,33 @@ pub(crate) fn span(ms: u64) -> String {
     }
 }
 
+/// The events already told, by key; the end of a pipeline or of a deployment by its number
+/// too, so that those of years are passed over at once.
+#[derive(Default)]
+pub(crate) struct Known {
+    keys: HashSet<String>,
+    pipelines: HashSet<u64>,
+    deployments: HashSet<u64>,
+}
+
+impl Known {
+    fn insert(&mut self, key: &str) {
+        self.keys.insert(key.to_owned());
+        match key.split_once(':') {
+            Some(("pipeline", id)) => self.pipelines.extend(id.parse::<u64>()),
+            Some(("deployment", id)) => self.deployments.extend(id.parse::<u64>()),
+            _ => {}
+        }
+    }
+}
+
 /// What was there already: not told.
-pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> HashSet<String> {
-    events(None, settings, inner, &|_| false)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect()
+pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> Known {
+    let mut known = Known::default();
+    for (key, _) in events(None, settings, inner, &Known::default()) {
+        known.insert(&key);
+    }
+    known
 }
 
 /// An event the server noticed, for its web interface and its API.
@@ -572,13 +599,13 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
         server.config.forge.public_url.as_deref(),
         &server.config.notify,
         inner,
-        &|id| told.contains(&format!("pipeline:{id}")),
+        &told,
     )
     .into_iter()
-    .filter(|(key, _)| !told.contains(key))
+    .filter(|(key, _)| !told.keys.contains(key))
     .collect();
     for (key, _) in &new {
-        told.insert(key.clone());
+        told.insert(key);
     }
     drop(told);
     if !new.is_empty()
@@ -664,7 +691,7 @@ fn digests(server: &Server, inner: &Inner) {
         let count = |o: Outcome| {
             finished
                 .iter()
-                .filter(|p| view(p).outcome == Some(o))
+                .filter(|p| crate::outcome(p) == Some(o))
                 .count()
         };
         let (passed, failed, cancelled) = (
@@ -678,7 +705,7 @@ fn digests(server: &Server, inner: &Inner) {
         );
         let failures: Vec<String> = finished
             .iter()
-            .filter(|p| view(p).outcome == Some(Outcome::Failed))
+            .filter(|p| crate::outcome(p) == Some(Outcome::Failed))
             .take(10)
             .map(|p| {
                 format!(

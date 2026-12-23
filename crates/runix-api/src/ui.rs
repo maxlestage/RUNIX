@@ -1400,12 +1400,13 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     inner.sweep(server.config.offline_after);
     inner.explain();
     server.persist_quietly(&mut inner).await;
-    let views: Vec<PipelineView> = inner
+    // Every one of them, but only how it ended: their whole is for those shown.
+    let ours: Vec<(&crate::Pipeline, Option<Outcome>)> = inner
         .pipelines
         .iter()
         .rev()
         .filter(|p| who.covers(&p.source.repository))
-        .map(view)
+        .map(|p| (p, crate::outcome(p)))
         .collect();
     // The agents belong to every project: not shown to a token limited to some.
     let everything = who.projects.is_empty();
@@ -1415,16 +1416,16 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         let _ = write!(
             body,
             "<p class=\"sub\">{} submitted · {agents} agent{}</p>",
-            views.len(),
+            ours.len(),
             if agents == 1 { "" } else { "s" }
         );
     } else {
-        let _ = write!(body, "<p class=\"sub\">{} submitted</p>", views.len());
+        let _ = write!(body, "<p class=\"sub\">{} submitted</p>", ours.len());
     }
     // The overview: where the pipelines stand, how often they pass and how long they
     // take; for whoever sees everything, the machines, what is wrong and the latest
     // deployments too.
-    let count = |o: Option<Outcome>| views.iter().filter(|v| v.outcome == o).count();
+    let count = |o: Option<Outcome>| ours.iter().filter(|(_, had)| *had == o).count();
     let (running, passed, failed) = (
         count(None),
         count(Some(Outcome::Passed)),
@@ -1438,17 +1439,10 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         .checked_div(passed + failed)
         .map_or_else(|| "–".to_owned(), |r| format!("{r}%"));
     stat(&mut body, "", &rate, "success rate (passed or failed)");
-    let times: Vec<Duration> = inner
-        .pipelines
+    let times: Vec<Duration> = ours
         .iter()
-        .filter(|p| who.covers(&p.source.repository))
-        .filter(|p| {
-            matches!(
-                view(p).outcome,
-                Some(Outcome::Passed | Outcome::Failed | Outcome::Hybrid)
-            )
-        })
-        .filter_map(crate::observe::took_time)
+        .filter(|(_, o)| matches!(o, Some(Outcome::Passed | Outcome::Failed | Outcome::Hybrid)))
+        .filter_map(|(p, _)| crate::observe::took_time(p))
         .collect();
     let mean = if times.is_empty() {
         "–".to_owned()
@@ -1527,14 +1521,14 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         }
     }
     body.push_str("<h2>Latest</h2>");
-    if views.is_empty() {
+    if ours.is_empty() {
         body.push_str(
             "<p class=\"empty\">Nothing yet: <code>runix pipeline submit --server …</code></p>",
         );
     } else {
         body.push_str("<ul class=\"list\">");
-        for v in views.iter().take(100) {
-            let done = v
+        for (p, outcome) in ours.iter().take(100) {
+            let done = p
                 .jobs
                 .iter()
                 .filter(|j| matches!(j.state, JobState::Done(_)))
@@ -1542,17 +1536,17 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             let _ = write!(
                 body,
                 "<li><a class=\"card\" href=\"/pipelines/{}\"><div class=\"row\"><span class=\"name\">#{} {}</span>",
-                v.id,
-                v.id,
-                esc(&v.name)
+                p.id,
+                p.id,
+                esc(&p.plan.name)
             );
-            badge(&mut body, outcome_badge(v.outcome));
+            badge(&mut body, outcome_badge(*outcome));
             let _ = write!(
                 body,
                 "</div><p class=\"meta\">{done}/{} jobs done · {} @ {}</p></a></li>",
-                v.jobs.len(),
-                esc(&v.source.repository),
-                esc(short(&v.source.revision))
+                p.jobs.len(),
+                esc(&p.source.repository),
+                esc(short(&p.source.revision))
             );
         }
         body.push_str("</ul>");
@@ -1630,7 +1624,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     if who.role.can(runix_auth::Permission::Admin) {
         body.push_str("<p class=\"sub\"><a href=\"/system\">The log of the server</a></p>");
     }
-    let running = views.iter().any(|v| v.outcome.is_none());
+    let running = ours.iter().any(|(_, o)| o.is_none());
     page(StatusCode::OK, "Pipelines", running, true, &body)
 }
 
@@ -2220,6 +2214,9 @@ pub(crate) async fn log_text(
         Ok(how) => how,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    // Nobody waits while it is written out.
+    let log = job.log.clone();
+    drop(inner);
     (
         [
             (header::CONTENT_TYPE, crate::log_type(how).to_owned()),
@@ -2231,7 +2228,7 @@ pub(crate) async fn log_text(
                 ),
             ),
         ],
-        crate::log_text(&job.log, 0, how),
+        crate::log_text(&log.lines(), 0, how),
     )
         .into_response()
 }
@@ -2540,7 +2537,8 @@ pub(crate) async fn job(
         let _ = write!(body, "<p class=\"sub\">{}</p>", sub.join(" · "));
     }
     // Why it did not pass, read from its state, its steps and its log.
-    if let Some(d) = crate::diagnose::diagnose(planned, &job.state, &job.log, job.usage.as_ref()) {
+    let log = job.log.lines();
+    if let Some(d) = crate::diagnose::diagnose(planned, &job.state, &log, job.usage.as_ref()) {
         let _ = write!(
             body,
             "<h2>Diagnosis</h2><div class=\"card diagnosis\"><p class=\"name\">{}</p>",
@@ -2739,7 +2737,7 @@ pub(crate) async fn job(
     if !body.ends_with("<h2>Log</h2>") {
         body.push_str("<h2>Log</h2>");
     }
-    if job.log.is_empty() {
+    if log.is_empty() {
         body.push_str("<p class=\"empty\">No output yet.</p>");
     } else {
         let name = |s: Stream| match s {
@@ -2754,10 +2752,9 @@ pub(crate) async fn job(
             .filter(|s| ["out", "err", "runix"].contains(s));
         // An unknown level is no level: the whole log.
         let least = query.level.as_deref().and_then(|l| Level::parse(l).ok());
-        let levels: Vec<Level> = job.log.iter().map(crate::levels::level).collect();
+        let levels: Vec<Level> = log.iter().map(crate::levels::level).collect();
         // The lines kept, numbered as in the whole log, so that a line keeps its address.
-        let kept: Vec<(usize, &runix_runner::protocol::Line)> = job
-            .log
+        let kept: Vec<(usize, &runix_runner::protocol::Line)> = log
             .iter()
             .enumerate()
             .filter(|(i, _)| least.is_none_or(|least| levels[*i] >= least))
@@ -2845,19 +2842,19 @@ pub(crate) async fn job(
             body,
             "<p class=\"pages\"><span>{}</span><a href=\"/pipelines/{id}/jobs/{index}/log.txt\" download>Download the log</a><a href=\"/pipelines/{id}/jobs/{index}/log.txt?timestamps=true\" download>with timestamps</a></p>",
             {
-                let mut count = if kept.len() == job.log.len() {
-                    format!("{} lines", job.log.len())
+                let mut count = if kept.len() == log.len() {
+                    format!("{} lines", log.len())
                 } else {
-                    format!("{} of {} lines", kept.len(), job.log.len())
+                    format!("{} of {} lines", kept.len(), log.len())
                 };
                 // How the database keeps it, once the job ended.
-                if let Some(p) = job.packed.filter(|p| p.raw > 0) {
+                if let Some(p) = job.log.packed().filter(|p| p.raw > 0) {
                     let _ = write!(
                         count,
                         " · {}, kept compressed in {} ({}% saved)",
                         size(p.raw),
-                        size(p.stored),
-                        100u64.saturating_sub(p.stored * 100 / p.raw)
+                        size(p.stored()),
+                        100u64.saturating_sub(p.stored() * 100 / p.raw)
                     );
                 }
                 count
@@ -3139,18 +3136,18 @@ pub(crate) async fn analytics(
         else {
             continue;
         };
-        let seen = view(p);
-        match seen.outcome {
+        let outcome = crate::outcome(p);
+        match outcome {
             Some(Outcome::Passed) => d.passed += 1,
             Some(Outcome::Failed) => d.failed += 1,
             _ => d.other += 1,
         }
-        d.waited.extend(seen.jobs.iter().filter_map(|j| {
-            Some(Duration::from_millis(
-                j.started_at?.saturating_sub(j.ready_at?),
-            ))
-        }));
-        if seen.outcome.is_some_and(|o| o != Outcome::Waiting)
+        d.waited
+            .extend(p.jobs.iter().enumerate().filter_map(|(i, j)| {
+                let (started, ready) = (j.started?, crate::ready_at(p, i)?);
+                Some(started.duration_since(ready).unwrap_or_default())
+            }));
+        if outcome.is_some_and(|o| o != Outcome::Waiting)
             && let Some(took) = crate::observe::took_time(p)
         {
             d.took.push(took);
@@ -3166,7 +3163,7 @@ pub(crate) async fn analytics(
                 d.measured += 1;
             }
             let ended = j.ended.map(crate::epoch_millis);
-            for step in runix_runner::phases::steps(&j.log, ended) {
+            for step in j.log.steps(ended).iter() {
                 let ms = Duration::from_millis(step.ms);
                 match step.phase {
                     Phase::Download => d.download += ms,

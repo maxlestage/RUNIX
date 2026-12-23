@@ -189,7 +189,7 @@ pub(crate) fn accept(
     server: &crate::Server,
     artifacts: Vec<StoredArtifact>,
     hashed: &Hashed,
-    log: &mut Vec<Line>,
+    log: &mut crate::joblog::Log,
 ) -> Vec<StoredArtifact> {
     let wanted = &server.config.policy.artifact_hashes;
     artifacts

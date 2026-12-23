@@ -45,7 +45,7 @@ fn run(p: &Pipeline, simulated: &dyn Fn(&str) -> bool) -> Run {
                 let caches = planned.cache.is_some() || planned.folders.is_some();
                 let mut downloads = BTreeMap::new();
                 if !caches && real {
-                    for step in runix_runner::phases::steps(&job.log, ended) {
+                    for step in job.log.steps(ended).iter() {
                         if let Some(tool) = tool(&step.command) {
                             *downloads.entry(tool).or_default() += step.ms;
                         }

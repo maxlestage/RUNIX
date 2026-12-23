@@ -715,19 +715,32 @@ fn decide(
 
 /// The outcome of a pipeline, from the results of its jobs.
 pub fn outcome(jobs: &[JobResult]) -> Outcome {
-    let any = |f: fn(&Status) -> bool| jobs.iter().any(|j| f(&j.status));
-    if any(|s| {
-        matches!(
-            s,
-            Status::Failed { .. } | Status::TimedOut { .. } | Status::Unavailable(_)
-        )
-    }) {
-        Outcome::Failed
-    } else if any(|s| matches!(s, Status::Cancelled(_))) {
+    outcome_among(jobs.iter().map(|j| (&j.status, false)))
+}
+
+/// The outcome of a pipeline, from how its jobs ended, and whether each is allowed to
+/// fail (see [`outcome_of`]).
+pub fn outcome_among<'a>(jobs: impl Iterator<Item = (&'a Status, bool)>) -> Outcome {
+    // The worst of them, in this order.
+    let (mut cancelled, mut waiting, mut simulated) = (false, false, false);
+    for (status, allowed) in jobs {
+        match status {
+            Status::Cancelled(why) if allowed && why == FAST_FINISH => {}
+            s if allowed && s.is_failure() => {}
+            Status::Failed { .. } | Status::TimedOut { .. } | Status::Unavailable(_) => {
+                return Outcome::Failed;
+            }
+            Status::Cancelled(_) => cancelled = true,
+            Status::WaitingApproval => waiting = true,
+            Status::Simulated => simulated = true,
+            _ => {}
+        }
+    }
+    if cancelled {
         Outcome::Cancelled
-    } else if any(|s| *s == Status::WaitingApproval) {
+    } else if waiting {
         Outcome::Waiting
-    } else if any(|s| *s == Status::Simulated) {
+    } else if simulated {
         Outcome::Hybrid
     } else {
         Outcome::Passed
@@ -741,22 +754,10 @@ pub const FAST_FINISH: &str = "fast_finish: the jobs that must pass are done";
 /// (`allow_failure`, `allow_failures` of a matrix) do not count, nor their cancelling
 /// by `fast_finish`.
 pub fn outcome_of(plan: &Plan, jobs: &[JobResult]) -> Outcome {
-    let counted: Vec<JobResult> = jobs
-        .iter()
-        .map(|j| {
-            let allowed = plan.jobs.iter().any(|p| p.id == j.id && p.allow_failure);
-            let fast_finished = matches!(&j.status, Status::Cancelled(why) if why == FAST_FINISH);
-            if allowed && (j.status.is_failure() || fast_finished) {
-                JobResult {
-                    status: Status::Passed,
-                    ..j.clone()
-                }
-            } else {
-                j.clone()
-            }
-        })
-        .collect();
-    outcome(&counted)
+    outcome_among(jobs.iter().map(|j| {
+        let allowed = plan.jobs.iter().any(|p| p.id == j.id && p.allow_failure);
+        (&j.status, allowed)
+    }))
 }
 
 /// Where one job runs, when it is handed over on its own (by a RUNIX server to an

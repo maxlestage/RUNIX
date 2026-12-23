@@ -78,7 +78,7 @@ pub(crate) async fn start(
         tag: original.tag.clone(),
         plan,
         approve: Vec::new(),
-        jobs: vec![Job::queued()],
+        jobs: vec![Job::queued()].into(),
         replay_of: None,
         rebuild: None,
         stored: false,

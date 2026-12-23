@@ -77,21 +77,21 @@ impl Listed {
         Ok(())
     }
 
-    /// Whether a pipeline of `repository`, for `branch`, named `name`, in `state`, is
-    /// kept by the filters.
+    /// Whether a pipeline of `repository`, for `branch`, named `name`, in `state` (asked
+    /// for last), is kept by the filters.
     pub(crate) fn keeps(
         &self,
         repository: &str,
         branch: Option<&str>,
         name: &str,
-        state: &str,
+        state: impl FnOnce() -> &'static str,
     ) -> bool {
         self.project
             .as_deref()
             .is_none_or(|p| runix_auth::project_of(repository) == p.trim_matches('/'))
             && self.branch.as_deref().is_none_or(|b| branch == Some(b))
             && self.name.as_deref().is_none_or(|n| n == name)
-            && self.state.as_deref().is_none_or(|s| s == state)
+            && self.state.as_deref().is_none_or(|s| s == state())
     }
 
     /// Whether an artifact of that name is kept by `?artifact=`.
@@ -242,9 +242,14 @@ mod tests {
             ..Listed::default()
         };
         assert!(project.check().is_ok());
-        assert!(project.keeps("https://github.com/acme/app.git", None, "ci", "passed"));
-        assert!(project.keeps("git@github.com:acme/app.git", Some("main"), "x", "passed"));
-        assert!(!project.keeps("https://github.com/acme/web.git", None, "ci", "passed"));
-        assert!(!project.keeps("https://github.com/acme/app.git", None, "ci", "failed"));
+        assert!(project.keeps("https://github.com/acme/app.git", None, "ci", || "passed"));
+        assert!(project.keeps(
+            "git@github.com:acme/app.git",
+            Some("main"),
+            "x",
+            || "passed"
+        ));
+        assert!(!project.keeps("https://github.com/acme/web.git", None, "ci", || "passed"));
+        assert!(!project.keeps("https://github.com/acme/app.git", None, "ci", || "failed"));
     }
 }
