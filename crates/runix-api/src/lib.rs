@@ -776,18 +776,50 @@ fn from_millis(millis: u64) -> SystemTime {
     UNIX_EPOCH + std::time::Duration::from_millis(millis)
 }
 
-/// The jobs of a pipeline, which know whether any of them may have changed since they were
-/// written to the database: whoever takes them to change them says so, without knowing it.
-/// A server keeps the pipelines of years, and looks for what to write at every request.
+/// The jobs of a pipeline, which know those that may have changed since they were written
+/// to the database: whoever takes one, or all of them, to change it says so, without
+/// knowing it. A server keeps the pipelines of years, some of hundreds of jobs, and looks
+/// for what to write at every request.
 #[derive(Clone)]
 struct Jobs {
     list: Vec<Job>,
-    touched: bool,
+    touched: Touched,
     /// Whether a log holds a credential (redacted): looked for once, until they change.
     leaked: std::sync::OnceLock<bool>,
 }
 
+/// The jobs to look at when the state is written.
+#[derive(Clone, Debug, PartialEq)]
+enum Touched {
+    These(std::collections::BTreeSet<usize>),
+    All,
+}
+
+impl Touched {
+    fn none() -> Touched {
+        Touched::These(Default::default())
+    }
+}
+
 impl Jobs {
+    /// Those that may have changed since they were written.
+    fn touched(&self) -> Vec<usize> {
+        match &self.touched {
+            Touched::These(some) => some.iter().copied().collect(),
+            Touched::All => (0..self.list.len()).collect(),
+        }
+    }
+
+    /// Why a job waits, if it does: said again whenever it is asked, it is not written.
+    fn waits(&mut self, job: usize, why: Option<String>) {
+        self.list[job].waiting = why;
+    }
+
+    /// What a placement says of the room a job waits for: not written either.
+    fn waits_for_room(&mut self, job: usize, placement: &Placement) {
+        self.list[job].waits_for_room(placement);
+    }
+
     fn leaked(&self) -> bool {
         *self
             .leaked
@@ -805,7 +837,7 @@ impl From<Vec<Job>> for Jobs {
     fn from(list: Vec<Job>) -> Jobs {
         Jobs {
             list,
-            touched: true,
+            touched: Touched::All,
             leaked: Default::default(),
         }
     }
@@ -821,9 +853,27 @@ impl std::ops::Deref for Jobs {
 
 impl std::ops::DerefMut for Jobs {
     fn deref_mut(&mut self) -> &mut [Job] {
-        self.touched = true;
+        self.touched = Touched::All;
         self.leaked.take();
         &mut self.list
+    }
+}
+
+impl std::ops::Index<usize> for Jobs {
+    type Output = Job;
+
+    fn index(&self, job: usize) -> &Job {
+        &self.list[job]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Jobs {
+    fn index_mut(&mut self, job: usize) -> &mut Job {
+        if let Touched::These(some) = &mut self.touched {
+            some.insert(job);
+        }
+        self.leaked.take();
+        &mut self.list[job]
     }
 }
 
@@ -2240,7 +2290,9 @@ impl Server {
         let mut ended = Vec::new();
         let mut told = Vec::new();
         for pipeline in inner.pipelines.iter_mut().filter(|p| !p.traced) {
-            for job in &mut pipeline.jobs {
+            // Those that began or ended since the last time are among them.
+            for index in pipeline.jobs.touched() {
+                let job = &mut pipeline.jobs[index];
                 match job.state {
                     JobState::Running if job.started.is_none() => job.started = Some(now),
                     JobState::Done(_) if job.ended.is_none() => job.ended = Some(now),
@@ -2395,7 +2447,7 @@ impl Server {
             if pipeline.stored
                 && pipeline.proven_saved
                 && !pipeline.untold.unsaved()
-                && !pipeline.jobs.touched
+                && pipeline.jobs.touched == Touched::none()
             {
                 continue;
             }
@@ -2407,7 +2459,7 @@ impl Server {
                         pipeline.stored = true;
                         pipeline.proven_saved = true;
                         pipeline.untold.saved();
-                        for (job, row) in pipeline.jobs.iter_mut().zip(rows) {
+                        for (job, row) in pipeline.jobs.list.iter_mut().zip(rows) {
                             job.saved = Some(row);
                         }
                     }
@@ -2418,11 +2470,11 @@ impl Server {
                 }
             }
             // The jobs that changed, and their lines: all written, or none.
-            let rows: Vec<(usize, Option<JobRow>)> = pipeline
-                .jobs
+            let touched = pipeline.jobs.touched();
+            let rows: Vec<(usize, Option<JobRow>)> = touched
                 .iter()
-                .enumerate()
-                .filter_map(|(index, job)| {
+                .filter_map(|&index| {
+                    let job = &pipeline.jobs[index];
                     let now = Some(job.row());
                     let row = (job.saved != now).then_some(now).flatten();
                     (row.is_some() || job.log.len() > job.saved_lines).then_some((index, row))
@@ -2492,14 +2544,16 @@ impl Server {
                 job.saved_lines = job.log.len();
             }
             // The log of a job that ended, its lines all written, is kept compressed.
-            self.packing.ask((0..pipeline.jobs.len()).filter_map(|job| {
+            self.packing.ask(touched.into_iter().filter_map(|job| {
                 pipeline.jobs[job].to_pack().then_some(Task {
                     pipeline: pipeline.id,
                     job,
                 })
             }));
             // What failed is looked for, and tried again.
-            pipeline.jobs.touched = !whole;
+            if whole {
+                pipeline.jobs.touched = Touched::none();
+            }
         }
         if inner.deploys_changed && !failed.as_ref().is_some_and(runix_db::away) {
             let mut ok = true;
@@ -2843,8 +2897,8 @@ impl Inner {
                 };
                 for i in 0..pipeline.jobs.len() {
                     if ready(pipeline, i) {
-                        pipeline.jobs[i].waiting = Some(why.into());
-                        pipeline.jobs[i].no_room_since = None;
+                        pipeline.jobs.waits(i, Some(why.into()));
+                        pipeline.jobs.list[i].no_room_since = None;
                     }
                 }
                 continue;
@@ -2863,7 +2917,7 @@ impl Inner {
                         && let Some(why) =
                             over_quota(&self.quotas, &running, &pipeline.source.repository)
                     {
-                        pipeline.jobs[i].waiting = Some(why);
+                        pipeline.jobs.waits(i, Some(why));
                         continue;
                     }
                     let need = Need::of(planned);
@@ -2877,8 +2931,8 @@ impl Inner {
                     if let Some((slots, agents, why)) = picked {
                         let (placement, _) =
                             place_for(&need, &slots, &agents, &organisation, before);
-                        pipeline.jobs[i].waits_for_room(&placement);
-                        pipeline.jobs[i].waiting = match placement {
+                        pipeline.jobs.waits_for_room(i, &placement);
+                        let why = match placement {
                             Placement::On(_) => None,
                             Placement::Wait(reason) | Placement::NoRoom(reason) => {
                                 Some(format!("{why}; {reason}"))
@@ -2887,6 +2941,7 @@ impl Inner {
                                 Some(format!("{why}; {}", reasons.join("; ")))
                             }
                         };
+                        pipeline.jobs.waits(i, why);
                         continue;
                     }
                     let (placement, held) = match placed.iter().find(|(sim, n, o, b, _)| {
@@ -2906,8 +2961,8 @@ impl Inner {
                             p
                         }
                     };
-                    pipeline.jobs[i].waits_for_room(&placement);
-                    pipeline.jobs[i].waiting = match placement {
+                    pipeline.jobs.waits_for_room(i, &placement);
+                    let why = match placement {
                         Placement::On(_) => None,
                         Placement::Wait(reason) | Placement::NoRoom(reason) => Some(reason),
                         // No simulated machine of this kind: the job is marked simulated
@@ -2922,6 +2977,7 @@ impl Inner {
                         }
                         Placement::Nowhere(reasons) => Some(reasons.join("; ")),
                     };
+                    pipeline.jobs.waits(i, why);
                 }
                 if changed {
                     settle(pipeline);
@@ -3655,7 +3711,7 @@ async fn hand_out(
             if !mine
                 && let Some(why) = over_quota(&inner.quotas, &running, &pipeline.source.repository)
             {
-                pipeline.jobs[i].waiting = Some(why);
+                pipeline.jobs.waits(i, Some(why));
                 continue;
             }
             // A job this machine cannot run is not for it: no placement among all the
@@ -3713,7 +3769,7 @@ async fn hand_out(
                     p
                 }
             };
-            pipeline.jobs[i].waits_for_room(&placement);
+            pipeline.jobs.waits_for_room(i, &placement);
             match placement {
                 Placement::On(0) => {
                     // The code of a fork is never given a secret.
@@ -3908,12 +3964,12 @@ async fn hand_out(
                     });
                     return Some(response);
                 }
-                Placement::On(_) => pipeline.jobs[i].waiting = None,
+                Placement::On(_) => pipeline.jobs.waits(i, None),
                 Placement::Wait(reason) | Placement::NoRoom(reason) => {
-                    pipeline.jobs[i].waiting = Some(reason);
+                    pipeline.jobs.waits(i, Some(reason));
                 }
                 Placement::Nowhere(reasons) => {
-                    pipeline.jobs[i].waiting = Some(reasons.join("; "));
+                    pipeline.jobs.waits(i, Some(reasons.join("; ")));
                 }
             }
         }
