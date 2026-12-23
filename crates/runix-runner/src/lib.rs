@@ -279,8 +279,18 @@ impl Client {
     /// The next job for this machine, waited for on the server up to `wait` (in whole
     /// seconds, [`WAIT`] at most).
     pub fn next_within(&self, wait: Duration) -> Result<Option<Assignment>, Error> {
+        self.next_having(wait, None)
+    }
+
+    /// The same, of an agent that says the jobs it has: one the server gave it that is not
+    /// among them never reached it ([`Ask::has`]).
+    pub fn next_having(
+        &self,
+        wait: Duration,
+        has: Option<Vec<Task>>,
+    ) -> Result<Option<Assignment>, Error> {
         let wait = wait.min(WAIT).as_secs();
-        self.post(protocol::NEXT, &Ask { wait })
+        self.post(protocol::NEXT, &Ask { wait, has })
     }
 
     pub fn lines(&self, task: Task, lines: &[Line]) -> Result<(), Error> {
@@ -2173,8 +2183,18 @@ fn serve_agent(
                 if less_until.take_if(|t| Instant::now() >= *t).is_some() {
                     wait = WAIT;
                 }
+                // Each job the server gave is started by now. A request left behind may
+                // still give one: then it is not known.
+                let has = left.is_empty().then(|| {
+                    running
+                        .keys()
+                        .copied()
+                        .chain(ended.iter().map(|e| e.task))
+                        .chain(delivering.iter().map(|d| d.task))
+                        .collect()
+                });
                 let client = client.clone();
-                asking = Some(Aside::start(&bell, move || client.next_within(wait)));
+                asking = Some(Aside::start(&bell, move || client.next_having(wait, has)));
             }
             for dir in over {
                 let _ = runix_executor::remove(&dir);

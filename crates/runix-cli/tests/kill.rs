@@ -65,7 +65,14 @@ fn http() -> ureq::Agent {
 
 /// The server on `listen`, on the database, answering.
 fn serve(listen: &str, database: &str, data: &Path) -> Child {
-    let server = Child(
+    try_serve(listen, database, data).unwrap_or_else(|said| panic!("the server ended: {said}"))
+}
+
+/// The same; what it said when it ended instead.
+fn try_serve(listen: &str, database: &str, data: &Path) -> Result<Child, String> {
+    let said = data.with_extension("log");
+    let log = std::fs::File::create(&said).unwrap();
+    let mut server = Child(
         Command::new(env!("CARGO_BIN_EXE_runix"))
             .args(["server", "--listen", listen, "--data"])
             .arg(data)
@@ -73,7 +80,7 @@ fn serve(listen: &str, database: &str, data: &Path) -> Child {
             .env("RUNIX_TOKEN", TOKEN)
             .env("RUNIX_DATABASE_URL", database)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(log)
             .spawn()
             .unwrap(),
     );
@@ -83,10 +90,18 @@ fn serve(listen: &str, database: &str, data: &Path) -> Child {
         .call()
         .map_or(true, |r| r.status() != 200)
     {
-        assert!(Instant::now() < deadline, "the server never answered");
+        let said = || std::fs::read_to_string(&said).unwrap_or_default();
+        if server.0.try_wait().unwrap().is_some() {
+            return Err(said());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server never answered: {}",
+            said()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    server
+    Ok(server)
 }
 
 fn text(server: &str, path: &str) -> Option<String> {
@@ -123,14 +138,20 @@ fn a_server_killed_twice_during_a_pipeline_loses_nothing_and_runs_nothing_twice(
     let folder = folder("server");
     let dir = &folder.0;
     let data = dir.join("data");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let listen = format!("127.0.0.1:{port}");
+    // The same port all along: another program may take it before the server does, and then
+    // it is another one.
+    let (listen, first) = loop {
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        match try_serve(&listen, &postgres.url, &data) {
+            Ok(first) => break (listen, first),
+            Err(said) => assert!(said.contains("in use"), "the server ended: {said}"),
+        }
+    };
     let server = format!("http://{listen}");
-    let first = serve(&listen, &postgres.url, &data);
 
     // Three jobs: one quick, one that writes 30 lines over some seconds and keeps an
     // artifact, one that needs it. Each writes a mark where it ran, once a run. The long

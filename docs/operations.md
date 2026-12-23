@@ -57,7 +57,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   whose result the server does not have yet. A job given to an agent that three
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
   orphan: it goes back to the queue as above, or ends unavailable (`agent box no longer
-  runs it (it restarted, or lost it)`), and the log of the agent says so.
+  runs it (it restarted, or lost it)`), and the log of the agent says so. One the agent
+  never received (the server was killed as it gave it) goes back to the queue as soon as
+  the agent asks for a job again, whatever its `retry`.
 - **Results on their way**: an agent delivers the results of its jobs (the files of
   their artifacts first) while it goes on saying it is alive, taking jobs and running
   them, up to four at a time. A file takes the time it takes: only a transfer where

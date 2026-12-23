@@ -417,10 +417,16 @@ pub struct Renewed {
 pub struct Ask {
     /// How many seconds it accepts to wait for one, answered at once when a job becomes
     /// ready for it. Such an agent says in a heartbeat that it has the job before it
-    /// starts it: one never said is given to another. 0, or an agent of before, which says nothing: it does not wait. A
-    /// server of before answers at once too.
+    /// starts it: one never said is given to another. 0, or an agent of before, which
+    /// says nothing: it does not wait. A server of before answers at once too.
     #[serde(default)]
     pub wait: u64,
+    /// The jobs it has, those that ended whose result the server does not have yet
+    /// included. Another given to it, of which it never said a word, was lost on the way
+    /// (the server was killed as it answered): given again at once. None when it does not
+    /// know, or from an agent of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has: Option<Vec<Task>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
