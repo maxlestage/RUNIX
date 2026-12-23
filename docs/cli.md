@@ -287,6 +287,7 @@ runix agent uninstall
 runix kubernetes manifests --image runix:0.1.0 --agents 2 | kubectl apply -f -
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
 runix status --server http://127.0.0.1:7878
+runix alerts --server http://127.0.0.1:7878
 runix efficiency --server http://127.0.0.1:7878 --since 7d
 runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
 runix cache --server http://127.0.0.1:7878 --since 7d
@@ -346,6 +347,7 @@ runix org quota acme 6 --server http://127.0.0.1:7878
 runix org quota acme --none --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org
 runix server --log-format json --log-level info,runix::http=warn
+runix server --log-file /var/log/runix/server.log --log-rotate 100MB --log-keep 9
 runix server logs --server http://ci.example.org:7878 --level warning
 runix server --notify notify.yml
 runix server --peers /etc/runix/peers.yml

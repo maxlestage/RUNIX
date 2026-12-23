@@ -5,6 +5,9 @@
 //! ```yaml
 //! stuck_after: 10m           # a job no online machine can run, for that long
 //! slow_after: 1h             # a job that runs for that long
+//! slower_than_usual: 3       # or for that many times what it usually takes
+//! alerts:                    # what raises an alert: see [`alerts`]
+//!   ignore: [lab-faults]
 //! channels:
 //!   - kind: slack            # webhook, slack, discord, teams, matrix
 //!     url: https://hooks.slack.com/services/…
@@ -30,11 +33,13 @@
 //! Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job
 //! waits for one), `deployment` (a deployment succeeded or failed), `security` (a
 //! credential found in a log or an artifact), `stuck` (a job no online machine can run,
-//! for `stuck_after`), `slow` (a job that runs for `slow_after`), `runner` (an agent
+//! for `stuck_after`), `slow` (a job that runs for `slow_after`, or much longer than it
+//! usually does), `runner` (an agent
 //! went offline, not heard from for the server's `--offline-after`, or came back
 //! online), `quota` (a pipeline whose jobs wait for the quota of its organisation: as
 //! many of its jobs run at once as it may), `incident` (an incident of an environment
-//! opened by a failed deployment, acknowledged or resolved). A channel with
+//! opened by a failed deployment, acknowledged or resolved), `alert` (something wrong
+//! with the server or its machines, by the rules of the alerts: raised, or over). A channel with
 //! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets them in its own format,
 //! one after the other, in the order they happened.
 //!
@@ -44,6 +49,8 @@
 //! webhook) and as `RUNIX_EVENT`, `RUNIX_TITLE`, `RUNIX_TEXT`, `RUNIX_LINK`,
 //! `RUNIX_PIPELINE`, `RUNIX_BRANCH` and `RUNIX_ENVIRONMENT`, its inputs as
 //! `RUNIX_INPUT_*`, and has 30 seconds.
+
+pub mod alerts;
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
@@ -56,7 +63,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     /// `failed`, `passed`, `cancelled`, `approval`, `deployment`, `security`, `stuck`,
-    /// `slow`, `runner`, `quota` or `incident`.
+    /// `slow`, `runner`, `quota`, `incident` or `alert`.
     pub event: &'static str,
     pub title: String,
     pub text: String,
@@ -68,7 +75,7 @@ pub struct Notification {
 }
 
 /// The events a channel gets when it does not say.
-pub const DEFAULT_EVENTS: [&str; 8] = [
+pub const DEFAULT_EVENTS: [&str; 9] = [
     "failed",
     "approval",
     "deployment",
@@ -77,9 +84,10 @@ pub const DEFAULT_EVENTS: [&str; 8] = [
     "slow",
     "runner",
     "incident",
+    "alert",
 ];
 /// Every event there is.
-pub const EVENTS: [&str; 11] = [
+pub const EVENTS: [&str; 12] = [
     "failed",
     "passed",
     "cancelled",
@@ -91,6 +99,7 @@ pub const EVENTS: [&str; 11] = [
     "runner",
     "quota",
     "incident",
+    "alert",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -190,13 +199,20 @@ impl Channel {
 }
 
 /// What `--notify` gives a server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub channels: Vec<Channel>,
     /// After how long a job no online machine can run is `stuck`.
     pub stuck_after: Duration,
     /// After how long a running job is `slow`.
     pub slow_after: Duration,
+    /// A running job is `slow` too once it runs for that many times what it usually
+    /// takes; 0: whatever it takes.
+    pub slower_than_usual: u32,
+    /// But not before it ran for that much longer than usual.
+    pub slower_by: Duration,
+    /// What raises an alert.
+    pub alerts: alerts::Alerts,
     /// The period of every digest, instead of a day or a week (for tests).
     pub digest_period: Option<Duration>,
 }
@@ -207,6 +223,9 @@ impl Default for Settings {
             channels: Vec::new(),
             stuck_after: Duration::from_secs(600),
             slow_after: Duration::from_secs(3600),
+            slower_than_usual: 3,
+            slower_by: Duration::from_secs(60),
+            alerts: alerts::Alerts::default(),
             digest_period: None,
         }
     }
@@ -239,6 +258,10 @@ struct File {
     #[serde(default)]
     slow_after: Option<String>,
     #[serde(default)]
+    slower_than_usual: Option<u32>,
+    #[serde(default)]
+    alerts: Option<alerts::Written>,
+    #[serde(default)]
     channels: Vec<Channel>,
 }
 
@@ -257,6 +280,15 @@ pub fn settings(text: &str) -> Result<Settings, String> {
     let slow_after = match &file.slow_after {
         Some(text) => duration(text).map_err(|e| format!("slow_after: {e}"))?,
         None => Settings::default().slow_after,
+    };
+    let slower_than_usual = match file.slower_than_usual {
+        Some(1) => return Err("slower_than_usual: 2 times or more, or 0 for never".into()),
+        Some(times) => times,
+        None => Settings::default().slower_than_usual,
+    };
+    let alerts = match file.alerts {
+        Some(written) => written.checked().map_err(|e| format!("alerts: {e}"))?,
+        None => alerts::Alerts::default(),
     };
     for (n, c) in file.channels.iter().enumerate() {
         let at = format!("channel {}", n + 1);
@@ -308,7 +340,9 @@ pub fn settings(text: &str) -> Result<Settings, String> {
         channels: file.channels,
         stuck_after,
         slow_after,
-        digest_period: None,
+        slower_than_usual,
+        alerts,
+        ..Settings::default()
     })
 }
 
@@ -718,6 +752,14 @@ mod tests {
             Duration::from_secs(600)
         );
         assert!(settings("stuck_after: soon\n").is_err());
+        assert_eq!(settings("{}").unwrap().slower_than_usual, 3);
+        assert_eq!(
+            settings("slower_than_usual: 0\n")
+                .unwrap()
+                .slower_than_usual,
+            0
+        );
+        assert!(settings("slower_than_usual: 1\n").is_err());
         let s = settings(
             "slow_after: 30m\nchannels:\n  - kind: slack\n    url: https://x\n    digest: weekly\n",
         )

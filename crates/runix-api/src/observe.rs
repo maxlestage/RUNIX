@@ -16,7 +16,7 @@
 //!   the queue (refused when jobs are ready and no machine takes any), the scheduler
 //!   (every ready job placed again, timed), the cache, the registries, the webhooks
 //!   (refused when the last delivery could not be handled).
-//! - `GET /api/v1/alerts`: what needs attention now, from built-in rules.
+//! - `GET /api/v1/alerts`: what needs attention now (see [`crate::alerts`]).
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -285,6 +285,18 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
     if let Err(r) = server.user(&headers) {
         return r.into_response();
     }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        measured(&server).await,
+    )
+        .into_response()
+}
+
+/// What the server measures, in the text format of Prometheus.
+pub(crate) async fn measured(server: &crate::Server) -> String {
     let mut out = String::new();
     metric(
         &mut out,
@@ -757,15 +769,8 @@ pub(crate) async fn metrics(State(server): State<Shared>, headers: HeaderMap) ->
             );
         }
     }
-    storage_metrics(&mut out, &server);
-    (
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        out,
-    )
-        .into_response()
+    storage_metrics(&mut out, server);
+    out
 }
 
 /// The bucket where the artifacts and the files of the registries are also kept, and its
@@ -1295,14 +1300,6 @@ pub(crate) async fn health(State(server): State<Shared>, headers: HeaderMap) -> 
         }),
     )
         .into_response()
-}
-
-/// `GET /api/v1/alerts`: the built-in rules, evaluated now.
-pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(r) = server.user(&headers) {
-        return r.into_response();
-    }
-    Json(evaluate(&server).await).into_response()
 }
 
 /// The built-in rules of the alerts, evaluated now: what is wrong.

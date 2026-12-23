@@ -15,6 +15,7 @@
 //! for now; finer-grained state comes with the scale.
 
 mod access;
+mod alerts;
 mod artifacts;
 mod assistant;
 pub mod backups;
@@ -751,6 +752,11 @@ fn epoch_millis(at: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// A length of time in milliseconds.
+fn millis(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// A time kept in milliseconds since 1970.
 fn from_millis(millis: u64) -> SystemTime {
     UNIX_EPOCH + std::time::Duration::from_millis(millis)
@@ -912,6 +918,10 @@ struct Inner {
     /// Environments, deployments or incidents changed since they were written to the
     /// database.
     deploys_changed: bool,
+    /// The alerts raised, the oldest first (the last [`alerts::KEPT`]).
+    alerts: std::collections::VecDeque<protocol::AlertView>,
+    /// Those not written to the database yet, by number.
+    alerts_changed: std::collections::BTreeSet<u64>,
     /// Previews deployed, destroyed or failed since their pull requests were told.
     preview_news: Vec<u64>,
     /// The faults of RUNIX LAB in force.
@@ -1237,6 +1247,7 @@ async fn open_with(
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     inner.incidents = db.incidents().await?;
+    inner.alerts = db.alerts().await?.into();
     let named = access::loaded(db.tokens().await?);
     let teams = db.teams().await?;
     let projects = db.projects().await?;
@@ -1475,6 +1486,7 @@ fn routes(server: Server) -> Router {
     upkeep::schedule(&server);
     backups::schedule(Arc::downgrade(&server));
     notify::schedule(Arc::downgrade(&server));
+    alerts::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));
     pulse(Arc::downgrade(&server));
@@ -1699,7 +1711,10 @@ fn routes(server: Server) -> Router {
         )
         .route("/metrics", get(observe::metrics))
         .route("/api/v1/health", get(observe::health))
-        .route("/api/v1/alerts", get(observe::alerts))
+        .route(protocol::ALERTS, get(alerts::list))
+        .route("/api/v1/alerts/{id}/acknowledge", post(alerts::acknowledge))
+        .route("/alerts", get(ui::alerts))
+        .route("/alerts/{id}/acknowledge", post(ui::alert_acknowledge))
         .route(protocol::AUDIT, get(guard::trail))
         .route(protocol::WHOAMI, get(access::whoami))
         .route(protocol::TOKENS, get(access::list).post(access::create))
@@ -2295,6 +2310,27 @@ impl Server {
                 }
             }
             inner.deploys_changed = !ok;
+        }
+        if !inner.alerts_changed.is_empty() && !failed.as_ref().is_some_and(runix_db::away) {
+            let forgotten = inner
+                .alerts
+                .back()
+                .and_then(|a| a.id)
+                .map_or(0, |last| last.saturating_sub(alerts::KEPT));
+            for a in &inner.alerts {
+                let Some(id) = a.id.filter(|id| inner.alerts_changed.contains(id)) else {
+                    continue;
+                };
+                match db.save_alert(id, a, forgotten).await {
+                    Ok(()) => {
+                        inner.alerts_changed.remove(&id);
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
         }
         failed
     }

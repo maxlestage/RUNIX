@@ -3130,6 +3130,53 @@ fn the_server_logs_its_requests_as_json_at_the_level_asked() {
     let log = json_log_of_a_server("log-warn", "warn");
     assert!(requests(&log).is_empty(), "{log:?}");
 
+    // In a file, turned over once it is full, and nothing on the standard error.
+    let dir = folder("log-file");
+    let errors = dir.join("errors");
+    let server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--log-format", "json"])
+            .args(["--data", "data", "--log-file", "logs/server.log"])
+            .args(["--log-rotate", "2KB", "--log-keep", "2"])
+            .current_dir(&dir)
+            .env("RUNIX_TOKEN", "log-test-token-0123456789abcdef")
+            .env("RUNIX_LOG", "runix::http=trace")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(&errors).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let mut server = server;
+    let mut first = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(server.0.stdout.take().unwrap()),
+        &mut first,
+    )
+    .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap()
+        .to_owned();
+    for _ in 0..60 {
+        ureq::get(format!("{address}/health")).call().unwrap();
+    }
+    drop(server);
+    let mut lines = 0;
+    for name in ["server.log", "server.log.1", "server.log.2"] {
+        let text = std::fs::read_to_string(dir.join("logs").join(name)).unwrap();
+        assert!(!text.is_empty() && text.len() <= 2000, "{name}: {text}");
+        for line in text.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["target"], "runix::http");
+            lines += 1;
+        }
+    }
+    assert!((3..60).contains(&lines), "{lines}");
+    assert!(!dir.join("logs/server.log.3").exists());
+    let errors = std::fs::read_to_string(&errors).unwrap();
+    assert!(!errors.contains("runix::http"), "{errors}");
+
     // A format or a level it does not know: refused, and said.
     let dir = folder("log-refused");
     let out = runix(&dir, &["server", "--log-format", "xml"]);

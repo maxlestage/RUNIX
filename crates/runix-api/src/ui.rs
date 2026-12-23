@@ -404,7 +404,7 @@ fn release_badge(release: &runix_runner::protocol::Release) -> (&'static str, &'
 /// The colour of an event.
 fn event_badge(event: &str) -> &'static str {
     match event {
-        "failed" | "security" | "stuck" | "incident" => "bad",
+        "failed" | "security" | "stuck" | "incident" | "alert" => "bad",
         "passed" | "deployment" => "ok",
         "cancelled" => "off",
         _ => "wait",
@@ -486,6 +486,108 @@ pub(crate) async fn notifications(
     }
     body.push_str("</ul>");
     page(StatusCode::OK, "Notifications", false, true, &body)
+}
+
+/// An alert: what is wrong, since when, who is on it; with `take`, the button of
+/// whoever takes it.
+fn alert(body: &mut String, a: &runix_runner::protocol::AlertView, take: bool) {
+    let class = match (a.until, a.alert.severity.as_str()) {
+        (Some(_), _) => "off",
+        (None, "critical") => "bad",
+        (None, "warning") => "warn",
+        _ => "off",
+    };
+    let _ = write!(
+        body,
+        "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+        esc(&a.alert.name)
+    );
+    badge(body, (class, a.alert.severity.as_str()));
+    let _ = write!(body, "</div><p class=\"why\">{}</p>", esc(&a.alert.summary));
+    if let (Some(id), Some(since)) = (a.id, a.since) {
+        let _ = write!(
+            body,
+            "<p class=\"meta\">#{id} · since {}",
+            esc(&crate::guard::iso8601(since / 1000))
+        );
+        if let Some(until) = a.until {
+            let _ = write!(
+                body,
+                " · over after {}",
+                crate::notify::span(until.saturating_sub(since))
+            );
+        }
+        if let Some(on) = &a.acknowledged {
+            let _ = write!(body, " · {} is on it", esc(&on.by));
+            if let Some(note) = &on.note {
+                let _ = write!(body, ": {}", esc(note));
+            }
+        }
+        body.push_str("</p>");
+        if take && a.until.is_none() && a.acknowledged.is_none() {
+            let _ = write!(
+                body,
+                "<form class=\"actions\" method=\"post\" action=\"/alerts/{id}/acknowledge\"><button class=\"quiet\">I am on it</button></form>"
+            );
+        }
+    }
+    body.push_str("</li>");
+}
+
+/// The alerts: what is wrong now, then those that are over, the latest first.
+pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let now = crate::alerts::now(&server).await;
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(&server, &mut inner, &headers) else {
+        return to_login();
+    };
+    let takes = who.role.can(runix_auth::Permission::Deploy);
+    let mut body = String::from(
+        "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Alerts</h1><p class=\"sub\">What is wrong with the server, its machines and its queue, by the rules RUNIX has built in and those of <code>--notify</code>.</p><h2>Now</h2>",
+    );
+    if now.is_empty() {
+        body.push_str("<p class=\"empty\">No alert: all is well.</p>");
+    } else {
+        body.push_str("<ul class=\"list\">");
+        for a in &now {
+            alert(&mut body, a, takes);
+        }
+        body.push_str("</ul>");
+    }
+    let mut over = inner
+        .alerts
+        .iter()
+        .rev()
+        .filter(|a| a.until.is_some())
+        .take(100)
+        .peekable();
+    if over.peek().is_some() {
+        body.push_str("<h2>Over</h2><ul class=\"list\">");
+        for a in over {
+            alert(&mut body, a, false);
+        }
+        body.push_str("</ul>");
+    }
+    page(StatusCode::OK, "Alerts", false, true, &body)
+}
+
+/// The person signed in is on an alert.
+pub(crate) async fn alert_acknowledge(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(&server, &mut inner, &headers) else {
+        return to_login();
+    };
+    let taken = crate::alerts::take(&mut inner, id, None, &who.name);
+    server.persist_quietly(&mut inner).await;
+    match taken {
+        Ok(_) => Redirect::to("/alerts").into_response(),
+        Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such alert"),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 /// The releases, the latest first.
@@ -1282,7 +1384,7 @@ pub(crate) fn took(d: Duration) -> String {
 
 pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Response {
     // What is wrong now, by the rules of the alerts (they read the state themselves).
-    let alerts = crate::observe::evaluate(&server).await;
+    let alerts = crate::alerts::now(&server).await;
     let mut inner = server.inner.lock().await;
     // A session of a token limited to some projects sees their pipelines only. Who it is
     // is asked once: the token may end while the page is made.
@@ -1387,20 +1489,12 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         } else {
             body.push_str("<ul class=\"list\">");
             for a in &alerts {
-                let class = match a.severity.as_str() {
-                    "critical" => "bad",
-                    "warning" => "warn",
-                    _ => "off",
-                };
-                let _ = write!(
-                    body,
-                    "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
-                    esc(&a.name)
-                );
-                badge(&mut body, (class, a.severity.as_str()));
-                let _ = write!(body, "</div><p class=\"why\">{}</p></li>", esc(&a.summary));
+                alert(&mut body, a, false);
             }
             body.push_str("</ul>");
+        }
+        if !inner.alerts.is_empty() {
+            body.push_str("<p class=\"meta\"><a href=\"/alerts\">The alerts before</a></p>");
         }
         if !inner.deployments.is_empty() {
             use runix_deploy::DeploymentState as S;

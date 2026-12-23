@@ -1265,6 +1265,38 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates an alert; those numbered up to `forgotten` are deleted.
+    pub async fn save_alert(
+        &self,
+        id: u64,
+        a: &runix_runner::protocol::AlertView,
+        forgotten: u64,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO alerts (id, body) VALUES ($1, $2)
+             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(int(id))
+        .bind(Json(a))
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("DELETE FROM alerts WHERE id <= $1")
+            .bind(int(forgotten))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The alerts raised, the oldest first.
+    pub async fn alerts(&self) -> Result<Vec<runix_runner::protocol::AlertView>, Error> {
+        let rows = sqlx::query("SELECT body FROM alerts ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("alert", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates a named token, by the SHA-256 of its value.
     pub async fn save_token(&self, info: &runix_auth::TokenInfo, hash: &[u8]) -> Result<(), Error> {
         sqlx::query(

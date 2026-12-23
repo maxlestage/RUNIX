@@ -161,7 +161,10 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         "/api/v1/environments/{name}"
         | "/api/v1/environments/{name}/deploy"
         | "/api/v1/environments/{name}/{action}"
-        | "/api/v1/incidents/{id}/{action}" => Deploy,
+        | "/api/v1/incidents/{id}/{action}"
+        // Someone is on it, as for an incident.
+        | "/api/v1/alerts/{id}/acknowledge"
+        | "/alerts/{id}/acknowledge" => Deploy,
         protocol::RELEASES
         | "/api/v1/releases/{version}/publish"
         | "/api/v1/releases/{version}/unpublish"

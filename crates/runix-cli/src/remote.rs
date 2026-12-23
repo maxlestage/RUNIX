@@ -107,6 +107,8 @@ pub struct ServerOptions {
     pub log_format: String,
     /// `--log-level`, or RUNIX_LOG: a level or directives.
     pub log_level: String,
+    /// `--log-file`, `--log-rotate` and `--log-keep`.
+    pub log_file: Option<(std::path::PathBuf, String, usize)>,
 }
 
 /// SPDX licence ids, each an id and not an expression (`MIT`, `LicenseRef-…`).
@@ -122,24 +124,42 @@ fn license_ids(option: &str, given: &[String]) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// The log of the server, on the standard error: as text, or one JSON object a line.
-fn log(format: &str, level: &str) -> Result<(), String> {
+/// The log of the server, on the standard error or in a file: as text, or one JSON
+/// object a line.
+fn log(
+    format: &str,
+    level: &str,
+    file: Option<(std::path::PathBuf, String, usize)>,
+) -> Result<(), String> {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::builder()
         .parse(level)
         .map_err(|e| format!("--log-level {level}: {e}"))?;
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    // On the standard error, and kept by the server to be read from it (`runix server
-    // logs`), behind the same filter.
-    let written = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    // Kept by the server too, to be read from it (`runix server logs`), behind the same
+    // filter.
+    let colours = file.is_none() && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let to = match file {
+        None => BoxMakeWriter::new(std::io::stderr),
+        Some((path, most, keep)) => {
+            let most = runix_workflow::units::parse_size(&most)
+                .map_err(|e| format!("--log-rotate {most}: {e}"))?;
+            if most < 1000 {
+                return Err("--log-rotate: 1 KB at least".into());
+            }
+            let file = crate::logfile::LogFile::new(&path, most, keep)
+                .map_err(|e| format!("--log-file {}: {e}", path.display()))?;
+            BoxMakeWriter::new(std::sync::Mutex::new(file))
+        }
+    };
+    let written = tracing_subscriber::fmt::layer().with_writer(to);
     let registry = tracing_subscriber::registry()
         .with(filter)
         .with(runix_api::SystemLog);
     let set = match format {
-        "text" => registry
-            .with(written.with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())))
-            .try_init(),
+        "text" => registry.with(written.with_ansi(colours)).try_init(),
         "json" => registry.with(written.json().flatten_event(true)).try_init(),
         other => return Err(format!("--log-format {other}: text or json")),
     };
@@ -204,8 +224,9 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         git_credentials,
         log_format,
         log_level,
+        log_file,
     } = options;
-    if let Err(e) = log(&log_format, &log_level) {
+    if let Err(e) = log(&log_format, &log_level, log_file) {
         eprintln!("{} {e}", paint.err("✗"));
         return ExitCode::FAILURE;
     }
@@ -3265,6 +3286,89 @@ pub fn schedules(
     ExitCode::SUCCESS
 }
 
+/// Whether one of the alerts not over is critical.
+fn critical(alerts: &[protocol::AlertView]) -> bool {
+    alerts
+        .iter()
+        .any(|a| a.until.is_none() && a.alert.severity == "critical")
+}
+
+/// An alert, and what is known of it on the next line.
+fn print_alert(a: &protocol::AlertView, paint: &Paint) {
+    let mark = match (a.until, a.alert.severity.as_str()) {
+        (Some(_), _) => paint.ok("✓"),
+        (None, "critical") => paint.err("✗"),
+        (None, "warning") => paint.wrap("33", "!"),
+        _ => paint.dim("·"),
+    };
+    println!("{mark} {} {}", a.alert.name, paint.dim(&a.alert.summary));
+    let (Some(id), Some(since)) = (a.id, a.since) else {
+        return;
+    };
+    let mut known = format!("#{id} · {} · since {}", a.alert.severity, utc(since / 1000));
+    if let Some(until) = a.until {
+        known.push_str(&format!(" · over {}", utc(until / 1000)));
+    }
+    if let Some(on) = &a.acknowledged {
+        known.push_str(&format!(" · {} is on it", on.by));
+        if let Some(note) = &on.note {
+            known.push_str(&format!(": {note}"));
+        }
+    }
+    println!("  {}", paint.dim(&known));
+}
+
+/// `runix alerts`.
+pub fn alerts(
+    server: &str,
+    token: Option<String>,
+    all: bool,
+    acknowledge: Option<(u64, Option<String>)>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    if let Some((id, note)) = acknowledge {
+        let answer = calls.post(
+            &protocol::acknowledge_alert(id),
+            &runix_deploy::IncidentNote { note },
+        );
+        let result = if json {
+            answer.and_then(print_json)
+        } else {
+            answer
+                .and_then(parse::<protocol::AlertView>)
+                .map(|a| print_alert(&a, paint))
+        };
+        return done(result, paint);
+    }
+    let path = if all {
+        format!("{}?all=true", protocol::ALERTS)
+    } else {
+        protocol::ALERTS.to_owned()
+    };
+    let answer = calls.get(&path).and_then(|text| {
+        let alerts: Vec<protocol::AlertView> = parse(text.clone())?;
+        if json {
+            print_json(text)?;
+        } else if alerts.is_empty() {
+            println!("{} no alert", paint.ok("✓"));
+        } else {
+            for a in &alerts {
+                print_alert(a, paint);
+            }
+        }
+        Ok(alerts)
+    });
+    match answer {
+        Ok(alerts) if critical(&alerts) => ExitCode::FAILURE,
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => done(Err(e), paint),
+    }
+}
+
 pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
@@ -3293,7 +3397,7 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
     };
     let alerts = match calls
         .get(protocol::ALERTS)
-        .and_then(parse::<Vec<protocol::Alert>>)
+        .and_then(parse::<Vec<protocol::AlertView>>)
     {
         Ok(a) => a,
         Err(e) => {
@@ -3301,7 +3405,7 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
             return ExitCode::FAILURE;
         }
     };
-    let failing = health.status != "ok" || alerts.iter().any(|a| a.severity == "critical");
+    let failing = health.status != "ok" || critical(&alerts);
     if json {
         println!(
             "{}",
@@ -3320,12 +3424,7 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
             println!("{} no alert", paint.ok("✓"));
         }
         for a in &alerts {
-            let mark = match a.severity.as_str() {
-                "critical" => paint.err("✗"),
-                "warning" => paint.wrap("33", "!"),
-                _ => paint.dim("·"),
-            };
-            println!("{mark} {} {}", a.name, paint.dim(&a.summary));
+            print_alert(a, paint);
         }
     }
     if failing {

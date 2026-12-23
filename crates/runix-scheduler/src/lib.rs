@@ -119,6 +119,17 @@ impl History {
         })
     }
 
+    /// How long the job takes, whichever machine runs it: the median of its last runs
+    /// on each, when there are three at least to tell from.
+    pub fn usual(&self, key: &JobKey) -> Option<Duration> {
+        let mut runs: Vec<Duration> = self.runs.get(key)?.values().flatten().copied().collect();
+        if runs.len() < 3 {
+            return None;
+        }
+        runs.sort();
+        Some(runs[runs.len() / 2])
+    }
+
     /// Whether any machine ran the job.
     pub fn knows(&self, key: &JobKey) -> bool {
         self.runs.get(key).is_some_and(|m| !m.is_empty())

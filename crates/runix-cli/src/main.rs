@@ -38,6 +38,7 @@ mod doctor;
 mod host;
 mod kubernetes;
 mod lock;
+mod logfile;
 mod profile;
 mod remote;
 mod service;
@@ -612,6 +613,29 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The alerts of a server: what is wrong now with it, its machines and its queue,
+    /// since when and who is on it; with --all, those that are over too, the latest
+    /// first. Fails when one is critical.
+    Alerts {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// Those that are over too.
+        #[arg(long, conflicts_with = "acknowledge")]
+        all: bool,
+        /// Say that you are on it: its number.
+        #[arg(long, value_name = "ALERT")]
+        acknowledge: Option<u64>,
+        /// With --acknowledge: what is being done.
+        #[arg(long, requires = "acknowledge")]
+        note: Option<String>,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+    },
     /// The schedules of `trigger: cron:` a server keeps, by repository and branch (those
     /// of the last push to the branch): their next minute, and what the last started.
     Schedules {
@@ -1061,6 +1085,16 @@ enum Command {
         /// or RUNIX_LOG.
         #[arg(long)]
         log_level: Option<String>,
+        /// The log in this file, instead of the standard error. Once it is full
+        /// (--log-rotate) it becomes FILE.1, the one before FILE.2…
+        #[arg(long, value_name = "FILE")]
+        log_file: Option<PathBuf>,
+        /// The most the file of the log holds before a new one is begun.
+        #[arg(long, default_value = "100MB", requires = "log_file")]
+        log_rotate: String,
+        /// How many full ones are kept.
+        #[arg(long, default_value_t = 9, requires = "log_file")]
+        log_keep: usize,
     },
 }
 
@@ -5519,6 +5553,21 @@ fn main() -> ExitCode {
             token,
             json,
         } => remote::status(&server, token, json, &paint),
+        Command::Alerts {
+            server,
+            token,
+            all,
+            acknowledge,
+            note,
+            json,
+        } => remote::alerts(
+            &server,
+            token,
+            all,
+            acknowledge.map(|id| (id, note)),
+            json,
+            &paint,
+        ),
         Command::Schedules {
             repository,
             json,
@@ -6163,6 +6212,9 @@ fn main() -> ExitCode {
             git_credentials,
             log_format,
             log_level,
+            log_file,
+            log_rotate,
+            log_keep,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -6312,6 +6364,7 @@ fn main() -> ExitCode {
                 log_level: log_level
                     .or_else(|| std::env::var("RUNIX_LOG").ok().filter(|l| !l.is_empty()))
                     .unwrap_or_else(|| "info".to_owned()),
+                log_file: log_file.map(|file| (file, log_rotate, log_keep)),
             },
             &paint,
         ),

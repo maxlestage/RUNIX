@@ -1120,6 +1120,8 @@ runix status --server http://127.0.0.1:7878
 - `GET /api/v1/alerts`: a service down, a file in use with no sound copy left (`files-lost`), the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
   online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
   below 1 % or 500 MB free), its clock wrong (`agent-clock-wrong`), most of the last pipelines failed, faults in force.
+  What the server finds wrong all along, and the rules of one's own: see
+  [Alerts](#alerts).
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
   critical.
 - **Logs**: the server writes its log on the standard error, as text or, with
@@ -1135,7 +1137,10 @@ runix status --server http://127.0.0.1:7878
   (`info,runix::http=warn`). The server also keeps its last 1000 events, as they
   were kept: `runix server logs` (`--level warning`, `--timestamps`, `--json`), the
   page of the server linked from the home page, or `GET /api/v1/system/log`, for an
-  admin, with no access to the machine.
+  admin, with no access to the machine. `--log-file server.log` writes it in a file
+  instead of the standard error: once it holds `--log-rotate` (100 MB) it becomes
+  `server.log.1`, the one before `server.log.2`…, and beyond `--log-keep` (9) the oldest
+  is deleted. An event is never cut between two files.
 - **Traces**: with `--otlp-endpoint http://collector:4318` (or the standard
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`), each pipeline
   that ends is sent to an OpenTelemetry collector over OTLP/HTTP (JSON): one trace, its
@@ -1148,6 +1153,57 @@ runix status --server http://127.0.0.1:7878
 runix server --otlp-endpoint http://localhost:4318
 ```
 
+### Alerts
+
+```sh
+runix alerts --server http://127.0.0.1:7878
+runix alerts --all --server http://127.0.0.1:7878
+runix alerts --acknowledge 12 --note "adding a machine" --server http://127.0.0.1:7878
+```
+
+The server looks at what is wrong every 30 seconds, though nobody asks it anything. What
+lasts for a minute is raised: numbered, written in its log, told to the channels
+(`alert`, below), shown on the page `/alerts` and by `runix alerts`, with since when. It
+is over once it was gone for a minute, and the channels are told how long it lasted. The
+last 500 are kept, over a restart too with a database. `--acknowledge` (or the button of
+the page) says who is on it; it takes the `deploy` permission, as an incident does.
+`runix alerts` exits with 1 while one that is not over is critical.
+
+The rules built in are those of `GET /api/v1/alerts` above. `alerts:` in the file of
+`--notify` sets the times, leaves some of them out, and adds rules on anything `/metrics`
+gives:
+
+```yaml
+alerts:
+  every: 30s
+  for: 1m
+  ignore: [lab-faults]
+  rules:
+    - name: queue-slow
+      metric: runix_queue_oldest_wait_seconds
+      above: 600
+      for: 5m
+      severity: critical
+      summary: the jobs wait for more than ten minutes
+    - name: agent-memory-low
+      metric: runix_agent_memory_bytes
+      labels: { kind: available }
+      below: 1000000000
+    - name: hooks-refused
+      metric: runix_webhook_deliveries_total
+      labels: { status: "401" }
+      rises: 10
+      within: 10m
+```
+
+A rule has a metric, the labels its series must have, and one of `above`, `below`, or
+`rises` (by more than that) `within` a time. Each series is looked at on its own (an
+agent low on memory is not hidden by the others), and the alert names those that are
+wrong, with their values. `severity` is `critical`, `warning` (the default) or `info`: an
+`info` alert is kept and shown, not told to the channels. A rule on a metric the server
+does not give is an alert itself (`rule-without-metric`), so that a wrong name is not
+taken for all being well.
+
 ## Notifications
 
 `runix server --notify notify.yml` sends what matters where people already are:
@@ -1155,6 +1211,7 @@ runix server --otlp-endpoint http://localhost:4318
 ```yaml
 stuck_after: 10m
 slow_after: 1h
+slower_than_usual: 3
 channels:
   - kind: slack
     url: https://hooks.slack.com/services/T000/B000/XXXX
@@ -1181,7 +1238,7 @@ channels:
     digest: weekly
   - kind: webhook
     url: https://example.org/runix-events
-    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow, runner, quota, incident]
+    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow, runner, quota, incident, alert]
   - kind: plugin
     plugin: pager@1
     events: [failed, stuck]
@@ -1198,13 +1255,17 @@ for one), `deployment` (a deployment succeeded or failed, rollbacks included),
 `security` (a credential found in a log or an artifact; a package of a published release
 declared malicious or vulnerable since), `stuck` (a job no online
 machine can run, for `stuck_after`, 10 minutes by default), `slow` (a job that runs for
-`slow_after`, an hour by default), both checked even when nobody asks anything,
+`slow_after`, an hour by default, or for `slower_than_usual` times, 3 by default, what it
+usually takes and a minute more: the median of its last runs that passed, once there are
+three; 0 for never), both checked even when nobody asks anything,
 `runner` (an agent went offline, not heard from for `--offline-after`, with when it was
 last heard from and how long it had been online; or came back, with how long it was
 away; a link to its page), `quota` (a pipeline whose jobs wait for the quota of its
 organisation, told once for the pipeline with the jobs held; such a job is not
 `stuck`), `incident` (an incident of an environment: opened by a failed deployment,
-with its reason; acknowledged, then resolved, each with who and the note given); all
+with its reason; acknowledged, then resolved, each with who and the note given), `alert`
+(an [alert](#alerts) raised, acknowledged or over; not those told as `security` or
+`stuck` already); all
 but `passed`, `cancelled` and `quota` when a channel does not say. A channel with `digest: daily` (or
 `weekly`) gets instead, once a day or a week, a summary of the period: the pipelines
 that ended (passed, failed, cancelled, and which failed), the deployments, the jobs

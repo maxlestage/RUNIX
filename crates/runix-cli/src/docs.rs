@@ -174,8 +174,11 @@ fn every_workflow_of_the_docs_is_valid() {
     let mut count = 0;
     for (page, text) in pages() {
         for block in blocks(&text, "yaml") {
-            // The channels of `--notify`, read by their own parser.
-            if block.starts_with("channels:") || block.starts_with("stuck_after:") {
+            // The channels and the alerts of `--notify`, read by their own parser.
+            if ["channels:", "stuck_after:", "alerts:"]
+                .iter()
+                .any(|key| block.starts_with(key))
+            {
                 if let Err(e) = runix_notifications::settings(&block) {
                     panic!("docs/{page}:\n{block}\n{e}");
                 }

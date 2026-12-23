@@ -1692,7 +1692,8 @@ pub struct NodeView {
 
 /// The health of the server: every service checked.
 pub const HEALTH: &str = "/api/v1/health";
-/// What needs attention now.
+/// What needs attention now ([`AlertView`]); with `?all=true`, what did before too, the
+/// latest first.
 pub const ALERTS: &str = "/api/v1/alerts";
 /// The metrics, in the Prometheus text format.
 pub const METRICS: &str = "/metrics";
@@ -1720,6 +1721,41 @@ pub struct Alert {
     /// `critical`, `warning` or `info`.
     pub severity: String,
     pub summary: String,
+}
+
+/// An alert, and what is known of it: the server looks all along at what is wrong, and
+/// raises it once it lasts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertView {
+    #[serde(flatten)]
+    pub alert: Alert,
+    /// Its number; none for what was only just seen, and is not raised yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// When it was first seen, in milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// When it was over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// Who is on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<Acknowledged>,
+}
+
+/// Someone said they are on an alert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acknowledged {
+    pub by: String,
+    /// In milliseconds since 1970.
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// `POST`: someone is on the alert (a `runix_deploy::IncidentNote`, or nothing).
+pub fn acknowledge_alert(id: u64) -> String {
+    format!("{ALERTS}/{id}/acknowledge")
 }
 
 /// What a fault does.

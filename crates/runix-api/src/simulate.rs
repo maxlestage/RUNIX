@@ -14,11 +14,7 @@ use runix_runner::protocol::{SimulatedJob, Simulation, Submit};
 use runix_scheduler::{JobKey, Need, Placement, Slot};
 use runix_workflow::{Context, Execution, Skip};
 
-use crate::{Agent, Shared, among, is_simulated, refuse, room, with_reserved};
-
-fn millis(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
+use crate::{Agent, Shared, among, is_simulated, millis, refuse, room, with_reserved};
 
 /// `POST /api/v1/pipelines/simulate`.
 pub(crate) async fn simulate(

@@ -1,6 +1,7 @@
 //! What the server tells the channels of `--notify`: a pipeline that ended, a job that
 //! waits for an approval, a deployment that succeeded or failed, a credential found, an
-//! agent that went offline or came back, an incident opened, acknowledged or resolved.
+//! agent that went offline or came back, an incident opened, acknowledged or resolved,
+//! an alert raised or over.
 //! Each event once; what was already there when the server started is not told again.
 
 use std::collections::HashSet;
@@ -16,12 +17,12 @@ use crate::{Inner, Server, view};
 /// `known` says its end was told already is not looked at again (its log scanned).
 fn events(
     public_url: Option<&str>,
-    stuck_after: std::time::Duration,
-    slow_after: std::time::Duration,
+    settings: &runix_notifications::Settings,
     inner: &Inner,
     known: &dyn Fn(u64) -> bool,
 ) -> Vec<(String, Notification)> {
     let now = std::time::SystemTime::now();
+    let (stuck_after, slow_after) = (settings.stuck_after, settings.slow_after);
     let link = |path: String| public_url.map(|u| format!("{}{path}", u.trim_end_matches('/')));
     let mut out = Vec::new();
     for p in inner.pipelines.iter().filter(|p| !(p.done && known(p.id))) {
@@ -108,21 +109,36 @@ fn events(
             }
         }
         // A job that runs for longer than it should.
-        for (job, planned) in p.jobs.iter().zip(&p.plan.jobs) {
-            let running = job
+        for (i, (job, planned)) in p.jobs.iter().zip(&p.plan.jobs).enumerate() {
+            let Some(running) = job
                 .started
                 .filter(|_| job.state == JobState::Running)
-                .and_then(|s| now.duration_since(s).ok());
-            if let Some(running) = running.filter(|r| *r >= slow_after) {
+                .and_then(|s| now.duration_since(s).ok())
+            else {
+                continue;
+            };
+            // Much longer than it usually takes, or than any job should.
+            let times = settings.slower_than_usual;
+            let usual = (times > 0 && running >= settings.slower_by)
+                .then(|| inner.history.usual(&crate::job_key(p, i)))
+                .flatten()
+                .filter(|usual| {
+                    running >= *usual * times && running >= *usual + settings.slower_by
+                });
+            if running >= slow_after || usual.is_some() {
                 out.push((
                     format!("slow:{}:{}:{}", p.id, planned.id, job.attempts),
                     base(
                         "slow",
                         format!("{} #{}: {} is slow", p.plan.name, p.id, planned.id),
                         format!(
-                            "running for {} min on {}",
-                            running.as_secs() / 60,
-                            job.agent.as_deref().unwrap_or("an agent")
+                            "running for {} on {}{}",
+                            span(crate::millis(running)),
+                            job.agent.as_deref().unwrap_or("an agent"),
+                            usual.map_or(String::new(), |u| format!(
+                                ", it usually takes {}",
+                                span(crate::millis(u))
+                            ))
                         ),
                     ),
                 ));
@@ -341,6 +357,50 @@ fn events(
             ));
         }
     }
+    // The alerts: raised, someone on it, over.
+    for a in inner
+        .alerts
+        .iter()
+        .filter(|a| crate::alerts::told(&a.alert))
+    {
+        let (Some(id), Some(since)) = (a.id, a.since) else {
+            continue;
+        };
+        let name = &a.alert.name;
+        let base = |step: &str, title: String, text: String| {
+            (
+                format!("alert:{id}:{step}"),
+                Notification {
+                    event: "alert",
+                    title,
+                    text,
+                    link: link("/alerts".into()),
+                    pipeline: None,
+                    branch: None,
+                    environment: None,
+                },
+            )
+        };
+        out.push(base(
+            "raised",
+            format!("{} alert #{id}: {name}", a.alert.severity),
+            a.alert.summary.clone(),
+        ));
+        if let Some(on) = &a.acknowledged {
+            out.push(base(
+                "acknowledged",
+                format!("alert #{id} {name} acknowledged by {}", on.by),
+                on.note.clone().unwrap_or_else(|| "without a note".into()),
+            ));
+        }
+        if let Some(until) = a.until {
+            out.push(base(
+                "over",
+                format!("alert #{id} {name} is over"),
+                format!("it lasted {}", span(until.saturating_sub(since))),
+            ));
+        }
+    }
     // The agents: each time one went offline (a period it was online ended), and each
     // time it came back (a period after the first began).
     let now_ms = crate::epoch_millis(now);
@@ -386,7 +446,7 @@ fn events(
 }
 
 /// A length of time read by people: `42 s`, `3 min`, `2 h 05 min`.
-fn span(ms: u64) -> String {
+pub(crate) fn span(ms: u64) -> String {
     let s = ms / 1000;
     match s {
         0..60 => format!("{s} s"),
@@ -397,16 +457,10 @@ fn span(ms: u64) -> String {
 
 /// What was there already: not told.
 pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> HashSet<String> {
-    events(
-        None,
-        settings.stuck_after,
-        settings.slow_after,
-        inner,
-        &|_| false,
-    )
-    .into_iter()
-    .map(|(k, _)| k)
-    .collect()
+    events(None, settings, inner, &|_| false)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// An event the server noticed, for its web interface and its API.
@@ -516,8 +570,7 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
     };
     let new: Vec<(String, Notification)> = events(
         server.config.forge.public_url.as_deref(),
-        server.config.notify.stuck_after,
-        server.config.notify.slow_after,
+        &server.config.notify,
         inner,
         &|id| told.contains(&format!("pipeline:{id}")),
     )
@@ -540,6 +593,7 @@ pub(crate) fn notify(server: &Server, inner: &Inner) {
                 None if key.starts_with("deployment:") || key.starts_with("incident:") => {
                     Some("/environments".to_owned())
                 }
+                None if key.starts_with("alert:") => Some("/alerts".to_owned()),
                 None if key.starts_with("flaw:") => key
                     .split(':')
                     .nth(1)
@@ -684,6 +738,7 @@ pub(crate) fn schedule(server: std::sync::Weak<Server>) {
             let shortest = [
                 Some(s.config.notify.stuck_after),
                 Some(s.config.notify.slow_after),
+                (s.config.notify.slower_than_usual > 0).then_some(s.config.notify.slower_by),
                 s.config.notify.digest_period,
             ]
             .into_iter()
