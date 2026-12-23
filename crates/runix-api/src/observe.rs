@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use runix_executor::{Outcome, Status};
 use runix_runner::protocol::{self, Alert, Check, Health, JobState};
 
-use crate::{Shared, view};
+use crate::Shared;
 
 /// The upper bounds of the buckets of the histograms, in seconds.
 const BUCKETS: [f64; 11] = [
@@ -494,7 +494,7 @@ pub(crate) async fn measured(server: &crate::Server) -> String {
                         .push(d.as_secs_f64());
                 }
             }
-            let outcome = match view(p).outcome {
+            let outcome = match crate::outcome(p) {
                 None => "running",
                 Some(Outcome::Passed) => "passed",
                 Some(Outcome::Failed) => "failed",
@@ -1421,23 +1421,19 @@ pub(crate) async fn evaluate(server: &crate::Server) -> Vec<Alert> {
         .pipelines
         .iter()
         .rev()
-        .filter_map(|p| view(p).outcome)
+        .filter_map(|p| crate::outcome(p))
         .take(20)
         .collect();
     // Jobs whose log held a credential (redacted when it arrived).
     let leaked: Vec<String> = inner
         .pipelines
         .iter()
+        .filter(|p| p.jobs.leaked())
         .flat_map(|p| {
             p.jobs
                 .iter()
                 .zip(&p.plan.jobs)
-                .filter(|(j, _)| {
-                    j.log.iter().any(|l| {
-                        l.stream == runix_executor::Stream::Runix
-                            && l.text.starts_with(crate::LEAKED)
-                    })
-                })
+                .filter(|(j, _)| j.leaked())
                 .map(move |(_, planned)| format!("#{} {}", p.id, planned.id))
         })
         .collect();

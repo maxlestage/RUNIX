@@ -157,6 +157,20 @@ pub struct JobRow {
     pub ended_at: Option<u64>,
 }
 
+/// How many pipelines are read from the database at once.
+const TOGETHER: usize = 200;
+
+/// Rows, by pipeline.
+type Rows = std::collections::HashMap<i64, Vec<sqlx::postgres::PgRow>>;
+
+/// What pipelines are made of beside themselves.
+#[derive(Default)]
+struct Parts {
+    jobs: Rows,
+    lines: Rows,
+    logs: Rows,
+}
+
 /// A pipeline with its jobs and their logs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stored {
@@ -1708,6 +1722,39 @@ impl Db {
             .collect()
     }
 
+    /// What the pipelines `from` to `to` are made of.
+    async fn parts(&self, from: i64, to: i64) -> Result<Parts, Error> {
+        let ask = async |sql: &'static str| -> Result<Rows, Error> {
+            let mut rows = Rows::new();
+            for row in sqlx::query(sql)
+                .bind(from)
+                .bind(to)
+                .fetch_all(&self.pool)
+                .await?
+            {
+                rows.entry(row.try_get("pipeline")?).or_default().push(row);
+            }
+            Ok(rows)
+        };
+        Ok(Parts {
+            jobs: ask(
+                "SELECT pipeline, index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,
+                        cache, usage, toolchains, images, clean, queued_at, started_at, ended_at
+                 FROM jobs WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index",
+            )
+            .await?,
+            lines: ask(
+                "SELECT pipeline, index, line, stream, text, at FROM job_lines
+                 WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index, line",
+            )
+            .await?,
+            logs: ask(
+                "SELECT pipeline, index, lines, raw, data FROM job_logs WHERE pipeline BETWEEN $1 AND $2",
+            )
+            .await?,
+        })
+    }
+
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
@@ -1716,8 +1763,15 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         let mut stored = Vec::with_capacity(pipelines.len());
-        for row in pipelines {
+        // What each needs is asked for many at once: a question for each, one after the
+        // other, took the server of years most of its start.
+        let mut parts = Parts::default();
+        for (n, row) in pipelines.iter().enumerate() {
             let id: i64 = row.try_get("id")?;
+            if n % TOGETHER == 0 {
+                let to = pipelines[(n + TOGETHER).min(pipelines.len()) - 1].try_get("id")?;
+                parts = self.parts(id, to).await?;
+            }
             let pipeline = PipelineRow {
                 id: u64::try_from(id).unwrap_or(0),
                 source: Source {
@@ -1750,25 +1804,12 @@ impl Db {
                     .map(|v| decode("rebuild", v))
                     .transpose()?,
             };
-            let jobs = sqlx::query(
-                "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,
-                        cache, usage, toolchains, images, clean, queued_at, started_at, ended_at
-                 FROM jobs WHERE pipeline = $1 ORDER BY index",
-            )
-            .bind(id)
-            .fetch_all(&self.pool)
-            .await?;
-            let lines = sqlx::query(
-                "SELECT index, line, stream, text, at FROM job_lines WHERE pipeline = $1 ORDER BY index, line",
-            )
-            .bind(id)
-            .fetch_all(&self.pool)
-            .await?;
-            let logs =
-                sqlx::query("SELECT index, lines, raw, data FROM job_logs WHERE pipeline = $1")
-                    .bind(id)
-                    .fetch_all(&self.pool)
-                    .await?;
+            let of = |rows: &mut Rows| rows.remove(&id).unwrap_or_default();
+            let (jobs, lines, logs) = (
+                of(&mut parts.jobs),
+                of(&mut parts.lines),
+                of(&mut parts.logs),
+            );
             let mut out: Vec<(JobRow, Vec<Line>)> = Vec::with_capacity(jobs.len());
             for job in jobs {
                 out.push((

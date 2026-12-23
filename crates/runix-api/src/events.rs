@@ -222,13 +222,13 @@ async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent
             continue;
         }
         sent.finished.remove(&p.id);
-        let view = crate::view(p);
+        let outcome = crate::outcome(p);
         let event = Event::Pipeline {
             pipeline: p.id,
             name: p.plan.name.clone(),
             repository: p.source.repository.clone(),
             branch: p.branch.clone(),
-            outcome: view.outcome,
+            outcome,
             paused: p.paused,
             done: p
                 .jobs
@@ -241,7 +241,7 @@ async fn changes(server: &Shared, who: &Identity, asked: &Asked, sent: &mut Sent
         let mut last = None;
         if sent.pipelines.get(&p.id) != Some(&event) {
             sent.pipelines.insert(p.id, event.clone());
-            if view.outcome.is_some() {
+            if outcome.is_some() {
                 last = Some(event);
             } else {
                 news.push(event);

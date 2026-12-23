@@ -136,12 +136,14 @@ pub(crate) async fn collect(server: &Server) -> Collection {
             for job in 0..pipeline.jobs.len() {
                 let mut index = 0;
                 while index < pipeline.jobs[job].artifacts.len() {
-                    let planned = &pipeline.plan.jobs[job];
-                    let artifact = &mut pipeline.jobs[job].artifacts[index];
-                    if artifact.kept_at.is_none() {
+                    // Read first: jobs taken to be changed are looked at to be written.
+                    if pipeline.jobs[job].artifacts[index].kept_at.is_none() {
+                        let planned = &pipeline.plan.jobs[job];
+                        let artifact = &mut pipeline.jobs[job].artifacts[index];
                         artifact.kept_at = Some(at);
                         artifact.expires_at = expiry(&retention, planned, &artifact.name, at);
                     }
+                    let artifact = &pipeline.jobs[job].artifacts[index];
                     let due = artifact.expires_at.is_some_and(|e| e <= at);
                     if due && !held.contains(&(pipeline.id, job, artifact.name.clone())) {
                         expire(pipeline, job, index, "expired");

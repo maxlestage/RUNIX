@@ -10,7 +10,7 @@ use runix_executor::{Outcome, Status};
 use runix_runner::protocol::JobState;
 use serde_json::{Value, json};
 
-use crate::{Pipeline, view};
+use crate::Pipeline;
 
 /// Where the traces go: the `/v1/traces` URL of a collector.
 pub(crate) fn traces_url(endpoint: &str) -> String {
@@ -87,7 +87,7 @@ fn status(error: bool, message: &str) -> Value {
 pub(crate) fn trace(pipeline: &Pipeline, now: SystemTime) -> Value {
     let trace_id = hex(&random::<16>());
     let root_id = hex(&random::<8>());
-    let outcome = view(pipeline).outcome;
+    let outcome = crate::outcome(pipeline);
     // The pipeline begins with the first of its jobs to be queued.
     let begun = pipeline
         .jobs

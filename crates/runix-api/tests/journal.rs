@@ -1,5 +1,6 @@
-//! A server that deployed for years: a deployment, an incident or an environment that
-//! changes is written alone, never the whole journal, which every request would wait for.
+//! A server that worked for years answers and starts as a new one: a deployment, an incident
+//! or an environment that changes is written alone, never the whole journal; the pipelines
+//! that are over cost nothing to the requests, which would all wait for it.
 
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -168,4 +169,112 @@ fn a_change_writes_what_changed_and_not_the_whole_journal() {
         body("deployments", &format!("id = {id}")),
         said["deployment"]
     );
+}
+
+/// The pipelines that ended before the server starts.
+const OVER: usize = 2000;
+
+#[test]
+fn the_pipelines_of_years_cost_nothing_to_a_request_nor_much_to_a_start() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    // One pipeline, that failed, with a log; then as many as it, each with its own.
+    let (server, stop) = start(&postgres.url, "one");
+    let jobs: String = (0..5)
+        .map(|n| format!("    job{n}:\n      runner: linux\n      steps:\n        - run: 'true'\n"))
+        .collect();
+    let submitted = ask(
+        "POST",
+        &format!("{server}/api/v1/pipelines"),
+        Some(&json!({
+            "workflow": format!("pipeline:\n  name: app\n  jobs:\n{jobs}"),
+            "source": { "repository": "https://github.com/acme/app.git", "revision": "0".repeat(40) },
+            "approve": [],
+        })),
+    );
+    assert_eq!(submitted["pipeline"], 1, "{submitted}");
+    drop(stop);
+    let failed = r#"{"state":"done","detail":{"Failed":{"step":1,"code":1}}}"#;
+    postgres
+        .psql(&format!(
+            "UPDATE jobs SET state = '{failed}', ended_at = (extract(epoch FROM now()) * 1000)::bigint; INSERT INTO job_lines (pipeline, index, line, stream, text) SELECT 1, 3, n, 'stdout', 'line ' || n FROM generate_series(0, 20) n"
+        ))
+        .unwrap();
+    // Few with a log: the server packs, once, each it finds as it was sent.
+    let every = format!("generate_series(2, {OVER})");
+    let looked_at = format!("unnest(ARRAY[200, 201, 1234, {OVER}])");
+    for (table, key, numbers) in [
+        ("pipelines", "id", &every),
+        ("jobs", "pipeline", &every),
+        ("job_lines", "pipeline", &looked_at),
+    ] {
+        postgres
+            .psql(&format!(
+                "INSERT INTO {table} SELECT (jsonb_populate_record(NULL::{table}, to_jsonb(x) || jsonb_build_object('{key}', n))).* FROM {table} x, {numbers} n WHERE x.{key} = 1"
+            ))
+            .unwrap();
+    }
+    postgres
+        .psql(&format!(
+            "UPDATE job_lines SET text = 'of ' || pipeline || ', ' || text; SELECT pg_stat_reset()"
+        ))
+        .unwrap();
+
+    // Read many at once, each with what is its own.
+    let started = Instant::now();
+    let (server, _stop) = start(&postgres.url, "years");
+    println!("started on {OVER} pipelines in {:?}", started.elapsed());
+    let log = |id: usize| {
+        let url = format!("{server}/api/v1/pipelines/{id}/jobs/3/log");
+        let mut answer = ureq::get(&url)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap();
+        answer.body_mut().read_to_string().unwrap()
+    };
+    for id in [1, 200, 201, 1234, OVER] {
+        let log = log(id);
+        assert_eq!(log.lines().count(), 21, "{id}: {log}");
+        assert!(log.contains(&format!("of {id}, line 20")), "{id}: {log}");
+    }
+
+    // The first request looks at them once; the next ones do not.
+    let agents = format!("{server}/api/v1/agents");
+    ask("GET", &agents, None);
+    let mut times: Vec<Duration> = (0..15)
+        .map(|_| {
+            let asked = Instant::now();
+            ask("GET", &agents, None);
+            asked.elapsed()
+        })
+        .collect();
+    times.sort();
+    println!("a request with {OVER} pipelines over: {:?}", times[7]);
+    assert!(times[7] < Duration::from_millis(60), "{times:?}");
+
+    // One of them changes all the same: it is written.
+    let retried = ask(
+        "POST",
+        &format!("{server}/api/v1/pipelines/1234/jobs/3/retry"),
+        None,
+    );
+    assert_eq!(retried["jobs"][3]["state"]["state"], "queued", "{retried}");
+    let states = postgres
+        .psql("SELECT string_agg(state->>'state', ' ' ORDER BY index) FROM jobs WHERE pipeline = 1234")
+        .unwrap();
+    assert_eq!(states, "done done done queued done");
+    let scans = "SELECT seq_scan + idx_scan FROM pg_stat_user_tables WHERE relname = 'jobs'";
+    let asked = Instant::now();
+    let mut read = 0;
+    // Told a moment later.
+    while read == 0 && asked.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(200));
+        read = postgres.psql(scans).unwrap().parse().unwrap();
+    }
+    assert!((1..100).contains(&read), "{read} reads of the jobs");
 }

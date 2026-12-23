@@ -101,7 +101,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use runix_db::{AgentRow, Db, GroupRow, JobRow, PipelineRow};
-use runix_executor::{JobResult, Status, Stream};
+use runix_executor::{Outcome, Status, Stream};
 use runix_runner::protocol::{
     self, AgentView, Assignment, Finish, Heartbeat, JobState, JobView, Line, PipelineView,
     Register, Registered, Source, Submit, Submitted, Task,
@@ -272,7 +272,7 @@ fn quota_of<'a>(quotas: &'a [Quota], organisation: &str) -> Option<&'a Quota> {
 /// quota.
 fn running_by_organisation(pipelines: &[Pipeline]) -> std::collections::HashMap<String, usize> {
     let mut running = std::collections::HashMap::new();
-    for p in pipelines {
+    for p in pipelines.iter().filter(|p| !p.done) {
         let n = p
             .jobs
             .iter()
@@ -703,6 +703,13 @@ struct Job {
 }
 
 impl Job {
+    /// Whether its log held a credential (redacted when it arrived).
+    fn leaked(&self) -> bool {
+        self.log
+            .iter()
+            .any(|l| l.stream == Stream::Runix && l.text.starts_with(LEAKED))
+    }
+
     /// A job that starts in the queue, now.
     fn queued() -> Self {
         Job {
@@ -765,6 +772,75 @@ fn from_millis(millis: u64) -> SystemTime {
     UNIX_EPOCH + std::time::Duration::from_millis(millis)
 }
 
+/// The jobs of a pipeline, which know whether any of them may have changed since they were
+/// written to the database: whoever takes them to change them says so, without knowing it.
+/// A server keeps the pipelines of years, and looks for what to write at every request.
+#[derive(Clone)]
+struct Jobs {
+    list: Vec<Job>,
+    touched: bool,
+    /// Whether a log holds a credential (redacted): looked for once, until they change.
+    leaked: std::sync::OnceLock<bool>,
+}
+
+impl Jobs {
+    fn leaked(&self) -> bool {
+        *self
+            .leaked
+            .get_or_init(|| self.list.iter().any(Job::leaked))
+    }
+}
+
+impl FromIterator<Job> for Jobs {
+    fn from_iter<T: IntoIterator<Item = Job>>(jobs: T) -> Jobs {
+        Vec::from_iter(jobs).into()
+    }
+}
+
+impl From<Vec<Job>> for Jobs {
+    fn from(list: Vec<Job>) -> Jobs {
+        Jobs {
+            list,
+            touched: true,
+            leaked: Default::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for Jobs {
+    type Target = [Job];
+
+    fn deref(&self) -> &[Job] {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Jobs {
+    fn deref_mut(&mut self) -> &mut [Job] {
+        self.touched = true;
+        self.leaked.take();
+        &mut self.list
+    }
+}
+
+impl<'a> IntoIterator for &'a Jobs {
+    type Item = &'a Job;
+    type IntoIter = std::slice::Iter<'a, Job>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Jobs {
+    type Item = &'a mut Job;
+    type IntoIter = std::slice::IterMut<'a, Job>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 #[derive(Clone)]
 struct Pipeline {
     id: u64,
@@ -778,7 +854,7 @@ struct Pipeline {
     rebuild: Option<protocol::Rebuild>,
     plan: Plan,
     approve: Vec<String>,
-    jobs: Vec<Job>,
+    jobs: Jobs,
     /// Written to the database.
     stored: bool,
     /// Every job is done (kept by `settle`).
@@ -1055,7 +1131,7 @@ struct Server {
     /// What the forges answered of what they were told.
     told: forge::News,
     /// The events already told.
-    notified: std::sync::Mutex<std::collections::HashSet<String>>,
+    notified: std::sync::Mutex<notify::Known>,
     /// The latest events told, the oldest first, for the web interface and the API.
     notices: std::sync::Mutex<std::collections::VecDeque<notify::Notice>>,
     /// When each digest channel last got its digest.
@@ -1443,7 +1519,7 @@ async fn open_with(
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
-            jobs,
+            jobs: jobs.into(),
             stored: true,
         });
     }
@@ -2273,6 +2349,15 @@ impl Server {
             if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
                 return failed;
             }
+            // Written as it is: nothing to look for, however many there are.
+            if pipeline.stored
+                && pipeline.proven_saved
+                && !pipeline.untold.unsaved()
+                && !pipeline.jobs.touched
+            {
+                continue;
+            }
+            let mut whole = true;
             if !pipeline.stored {
                 let rows: Vec<JobRow> = pipeline.jobs.iter().map(Job::row).collect();
                 match db.add_pipeline(&pipeline.row(), &rows).await {
@@ -2353,18 +2438,18 @@ impl Server {
                                 .await
                             {
                                 Ok(()) => written.push((change.index, change.row)),
-                                Err(e) => failed = Some(e),
+                                Err(e) => (failed, whole) = (Some(e), false),
                             }
                         }
                     }
                 }
             }
             for (index, row) in written {
-                let job = &mut pipeline.jobs[index];
+                let job = &mut pipeline.jobs.list[index];
                 job.saved = row.or(job.saved.take());
                 job.saved_lines = job.log.len();
             }
-            for (index, job) in pipeline.jobs.iter_mut().enumerate() {
+            for (index, job) in pipeline.jobs.list.iter_mut().enumerate() {
                 // A job that ended, its lines all written: its log is kept compressed.
                 if matches!(job.state, JobState::Done(_))
                     && job.saved_lines == job.log.len()
@@ -2375,10 +2460,12 @@ impl Server {
                             job.packed = packed.or(job.packed);
                             job.packed_upto = job.log.len();
                         }
-                        Err(e) => failed = Some(e),
+                        Err(e) => (failed, whole) = (Some(e), false),
                     }
                 }
             }
+            // What failed is looked for, and tried again.
+            pipeline.jobs.touched = !whole;
         }
         if inner.deploys_changed && !failed.as_ref().is_some_and(runix_db::away) {
             let mut ok = true;
@@ -4620,30 +4707,32 @@ fn cap_network(
     }
 }
 
-fn view(p: &Pipeline) -> PipelineView {
-    let done = p
-        .jobs
+/// How a pipeline ended; none while it runs.
+fn outcome(p: &Pipeline) -> Option<Outcome> {
+    let done = |job: &Job| matches!(job.state, JobState::Done(_));
+    if !p.jobs.iter().all(done) {
+        return None;
+    }
+    let jobs = p.jobs.iter().zip(&p.plan.jobs);
+    let ended = jobs.filter_map(|(job, planned)| match &job.state {
+        JobState::Done(status) => Some((status, planned.allow_failure)),
+        _ => None,
+    });
+    Some(runix_executor::outcome_among(ended))
+}
+
+/// When job `i` could start: queued, and its dependencies done; a manual job waits for a
+/// person, not for a machine.
+fn ready_at(p: &Pipeline, i: usize) -> Option<SystemTime> {
+    let planned = p.plan.jobs.get(i).filter(|planned| !planned.manual)?;
+    planned
+        .needs
         .iter()
-        .zip(&p.plan.jobs)
-        .map(|(job, planned)| match &job.state {
-            JobState::Done(status) => Some(JobResult {
-                id: planned.id.clone(),
-                status: status.clone(),
-                attempts: job.attempts,
-                duration: Duration::ZERO,
-                log: None,
-                artifacts: Vec::new(),
-                tests: Vec::new(),
-                coverage: None,
-                cache: None,
-                usage: None,
-                toolchains: Vec::new(),
-                images: Vec::new(),
-                clean: false,
-            }),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>();
+        .map(|n| p.jobs.get(*n).and_then(|j| j.ended))
+        .try_fold(p.jobs[i].queued?, |at, ended| Some(at.max(ended?)))
+}
+
+fn view(p: &Pipeline) -> PipelineView {
     PipelineView {
         id: p.id,
         name: p.plan.name.clone(),
@@ -4653,27 +4742,17 @@ fn view(p: &Pipeline) -> PipelineView {
         left_ms: None,
         source: p.source.clone(),
         branch: p.branch.clone(),
-        outcome: done.map(|jobs| runix_executor::outcome_of(&p.plan, &jobs)),
+        outcome: outcome(p),
         jobs: p
             .jobs
             .iter()
             .zip(&p.plan.jobs)
-            .map(|(job, planned)| JobView {
+            .enumerate()
+            .map(|(i, (job, planned))| JobView {
                 allow_failure: planned.allow_failure,
                 id: planned.id.clone(),
                 runner: Some(planned.target.clone()),
-                // Ready once queued and its dependencies done; a manual job waits for a
-                // person, not for a machine.
-                ready_at: (!planned.manual)
-                    .then(|| {
-                        planned
-                            .needs
-                            .iter()
-                            .map(|n| p.jobs.get(*n).and_then(|j| j.ended))
-                            .try_fold(job.queued?, |at, ended| Some(at.max(ended?)))
-                    })
-                    .flatten()
-                    .map(epoch_millis),
+                ready_at: ready_at(p, i).map(epoch_millis),
                 queued_at: job.queued.map(epoch_millis),
                 started_at: job.started.map(epoch_millis),
                 ended_at: job.ended.map(epoch_millis),
@@ -4755,24 +4834,29 @@ async fn pipelines(
     inner.explain();
     server.persist_quietly(&mut inner).await;
     // A token limited to some projects sees their pipelines only; then the filters.
-    let kept: Vec<PipelineView> = inner
+    let kept: Vec<&Pipeline> = inner
         .pipelines
         .iter()
         .filter(|p| who.covers(&p.source.repository))
-        .map(|p| PipelineView {
-            left_ms: advice::left(&inner, p),
-            ..view(p)
-        })
-        .filter(|v| {
+        .filter(|p| {
             listed.keeps(
-                &v.source.repository,
-                v.branch.as_deref(),
-                &v.name,
-                pages::state(v.outcome, v.paused),
+                &p.source.repository,
+                p.branch.as_deref(),
+                &p.plan.name,
+                || pages::state(outcome(p), p.paused),
             )
         })
         .collect();
     let (page, headers) = listed.page(protocol::PIPELINES, kept);
+    // Only those of the page; and nobody waits while they are written out.
+    let page: Vec<PipelineView> = page
+        .into_iter()
+        .map(|p| PipelineView {
+            left_ms: advice::left(&inner, p),
+            ..view(p)
+        })
+        .collect();
+    drop(inner);
     (headers, Json(page)).into_response()
 }
 
@@ -4791,41 +4875,39 @@ async fn artifacts(
         return refusal.into_response();
     }
     let inner = server.inner.lock().await;
-    let mut kept: Vec<protocol::ArtifactEntry> = Vec::new();
+    let mut kept = Vec::new();
     for p in inner.pipelines.iter().rev() {
-        if !who.covers(&p.source.repository) {
+        if !who.covers(&p.source.repository)
+            || p.jobs.iter().all(|j| j.artifacts.is_empty())
+            || !listed.keeps(
+                &p.source.repository,
+                p.branch.as_deref(),
+                &p.plan.name,
+                || pages::state(outcome(p), p.paused),
+            )
+        {
             continue;
         }
-        let v = view(p);
-        if !listed.keeps(
-            &v.source.repository,
-            v.branch.as_deref(),
-            &v.name,
-            pages::state(v.outcome, v.paused),
-        ) {
-            continue;
-        }
-        for (index, job) in v.jobs.iter().enumerate() {
-            for artifact in job
-                .artifacts
-                .iter()
-                .filter(|a| listed.keeps_artifact(&a.name))
-            {
-                kept.push(protocol::ArtifactEntry {
-                    pipeline: v.id,
-                    pipeline_name: v.name.clone(),
-                    job: index,
-                    job_id: job.id.clone(),
-                    repository: v.source.repository.clone(),
-                    commit: v.source.revision.clone(),
-                    branch: v.branch.clone(),
-                    artifact: artifact.clone(),
-                });
-            }
+        for (index, job) in p.jobs.iter().enumerate() {
+            let named = |a: &&runix_artifacts::StoredArtifact| listed.keeps_artifact(&a.name);
+            kept.extend(job.artifacts.iter().filter(named).map(|a| (p, index, a)));
         }
     }
-    drop(inner);
     let (page, headers) = listed.page(protocol::ARTIFACTS, kept);
+    let page: Vec<protocol::ArtifactEntry> = page
+        .into_iter()
+        .map(|(p, index, artifact)| protocol::ArtifactEntry {
+            pipeline: p.id,
+            pipeline_name: p.plan.name.clone(),
+            job: index,
+            job_id: p.plan.jobs[index].id.clone(),
+            repository: p.source.repository.clone(),
+            commit: p.source.revision.clone(),
+            branch: p.branch.clone(),
+            artifact: artifact.clone(),
+        })
+        .collect();
+    drop(inner);
     (headers, Json(page)).into_response()
 }
 

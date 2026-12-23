@@ -734,7 +734,7 @@ fn held(inner: &crate::Inner, version: &str) -> Option<Held> {
                     artifacts: job.artifacts.clone(),
                 })
                 .collect();
-            (p.source.clone(), view(p).outcome, jobs)
+            (p.source.clone(), crate::outcome(p), jobs)
         });
     let deployments = inner
         .deployments

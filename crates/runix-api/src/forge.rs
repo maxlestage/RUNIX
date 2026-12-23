@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runix_executor::Outcome;
 
-use crate::{Pipeline, view};
+use crate::Pipeline;
 
 /// How to reach the forge, and the pipelines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -58,7 +58,7 @@ pub(crate) struct Status {
 
 /// The status of a pipeline now.
 pub(crate) fn status_of(forge: &Forge, pipeline: &Pipeline) -> Status {
-    let (state, description) = match view(pipeline).outcome {
+    let (state, description) = match crate::outcome(pipeline) {
         None => ("pending", "running".to_owned()),
         Some(Outcome::Passed) => ("success", "passed".to_owned()),
         Some(Outcome::Hybrid) => (

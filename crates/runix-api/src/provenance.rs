@@ -424,7 +424,7 @@ pub(crate) fn attest(server: &crate::Server, inner: &mut Inner) {
         // Still compared: signed once it is known.
         let Some(origin) = origin else { continue };
         p.sealed = true;
-        if crate::view(p).outcome != Some(runix_executor::Outcome::Passed) {
+        if crate::outcome(p) != Some(runix_executor::Outcome::Passed) {
             continue;
         }
         let Ok(key) = &server.signing else { continue };
@@ -753,7 +753,7 @@ fn why_none(server: &crate::Server, p: &Pipeline) -> String {
         Some(proven) if proven.origin.is_none() => {
             "its workflow is still compared with that of its commit: ask again".into()
         }
-        Some(_) => match (&server.signing, crate::view(p).outcome) {
+        Some(_) => match (&server.signing, crate::outcome(p)) {
             (Err(e), _) => format!("the server has no key to sign it: {e}"),
             (_, Some(runix_executor::Outcome::Passed)) => {
                 "no job of it that passed kept an artifact".into()

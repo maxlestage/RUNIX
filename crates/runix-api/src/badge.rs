@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use runix_auth::Permission;
 use runix_executor::Outcome;
 
-use crate::{Shared, refuse, view};
+use crate::{Shared, refuse};
 
 /// What a badge says, and its colour.
 pub(crate) fn message(outcome: Option<Outcome>) -> (&'static str, &'static str) {
@@ -75,7 +75,7 @@ pub(crate) async fn badge(
             .filter(|p| !p.alone())
             .filter(|p| branch.is_none_or(|b| p.branch.as_ref() == Some(b)))
             .filter(|p| name.is_none_or(|n| &p.plan.name == n))
-            .find_map(|p| view(p).outcome)
+            .find_map(|p| crate::outcome(p))
     };
     let label = query
         .get("label")
