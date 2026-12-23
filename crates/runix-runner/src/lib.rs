@@ -420,6 +420,22 @@ impl Client {
         })
     }
 
+    /// Sends small files in one request, each under its SHA-256; the bytes that went.
+    /// Refused (404, 405) by a server older than this: they go one by one.
+    pub fn upload_together(&self, files: &[(&str, &Path)]) -> Result<u64, Error> {
+        let unreadable = |e: std::io::Error| Error::Refused(0, format!("a small file: {e}"));
+        let lot = runix_artifacts::transfer::bundle(files).map_err(unreadable)?;
+        let size = lot.len() as u64;
+        let packed = runix_artifacts::transfer::smaller(&lot).map_err(unreadable)?;
+        let gzip = packed.is_some();
+        let bytes: Arc<[u8]> = packed.unwrap_or(lot).into();
+        let url = format!("{}{}", self.base, protocol::BLOBS_TOGETHER);
+        paced(|| {
+            let body = std::io::Cursor::new(bytes.clone());
+            self.transfer(self.transfers.post(&url), Box::new(body), size, gzip)
+        })
+    }
+
     /// Sends the blob of `size` bytes `body` reads, compressed when `gzip`; how long to
     /// wait first when the server has had too many requests.
     fn blob(
@@ -429,12 +445,22 @@ impl Client {
         size: u64,
         gzip: bool,
     ) -> Result<Result<u64, Duration>, Error> {
+        let url = format!("{}{}", self.base, protocol::blob(sha256));
+        self.transfer(self.transfers.put(url), body, size, gzip)
+    }
+
+    /// Sends, by `request`, the files of `size` bytes `body` reads.
+    fn transfer(
+        &self,
+        request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        body: Box<dyn std::io::Read + Send>,
+        size: u64,
+        gzip: bool,
+    ) -> Result<Result<u64, Duration>, Error> {
         let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.ready()?;
         // Once the server has the whole file, it puts it in its bucket, then answers.
-        let mut request = self
-            .transfers
-            .put(format!("{}{}", self.base, protocol::blob(sha256)))
+        let mut request = request
             .config()
             .timeout_recv_response(Some(self.patience(size)))
             .build()
@@ -1069,26 +1095,52 @@ fn upload(client: &Client, artifacts: &[Artifact]) -> Result<(Vec<StoredArtifact
     let all: Vec<String> = paths.keys().cloned().collect();
     let mut missing = client.missing(&all)?;
     let mut sent = Sent::default();
+    let mut one_by_one = false;
     while !missing.is_empty() {
         let asked = Instant::now();
+        let mut files = Vec::with_capacity(missing.len());
         for sha256 in &missing {
             let path = paths.get(sha256).ok_or_else(|| {
                 Error::Refused(0, format!("the server asked for an unknown file {sha256}"))
             })?;
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            files.push((sha256.as_str(), path.as_path(), size));
+        }
+        for lot in lots(files) {
             // One of thousands, cut on its way (a server that has too many requests may
             // close before it reads the file): the same one again, a moment later.
-            let mut tries = 0;
-            sent.wire += loop {
-                match client.upload(sha256, path) {
-                    Err(Error::Unreachable(_)) if sent.files > 0 && tries < 5 => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_secs(1));
+            let again = |some: bool, send: &dyn Fn() -> Result<u64, Error>| {
+                let mut tries = 0;
+                loop {
+                    match send() {
+                        Err(Error::Unreachable(_)) if some && tries < 5 => {
+                            tries += 1;
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        went => return went,
                     }
-                    went => break went?,
                 }
             };
-            sent.files += 1;
-            sent.size += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if lot.len() > 1 && !one_by_one {
+                let named: Vec<(&str, &Path)> = lot.iter().map(|(s, p, _)| (*s, *p)).collect();
+                match again(sent.files > 0, &|| client.upload_together(&named)) {
+                    Ok(wire) => {
+                        sent.wire += wire;
+                        sent.files += lot.len();
+                        sent.size += lot.iter().map(|(_, _, size)| size).sum::<u64>();
+                        continue;
+                    }
+                    // One by one: a server older than this, or one of them is refused, and
+                    // is named.
+                    Err(Error::Refused(..)) => one_by_one = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            for (sha256, path, size) in lot {
+                sent.wire += again(sent.files > 0, &|| client.upload(sha256, path))?;
+                sent.files += 1;
+                sent.size += size;
+            }
         }
         // The server forgets, after an hour, a file no result has named yet: when they
         // took long, whether it still has the first ones.
@@ -1108,6 +1160,31 @@ fn size(bytes: u64) -> String {
         b if b < 1 << 20 => format!("{:.1} KB", b as f64 / 1024.0),
         b => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
     }
+}
+
+/// Files to send (SHA-256, path, size), those that go in one request together: the small
+/// ones, as many as it takes; each of the others alone.
+fn lots<'a>(files: Vec<(&'a str, &'a Path, u64)>) -> Vec<Vec<(&'a str, &'a Path, u64)>> {
+    use runix_artifacts::transfer::{LOT, LOT_FILES, SMALL_FILE};
+    let (small, large): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.2 <= SMALL_FILE);
+    let mut lots: Vec<Vec<_>> = Vec::new();
+    let mut size = 0;
+    for file in small {
+        // Its SHA-256 and its size go too.
+        let takes = file.2 + 80;
+        match lots.last_mut() {
+            Some(lot) if lot.len() < LOT_FILES && size + takes <= LOT => {
+                lot.push(file);
+                size += takes;
+            }
+            _ => {
+                lots.push(vec![file]);
+                size = takes;
+            }
+        }
+    }
+    lots.extend(large.into_iter().map(|file| vec![file]));
+    lots
 }
 
 /// What went of them: nothing new, as it was, or compressed.
@@ -2301,7 +2378,7 @@ fn print(lines: &Mutex<Vec<Line>>, line: Line, held: usize) {
 }
 
 /// The most lines sent in one request.
-const BATCH: usize = 1000;
+const BATCH: usize = 10_000;
 
 /// How long the lines of one job are sent for before the agent sees to the rest: its other
 /// jobs, those to stop, the next one.

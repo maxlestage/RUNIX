@@ -168,6 +168,7 @@ type Rows = std::collections::HashMap<i64, Vec<sqlx::postgres::PgRow>>;
 struct Parts {
     jobs: Rows,
     lines: Rows,
+    chunks: Rows,
     logs: Rows,
 }
 
@@ -207,7 +208,16 @@ pub struct Packed {
 impl Packed {
     /// Lines, packed.
     pub fn of(lines: &[Line]) -> Result<Packed, Error> {
-        let (raw, data) = compress(lines)?;
+        Packed::by(lines, flate2::Compression::default())
+    }
+
+    /// Lines, packed at once, for those that come while a job runs.
+    fn quickly(lines: &[Line]) -> Result<Packed, Error> {
+        Packed::by(lines, flate2::Compression::fast())
+    }
+
+    fn by(lines: &[Line], how: flate2::Compression) -> Result<Packed, Error> {
+        let (raw, data) = compress(lines, how)?;
         Ok(Packed {
             lines: lines.len(),
             raw,
@@ -239,7 +249,7 @@ impl std::fmt::Debug for Packed {
 }
 
 /// Lines as JSON lines, compressed with gzip.
-fn compress(lines: &[Line]) -> Result<(u64, Vec<u8>), Error> {
+fn compress(lines: &[Line], how: flate2::Compression) -> Result<(u64, Vec<u8>), Error> {
     use std::io::Write;
     let mut raw = Vec::new();
     for line in lines {
@@ -247,18 +257,18 @@ fn compress(lines: &[Line]) -> Result<(u64, Vec<u8>), Error> {
             .map_err(|e| Error::Decode(format!("a compressed log: {e}").into()))?;
         raw.push(b'\n');
     }
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), how);
     gz.write_all(&raw)
         .and_then(|()| gz.finish())
         .map(|data| (raw.len() as u64, data))
         .map_err(|e| Error::Decode(format!("a compressed log: {e}").into()))
 }
 
-/// The lines [`compress`] packed.
+/// The lines [`compress`] packed, or several of them end to end.
 fn decompress(data: &[u8]) -> Result<Vec<Line>, Error> {
     use std::io::BufRead;
     let mut lines = Vec::new();
-    for line in std::io::BufReader::new(flate2::read::GzDecoder::new(data)).lines() {
+    for line in std::io::BufReader::new(flate2::read::MultiGzDecoder::new(data)).lines() {
         let line = line.map_err(|e| Error::Decode(format!("a compressed log: {e}").into()))?;
         lines.push(
             serde_json::from_str(&line)
@@ -580,40 +590,71 @@ impl Db {
         insert_lines(&self.pool, pipeline, index, first, lines).await
     }
 
-    /// Keeps the log of job `index` compressed: its lines still kept one by one join
+    /// Keeps the log of job `index` compressed, in one piece: its lines written since join
     /// those already packed, then go. `None` when it had none to pack.
     pub async fn pack_lines(&self, pipeline: u64, index: usize) -> Result<Option<Packed>, Error> {
         let mut tx = self.pool.begin().await?;
-        let before =
-            sqlx::query("SELECT data FROM job_logs WHERE pipeline = $1 AND index = $2 FOR UPDATE")
-                .bind(int(pipeline))
-                .bind(int32(index))
-                .fetch_optional(&mut *tx)
-                .await?;
-        let mut log = match before {
-            Some(row) => decompress(&row.try_get::<Vec<u8>, _>("data")?)?,
-            None => Vec::new(),
-        };
+        let before = sqlx::query(
+            "SELECT lines, raw, data FROM job_logs WHERE pipeline = $1 AND index = $2 FOR UPDATE",
+        )
+        .bind(int(pipeline))
+        .bind(int32(index))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let before = before.as_ref().map(packed_of).transpose()?;
+        let known = before.as_ref().map_or(0, |p| p.lines);
+        // Written by a server of before.
         let rows = sqlx::query(
             "SELECT line, stream, text, at FROM job_lines
              WHERE pipeline = $1 AND index = $2 AND line >= $3 ORDER BY line",
         )
         .bind(int(pipeline))
         .bind(int32(index))
-        .bind(int32(log.len()))
+        .bind(int32(known))
         .fetch_all(&mut *tx)
         .await?;
-        if rows.is_empty() {
+        let chunks = sqlx::query(
+            "SELECT first, lines, raw, data FROM job_chunks
+             WHERE pipeline = $1 AND index = $2 AND first + lines > $3 ORDER BY first",
+        )
+        .bind(int(pipeline))
+        .bind(int32(index))
+        .bind(int32(known))
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() && chunks.is_empty() {
             return Ok(None);
         }
-        for row in rows {
-            // In order, without a gap: a line missing ends what can be packed.
-            if usize::try_from(row.try_get::<i32, _>("line")?).ok() != Some(log.len()) {
-                break;
+        let chunks = chunks.iter().map(chunk_of).collect::<Result<Vec<_>, _>>()?;
+        let packed = match rows
+            .is_empty()
+            .then(|| end_to_end(before.as_ref(), &chunks))
+        {
+            Some(Some(packed)) => packed,
+            _ => {
+                let mut log = before.map_or_else(|| Ok(Vec::new()), |p| p.open())?;
+                for row in rows {
+                    // In order, without a gap: a line missing ends what can be packed.
+                    if usize::try_from(row.try_get::<i32, _>("line")?).ok() != Some(log.len()) {
+                        break;
+                    }
+                    log.push(line_of(&row)?);
+                }
+                for (first, chunk) in chunks {
+                    if first > log.len() {
+                        break;
+                    }
+                    let known = log.len() - first;
+                    if known < chunk.lines {
+                        log.extend(chunk.open()?.into_iter().skip(known));
+                    }
+                }
+                if log.len() == known {
+                    return Ok(None);
+                }
+                Packed::of(&log)?
             }
-            log.push(line_of(&row)?);
-        }
-        let packed = Packed::of(&log)?;
+        };
         sqlx::query(
             "INSERT INTO job_logs (pipeline, index, lines, raw, data) VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (pipeline, index) DO UPDATE SET lines = $3, raw = $4, data = $5",
@@ -625,12 +666,17 @@ impl Db {
         .bind(&packed.data[..])
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM job_lines WHERE pipeline = $1 AND index = $2 AND line < $3")
-            .bind(int(pipeline))
-            .bind(int32(index))
-            .bind(int32(log.len()))
-            .execute(&mut *tx)
-            .await?;
+        for sql in [
+            "DELETE FROM job_lines WHERE pipeline = $1 AND index = $2 AND line < $3",
+            "DELETE FROM job_chunks WHERE pipeline = $1 AND index = $2 AND first + lines <= $3",
+        ] {
+            sqlx::query(sql)
+                .bind(int(pipeline))
+                .bind(int32(index))
+                .bind(int32(packed.lines))
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(Some(packed))
     }
@@ -1793,6 +1839,11 @@ impl Db {
                  WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index, line",
             )
             .await?,
+            chunks: ask(
+                "SELECT pipeline, index, first, lines, raw, data FROM job_chunks
+                 WHERE pipeline BETWEEN $1 AND $2 ORDER BY pipeline, index, first",
+            )
+            .await?,
             logs: ask(
                 "SELECT pipeline, index, lines, raw, data FROM job_logs WHERE pipeline BETWEEN $1 AND $2",
             )
@@ -1850,9 +1901,10 @@ impl Db {
                     .transpose()?,
             };
             let of = |rows: &mut Rows| rows.remove(&id).unwrap_or_default();
-            let (jobs, lines, logs) = (
+            let (jobs, lines, chunks, logs) = (
                 of(&mut parts.jobs),
                 of(&mut parts.lines),
+                of(&mut parts.chunks),
                 of(&mut parts.logs),
             );
             let mut out: Vec<(JobRow, Vec<Line>)> = Vec::with_capacity(jobs.len());
@@ -1898,16 +1950,13 @@ impl Db {
                     Vec::new(),
                 ));
             }
-            // What is packed, as it is, and the lines kept one by one after it.
+            // What is packed, as it is, and the lines kept after it: one by one by a server of
+            // before, then as they came.
             let mut packed: Vec<Option<Packed>> = vec![None; out.len()];
             for log in logs {
                 let index = usize::try_from(log.try_get::<i32, _>("index")?).unwrap_or(0);
                 if let Some(packed) = packed.get_mut(index) {
-                    *packed = Some(Packed {
-                        lines: usize::try_from(log.try_get::<i32, _>("lines")?).unwrap_or(0),
-                        raw: u64::try_from(log.try_get::<i64, _>("raw")?).unwrap_or(0),
-                        data: log.try_get::<Vec<u8>, _>("data")?.into(),
-                    });
+                    *packed = Some(packed_of(&log)?);
                 }
             }
             for line in lines {
@@ -1919,6 +1968,18 @@ impl Db {
                     log.push(line_of(&line)?);
                 }
             }
+            for row in chunks {
+                let index = usize::try_from(row.try_get::<i32, _>("index")?).unwrap_or(0);
+                if let Some((_, log)) = out.get_mut(index) {
+                    let before = packed[index].as_ref().map_or(0, |p| p.lines);
+                    let (first, chunk) = chunk_of(&row)?;
+                    // What it says again is there already.
+                    let known = (before + log.len()).saturating_sub(first);
+                    if known < chunk.lines {
+                        log.extend(chunk.open()?.into_iter().skip(known));
+                    }
+                }
+            }
             stored.push(Stored {
                 pipeline,
                 jobs: out,
@@ -1927,6 +1988,51 @@ impl Db {
         }
         Ok(stored)
     }
+}
+
+/// Lines written at once, and the number of the first, from their row in job_chunks.
+fn chunk_of(row: &sqlx::postgres::PgRow) -> Result<(usize, Packed), Error> {
+    let first = usize::try_from(row.try_get::<i32, _>("first")?).unwrap_or(0);
+    Ok((first, packed_of(row)?))
+}
+
+/// What lines take once compressed is close to the least from there on: joining those
+/// written at once needs no compressing again.
+const LARGE: u64 = 16 << 10;
+
+/// What is packed, then the lines written since, as they are; `None` when they are many
+/// small pieces, which take less together, or do not follow each other.
+fn end_to_end(before: Option<&Packed>, chunks: &[(usize, Packed)]) -> Option<Packed> {
+    let pieces: Vec<&Packed> = before
+        .into_iter()
+        .chain(chunks.iter().map(|(_, c)| c))
+        .collect();
+    let raw: u64 = pieces.iter().map(|p| p.raw).sum();
+    if raw < LARGE * pieces.len() as u64 {
+        return None;
+    }
+    let mut lines = before.map_or(0, |p| p.lines);
+    for (first, chunk) in chunks {
+        if *first != lines {
+            return None;
+        }
+        lines += chunk.lines;
+    }
+    let data: Vec<&[u8]> = pieces.iter().map(|p| &p.data[..]).collect();
+    Some(Packed {
+        lines,
+        raw,
+        data: data.concat().into(),
+    })
+}
+
+/// Packed lines, from their row.
+fn packed_of(row: &sqlx::postgres::PgRow) -> Result<Packed, Error> {
+    Ok(Packed {
+        lines: usize::try_from(row.try_get::<i32, _>("lines")?).unwrap_or(0),
+        raw: u64::try_from(row.try_get::<i64, _>("raw")?).unwrap_or(0),
+        data: row.try_get::<Vec<u8>, _>("data")?.into(),
+    })
 }
 
 /// A line of a log, from its row in job_lines.
@@ -1955,33 +2061,28 @@ async fn insert_lines<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     if lines.is_empty() {
         return Ok(());
     }
-    let numbers: Vec<i32> = (first..first + lines.len()).map(int32).collect();
-    let streams: Vec<String> = lines
-        .iter()
-        .map(|l| {
-            serde_json::to_value(l.stream)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        })
-        .collect();
-    // PostgreSQL keeps no NUL in a text, which a binary file printed has.
-    let texts: Vec<String> = lines
-        .iter()
-        .map(|l| l.text.replace('\0', "\u{fffd}"))
-        .collect();
-    let times: Vec<Option<i64>> = lines.iter().map(|l| l.at.map(int)).collect();
+    // A binary file printed has NULs, which no text of the database or of a page shows.
+    let chunk = if lines.iter().any(|l| l.text.contains('\0')) {
+        let mut lines = lines.to_vec();
+        for line in &mut lines {
+            line.text = line.text.replace('\0', "\u{fffd}");
+        }
+        Packed::quickly(&lines)?
+    } else {
+        Packed::quickly(lines)?
+    };
     sqlx::query(
-        "INSERT INTO job_lines (pipeline, index, line, stream, text, at)
-         SELECT $1, $2, * FROM UNNEST($3::INTEGER[], $4::TEXT[], $5::TEXT[], $6::BIGINT[])
-         ON CONFLICT DO NOTHING",
+        "INSERT INTO job_chunks (pipeline, index, first, lines, raw, data)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (pipeline, index, first) DO UPDATE SET lines = $4, raw = $5, data = $6
+         WHERE job_chunks.lines < $4",
     )
     .bind(int(pipeline))
     .bind(int32(index))
-    .bind(&numbers)
-    .bind(&streams)
-    .bind(&texts)
-    .bind(&times)
+    .bind(int32(first))
+    .bind(int32(chunk.lines))
+    .bind(int(chunk.raw))
+    .bind(&chunk.data[..])
     .execute(executor)
     .await?;
     Ok(())

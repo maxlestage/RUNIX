@@ -1741,6 +1741,10 @@ fn routes(server: Server) -> Router {
         )
         .route(protocol::BLOBS_MISSING, post(artifacts::missing))
         .route(
+            protocol::BLOBS_TOGETHER,
+            post(artifacts::together).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
             "/api/v1/agents/blobs/{sha256}",
             axum::routing::put(artifacts::put).layer(axum::extract::DefaultBodyLimit::disable()),
         )
@@ -2042,6 +2046,11 @@ fn routes(server: Server) -> Router {
 
 /// Serves the API on `listener` until Ctrl-C.
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    // What is sent goes at once: a file or a log comes in several parts, and each answer
+    // would wait 40 ms for the network otherwise.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        let _ = stream.set_nodelay(true);
+    });
     // With the address of each client, for the limits and the audit trail.
     axum::serve(
         listener,
@@ -4042,6 +4051,19 @@ fn running_on(
     ))
 }
 
+/// How many lines at once are looked at apart from the state of the server.
+const APART: usize = 100;
+
+/// The text of each line as it is kept, and what was redacted of it. A second guard, after
+/// the agent's: no secret value is ever kept in a log, nor a credential of a known
+/// service, which is said.
+fn clean(lines: &[Line], masks: &[String]) -> Vec<(String, Vec<&'static str>)> {
+    lines
+        .iter()
+        .map(|line| runix_security::leaks::redact(&runix_secrets::mask(&line.text, masks)))
+        .collect()
+}
+
 async fn lines(
     State(server): State<Shared>,
     headers: HeaderMap,
@@ -4050,6 +4072,18 @@ async fn lines(
     Json(lines): Json<Vec<Line>>,
 ) -> Response {
     let task = Task { pipeline, job };
+    // Many of them are looked at before the state is taken: nobody waits for that.
+    let mut looked_at = None;
+    if lines.len() > APART {
+        let mut inner = server.inner.lock().await;
+        if let Ok(Report::Running(_)) = running_on(&mut inner, &headers, task, batch.attempt)
+            && let Some(p) = inner.pipeline(pipeline)
+        {
+            let masks = p.jobs[job].masks.clone();
+            drop(inner);
+            looked_at = Some((clean(&lines, &masks), masks));
+        }
+    }
     let mut inner = server.inner.lock().await;
     match running_on(&mut inner, &headers, task, batch.attempt) {
         // A machine cut off by a fault of the lab: its lines are lost.
@@ -4073,12 +4107,12 @@ async fn lines(
             Some(from) => job.received.max(from + lines.len() as u64),
             None => job.received + lines.len() as u64,
         };
-        // A second guard, after the agent's: no secret value is ever kept in a log,
-        // nor a credential of a known service, which is said.
-        let masks = job.masks.clone();
-        for line in lines.into_iter().skip(skip) {
-            let (text, hits) =
-                runix_security::leaks::redact(&runix_secrets::mask(&line.text, &masks));
+        // With the values the job has now, whatever it had when they were looked at.
+        let cleaned = match looked_at {
+            Some((cleaned, masks)) if masks == job.masks => cleaned,
+            _ => clean(&lines, &job.masks),
+        };
+        for (line, (text, hits)) in lines.into_iter().zip(cleaned).skip(skip) {
             // A line its agent did not date (an agent of before) is dated now.
             let at = line.at.or_else(|| Some(protocol::now_millis()));
             job.log.push(Line { text, at, ..line });
@@ -4121,14 +4155,24 @@ async fn finish(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path((pipeline, job)): Path<(u64, usize)>,
-    Json(Finish {
+    Json(result): Json<Finish>,
+) -> Response {
+    // To its end, even when the agent stops waiting for the answer: it sends its result
+    // again, and is told that it is here already.
+    let received = tokio::spawn(receive(server, headers, Task { pipeline, job }, result));
+    received.await.unwrap_or_else(|e| {
+        refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+    })
+}
+
+async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish) -> Response {
+    let Task { pipeline, job } = task;
+    let Finish {
         result,
         attempt,
         artifacts,
         cache,
-    }): Json<Finish>,
-) -> Response {
-    let task = Task { pipeline, job };
+    } = finish;
     // Only for the job of the agent that says so: what follows reads the files it names.
     {
         let mut inner = server.inner.lock().await;
@@ -4142,9 +4186,13 @@ async fn finish(
             Err(refusal) => return refusal.into_response(),
         }
     }
-    // The hashes the policy asks for, from the bytes the server holds: without the lock,
-    // a large file takes time.
-    let hashed = artifacts::hash(&server, &artifacts).await;
+    // Its files, as the server holds them: without the lock, many or large ones take time.
+    let looked = match artifacts::look(&server, &artifacts).await {
+        Ok(looked) => looked,
+        Err(e) => {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+    };
     let mut inner = server.inner.lock().await;
     let me = match running_on(&mut inner, &headers, task, attempt) {
         // A machine cut off by a fault of the lab: its result is lost.
@@ -4270,7 +4318,7 @@ async fn finish(
             artifacts
         };
         if status == Status::Passed || failed {
-            let mut kept = artifacts::accept(&server, artifacts, &hashed, &mut p.jobs[job].log);
+            let mut kept = artifacts::accept(&server, artifacts, &looked, &mut p.jobs[job].log);
             let at = retention::now();
             for artifact in &mut kept {
                 artifact.kept_at = Some(at);

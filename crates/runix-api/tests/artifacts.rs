@@ -48,7 +48,7 @@ fn start(data: PathBuf, hashes: Vec<runix_artifacts::Hash>) -> String {
             .unwrap()
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                axum::serve(listener, runix_api::router(config)).await
+                runix_api::serve(listener, runix_api::router(config)).await
             })
     });
     format!("http://{address}")
@@ -570,9 +570,180 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
         matches!(&refused, Err(runix_runner::Error::Refused(422, why)) if why.contains("SHA-256")),
         "{refused:?}"
     );
+    // Among others in one request too; those that are what they claim can be kept.
+    let honest = data.join("honest.txt");
+    std::fs::write(&honest, "what was announced").unwrap();
+    let good = runix_artifacts::sha256_of_bytes(b"what was announced");
+    let lot = [
+        (good.as_str(), honest.as_path()),
+        (announced.as_str(), text.as_path()),
+    ];
+    let refused = agent.upload_together(&lot);
+    assert!(
+        matches!(&refused, Err(runix_runner::Error::Refused(422, why)) if why.contains("SHA-256")),
+        "{refused:?}"
+    );
+    let both = [good.clone(), announced.clone()];
+    assert!(agent.missing(&both).unwrap().contains(&announced));
+    agent.upload_together(&lot[..1]).unwrap();
+    assert_eq!(
+        agent.missing(&both).unwrap(),
+        std::slice::from_ref(&announced)
+    );
     // An unknown agent cannot send files.
     let stranger = runix_runner::Client::resume(&server, "made-up");
     assert!(stranger.upload(&announced, &file).is_err());
+    assert!(stranger.upload_together(&lot[..1]).is_err());
+    let _ = std::fs::remove_dir_all(data);
+}
+
+/// A pipeline of one job, taken by an agent played by hand, whose result, with an artifact
+/// `out` of these files, is yet to be sent: the number of the pipeline, and what sends it.
+fn about_to_end(server: &str, files: Vec<(String, String)>) -> (u64, impl FnOnce() + Send + use<>) {
+    let mut agent = runix_runner::Client::new(server);
+    let mut profile = runix_runner_agent::detect(&std::env::temp_dir());
+    profile.machine.platform = "linux".into();
+    profile.pools = runix_runner_agent::pools("linux", |_| false);
+    agent
+        .register(&protocol::Register {
+            token: TOKEN.into(),
+            name: "a".into(),
+            capacity: 1,
+            organisations: Vec::new(),
+            projects: Vec::new(),
+            profile,
+            secret: None,
+        })
+        .unwrap();
+    let submitted: protocol::Submitted = http()
+        .post(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(protocol::Submit {
+            workflow: "jobs:\n  build:\n    runner: linux\n    steps:\n      - artifact: { upload: out, name: out }\n"
+                .into(),
+            source: protocol::Source {
+                repository: "r".into(),
+                revision: "v".into(),
+            },
+            branch: None,
+            tag: None,
+            event: None,
+            approve: Vec::new(),
+        })
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let given = agent.next().unwrap().expect("its job");
+    let files: Vec<protocol::StoredFile> = files
+        .into_iter()
+        .map(|(path, text)| {
+            let sha256 = runix_artifacts::sha256_of_bytes(text.as_bytes());
+            let size = text.len() as u64;
+            agent.upload_bytes(&sha256, text.into_bytes()).unwrap();
+            serde_json::from_value(serde_json::json!({
+                "path": path, "sha256": sha256, "size": size,
+            }))
+            .unwrap()
+        })
+        .collect();
+    let artifact: protocol::StoredArtifact =
+        serde_json::from_value(serde_json::json!({ "name": "out", "files": files })).unwrap();
+    let result = runix_executor::JobResult {
+        id: "build".into(),
+        status: runix_executor::Status::Passed,
+        attempts: 1,
+        duration: Duration::ZERO,
+        log: None,
+        artifacts: Vec::new(),
+        tests: Vec::new(),
+        coverage: None,
+        cache: None,
+        usage: None,
+        toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
+    };
+    let send = move || {
+        agent
+            .report_cached(given.task, given.attempt, result, vec![artifact], None)
+            .unwrap();
+    };
+    (submitted.pipeline, send)
+}
+
+/// A file is answered in several parts, its headers first: none waits for the network to
+/// say it had the one before (40 ms each time).
+#[test]
+fn small_files_come_one_after_the_other_without_a_wait() {
+    let data = temp("nodelay");
+    let server = start(data.clone(), Vec::new());
+    let files = (0..100).map(|n| (format!("{n}.txt"), format!("file {n}\n")));
+    let (pipeline, send) = about_to_end(&server, files.collect());
+    send();
+    let agent = http();
+    let from = Instant::now();
+    for n in 0..100 {
+        let task = Task { pipeline, job: 0 };
+        let path = protocol::artifact_file(task, "out", &format!("{n}.txt"));
+        let text = agent
+            .get(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        assert_eq!(text, format!("file {n}\n"));
+    }
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(3), "100 small files in {took:?}");
+    let _ = std::fs::remove_dir_all(data);
+}
+
+/// The files of a job are read by the server when it ends, for the credentials in them:
+/// large ones take seconds, during which the others are answered.
+#[test]
+fn the_server_answers_while_it_reads_the_files_of_a_job() {
+    let data = temp("reads");
+    let server = start(data.clone(), Vec::new());
+    // 16 MB of text, and a credential at the end of one file.
+    let files = (0..4).map(|n| {
+        let mut text = format!("file {n}: a line of a long log, as there are so many\n");
+        text = text.repeat((4 << 20) / text.len());
+        if n == 2 {
+            text.push_str(&format!("key {}{}\n", "AKIA", "Z7QWERTYUIOPASDF"));
+        }
+        (format!("{n}.log"), text)
+    });
+    let (pipeline, send) = about_to_end(&server, files.collect());
+    let sending = std::thread::spawn(move || {
+        let from = Instant::now();
+        send();
+        from.elapsed()
+    });
+    let mut longest = Duration::ZERO;
+    let mut asked = 0;
+    while !sending.is_finished() {
+        let from = Instant::now();
+        view(&server, pipeline);
+        longest = longest.max(from.elapsed());
+        asked += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = sending.join().unwrap();
+    assert!(
+        asked > 5 && longest < took / 2,
+        "{asked} answers, {longest:?} at the most, in {took:?}"
+    );
+    // Read all the same.
+    let build = &view(&server, pipeline).jobs[0];
+    assert_eq!(build.artifacts[0].files.len(), 4);
+    let leaks = &build.artifacts[0].leaks;
+    assert!(
+        leaks.len() == 1 && leaks[0].starts_with("2.log:"),
+        "{leaks:?}"
+    );
     let _ = std::fs::remove_dir_all(data);
 }
 

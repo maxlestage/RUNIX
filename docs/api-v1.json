@@ -65,6 +65,7 @@
     "GET /api/v1/tokens": "token",
     "GET /api/v1/whoami": "token",
     "POST /api/v1/agents/blobs/missing": "agent",
+    "POST /api/v1/agents/blobs/together": "agent",
     "POST /api/v1/agents/heartbeat": "agent",
     "POST /api/v1/agents/jobs/next": "agent",
     "POST /api/v1/agents/jobs/{pipeline}/{job}/finish": "agent",

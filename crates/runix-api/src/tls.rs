@@ -178,6 +178,8 @@ pub async fn serve(
                 return Ok(());
             }
         };
+        // At once, as over HTTP.
+        let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let app = app.clone();
         tokio::spawn(async move {

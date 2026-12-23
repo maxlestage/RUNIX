@@ -186,6 +186,8 @@ impl Proxy {
                     while !stop.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((client, _)) => {
+                                // What it relays goes at once, both ways.
+                                let _ = client.set_nodelay(true);
                                 let (refused, hosts, upstream) =
                                     (refused.clone(), hosts.clone(), upstream.clone());
                                 let _ = std::thread::Builder::new()
@@ -476,7 +478,10 @@ fn connect_any(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
     for a in addresses {
         match TcpStream::connect_timeout(a, WAIT) {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
             Err(e) => last = e,
         }
     }

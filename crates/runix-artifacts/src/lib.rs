@@ -443,6 +443,35 @@ impl Store {
         incoming.finish()
     }
 
+    /// Keeps small files already in memory, several at a time: each waits for the disk, and
+    /// for the bucket. Their size in all; the first error otherwise, some kept and not
+    /// others.
+    pub fn put_all(&self, files: &[(&str, &[u8])]) -> Result<u64, PutError> {
+        const AT_ONCE: usize = 8;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let keep = || -> Result<u64, PutError> {
+            let mut size = 0;
+            while let Some((sha256, bytes)) =
+                files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                size += self.put(sha256, bytes)?;
+            }
+            Ok(size)
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..files.len().min(AT_ONCE))
+                .map(|_| scope.spawn(keep))
+                .collect();
+            // Each waited for, whatever another one says.
+            let ends: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
+            ends.into_iter()
+                .map(|end| {
+                    end.unwrap_or_else(|_| Err(PutError::Io(io::Error::other("a file not kept"))))
+                })
+                .sum()
+        })
+    }
+
     /// Keeps a file already written elsewhere (on the same disk), whatever its
     /// SHA-256: it is moved into the store, in the place of the one the store has already,
     /// if any. Its SHA-256 and its size.

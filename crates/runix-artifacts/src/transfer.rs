@@ -43,6 +43,77 @@ pub fn gzip(path: &Path) -> io::Result<flate2::read::GzEncoder<File>> {
     ))
 }
 
+/// The largest file sent with others, in one request.
+pub const SMALL_FILE: u64 = 64 << 10;
+
+/// The most bytes, and files, of a lot of them: a proxy that comes as it is (nginx: 1 MB)
+/// lets it through.
+pub const LOT: u64 = 900 << 10;
+pub const LOT_FILES: usize = 1000;
+
+/// The most a server takes at once, inflated.
+pub const LOT_MOST: u64 = 16 << 20;
+
+/// Small files in one piece: for each, its SHA-256, its size, then its bytes. A request
+/// for each of thousands takes longer than the files themselves.
+pub fn bundle(files: &[(&str, &Path)]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for (sha256, path) in files {
+        let bytes = std::fs::read(path)?;
+        writeln!(out, "{sha256} {}", bytes.len())?;
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+/// The files [`bundle`] put together: the SHA-256 each was given, not checked, and its
+/// bytes. An error for what is not a whole one.
+pub fn unbundle(mut bytes: &[u8]) -> Result<Vec<(&str, &[u8])>, String> {
+    let mut files = Vec::new();
+    while !bytes.is_empty() {
+        let number = files.len() + 1;
+        let bad = || format!("file {number} of the lot: not `SHA-256 SIZE`, then its bytes");
+        let end = bytes.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
+        let line = std::str::from_utf8(&bytes[..end]).map_err(|_| bad())?;
+        let (sha256, size) = line.split_once(' ').ok_or_else(bad)?;
+        let size: usize = size.parse().map_err(|_| bad())?;
+        if !crate::valid(sha256) {
+            return Err(bad());
+        }
+        let rest = &bytes[end + 1..];
+        let Some((file, rest)) = rest.split_at_checked(size) else {
+            return Err(format!(
+                "file {number} of the lot: {size} bytes announced, {} there",
+                rest.len()
+            ));
+        };
+        files.push((sha256, file));
+        bytes = rest;
+    }
+    Ok(files)
+}
+
+/// The whole of a gzip, `most` bytes at most: an error above.
+pub fn inflated(gzip: &[u8], most: u64) -> Result<Vec<u8>, PutError> {
+    let mut bytes = Vec::new();
+    flate2::read::MultiGzDecoder::new(gzip)
+        .take(most + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| PutError::Io(not_gzip(e)))?;
+    if bytes.len() as u64 > most {
+        return Err(PutError::TooLarge(most));
+    }
+    Ok(bytes)
+}
+
+/// Bytes compressed, when that makes them a tenth smaller at least.
+pub fn smaller(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(bytes)?;
+    let packed = gzip.finish()?;
+    Ok((packed.len() * 10 <= bytes.len() * 9).then_some(packed))
+}
+
 /// Where the inflated bytes go: the file being received.
 struct Into_ {
     incoming: Incoming,
@@ -130,6 +201,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn small_files_go_together_and_come_out_as_they_were() {
+        let dir = dir("lot");
+        let contents: [&[u8]; 4] = [b"one\n", b"", b"line\nab 12\n", &noise(3000)];
+        let files: Vec<(String, std::path::PathBuf)> = contents
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let path = dir.join(i.to_string());
+                std::fs::write(&path, bytes).unwrap();
+                (crate::sha256_of_bytes(bytes), path)
+            })
+            .collect();
+        let named: Vec<(&str, &Path)> = files
+            .iter()
+            .map(|(s, p)| (s.as_str(), p.as_path()))
+            .collect();
+        let lot = bundle(&named).unwrap();
+        let out = unbundle(&lot).unwrap();
+        for (i, (sha256, bytes)) in out.iter().enumerate() {
+            assert_eq!((*sha256, *bytes), (files[i].0.as_str(), contents[i]));
+        }
+        assert_eq!(out.len(), 4);
+        assert!(unbundle(&[]).unwrap().is_empty());
+        // Kept side by side, each checked.
+        let store = Store::new(dir.join("store"));
+        assert_eq!(store.put_all(&out).unwrap(), 3015);
+        assert!(files.iter().all(|(sha256, _)| store.has(sha256)));
+        let mut wrong = out.clone();
+        wrong[1].1 = b"not it";
+        let refused = store.put_all(&wrong).unwrap_err();
+        assert!(matches!(refused, PutError::Mismatch { .. }), "{refused}");
+
+        // Cut anywhere, or something else: refused, never read past its end.
+        for end in [1, 30, 70, 72, lot.len() - 1] {
+            assert!(unbundle(&lot[..end]).is_err(), "cut at {end}");
+        }
+        assert!(unbundle(b"../../etc/passwd 3\nabc").is_err());
+        let huge = format!("{} {}\nabc", files[0].0, u64::MAX);
+        assert!(unbundle(huge.as_bytes()).is_err());
+
+        // Compressed when that pays, and never inflated without end.
+        let text = "the same line\n".repeat(1000);
+        let packed = smaller(text.as_bytes()).unwrap().unwrap();
+        assert_eq!(inflated(&packed, 14_000).unwrap(), text.as_bytes());
+        assert!(matches!(
+            inflated(&packed, 13_999),
+            Err(PutError::TooLarge(13_999))
+        ));
+        assert!(inflated(&packed[..20], 14_000).is_err());
+        assert!(smaller(&noise(3000)).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Bytes that do not compress (xorshift).
