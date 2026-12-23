@@ -45,9 +45,11 @@ fn serve(app: axum::Router) -> String {
     address
 }
 
-/// The forge: what it receives on `/repos/acme/app/statuses/{sha}`.
+/// The forge: what it receives on `/repos/acme/app/statuses/{sha}`, once it took it: it is
+/// down for the first two requests.
 fn forge() -> (String, Received) {
     let received: Received = Arc::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = axum::Router::new()
         .route(
             "/repos/acme/app/statuses/{sha}",
@@ -56,6 +58,9 @@ fn forge() -> (String, Received) {
                  UrlPath(sha): UrlPath<String>,
                  headers: HeaderMap,
                  Json(body): Json<Value>| async move {
+                    if asked.fetch_add(1, Ordering::Relaxed) < 2 {
+                        return (axum::http::StatusCode::BAD_GATEWAY, Json(json!({})));
+                    }
                     let auth = headers["authorization"].to_str().unwrap().to_owned();
                     received.lock().unwrap().push((sha, auth, body));
                     (axum::http::StatusCode::CREATED, Json(json!({})))

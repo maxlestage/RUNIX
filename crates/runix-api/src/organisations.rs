@@ -529,7 +529,11 @@ pub(crate) async fn invite(
             let code = ui::esc(&invited.code);
             // A machine takes its own by registering.
             let taken = if invited.info.role == runix_auth::Role::Runner {
-                format!("RUNIX_TOKEN={code} runix agent install --server … --start")
+                let at = crate::install::address(&headers).unwrap_or_else(|| "…".into());
+                format!(
+                    "curl -fsSL {}/install | RUNIX_TOKEN={code} sh",
+                    ui::esc(&at)
+                )
             } else {
                 format!("runix invite accept {code} --name NAME --server …")
             };

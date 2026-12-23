@@ -572,7 +572,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
             .as_ref()
             .map_or_else(|| vec![IndexMap::new()], combinations);
         for values in combos {
-            let allow_failure = job.allow_failure
+            let allow_failure = job.allow_failure == Some(true)
                 || job.matrix.as_ref().is_some_and(|m| {
                     m.allow_failures
                         .iter()
@@ -668,11 +668,11 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     },
                     _ => None,
                 }
-                .filter(|_| !job.reproducible),
+                .filter(|_| job.reproducible != Some(true)),
                 folders: job
                     .cache
                     .as_ref()
-                    .filter(|_| !job.reproducible)
+                    .filter(|_| job.reproducible != Some(true))
                     .and_then(|cache| {
                         let (directories, key) = match cache {
                             crate::model::Cache::Spec(s) => (s.directories.clone(), s.key.clone()),
@@ -694,8 +694,8 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 stage: 0,
                 target,
                 execution,
-                manual: job.manual,
-                reproducible: job.reproducible,
+                manual: job.manual == Some(true),
+                reproducible: job.reproducible == Some(true),
                 skip,
             });
         }

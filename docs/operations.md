@@ -211,7 +211,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   webhook gives): `INPROGRESS`, `SUCCESSFUL`, `FAILED`, `STOPPED`, keyed `runix/NAME`,
   with an access token allowed to write to the repository and its pull requests, and
   `--public-url`
-  (it wants a link). The statuses go out in the order they were made.
+  (it wants a link). The statuses go out in the order they were made. A forge that does
+  not answer, or answers 429 or 5xx, is asked again (after 1 s, 2 s, up to 30 s apart) for
+  five minutes; what another forge is sent meanwhile does not wait for it.
 - **Pull request comment**: with the same token, the pipeline of a pull request writes
   one comment on it when it ends, replaced (not repeated) when the pull request is
   updated: its result and how long it took, each job with its duration, its tests and
@@ -792,6 +794,36 @@ the workflow, decides which networks inside its jobs may reach: `RUNIX_INTERNAL_
 in its environment, addresses and networks separated by commas (`10.1.2.0/24,
 10.0.0.7`), for an internal registry or mirror (see [workflows](workflow.md#network)).
 
+### A machine in one command
+
+A new machine needs neither Rust nor a copy of `runix`: its server gives it. On any
+machine, with a token that may invite, the code for one machine; then, on the new one:
+
+```sh
+runix invite create --role runner --expires 1h --server https://ci.example.org
+curl -fsSL https://ci.example.org/install | RUNIX_TOKEN=rnxi_… sh
+```
+
+The script (`sh`, on Linux and macOS; it needs `curl` or `wget`) takes the `runix` of the
+server for the system and the processor of the machine, checks it against the SHA-256 the
+server gave, runs it once, puts it in `~/.local/bin` (`/usr/local/bin` for root; elsewhere
+with `RUNIX_INSTALL_DIR`), then does `runix agent install --start`, described below
+(`--system` too for root on Linux). What is after `sh -s --` goes to it: `| RUNIX_TOKEN=…
+sh -s -- --capacity 2 --tags gpu`. Without `RUNIX_TOKEN` it only puts the command there.
+Run again after an upgrade of the server, it puts the new `runix` in the place of the
+former: `runix agent stop`, then `runix agent start`, and the agent runs it. The SHA-256
+comes from the server too: it is its `https://` that says the server is yours. With an
+authority of your own, `curl --cacert ca.pem … | RUNIX_TLS_CA=ca.pem sh`.
+
+A server has the program it runs itself. For machines of another system or processor, put
+theirs in the folder `programs` of its data (`--data`), named as the system and the
+processor are: `runix-linux-aarch64`, `runix-macos-aarch64`, `runix-macos-x86_64`. The
+script says which there are when it has none for the machine. No token is asked for these
+addresses: a machine that joins has none, and what is given is the program, nothing the
+server holds.
+
+### The service of an agent
+
 ```sh
 RUNIX_TOKEN=… runix agent install --server https://ci.example.org --capacity 2 --start
 runix agent stop
@@ -847,7 +879,8 @@ that may invite (owner, admin), a code for one machine:
 runix invite create --role runner --expires 1h --server https://ci.example.org
 ```
 
-Then on the Mac, with that code, in a terminal opened from its screen:
+Then on the Mac, with that code, in a terminal opened from its screen (or, without `runix`
+on it yet, [in one command](#a-machine-in-one-command)):
 
 ```sh
 RUNIX_TOKEN=rnxi_… runix agent install --server https://ci.example.org --name mac-mini --start

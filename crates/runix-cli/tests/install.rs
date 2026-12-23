@@ -1770,3 +1770,185 @@ fn an_agent_behind_a_firewall_reaches_its_server_by_the_proxy_alone() {
         );
     }
 }
+
+/// A machine that has nothing yet takes `runix` from its server and becomes one of its
+/// agents, in one command; what is not what the server announced is not put there.
+#[test]
+fn a_machine_takes_runix_from_its_server_and_becomes_an_agent() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = folder("give-data");
+    let (_server, url) = server(&data, None);
+    let home = folder("give-home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(home.join("tmp")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = |name: &str, text: &str| {
+        std::fs::write(bin.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // The manager of the services only notes what it is asked; the user is not root.
+    let asked = home.join("asked");
+    for name in ["systemctl", "launchctl"] {
+        tool(name, &format!("echo \"$@\" >> '{}'", asked.display()));
+    }
+    tool("id", "echo 1000");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let sh = |script: &str, token: Option<&str>, args: &[&str]| {
+        let mut command = Command::new("sh");
+        command
+            .args(["-s", "--"])
+            .args(args)
+            .env("HOME", &home)
+            .env("TMPDIR", home.join("tmp"))
+            .env("PATH", &path)
+            .env("NO_COLOR", "1")
+            .env_remove("RUNIX_TOKEN")
+            .env_remove("RUNIX_INSTALL_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(token) = token {
+            command.env("RUNIX_TOKEN", token);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // One that stops early does not read it whole.
+        let _ = input.write_all(script.as_bytes());
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), said)
+    };
+    let curl = |path: &str| {
+        let out = Command::new("curl")
+            .args(["-fsS", "--noproxy", "*"])
+            .arg(format!("{url}{path}"))
+            .output()
+            .unwrap();
+        (out.status.success(), out.stdout)
+    };
+    let (ok, script) = curl("/install");
+    assert!(ok);
+    let script = String::from_utf8(script).unwrap();
+    let installed = home.join(".local/bin/runix");
+    let alone = |dir: &Path| {
+        let names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["runix"], "nothing else is left there");
+    };
+
+    // Cut on its way, it does nothing.
+    let cut = &script[..script.rfind("\nmain ").unwrap() + 1];
+    assert!(sh(cut, Some(TOKEN), &[]).0);
+    assert!(!home.join(".local").exists());
+
+    // The command alone: the very program the server runs.
+    let (ok, said) = sh(&script, None, &[]);
+    assert!(ok, "{said}");
+    assert!(said.contains("✓ runix ") && said.contains("is not in the PATH"));
+    assert!(said.contains(&format!("agent install --server {url} --start")));
+    let same =
+        |a: &Path| std::fs::read(a).unwrap() == std::fs::read(env!("CARGO_BIN_EXE_runix")).unwrap();
+    assert!(same(&installed));
+    alone(&home.join(".local/bin"));
+    assert!(!asked.exists());
+
+    // Not the one announced: refused, and what was there stays.
+    let own = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let at = script.find(&format!("{own}) sum=")).unwrap() + own.len() + 6;
+    let sum = &script[at..at + 64];
+    let (ok, said) = sh(&script.replace(sum, &"0".repeat(64)), None, &[]);
+    assert!(
+        !ok && said.contains("is not the one the server announced"),
+        "{said}"
+    );
+    assert!(same(&installed));
+    alone(&home.join(".local/bin"));
+
+    // With `wget` when there is no `curl`; and with a code: an agent, its service, no
+    // token kept.
+    let (ok, code) = runix(
+        &home,
+        Some(TOKEN),
+        &["invite", "create", "--role", "runner", "--server", &url],
+    );
+    assert!(
+        ok && code.contains(&format!("curl -fsSL {url}/install | RUNIX_TOKEN=… sh")),
+        "{code}"
+    );
+    let code = code
+        .split_whitespace()
+        .find(|w| w.starts_with("rnxi_"))
+        .unwrap()
+        .to_owned();
+    let without = script.replace("command -v curl", "command -v no-such-curl");
+    let (ok, said) = sh(
+        &without,
+        Some(&code),
+        &["--name", "new-one", "--capacity", "3"],
+    );
+    assert!(ok, "{said}");
+    let (ok, list) = runix(&home, Some(TOKEN), &["agent", "list", "--server", &url]);
+    assert!(ok && list.contains("new-one"), "{list}");
+    assert!(std::fs::read_to_string(&asked).unwrap().contains("runix"));
+
+    // Root on Linux: a service of the system. The program here only notes its arguments.
+    if cfg!(target_os = "linux") {
+        let fake = home.join("fake");
+        let noted = home.join("noted");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", noted.display()),
+        )
+        .unwrap();
+        tool("id", "echo 0");
+        tool(
+            "curl",
+            &format!(
+                "while [ \"$1\" != -o ]; do shift; done; cp '{}' \"$2\"",
+                fake.display()
+            ),
+        );
+        let out = Command::new("sha256sum").arg(&fake).output().unwrap();
+        let fakes = String::from_utf8(out.stdout).unwrap()[..64].to_owned();
+        let into = home.join("root bin");
+        let script = script.replace(sum, &fakes).replace(
+            "main \"$@\"",
+            &format!("RUNIX_INSTALL_DIR='{}'\nmain \"$@\"", into.display()),
+        );
+        for args in [&["--name", "a b"][..], &["--system"][..]] {
+            let (ok, said) = sh(&script, Some("t"), args);
+            assert!(ok, "{said}");
+        }
+        alone(&into);
+        assert_eq!(
+            std::fs::read_to_string(&noted).unwrap(),
+            format!(
+                "--version\nagent install --server {url} --start --system --name a b\n--version\nagent install --server {url} --start --system\n"
+            )
+        );
+    }
+
+    // A system the server has no program for, until one is put there.
+    tool("uname", "[ \"$1\" = -s ] && echo Linux || echo riscv64");
+    let (ok, said) = sh(&script, None, &[]);
+    assert!(
+        !ok && said.contains("no runix for linux-riscv64") && said.contains(&own),
+        "{said}"
+    );
+    assert!(!curl("/install/runix-linux-riscv64").0);
+    std::fs::create_dir_all(data.join("programs")).unwrap();
+    std::fs::write(data.join("programs/runix-linux-riscv64"), "a program").unwrap();
+    std::fs::write(data.join("programs/notes.txt"), "not one").unwrap();
+    assert_eq!(curl("/install/runix-linux-riscv64").1, b"a program");
+    assert!(!curl("/install/notes.txt").0 && !curl("/install/..%2Fsecrets.key").0);
+    let now = String::from_utf8(curl("/install").1).unwrap();
+    assert!(now.contains("linux-riscv64) sum=") && !now.contains("notes"));
+}

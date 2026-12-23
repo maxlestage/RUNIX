@@ -462,9 +462,9 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                                     p().class("badge")
                                         .child(span().class("badge__dot"))
                                         .child(span().text(ctx.t(L(
-                                            "In development · 14 phases under way",
-                                            "En développement · 14 phases en cours",
-                                            "En desarrollo · 14 fases en curso",
+                                            "In development · 20 phases under way",
+                                            "En développement · 20 phases en cours",
+                                            "En desarrollo · 20 fases en curso",
                                         )))),
                                 ),
                         )
@@ -1013,9 +1013,9 @@ pub fn roadmap(ctx: &Ctx<'_>) -> Page {
         "Veinte fases, construidas bloque a bloque",
     ));
     let lead = ctx.t(L(
-        "RUNIX does not ship a hundred features at once. Each phase is a block that can be verified before the next one starts: fourteen under way, then six more to make it ready for production.",
-        "RUNIX ne livre pas cent fonctionnalités d'un coup. Chaque phase est un bloc vérifiable avant de commencer le suivant : quatorze en cours, puis six de plus pour la rendre prête pour la production.",
-        "RUNIX no entrega cien funciones de golpe. Cada fase es un bloque verificable antes de empezar el siguiente: catorce en curso, y seis más para dejarla lista para producción.",
+        "RUNIX does not ship a hundred features at once. Each phase is a block that can be verified before the next one starts: all twenty are under way, the last eight to make it ready for production.",
+        "RUNIX ne livre pas cent fonctionnalités d'un coup. Chaque phase est un bloc vérifiable avant de commencer le suivant : les vingt sont en cours, les huit dernières pour la rendre prête pour la production.",
+        "RUNIX no entrega cien funciones de golpe. Cada fase es un bloque verificable antes de empezar el siguiente: las veinte están en curso, las ocho últimas para dejarla lista para producción.",
     ));
     let phases = ROADMAP.iter().enumerate().map(|(i, phase)| {
         // Each phase is under way: none is said to be finished.

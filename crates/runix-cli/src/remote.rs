@@ -4631,6 +4631,11 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                     scope(&i.info.projects, i.info.team.as_ref()),
                     when(i.info.expires_at)
                 );
+                if i.info.role == runix_auth::Role::Runner {
+                    eprintln!(
+                        "  a Linux machine or a Mac becomes an agent with it: curl -fsSL {server}/install | RUNIX_TOKEN=… sh"
+                    );
+                }
                 println!("{}", i.code);
             })
         }

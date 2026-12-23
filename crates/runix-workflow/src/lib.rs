@@ -22,6 +22,7 @@ pub mod condition;
 pub mod cron;
 pub mod model;
 mod plan;
+mod templates;
 pub mod trigger;
 pub mod units;
 
@@ -156,6 +157,7 @@ pub fn parse(source: &str) -> Result<Workflow, Error> {
             IndexMap::new(),
         ),
     };
+    templates::extend(&mut jobs, &document.templates, &mut problems);
     // The variables of the workflow go to every job, under those it declares itself.
     for job in jobs.values_mut() {
         let own = std::mem::take(&mut job.env);
@@ -555,11 +557,11 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
         }
         // Its second build is made by the server alone, of the same source: what it could
         // not have twice is refused.
-        if job.reproducible {
+        if job.reproducible == Some(true) {
             if !job.secrets.is_empty() {
                 say("reproducible: a job with secrets is not built again: build in this job, and use the secrets in one that needs it".into());
             }
-            if job.manual {
+            if job.manual == Some(true) {
                 say("reproducible: a manual job waits for someone, its second build would too: build in this job, approve in one that needs it".into());
             }
             if job.steps.iter().any(|s| matches!(s, Step::Federate(_))) {

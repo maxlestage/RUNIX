@@ -116,6 +116,9 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             | protocol::ACCEPT
             // Its token may be in its address: checked where it is served.
             | "/badge.svg"
+            // The `runix` command itself, for a machine that has no token yet.
+            | "/install"
+            | "/install/{program}"
             // A public key: for whoever checks what the server built.
             | protocol::SIGNING_KEY_PEM
             // What the server can do, never what it holds.

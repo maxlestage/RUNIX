@@ -190,6 +190,7 @@ fn a_job_that_writes_beyond_its_disk_is_stopped() {
 
 /// `network: restricted` with its `hosts`: each step reaches the hosts allowed through
 /// the proxy of the job, and no other; what is refused is said in its log.
+/// (A site that answers 504 for a moment is asked again: it was reached.)
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_restricted_job_reaches_only_its_hosts() {
@@ -207,7 +208,7 @@ fn a_restricted_job_reaches_only_its_hosts() {
       hosts:
         allow: [github.com]
     steps:
-      - run: curl -sS --max-time 30 -o /dev/null -w 'github.com %{{http_code}}\n' {page}
+      - run: curl -sS --max-time 30 --retry 4 -o /dev/null -w 'github.com %{{http_code}}\n' {page}
       - run: |
           curl -s --max-time 20 -o /dev/null -w 'example.com %{{http_code}}\n' http://example.com/
           if curl -s --max-time 10 --noproxy '*' -o /dev/null {page}; then echo direct; else echo "no way of its own"; fi
