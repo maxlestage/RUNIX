@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use runix_executor::{Outcome, Status, Stream};
 use runix_runner::phases::Phase;
-use runix_runner::protocol::{JobState, PipelineView};
+use runix_runner::protocol::{self, JobState, PipelineView};
 
 use crate::levels::Level;
 use crate::{Inner, Shared, hash, same, secret, view};
@@ -102,7 +102,13 @@ pub(crate) fn esc(text: &str) -> String {
 }
 
 /// A page, with the headers every page of the interface carries.
-fn page(code: StatusCode, title: &str, refresh: bool, signed_in: bool, body: &str) -> Response {
+pub(crate) fn page(
+    code: StatusCode,
+    title: &str,
+    refresh: bool,
+    signed_in: bool,
+    body: &str,
+) -> Response {
     let mut html = String::from("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     if refresh {
@@ -196,7 +202,7 @@ pub(crate) fn end_sessions(inner: &mut Inner, name: &str) {
     inner.sessions.retain(|s| s.who.name != name);
 }
 
-fn to_login() -> Response {
+pub(crate) fn to_login() -> Response {
     Redirect::to("/login").into_response()
 }
 
@@ -297,11 +303,15 @@ pub(crate) async fn login(
     Form(form): Form<Login>,
 ) -> Response {
     let Some(who) = server.identity(&form.token) else {
-        return login_refused(
+        let mut refused = login_refused(
             &server,
             StatusCode::UNAUTHORIZED,
             "This token is not valid here.",
         );
+        refused
+            .extensions_mut()
+            .insert(crate::guard::Tried(hash(&form.token)));
+        return refused;
     };
     open_session(&server, &headers, who, Some(hash(&form.token)), false).await
 }
@@ -354,7 +364,7 @@ fn outcome_badge(outcome: Option<Outcome>) -> (&'static str, &'static str) {
     }
 }
 
-fn badge(out: &mut String, (class, word): (&str, &str)) {
+pub(crate) fn badge(out: &mut String, (class, word): (&str, &str)) {
     let _ = write!(out, "<span class=\"badge {class}\">{word}</span>");
 }
 
@@ -400,7 +410,7 @@ fn release_badge(release: &runix_runner::protocol::Release) -> (&'static str, &'
 /// The colour of an event.
 fn event_badge(event: &str) -> &'static str {
     match event {
-        "failed" | "security" | "stuck" | "incident" => "bad",
+        "failed" | "security" | "stuck" | "incident" | "alert" => "bad",
         "passed" | "deployment" => "ok",
         "cancelled" => "off",
         _ => "wait",
@@ -420,7 +430,7 @@ pub(crate) async fn notifications(
     };
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     drop(inner);
     let event = asked
         .event
@@ -482,6 +492,108 @@ pub(crate) async fn notifications(
     }
     body.push_str("</ul>");
     page(StatusCode::OK, "Notifications", false, true, &body)
+}
+
+/// An alert: what is wrong, since when, who is on it; with `take`, the button of
+/// whoever takes it.
+fn alert(body: &mut String, a: &runix_runner::protocol::AlertView, take: bool) {
+    let class = match (a.until, a.alert.severity.as_str()) {
+        (Some(_), _) => "off",
+        (None, "critical") => "bad",
+        (None, "warning") => "warn",
+        _ => "off",
+    };
+    let _ = write!(
+        body,
+        "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
+        esc(&a.alert.name)
+    );
+    badge(body, (class, a.alert.severity.as_str()));
+    let _ = write!(body, "</div><p class=\"why\">{}</p>", esc(&a.alert.summary));
+    if let (Some(id), Some(since)) = (a.id, a.since) {
+        let _ = write!(
+            body,
+            "<p class=\"meta\">#{id} · since {}",
+            esc(&crate::guard::iso8601(since / 1000))
+        );
+        if let Some(until) = a.until {
+            let _ = write!(
+                body,
+                " · over after {}",
+                crate::notify::span(until.saturating_sub(since))
+            );
+        }
+        if let Some(on) = &a.acknowledged {
+            let _ = write!(body, " · {} is on it", esc(&on.by));
+            if let Some(note) = &on.note {
+                let _ = write!(body, ": {}", esc(note));
+            }
+        }
+        body.push_str("</p>");
+        if take && a.until.is_none() && a.acknowledged.is_none() {
+            let _ = write!(
+                body,
+                "<form class=\"actions\" method=\"post\" action=\"/alerts/{id}/acknowledge\"><button class=\"quiet\">I am on it</button></form>"
+            );
+        }
+    }
+    body.push_str("</li>");
+}
+
+/// The alerts: what is wrong now, then those that are over, the latest first.
+pub(crate) async fn alerts(State(server): State<Shared>, headers: HeaderMap) -> Response {
+    let now = crate::alerts::now(&server).await;
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(&server, &mut inner, &headers) else {
+        return to_login();
+    };
+    let takes = who.role.can(runix_auth::Permission::Deploy);
+    let mut body = String::from(
+        "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Alerts</h1><p class=\"sub\">What is wrong with the server, its machines and its queue, by the rules RUNIX has built in and those of <code>--notify</code>.</p><h2>Now</h2>",
+    );
+    if now.is_empty() {
+        body.push_str("<p class=\"empty\">No alert: all is well.</p>");
+    } else {
+        body.push_str("<ul class=\"list\">");
+        for a in &now {
+            alert(&mut body, a, takes);
+        }
+        body.push_str("</ul>");
+    }
+    let mut over = inner
+        .alerts
+        .iter()
+        .rev()
+        .filter(|a| a.until.is_some())
+        .take(100)
+        .peekable();
+    if over.peek().is_some() {
+        body.push_str("<h2>Over</h2><ul class=\"list\">");
+        for a in over {
+            alert(&mut body, a, false);
+        }
+        body.push_str("</ul>");
+    }
+    page(StatusCode::OK, "Alerts", false, true, &body)
+}
+
+/// The person signed in is on an alert.
+pub(crate) async fn alert_acknowledge(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(&server, &mut inner, &headers) else {
+        return to_login();
+    };
+    let taken = crate::alerts::take(&mut inner, id, None, &who.name);
+    server.persist_quietly(&mut inner).await;
+    match taken {
+        Ok(_) => Redirect::to("/alerts").into_response(),
+        Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such alert"),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 /// The releases, the latest first.
@@ -607,7 +719,28 @@ pub(crate) async fn release(
         }
         body.push_str("</ul></li></ul>");
     }
-    body.push_str("<h2>Provenance</h2><ul class=\"list\">");
+    body.push_str(&dependencies(&r));
+    body.push_str("<h2>Provenance</h2>");
+    // Its files are served only when the workflow is that of the commit.
+    if let Some(origin) = r.attested.as_ref().and_then(|a| a.statement()) {
+        let origin = origin.origin();
+        let _ = if origin == runix_provenance::Origin::Commit {
+            write!(
+                body,
+                "<p class=\"sub\">Signed: {}. <a href=\"/registry/releases/{}/{file}\">{file}</a></p>",
+                origin.says(),
+                esc(&r.version),
+                file = crate::provenance::FILES[1],
+            )
+        } else {
+            write!(
+                body,
+                "<p class=\"sub\">Not given beside the files: {}.</p>",
+                origin.says()
+            )
+        };
+    }
+    body.push_str("<ul class=\"list\">");
     for job in &p.jobs {
         let _ = write!(
             body,
@@ -633,6 +766,138 @@ pub(crate) async fn release(
     }
     body.push_str("</ul>");
     page(StatusCode::OK, &r.version, false, true, &body)
+}
+
+/// What the second build of a `reproducible:` job gave.
+fn built_again(rebuilt: Option<&runix_runner::protocol::Rebuilt>) -> String {
+    let Some(r) = rebuilt else {
+        return String::new();
+    };
+    let mut out = String::from("<h2>Built twice</h2><div class=\"card\"><div class=\"row\">");
+    let _ = write!(
+        out,
+        "<span class=\"name\"><a href=\"/pipelines/{0}\">#{0}</a>{1}</span>",
+        r.pipeline,
+        r.agent
+            .as_ref()
+            .map_or(String::new(), |a| format!(" on {}", esc(a)))
+    );
+    badge(&mut out, crate::rebuild::word(r.verdict));
+    out.push_str("</div><p class=\"meta\">Built a second time from nothing at the same commit, and its files compared. This server vouches for both builds: it is no second opinion from someone else.</p></div>");
+    out
+}
+
+/// The toolchains and the images a job was given, as its agent says them.
+fn built_with(job: &crate::Job) -> String {
+    if job.toolchains.is_empty() && job.images.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<h2>Built with</h2><ul class=\"files\">");
+    let mut line = |name: String, digest: Option<&str>, locked: bool| {
+        let digest = digest.map_or(String::new(), |d| {
+            format!(" · sha256 {}", d.strip_prefix("sha256:").unwrap_or(d))
+        });
+        let _ = write!(
+            out,
+            "<li><span class=\"name\">{}</span> <span class=\"meta\">{}{}</span></li>",
+            esc(&name),
+            if locked { "locked" } else { "of that day" },
+            esc(&digest)
+        );
+    };
+    for t in &job.toolchains {
+        let version = match &t.build {
+            Some(build) => format!("{} {}+{build}", t.language, t.version),
+            None => format!("{} {}", t.language, t.version),
+        };
+        line(version, t.sha256.as_deref(), t.locked);
+    }
+    for i in &job.images {
+        line(i.name.clone(), i.digest.as_deref(), i.locked);
+    }
+    out.push_str("</ul>");
+    out
+}
+
+/// What a release depends on, and what is known of it now.
+fn dependencies(r: &runix_runner::protocol::Release) -> String {
+    let mut out = String::new();
+    if r.dependencies.is_none() && r.checked.is_none() {
+        return out;
+    }
+    out.push_str("<h2>Dependencies</h2>");
+    let mut line = |text: &str| {
+        let _ = write!(out, "<p class=\"sub\">{}</p>", esc(text));
+    };
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    if let Some(d) = &r.dependencies {
+        match &d.failed {
+            Some(why) => line(&format!("Not read: {why}.")),
+            None if d.read.is_empty() && d.unread.is_empty() => line("No lockfile in its commit."),
+            None if d.read.is_empty() => {}
+            None => line(&format!(
+                "{} locked by its commit in {}{}.",
+                plural(d.packages, "package"),
+                d.read.join(", "),
+                match d.unpinned {
+                    0 => String::new(),
+                    n => format!(", {n} without a checksum"),
+                }
+            )),
+        }
+        if !d.unread.is_empty() {
+            line(&format!("Not read: {}.", d.unread.join(", ")));
+        }
+        if let Some(n) = d.not_in_sbom.filter(|n| *n > 0) {
+            line(&format!("Not in its SBOM: {}.", plural(n, "package")));
+        }
+    }
+    if let Some(checked) = &r.checked {
+        let hours = crate::retention::now().saturating_sub(checked.at) / 3600;
+        line(&format!(
+            "Checked against OSV {}: {}.{}",
+            match hours {
+                0 => "less than an hour ago".to_owned(),
+                h if h < 48 => format!("{} ago", plural(h as usize, "hour")),
+                h => format!("{} days ago", h / 24),
+            },
+            match checked.findings.len() {
+                0 => "nothing known".to_owned(),
+                n => plural(n, "finding"),
+            },
+            if hours < 48 {
+                ""
+            } else {
+                " It is old: more may be known since."
+            }
+        ));
+        if !checked.findings.is_empty() {
+            out.push_str("<ul class=\"list\">");
+            for f in &checked.findings {
+                let bad = f.malicious || matches!(&*f.severity, "critical" | "high");
+                let kind = if f.malicious {
+                    "malicious"
+                } else {
+                    &f.severity
+                };
+                let _ = write!(out, "<li class=\"card\"><div class=\"row\">");
+                badge(&mut out, (if bad { "bad" } else { "warn" }, kind));
+                let _ = write!(
+                    out,
+                    "<span class=\"name\">{}</span></div><p class=\"meta\">{}{}</p></li>",
+                    esc(&f.package),
+                    esc(&f.ids.join(" ")),
+                    if f.fixed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · fixed in {}", esc(&f.fixed.join(", ")))
+                    }
+                );
+            }
+            out.push_str("</ul>");
+        }
+    }
+    out
 }
 
 /// The checksums of a release, for a signed-in person.
@@ -1125,7 +1390,7 @@ pub(crate) fn took(d: Duration) -> String {
 
 pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Response {
     // What is wrong now, by the rules of the alerts (they read the state themselves).
-    let alerts = crate::observe::evaluate(&server).await;
+    let alerts = crate::alerts::now(&server).await;
     let mut inner = server.inner.lock().await;
     // A session of a token limited to some projects sees their pipelines only. Who it is
     // is asked once: the token may end while the page is made.
@@ -1134,7 +1399,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     };
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     let views: Vec<PipelineView> = inner
         .pipelines
         .iter()
@@ -1230,20 +1495,12 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         } else {
             body.push_str("<ul class=\"list\">");
             for a in &alerts {
-                let class = match a.severity.as_str() {
-                    "critical" => "bad",
-                    "warning" => "warn",
-                    _ => "off",
-                };
-                let _ = write!(
-                    body,
-                    "<li class=\"card\"><div class=\"row\"><span class=\"name\">{}</span>",
-                    esc(&a.name)
-                );
-                badge(&mut body, (class, a.severity.as_str()));
-                let _ = write!(body, "</div><p class=\"why\">{}</p></li>", esc(&a.summary));
+                alert(&mut body, a, false);
             }
             body.push_str("</ul>");
+        }
+        if !inner.alerts.is_empty() {
+            body.push_str("<p class=\"meta\"><a href=\"/alerts\">The alerts before</a></p>");
         }
         if !inner.deployments.is_empty() {
             use runix_deploy::DeploymentState as S;
@@ -1300,16 +1557,23 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         }
         body.push_str("</ul>");
     }
+    // The machines: all of them, or those reserved to the projects of who manages them.
+    let mine = !everything
+        && who.role.can(runix_auth::Permission::Runners)
+        && inner.agents.iter().any(|a| a.managed_by(&who));
     if everything && inner.agents.is_empty() {
         body.push_str("<h2>Agents</h2>");
         body.push_str(
             "<p class=\"empty\">No agent yet: <code>runix agent run --server …</code></p>",
         );
-    } else if everything {
+    } else if everything || mine {
         body.push_str("<h2>Agents</h2>");
         body.push_str("<ul class=\"list two\">");
-        let now = Instant::now();
-        for a in &inner.agents {
+        let taken = crate::room::taken(&inner.agents, &inner.pipelines);
+        for (a, taken) in inner.agents.iter().zip(taken) {
+            if !a.managed_by(&who) {
+                continue;
+            }
             let _ = write!(
                 body,
                 "<li class=\"card\"><div class=\"row\"><a class=\"name\" href=\"/agents/{}\">{}</a>",
@@ -1324,7 +1588,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
                     ("off", "offline")
                 },
             );
-            if a.paused {
+            if a.on_pause() {
                 badge(&mut body, ("off", "paused"));
             }
             if a.profile.machine.execution == "simulated" {
@@ -1348,18 +1612,20 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
             };
             let _ = write!(
                 body,
-                "</div><p class=\"meta\">{} {} · {} · {}/{} running{} · seen {}s ago</p></li>",
+                "</div><p class=\"meta\">{} {} · {} · {}/{} running{}{} · seen {} ago</p></li>",
                 esc(&a.profile.machine.platform),
                 esc(&a.profile.machine.architecture),
                 esc(&pools),
                 a.running.len(),
                 a.capacity,
+                held(a, taken),
                 esc(&reserved),
-                now.duration_since(a.last_seen).as_secs()
+                protocol::ago(a.last_heard())
             );
         }
         body.push_str("</ul>");
     }
+    body.push_str("<p class=\"sub\"><a href=\"/organisations\">The organisations</a></p>");
     // Its own log, for those who run it.
     if who.role.can(runix_auth::Permission::Admin) {
         body.push_str("<p class=\"sub\"><a href=\"/system\">The log of the server</a></p>");
@@ -1368,7 +1634,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     page(StatusCode::OK, "Pipelines", running, true, &body)
 }
 
-fn not_found(what: &str) -> Response {
+pub(crate) fn not_found(what: &str) -> Response {
     page(
         StatusCode::NOT_FOUND,
         "Not found",
@@ -1499,12 +1765,17 @@ pub(crate) async fn pipeline(
     }
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
-    let Some((v, plan)) = inner
-        .pipelines
-        .iter()
-        .find(|p| p.id == id)
-        .map(|p| (view(p), p.plan.clone()))
+    server.persist_quietly(&mut inner).await;
+    let Some((v, plan, signed, rebuilt, left)) =
+        inner.pipelines.iter().find(|p| p.id == id).map(|p| {
+            (
+                view(p),
+                p.plan.clone(),
+                crate::provenance::signed(p),
+                crate::rebuild::of(&inner, p),
+                crate::advice::left(&inner, p),
+            )
+        })
     else {
         return not_found("No such pipeline");
     };
@@ -1518,7 +1789,7 @@ pub(crate) async fn pipeline(
     badge(&mut body, outcome_badge(v.outcome));
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} @ {}{}</p><h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
+        "</div><p class=\"sub\">{} @ {}{}{}</p>{}<h2>Graph</h2>{}<h2>Jobs</h2><ul class=\"list\">",
         esc(&v.source.repository),
         esc(short(&v.source.revision)),
         // Said only when it is not the usual one.
@@ -1527,6 +1798,14 @@ pub(crate) async fn pipeline(
         } else {
             format!(" · {} priority", v.priority)
         },
+        left.map_or(String::new(), |ms| format!(
+            " · about {} left",
+            runix_runner::efficiency::human(ms)
+        )),
+        signed.map_or_else(String::new, |origin| format!(
+            "<p class=\"sub\">Provenance signed: {}</p>",
+            origin.says()
+        )),
         graph(id, &v, &plan)
     );
     for (index, job) in v.jobs.iter().enumerate() {
@@ -1563,6 +1842,15 @@ pub(crate) async fn pipeline(
             meta.push(took(Duration::from_millis(
                 end.unwrap_or_else(now_ms).saturating_sub(start),
             )));
+        }
+        if let Some(Some(r)) = rebuilt.get(index) {
+            meta.push(format!(
+                "built again{}: {}",
+                r.agent
+                    .as_ref()
+                    .map_or(String::new(), |a| format!(" on {}", esc(a))),
+                crate::rebuild::word(r.verdict).1
+            ));
         }
         if !meta.is_empty() {
             let _ = write!(body, "<p class=\"meta\">{}</p>", meta.join(" · "));
@@ -1608,6 +1896,7 @@ pub(crate) async fn pipeline(
         badge(
             &mut body,
             match c.reproducible {
+                None if c.done() => ("off", "nothing to compare"),
                 None => ("run", "comparing"),
                 Some(true) => ("ok", "reproducible"),
                 Some(false) => ("bad", "not reproducible"),
@@ -1615,15 +1904,16 @@ pub(crate) async fn pipeline(
         );
         body.push_str("</div><ul class=\"files\">");
         for job in &c.jobs {
-            let (class, word) = match job.verdict {
-                runix_runner::protocol::Verdict::Identical => ("ok", "identical"),
-                runix_runner::protocol::Verdict::Different => ("bad", "different"),
-                runix_runner::protocol::Verdict::Pending => ("off", "pending"),
-            };
             let _ = write!(body, "<li><span class=\"name\">{}</span> ", esc(&job.id));
-            badge(&mut body, (class, word));
+            badge(&mut body, crate::rebuild::word(job.verdict));
+            if let Some(on) = job.on() {
+                let _ = write!(body, "<p class=\"meta\">{}</p>", esc(&on));
+            }
             for difference in &job.differences {
                 let _ = write!(body, "<p class=\"why\">{}</p>", esc(difference));
+            }
+            for cause in &job.causes {
+                let _ = write!(body, "<p class=\"meta\">{}</p>", esc(cause));
             }
             body.push_str("</li>");
         }
@@ -1647,9 +1937,9 @@ pub(crate) async fn replay(
     let Some(who) = session(&server, &mut *server.inner.lock().await, &headers) else {
         return to_login();
     };
-    match crate::replay::start(&server, id, &who).await {
-        Some((new, _)) => Redirect::to(&format!("/pipelines/{new}")).into_response(),
-        None => not_found("No such pipeline"),
+    match crate::replay::start(&server, id, &Default::default(), &who).await {
+        Ok((new, _)) => Redirect::to(&format!("/pipelines/{new}")).into_response(),
+        Err(_) => not_found("No such pipeline"),
     }
 }
 
@@ -2042,6 +2332,15 @@ pub(crate) async fn system(State(server): State<Shared>, headers: HeaderMap) -> 
     page(StatusCode::OK, "The server", false, true, &body)
 }
 
+/// ` · 4 of 8 CPUs, 8 GB of 16 GB reserved`: what the jobs of an agent hold of its
+/// machine, when they hold something.
+fn held(a: &crate::Agent, taken: runix_scheduler::Taken) -> String {
+    let m = &a.profile.machine;
+    taken
+        .of_machine(m.cpus, m.memory, m.gpus)
+        .map_or(String::new(), |held| format!(" · {held}"))
+}
+
 /// An agent and its own log: what it said, and what the server noted about it.
 pub(crate) async fn agent(
     State(server): State<Shared>,
@@ -2049,14 +2348,16 @@ pub(crate) async fn agent(
     Path(name): Path<String>,
 ) -> Response {
     let mut inner = server.inner.lock().await;
-    if !signed_in(&server, &mut inner, &headers) {
+    let Some(who) = session(&server, &mut inner, &headers) else {
         return to_login();
-    }
-    let Some(a) = inner
-        .agents
-        .iter()
+    };
+    inner.sweep(server.config.offline_after);
+    // One reserved to others is not there for who is limited to some projects.
+    let mut managed = inner.agents.iter().filter(|a| a.managed_by(&who));
+    let Some(a) = managed
+        .clone()
         .find(|a| a.id == name)
-        .or_else(|| inner.agents.iter().find(|a| a.name == name))
+        .or_else(|| managed.find(|a| a.name == name))
     else {
         return not_found("No such agent");
     };
@@ -2072,21 +2373,82 @@ pub(crate) async fn agent(
             ("off", "offline")
         },
     );
-    if a.paused {
+    if a.on_pause() {
         badge(&mut body, ("off", "paused"));
     }
     let m = &a.profile.machine;
     let _ = write!(
         body,
-        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running · seen {}s ago</p><h2>Log</h2>",
+        "</div><p class=\"sub\">{} · {} {} · {} CPUs · {}/{} running{} · seen {} ago</p>",
         esc(&a.id),
         esc(&m.platform),
         esc(&m.architecture),
         m.cpus,
         a.running.len(),
         a.capacity,
-        Instant::now().duration_since(a.last_seen).as_secs()
+        held(a, crate::room::taken_by(a, &inner.pipelines)),
+        protocol::ago(a.last_heard())
     );
+    // Why it takes no job, or what is wrong with it.
+    let clock = a.clock().map(|c| {
+        format!(
+            "its clock is {} that of the server",
+            protocol::clock_said(c)
+        )
+    });
+    let compliant = a
+        .noncompliant
+        .as_ref()
+        .map(|why| format!("it does not comply with the policies: {why}"));
+    for why in [compliant, a.disk_full(), clock].into_iter().flatten() {
+        let _ = write!(body, "<p class=\"why\">{}</p>", esc(&why));
+    }
+    let tools: Vec<String> = a
+        .profile
+        .capabilities
+        .iter()
+        .filter(|c| c.available)
+        .map(|c| {
+            format!(
+                "{} <span class=\"meta\">{}</span>",
+                esc(&c.name),
+                esc(&c.detail)
+            )
+        })
+        .collect();
+    if !tools.is_empty() {
+        let _ = write!(
+            body,
+            "<h2>Tools</h2><ul class=\"tools\"><li>{}</li></ul>",
+            tools.join("</li><li>")
+        );
+    }
+    let (action, label, then) = if a.paused {
+        (
+            "resume",
+            "Resume",
+            "It takes no new job until it is resumed.",
+        )
+    } else {
+        (
+            "pause",
+            "Pause",
+            "It finishes the jobs it runs and takes no new one, until it is resumed.",
+        )
+    };
+    let _ = write!(
+        body,
+        "<form class=\"actions\" method=\"post\" action=\"/agents/{}/{action}\"><button>{label}</button><p class=\"meta\">{then}</p></form>",
+        esc(&a.id)
+    );
+    if let Some(group) = a.paused_group() {
+        let _ = write!(
+            body,
+            "<p class=\"meta\">Its group {} is paused: it takes no new job until the group is resumed (<code>runix agent group resume {0}</code>).</p>",
+            esc(group)
+        );
+    }
+    body.push_str("<h2>Log</h2>");
     if a.log.is_empty() {
         body.push_str("<p class=\"empty\">Nothing said yet.</p>");
     } else {
@@ -2101,6 +2463,36 @@ pub(crate) async fn agent(
         body.push_str("</pre>");
     }
     page(StatusCode::OK, &a.name, a.online, true, &body)
+}
+
+/// Pauses an agent, for a signed-in person who manages it, then shows it.
+pub(crate) async fn agent_pause(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    agent_turned(&server, &headers, &agent, true).await
+}
+
+/// Resumes it.
+pub(crate) async fn agent_resume(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    agent_turned(&server, &headers, &agent, false).await
+}
+
+async fn agent_turned(server: &Shared, headers: &HeaderMap, agent: &str, paused: bool) -> Response {
+    let mut inner = server.inner.lock().await;
+    let Some(who) = session(server, &mut inner, headers) else {
+        return to_login();
+    };
+    match crate::runners::turn(server, &mut inner, &who, agent, paused).await {
+        Ok(i) => Redirect::to(&format!("/agents/{}", inner.agents[i].id)).into_response(),
+        Err(crate::Refusal(StatusCode::NOT_FOUND, _)) => not_found("No such agent"),
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 pub(crate) async fn job(
@@ -2226,6 +2618,8 @@ pub(crate) async fn job(
         }
         body.push_str("</ul>");
     }
+    body.push_str(&built_with(job));
+    body.push_str(&built_again(crate::rebuild::of(&inner, p)[index].as_ref()));
     if !job.tests.is_empty() {
         let s = runix_tests::summary(&job.tests);
         let _ = write!(
@@ -2831,7 +3225,9 @@ pub(crate) async fn analytics(
     let date = |day: u64| crate::guard::iso8601(day * 86_400)[..10].to_owned();
     let label = |i: usize| date(first + i as u64);
 
-    let mut body = String::from("<a class=\"back\" href=\"/\">← Pipelines</a><h1>Analytics</h1>");
+    let mut body = String::from(
+        "<a class=\"back\" href=\"/\">← Pipelines</a><h1>Analytics</h1><p class=\"sub\"><a href=\"/advice\">What would make them faster</a></p>",
+    );
     let _ = write!(
         body,
         "<p class=\"sub\">The pipelines started from {} to {}, day by day.</p><p class=\"levels\">",

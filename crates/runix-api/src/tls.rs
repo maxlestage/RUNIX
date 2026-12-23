@@ -173,7 +173,10 @@ pub async fn serve(
                     continue;
                 }
             },
-            _ = &mut stop => return Ok(()),
+            _ = &mut stop => {
+                crate::waits::stop();
+                return Ok(());
+            }
         };
         let acceptor = acceptor.clone();
         let app = app.clone();

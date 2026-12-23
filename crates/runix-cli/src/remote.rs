@@ -59,6 +59,8 @@ pub struct ServerOptions {
     pub require_sbom: bool,
     pub block_vulnerabilities: Option<String>,
     pub osv: String,
+    /// `--recheck-every`.
+    pub recheck_every: String,
     pub block_leaks: bool,
     /// `--allow-licenses`, `--deny-licenses`.
     pub allow_licenses: Vec<String>,
@@ -85,13 +87,17 @@ pub struct ServerOptions {
     pub artifact_hashes: Vec<runix_artifacts::Hash>,
     pub forge_token: Option<String>,
     pub public_url: Option<String>,
+    pub builder_id: Option<String>,
     pub notify: Option<PathBuf>,
     /// `--oidc-issuer` and the rest.
     pub oidc: Option<runix_api::Oidc>,
     /// `--github-client-id` and the rest.
     pub github: Option<runix_api::GitHubLogin>,
-    /// `--bucket`: where the artifacts are also kept.
-    pub bucket: Option<runix_artifacts::Bucket>,
+    /// `--bucket` and `--bucket-replica`: where the artifacts are also kept.
+    pub copies: runix_artifacts::Copies,
+    /// `--store-check-every` and `--store-check-rate`.
+    pub store_check_every: String,
+    pub store_check_rate: String,
     pub assistant: Option<runix_api::Assistant>,
     /// The file of the peers (`--peers`).
     pub peers: Option<std::path::PathBuf>,
@@ -101,6 +107,8 @@ pub struct ServerOptions {
     pub log_format: String,
     /// `--log-level`, or RUNIX_LOG: a level or directives.
     pub log_level: String,
+    /// `--log-file`, `--log-rotate` and `--log-keep`.
+    pub log_file: Option<(std::path::PathBuf, String, usize)>,
 }
 
 /// SPDX licence ids, each an id and not an expression (`MIT`, `LicenseRef-…`).
@@ -116,24 +124,42 @@ fn license_ids(option: &str, given: &[String]) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// The log of the server, on the standard error: as text, or one JSON object a line.
-fn log(format: &str, level: &str) -> Result<(), String> {
+/// The log of the server, on the standard error or in a file: as text, or one JSON
+/// object a line.
+fn log(
+    format: &str,
+    level: &str,
+    file: Option<(std::path::PathBuf, String, usize)>,
+) -> Result<(), String> {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::builder()
         .parse(level)
         .map_err(|e| format!("--log-level {level}: {e}"))?;
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    // On the standard error, and kept by the server to be read from it (`runix server
-    // logs`), behind the same filter.
-    let written = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    // Kept by the server too, to be read from it (`runix server logs`), behind the same
+    // filter.
+    let colours = file.is_none() && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let to = match file {
+        None => BoxMakeWriter::new(std::io::stderr),
+        Some((path, most, keep)) => {
+            let most = runix_workflow::units::parse_size(&most)
+                .map_err(|e| format!("--log-rotate {most}: {e}"))?;
+            if most < 1000 {
+                return Err("--log-rotate: 1 KB at least".into());
+            }
+            let file = crate::logfile::LogFile::new(&path, most, keep)
+                .map_err(|e| format!("--log-file {}: {e}", path.display()))?;
+            BoxMakeWriter::new(std::sync::Mutex::new(file))
+        }
+    };
+    let written = tracing_subscriber::fmt::layer().with_writer(to);
     let registry = tracing_subscriber::registry()
         .with(filter)
         .with(runix_api::SystemLog);
     let set = match format {
-        "text" => registry
-            .with(written.with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())))
-            .try_init(),
+        "text" => registry.with(written.with_ansi(colours)).try_init(),
         "json" => registry.with(written.json().flatten_event(true)).try_init(),
         other => return Err(format!("--log-format {other}: text or json")),
     };
@@ -167,6 +193,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         require_sbom,
         block_vulnerabilities,
         osv,
+        recheck_every,
         block_leaks,
         allow_licenses,
         deny_licenses,
@@ -185,17 +212,21 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         artifact_hashes,
         forge_token,
         public_url,
+        builder_id,
         notify,
         oidc,
         github,
-        bucket,
+        copies,
+        store_check_every,
+        store_check_rate,
         assistant,
         peers,
         git_credentials,
         log_format,
         log_level,
+        log_file,
     } = options;
-    if let Err(e) = log(&log_format, &log_level) {
+    if let Err(e) = log(&log_format, &log_level, log_file) {
         eprintln!("{} {e}", paint.err("✗"));
         return ExitCode::FAILURE;
     }
@@ -239,6 +270,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             .or_else(|| std::env::var("RUNIX_FORGE_TOKEN").ok())
             .filter(|t| !t.is_empty()),
         public_url,
+        builder_id: builder_id.filter(|id| !id.is_empty()),
     };
     let block = match block_vulnerabilities.as_deref() {
         None => None,
@@ -280,10 +312,21 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let recheck_every = match runix_workflow::units::parse_duration(&recheck_every) {
+        Ok(seconds) if seconds > 0 => Duration::from_secs(seconds),
+        Ok(_) | Err(_) => {
+            eprintln!(
+                "{} --recheck-every: `{recheck_every}` is not a duration (24h, 7d)",
+                paint.err("✗")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let policy = runix_api::Policy {
         require_sbom,
         block_vulnerabilities: block,
         osv,
+        recheck_every,
         block_leaks,
         licenses,
         min_tests: min_tests.filter(|n| *n > 0),
@@ -310,6 +353,7 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         git_credentials,
         quotas,
         artifact_hashes,
+        make_room_after: runix_api::MAKE_ROOM_AFTER,
         renew_agent_credentials: if renew_agent_credentials == "never" {
             None
         } else {
@@ -404,6 +448,27 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let store_check = match store_check_every.as_str() {
+        "0" | "never" => None,
+        every => match runix_workflow::units::parse_duration(every) {
+            Ok(seconds) => Some(Duration::from_secs(seconds)).filter(|d| !d.is_zero()),
+            Err(e) => {
+                eprintln!("{} --store-check-every: {e}", paint.err("✗"));
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let store_check_rate = match runix_workflow::units::parse_size(&store_check_rate) {
+        Ok(bytes) if bytes > 0 => bytes,
+        Ok(_) => {
+            eprintln!("{} --store-check-rate: nothing at all", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{} --store-check-rate: {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
+    };
     let audit = if audit_retention == "never" {
         None
     } else {
@@ -430,6 +495,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         audit_addresses,
         cache_keep,
         cache_quota,
+        store_check,
+        store_check_rate,
         ..runix_api::Retention::default()
     };
     let listen = listen.as_str();
@@ -471,13 +538,21 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         notify,
         oidc,
         github,
-        bucket,
+        bucket: Some(copies.clone()),
     };
-    if let Some(bucket) = &config.bucket
-        && let Err(e) = bucket.check()
-    {
-        eprintln!("{} --bucket {}: {e}", paint.err("✗"), bucket.url());
-        return ExitCode::FAILURE;
+    match copies.ready() {
+        Ok(away) => {
+            for place in away {
+                eprintln!(
+                    "{} {place}: it does not answer; it is sent what it lacks once it does",
+                    paint.err("!")
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            return ExitCode::FAILURE;
+        }
     }
     // Written without failing: nobody may be reading the output of a server.
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -555,7 +630,8 @@ pub struct AgentRun {
     pub server: String,
     pub token: Option<String>,
     pub name: Option<String>,
-    pub capacity: usize,
+    /// None: what it registered with, when it is resumed without a token; else 1.
+    pub capacity: Option<usize>,
     pub work: Option<PathBuf>,
     pub keep: bool,
     /// The organisations it is reserved to; none: shared.
@@ -572,11 +648,46 @@ pub struct AgentRun {
     pub ephemeral: bool,
 }
 
+/// The servers of the list reached without TLS, elsewhere than on this machine.
+fn in_the_clear(servers: &str) -> Vec<&str> {
+    servers
+        .split(',')
+        .map(str::trim)
+        .filter(|server| {
+            server.parse::<ureq::http::Uri>().is_ok_and(|uri| {
+                let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+                uri.scheme_str() == Some("http")
+                    && !host.eq_ignore_ascii_case("localhost")
+                    && !host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+        })
+        .collect()
+}
+
+/// Says that what an agent sends its server, and gets from it, can be read on the way.
+/// Not refused: the network between them may be trusted.
+pub fn warn_in_the_clear(servers: &str, paint: &Paint) {
+    for server in in_the_clear(servers) {
+        let _ = writeln_err(
+            paint,
+            &format!(
+                "{server}: not encrypted. The credentials of this agent, and the secrets and the results of its jobs, can be read on the way: use an https:// address (runix server --tls-cert --tls-key, or a proxy that serves HTTPS in front of it)"
+            ),
+        );
+    }
+}
+
+/// Where an agent works when it is not told: gone when the machine empties its temporary
+/// folder, so `runix agent install` has another one.
+pub fn default_work() -> PathBuf {
+    std::env::temp_dir().join("runix-agent")
+}
+
 pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
-    let work = options
-        .work
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("runix-agent"));
+    warn_in_the_clear(&options.server, paint);
+    let work = options.work.clone().unwrap_or_else(default_work);
     if let Err(e) = std::fs::create_dir_all(&work) {
         eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
         return ExitCode::FAILURE;
@@ -624,10 +735,15 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     );
     // Its identity, kept in its folder: registered before, it needs no token.
     let identity = work.join(runix_runner::IDENTITY);
+    let given = options
+        .token
+        .clone()
+        .or_else(|| std::env::var("RUNIX_TOKEN").ok())
+        .filter(|t| !t.is_empty());
     let token = if !options.ephemeral
-        && options.token.is_none()
-        && std::env::var("RUNIX_TOKEN").map_or(true, |t| t.is_empty())
-        && runix_runner::Identity::load(&identity).is_some()
+        // The code of an invitation served to register it: nobody takes it twice.
+        && given.is_none_or(|t| t.starts_with(runix_auth::INVITATION_PREFIX))
+        && runix_runner::Identity::of(&identity, &options.server).is_some()
     {
         String::new()
     } else {
@@ -667,12 +783,15 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Resumed without a token, it still gives its jobs no more than its registration said.
-    // With one, what it is told now is all there is: a limit left out is lifted.
+    // Resumed without a token, it still gives its jobs no more than its registration said,
+    // and goes by its name and its capacity. With one, what it is told now is all there
+    // is: a limit left out is lifted.
+    let registered = token
+        .is_empty()
+        .then_some(&identity)
+        .and_then(|path| runix_runner::Identity::of(path, &options.server));
     let mut kept = false;
-    if token.is_empty()
-        && let Some(registered) = runix_runner::Identity::load(&identity)
-    {
+    if let Some(registered) = &registered {
         let told = profile.most;
         profile.most = runix_runner_agent::Most {
             cpus: told.cpus.or(registered.most.cpus),
@@ -684,8 +803,15 @@ pub fn agent_run(options: AgentRun, paint: &Paint) -> ExitCode {
     let config = runix_runner::Config {
         server: options.server,
         token,
-        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
-        capacity: options.capacity.max(1),
+        name: options
+            .name
+            .or_else(|| registered.as_ref()?.name.clone())
+            .unwrap_or_else(|| profile.machine.name.clone()),
+        capacity: options
+            .capacity
+            .or_else(|| registered.as_ref()?.capacity)
+            .unwrap_or(1)
+            .max(1),
         work,
         poll: Duration::from_secs(1),
         keep: options.keep,
@@ -788,64 +914,26 @@ fn most_text(most: &runix_runner_agent::Most) -> Option<String> {
 
 /// `runix agent register`: this machine registered with a server, its identity kept in
 /// its working folder for `runix agent run`.
-pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
-    let Some(token) = token(options.token, Some(&options.server), paint) else {
+pub fn agent_register(mut options: AgentRun, paint: &Paint) -> ExitCode {
+    let Some(token) = token(options.token.take(), Some(&options.server), paint) else {
         return ExitCode::FAILURE;
     };
-    let work = options
-        .work
-        .unwrap_or_else(|| std::env::temp_dir().join("runix-agent"));
-    if let Err(e) = std::fs::create_dir_all(&work) {
-        eprintln!("{} cannot use {}: {e}", paint.err("✗"), work.display());
-        return ExitCode::FAILURE;
-    }
-    let mut profile = runix_runner_agent::detect(&work);
-    profile.tags = match runix_runner_agent::tags(&options.tags) {
-        Ok(tags) => tags,
-        Err(e) => {
-            eprintln!("{} --tags: {e}", paint.err("✗"));
-            return ExitCode::FAILURE;
-        }
-    };
-    profile.most = match options.most.read() {
-        Ok(most) => most,
-        Err(e) => {
-            eprintln!("{} {e}", paint.err("✗"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let config = runix_runner::Config {
-        server: options.server,
-        token,
-        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
-        capacity: options.capacity.max(1),
-        work: work.clone(),
-        poll: Duration::from_secs(1),
-        keep: false,
-        organisations: options.organisations,
-        projects: options.projects,
-    };
-    let path = work.join(runix_runner::IDENTITY);
-    match runix_runner::register_kept(&config, &profile, &path) {
-        Ok(identity) => {
+    let server = options.server.clone();
+    warn_in_the_clear(&server, paint);
+    match enrol(options, token) {
+        Ok(new) => {
             println!(
-                "{} {} registered with {} as {} · {} {} · {} at a time · its identity in {}",
+                "{} {} · its identity in {}",
                 paint.ok("✓"),
-                config.name,
-                identity.server,
-                identity.agent,
-                profile.machine.platform,
-                profile.machine.architecture,
-                config.capacity,
-                path.display()
+                new.said(),
+                new.work.join(runix_runner::IDENTITY).display()
             );
-            if let Some(most) = most_text(&identity.most) {
+            if let Some(most) = most_text(&new.identity.most) {
                 println!("  a job gets {most} at most");
             }
             println!(
-                "  runix agent run --server {} --work {} needs no token now",
-                config.server,
-                work.display()
+                "  runix agent run --server {server} --work {} needs no token now",
+                new.work.display()
             );
             ExitCode::SUCCESS
         }
@@ -854,6 +942,62 @@ pub fn agent_register(options: AgentRun, paint: &Paint) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// This machine registered with a server.
+pub struct Enrolled {
+    pub identity: runix_runner::Identity,
+    /// Its folder, where its identity is kept.
+    work: PathBuf,
+    name: String,
+    capacity: usize,
+    machine: String,
+}
+
+impl Enrolled {
+    /// As what, in words.
+    pub fn said(&self) -> String {
+        format!(
+            "{} registered with {} as {} · {} · {} at a time",
+            self.name, self.identity.server, self.identity.agent, self.machine, self.capacity
+        )
+    }
+}
+
+/// Registers this machine with `token` (a token, or the code of an invitation), its
+/// identity kept in its folder.
+pub fn enrol(options: AgentRun, token: String) -> Result<Enrolled, runix_runner::Error> {
+    let wrong = |why: String| runix_runner::Error::Refused(0, why);
+    let work = options.work.unwrap_or_else(default_work);
+    std::fs::create_dir_all(&work)
+        .map_err(|e| wrong(format!("cannot use {}: {e}", work.display())))?;
+    let mut profile = runix_runner_agent::detect(&work);
+    profile.tags =
+        runix_runner_agent::tags(&options.tags).map_err(|e| wrong(format!("--tags: {e}")))?;
+    profile.most = options.most.read().map_err(wrong)?;
+    let config = runix_runner::Config {
+        server: options.server,
+        token,
+        name: options.name.unwrap_or_else(|| profile.machine.name.clone()),
+        capacity: options.capacity.unwrap_or(1).max(1),
+        work,
+        poll: Duration::from_secs(1),
+        keep: false,
+        organisations: options.organisations,
+        projects: options.projects,
+    };
+    let path = config.work.join(runix_runner::IDENTITY);
+    let identity = runix_runner::register_kept(&config, &profile, &path)?;
+    Ok(Enrolled {
+        identity,
+        machine: format!(
+            "{} {}",
+            profile.machine.platform, profile.machine.architecture
+        ),
+        work: config.work,
+        name: config.name,
+        capacity: config.capacity,
+    })
 }
 
 pub struct SubmitOptions {
@@ -1462,16 +1606,28 @@ pub fn secret(command: crate::SecretCommand, paint: &Paint) -> ExitCode {
 }
 
 /// `runix pipeline replay`.
-pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &Paint) -> ExitCode {
+pub fn replay(
+    id: u64,
+    server: &str,
+    token: Option<String>,
+    wait: bool,
+    asked: &protocol::Replaying,
+    paint: &Paint,
+) -> ExitCode {
     let Some(token) = self::token(token, Some(server), paint) else {
         return ExitCode::FAILURE;
     };
     let server = server.trim_end_matches('/');
     let auth = format!("Bearer {token}");
-    let started = http()
+    let request = http()
         .post(format!("{server}{}", protocol::replay(id)))
-        .header("Authorization", &auth)
-        .send_empty();
+        .header("Authorization", &auth);
+    // Nothing asked: as before, for an older server.
+    let started = if *asked == protocol::Replaying::default() {
+        request.send_empty()
+    } else {
+        request.send_json(asked)
+    };
     let submitted: Submitted = match started {
         Ok(mut r) if r.status() == 201 => match r.body_mut().read_json() {
             Ok(s) => s,
@@ -1504,13 +1660,12 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
         return ExitCode::SUCCESS;
     }
     let mut waiting = Waiting::on(server, auth.clone(), paint);
-    let done = |c: &protocol::Comparison| c.reproducible.is_some();
     let comparison: protocol::Comparison = loop {
-        match waiting.ask(
+        match waiting.ask::<protocol::Comparison>(
             &protocol::compare(submitted.pipeline),
             &format!("pipeline #{}", submitted.pipeline),
         ) {
-            Ok(Some(c)) if done(&c) => break c,
+            Ok(Some(c)) if c.done() => break c,
             Ok(Some(_)) => std::thread::sleep(Duration::from_millis(500)),
             Ok(None) => {}
             Err(code) => return code,
@@ -1520,27 +1675,49 @@ pub fn replay(id: u64, server: &str, token: Option<String>, wait: bool, paint: &
         let mark = match job.verdict {
             protocol::Verdict::Identical => paint.ok("="),
             protocol::Verdict::Different => paint.err("≠"),
+            protocol::Verdict::NothingToCompare | protocol::Verdict::NotComparable => {
+                paint.wrap("33", "?")
+            }
             protocol::Verdict::Pending => paint.dim("…"),
         };
-        println!("{mark} {}", job.id);
+        let beside = [
+            match job.verdict {
+                protocol::Verdict::NothingToCompare => Some("no file to compare".to_owned()),
+                protocol::Verdict::NotComparable => Some("not comparable".to_owned()),
+                _ => None,
+            },
+            job.on(),
+        ];
+        let beside: String = beside
+            .into_iter()
+            .flatten()
+            .map(|said| format!(" · {said}"))
+            .collect();
+        println!("{mark} {}{}", job.id, paint.dim(&beside));
         for difference in &job.differences {
             println!("    {}", paint.dim(difference));
         }
+        for cause in &job.causes {
+            println!("    {} {cause}", paint.wrap("33", "why:"));
+        }
     }
-    if comparison.reproducible == Some(true) {
-        println!(
-            "{} #{} reproduces #{id}",
-            paint.ok("✓"),
-            comparison.pipeline
-        );
-        ExitCode::SUCCESS
-    } else {
-        println!(
-            "{} #{} does not reproduce #{id}",
-            paint.err("✗"),
-            comparison.pipeline
-        );
-        ExitCode::FAILURE
+    let replay = comparison.pipeline;
+    match comparison.reproducible {
+        Some(true) => {
+            println!("{} #{replay} reproduces #{id}", paint.ok("✓"));
+            ExitCode::SUCCESS
+        }
+        Some(false) => {
+            println!("{} #{replay} does not reproduce #{id}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+        None => {
+            println!(
+                "{} #{replay} says nothing of what #{id} built: no file of the two could be compared",
+                paint.wrap("33", "?")
+            );
+            ExitCode::from(5)
+        }
     }
 }
 
@@ -1876,6 +2053,7 @@ pub fn follow_log(
     };
     // No overall time limit: a job runs as long as it runs.
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(runix_runner::tls::config().unwrap_or_default())
         .timeout_connect(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .build()
@@ -2287,7 +2465,12 @@ pub fn pipelines(
         let state = match p.outcome {
             None if p.held => paint.wrap("33", "waits for an approval (a fork)"),
             None if p.paused => paint.wrap("33", "paused"),
-            None => "running".to_owned(),
+            None => p.left_ms.map_or("running".to_owned(), |ms| {
+                format!(
+                    "running, about {} left",
+                    runix_runner::efficiency::human(ms)
+                )
+            }),
             Some(Outcome::Passed) => paint.ok("passed"),
             Some(Outcome::Hybrid) => paint.wrap("35", "hybrid"),
             Some(Outcome::Failed) => paint.err("failed"),
@@ -2729,12 +2912,60 @@ pub fn collect(server: &str, token: Option<String>, paint: &Paint) -> ExitCode {
     }
 }
 
-/// `runix artifacts check`: the artifact store reconciled with the database.
-pub fn check_store(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
+/// `runix artifacts provenance`: the signed provenance of what a pipeline built.
+pub fn provenance(
+    server: &str,
+    token: Option<String>,
+    pipeline: u64,
+    format: &str,
+    output: Option<&std::path::Path>,
+    paint: &Paint,
+) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
     };
-    let answer = match calls.get_patiently(protocol::ARTIFACTS_CHECK) {
+    let path = format!("{}?format={format}", protocol::provenance(pipeline));
+    let said = calls.get(&path).and_then(|text| match output {
+        Some(file) => std::fs::write(file, &text)
+            .map(|()| {
+                println!(
+                    "{} the provenance of pipeline #{pipeline} is in {}",
+                    paint.ok("✓"),
+                    file.display()
+                );
+            })
+            .map_err(|e| format!("{}: {e}", file.display())),
+        None => {
+            println!("{}", text.trim_end());
+            Ok(())
+        }
+    });
+    match said {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", paint.err("✗"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `runix artifacts check`: the files kept reconciled with the database; with `repair`,
+/// their copies missing or damaged put back.
+pub fn check_store(
+    server: &str,
+    token: Option<String>,
+    repair: bool,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let answer = match repair {
+        true => calls.post_patiently(protocol::ARTIFACTS_REPAIR),
+        false => calls.get_patiently(protocol::ARTIFACTS_CHECK),
+    };
+    let answer = match answer {
         Ok(text) => text,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -2751,45 +2982,81 @@ pub fn check_store(server: &str, token: Option<String>, json: bool, paint: &Pain
     if json {
         println!("{answer}");
     } else {
-        if checked.problems.is_empty() {
-            println!(
-                "{} {} file{} referenced, every one there and as its SHA-256 says",
-                paint.ok("✓"),
-                checked.files,
-                if checked.files == 1 { "" } else { "s" }
-            );
-        } else {
-            eprintln!(
-                "{} {} of the {} files referenced are not as they were received:",
-                paint.err("✗"),
-                checked.problems.len(),
-                checked.files
-            );
-            for problem in &checked.problems {
-                eprintln!(
-                    "  {} {}: {}",
-                    problem.state,
-                    &problem.sha256[..problem.sha256.len().min(12)],
-                    problem.detail
-                );
-                for user in &problem.used_by {
-                    eprintln!("    used by {user}");
-                }
-            }
-        }
-        println!(
-            "{} {} file{} nothing references ({} bytes): the next collection deletes them, after their grace period",
-            paint.dim("·"),
-            checked.unreferenced,
-            if checked.unreferenced == 1 { "" } else { "s" },
-            checked.unreferenced_bytes
-        );
+        say_store(&checked, paint);
     }
-    if checked.problems.is_empty() {
+    let sound = checked.problems.is_empty()
+        && checked.silent.is_empty()
+        && checked.copies.iter().all(|c| c.repaired);
+    if sound {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn say_store(checked: &protocol::StoreCheck, paint: &Paint) {
+    use crate::plural;
+    let copies = |n: usize| match n {
+        1 => "1 copy".to_owned(),
+        n => format!("{n} copies"),
+    };
+    if checked.problems.is_empty() {
+        println!(
+            "{} {} referenced, every one there and as its SHA-256 says",
+            paint.ok("✓"),
+            plural(checked.files, "file")
+        );
+    } else {
+        eprintln!(
+            "{} {} of the {} files referenced are not as they were received:",
+            paint.err("✗"),
+            checked.problems.len(),
+            checked.files
+        );
+        for problem in &checked.problems {
+            let name: String = problem.sha256.chars().take(12).collect();
+            eprintln!("  {} {name}: {}", problem.state, problem.detail);
+            for user in &problem.used_by {
+                eprintln!("    used by {user}");
+            }
+        }
+    }
+    let (repaired, left): (Vec<_>, Vec<_>) = checked.copies.iter().partition(|c| c.repaired);
+    if !repaired.is_empty() {
+        println!(
+            "{} {} put back from a sound one:",
+            paint.ok("✓"),
+            copies(repaired.len())
+        );
+        for copy in repaired {
+            println!("  {} in the {}: {}", copy.state, copy.place, copy.key);
+        }
+    }
+    if !left.is_empty() {
+        eprintln!(
+            "{} {} to put back from a sound one (`runix artifacts check --repair`):",
+            paint.err("✗"),
+            copies(left.len())
+        );
+        for copy in left {
+            eprintln!("  {} in the {}: {}", copy.state, copy.place, copy.key);
+        }
+    }
+    for place in &checked.silent {
+        eprintln!("{} not every copy could be read: {place}", paint.err("✗"));
+    }
+    for archive in &checked.forgotten {
+        println!(
+            "{} forgotten, as no copy of one of its files is sound: {archive}; the next job makes it again",
+            paint.dim("·")
+        );
+    }
+    println!(
+        "{} {} nothing references ({} bytes): the next collection deletes them, after their grace period",
+        paint.dim("·"),
+        plural(checked.unreferenced, "file"),
+        checked.unreferenced_bytes
+    );
 }
 
 /// `runix audit --server …`: the last actions on a server.
@@ -3024,6 +3291,149 @@ pub fn schedules(
     ExitCode::SUCCESS
 }
 
+/// `runix advise`.
+pub fn advise(
+    server: &str,
+    token: Option<String>,
+    project: Option<&str>,
+    branch: Option<&str>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    use runix_runner::advice::{About, Advice};
+    use runix_runner::efficiency::human;
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let query: Vec<String> = [("project", project), ("branch", branch)]
+        .into_iter()
+        .filter_map(|(name, value)| Some(format!("{name}={}", protocol::encode(value?))))
+        .collect();
+    let path = if query.is_empty() {
+        protocol::ADVICE.to_owned()
+    } else {
+        format!("{}?{}", protocol::ADVICE, query.join("&"))
+    };
+    let answer = calls.get(&path);
+    if json {
+        return done(answer.and_then(print_json), paint);
+    }
+    let result = answer.and_then(parse::<Vec<Advice>>).map(|all| {
+        if all.is_empty() {
+            println!(
+                "{} nothing to say {}",
+                paint.ok("✓"),
+                paint.dim("(or too few runs yet to tell)")
+            );
+        }
+        for a in &all {
+            let mark = if a.about == About::Slower {
+                paint.err("▲")
+            } else {
+                paint.wrap("33", "→")
+            };
+            println!(
+                "{mark} {} {} {}",
+                paint.wrap("1", &a.of),
+                a.about.name(),
+                paint.dim(&format!(
+                    "· saves {}{} · {} · {}",
+                    human(a.saves_ms),
+                    if a.machine { " of machine time" } else { "" },
+                    a.repository,
+                    a.workflow
+                ))
+            );
+            println!("    {}", a.seen);
+            println!("    {}", paint.dim(&a.then));
+        }
+    });
+    done(result, paint)
+}
+
+/// Whether one of the alerts not over is critical.
+fn critical(alerts: &[protocol::AlertView]) -> bool {
+    alerts
+        .iter()
+        .any(|a| a.until.is_none() && a.alert.severity == "critical")
+}
+
+/// An alert, and what is known of it on the next line.
+fn print_alert(a: &protocol::AlertView, paint: &Paint) {
+    let mark = match (a.until, a.alert.severity.as_str()) {
+        (Some(_), _) => paint.ok("✓"),
+        (None, "critical") => paint.err("✗"),
+        (None, "warning") => paint.wrap("33", "!"),
+        _ => paint.dim("·"),
+    };
+    println!("{mark} {} {}", a.alert.name, paint.dim(&a.alert.summary));
+    let (Some(id), Some(since)) = (a.id, a.since) else {
+        return;
+    };
+    let mut known = format!("#{id} · {} · since {}", a.alert.severity, utc(since / 1000));
+    if let Some(until) = a.until {
+        known.push_str(&format!(" · over {}", utc(until / 1000)));
+    }
+    if let Some(on) = &a.acknowledged {
+        known.push_str(&format!(" · {} is on it", on.by));
+        if let Some(note) = &on.note {
+            known.push_str(&format!(": {note}"));
+        }
+    }
+    println!("  {}", paint.dim(&known));
+}
+
+/// `runix alerts`.
+pub fn alerts(
+    server: &str,
+    token: Option<String>,
+    all: bool,
+    acknowledge: Option<(u64, Option<String>)>,
+    json: bool,
+    paint: &Paint,
+) -> ExitCode {
+    let Some(calls) = calls(server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    if let Some((id, note)) = acknowledge {
+        let answer = calls.post(
+            &protocol::acknowledge_alert(id),
+            &runix_deploy::IncidentNote { note },
+        );
+        let result = if json {
+            answer.and_then(print_json)
+        } else {
+            answer
+                .and_then(parse::<protocol::AlertView>)
+                .map(|a| print_alert(&a, paint))
+        };
+        return done(result, paint);
+    }
+    let path = if all {
+        format!("{}?all=true", protocol::ALERTS)
+    } else {
+        protocol::ALERTS.to_owned()
+    };
+    let answer = calls.get(&path).and_then(|text| {
+        let alerts: Vec<protocol::AlertView> = parse(text.clone())?;
+        if json {
+            print_json(text)?;
+        } else if alerts.is_empty() {
+            println!("{} no alert", paint.ok("✓"));
+        } else {
+            for a in &alerts {
+                print_alert(a, paint);
+            }
+        }
+        Ok(alerts)
+    });
+    match answer {
+        Ok(alerts) if critical(&alerts) => ExitCode::FAILURE,
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => done(Err(e), paint),
+    }
+}
+
 pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) -> ExitCode {
     let Some(calls) = calls(server, token, paint) else {
         return ExitCode::FAILURE;
@@ -3052,7 +3462,7 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
     };
     let alerts = match calls
         .get(protocol::ALERTS)
-        .and_then(parse::<Vec<protocol::Alert>>)
+        .and_then(parse::<Vec<protocol::AlertView>>)
     {
         Ok(a) => a,
         Err(e) => {
@@ -3060,7 +3470,7 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
             return ExitCode::FAILURE;
         }
     };
-    let failing = health.status != "ok" || alerts.iter().any(|a| a.severity == "critical");
+    let failing = health.status != "ok" || critical(&alerts);
     if json {
         println!(
             "{}",
@@ -3079,12 +3489,7 @@ pub fn status(server: &str, token: Option<String>, json: bool, paint: &Paint) ->
             println!("{} no alert", paint.ok("✓"));
         }
         for a in &alerts {
-            let mark = match a.severity.as_str() {
-                "critical" => paint.err("✗"),
-                "warning" => paint.wrap("33", "!"),
-                _ => paint.dim("·"),
-            };
-            println!("{mark} {} {}", a.name, paint.dim(&a.summary));
+            print_alert(a, paint);
         }
     }
     if failing {
@@ -3289,6 +3694,92 @@ fn print_release(r: &protocol::Release, paint: &Paint) {
     );
 }
 
+/// What a release depends on, as the server read it, and what is known of it now.
+fn print_dependencies(r: &protocol::Release, paint: &Paint) {
+    if let Some(d) = &r.dependencies {
+        match &d.failed {
+            Some(why) => println!(
+                "dependencies: {}",
+                paint.wrap("33", &format!("not read, {why}"))
+            ),
+            None if d.read.is_empty() && d.unread.is_empty() => {
+                println!("dependencies: no lockfile in its commit");
+            }
+            None => {
+                let mut said = crate::plural(d.packages, "package");
+                if !d.read.is_empty() {
+                    said += &format!(" in {}", d.read.join(", "));
+                }
+                if d.unpinned > 0 {
+                    said += &format!(" · {} without a checksum", d.unpinned);
+                }
+                println!("dependencies: {said}");
+            }
+        }
+        if !d.unread.is_empty() {
+            println!(
+                "{}",
+                paint.wrap("33", &format!("not read: {}", d.unread.join(", ")))
+            );
+        }
+        if let Some(n) = d.not_in_sbom.filter(|n| *n > 0) {
+            println!(
+                "not in its SBOM: {} ({})",
+                crate::plural(n, "package"),
+                crate::first_of(&d.missing, 5)
+            );
+        }
+    }
+    let Some(checked) = &r.checked else {
+        return;
+    };
+    for f in &checked.findings {
+        let kind = if f.malicious {
+            "MALICIOUS"
+        } else {
+            &f.severity
+        };
+        println!(
+            "{} {} {}{}",
+            if f.malicious || matches!(&*f.severity, "critical" | "high") {
+                paint.err(kind)
+            } else {
+                paint.wrap("33", kind)
+            },
+            f.package,
+            f.ids.join(" "),
+            if f.fixed.is_empty() {
+                String::new()
+            } else {
+                paint.dim(&format!(" · fixed in {}", f.fixed.join(", ")))
+            }
+        );
+    }
+    let old = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_sub(checked.at)
+        / 3600;
+    println!(
+        "checked against OSV {}: {}{}",
+        match old {
+            0 => "less than an hour ago".to_owned(),
+            hours if hours < 48 => format!("{} ago", crate::plural(hours as usize, "hour")),
+            hours => format!("{} days ago", hours / 24),
+        },
+        match checked.findings.len() {
+            0 => "nothing known".to_owned(),
+            1 => "1 finding".to_owned(),
+            n => format!("{n} findings"),
+        },
+        if old >= 48 {
+            paint.wrap("33", " · old: more may be known since")
+        } else {
+            String::new()
+        }
+    );
+}
+
 /// The files of the paths given (folders walked), sorted.
 fn walk_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -3339,7 +3830,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
         | C::Unpublish { server, token, .. }
         | C::List { server, token, .. }
         | C::Show { server, token, .. }
-        | C::Key { server, token }
+        | C::Key { server, token, .. }
         | C::Lineage { server, token, .. }
         | C::Compare { server, token, .. }
         | C::Verify { server, token, .. } => {
@@ -3379,8 +3870,12 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                 }
             };
             answer(
+                // It reads the lockfiles of the commit, in its repository.
                 http()
                     .post(format!("{server}{}", protocol::RELEASES))
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(300)))
+                    .build()
                     .header("Authorization", &auth)
                     .send_json(protocol::NewRelease {
                         version,
@@ -3393,6 +3888,7 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             .map(|r| {
                 print_release(&r, paint);
                 println!("{}", r.notes);
+                print_dependencies(&r, paint);
             })
         }
         C::Publish { version, .. } | C::Unpublish { version, .. } => {
@@ -3400,34 +3896,104 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             answer(
                 http()
                     .post(format!("{server}{}/{action}", protocol::release(&version)))
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(300)))
+                    .build()
                     .header("Authorization", &auth)
                     .send_empty(),
             )
             .and_then(|t| serde_json::from_str::<protocol::Release>(&t).map_err(|e| e.to_string()))
             .map(|r| print_release(&r, paint))
         }
-        C::List { json: true, .. } => answer(
+        C::List { json, package, .. } => {
+            let get = |path: String| {
+                answer(
+                    http()
+                        .get(format!("{server}{path}"))
+                        .config()
+                        .timeout_global(Some(Duration::from_secs(300)))
+                        .build()
+                        .header("Authorization", &auth)
+                        .call(),
+                )
+            };
+            let query = package
+                .as_deref()
+                .map(|p| format!("?package={}", protocol::encode(p)))
+                .unwrap_or_default();
+            get(format!("{}{query}", protocol::RELEASES)).and_then(|text| {
+                if json {
+                    return print_json(text);
+                }
+                let list: Vec<protocol::Release> = parse(text)?;
+                match &package {
+                    None if list.is_empty() => println!("no release"),
+                    None => list.iter().for_each(|r| print_release(r, paint)),
+                    Some(package) => {
+                        // Where they run: what to act on first.
+                        let environments: Vec<runix_deploy::Environment> =
+                            parse(get(protocol::ENVIRONMENTS.to_owned())?)?;
+                        for r in &list {
+                            print_release(r, paint);
+                            let runs: Vec<&str> = environments
+                                .iter()
+                                .filter(|e| e.active.as_deref() == Some(r.version.as_str()))
+                                .map(|e| e.name.as_str())
+                                .collect();
+                            if !runs.is_empty() {
+                                println!(
+                                    "  {}",
+                                    paint.wrap("33", &format!("runs on {}", runs.join(", ")))
+                                );
+                            }
+                        }
+                        println!("{} with {package}", crate::plural(list.len(), "release"));
+                    }
+                }
+                Ok(())
+            })
+        }
+        C::Key { pem: true, .. } => answer(
             http()
-                .get(format!("{server}{}", protocol::RELEASES))
-                .header("Authorization", &auth)
+                .get(format!("{server}{}", protocol::SIGNING_KEY_PEM))
                 .call(),
         )
-        .and_then(print_json),
-        C::List { .. } => answer(
-            http()
-                .get(format!("{server}{}", protocol::RELEASES))
-                .header("Authorization", &auth)
-                .call(),
-        )
-        .and_then(|t| serde_json::from_str::<Vec<protocol::Release>>(&t).map_err(|e| e.to_string()))
-        .map(|list| {
-            if list.is_empty() {
-                println!("no release");
+        .map(|pem| print!("{pem}")),
+        C::Key {
+            all,
+            trust_former,
+            distrust,
+            ..
+        } if all || trust_former.is_some() || distrust.is_some() => {
+            let trusted = trust_former.is_some();
+            match trust_former.or(distrust) {
+                None => answer(
+                    http()
+                        .get(format!("{server}{}", protocol::SIGNING_KEYS))
+                        .header("Authorization", &auth)
+                        .call(),
+                ),
+                Some(key) => answer(
+                    http()
+                        .put(format!("{server}{}", protocol::signing_key(key.trim())))
+                        .header("Authorization", &auth)
+                        .send_json(protocol::TrustKey { trusted }),
+                ),
             }
-            for r in &list {
-                print_release(r, paint);
-            }
-        }),
+            .and_then(|t| {
+                serde_json::from_str::<Vec<protocol::KnownKey>>(&t).map_err(|e| e.to_string())
+            })
+            .map(|keys| {
+                for key in keys {
+                    let state = match key.state {
+                        protocol::KeyState::Current => paint.ok("current"),
+                        protocol::KeyState::Former => paint.dim("former"),
+                        protocol::KeyState::Distrusted => paint.wrap("31", "distrusted"),
+                    };
+                    println!("{} {state}", key.public_key);
+                }
+            })
+        }
         C::Key { .. } => answer(
             http()
                 .get(format!("{server}{}", protocol::SIGNING_KEY))
@@ -3451,6 +4017,13 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                     .call(),
             )
             .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))?;
+            // A true release, but another one, would check as well.
+            if release.version != version {
+                return Err(format!(
+                    "the server answered release {} when asked for {version}",
+                    release.version
+                ));
+            }
             let (Some(signature), Some(signed_by)) = (&release.signature, &release.signed_by)
             else {
                 return Err(format!(
@@ -3463,9 +4036,9 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                     text.trim().to_lowercase()
                 }
                 None => {
-                    let view: protocol::SigningKeyView = answer(
+                    let keys: Vec<protocol::KnownKey> = answer(
                         http()
-                            .get(format!("{server}{}", protocol::SIGNING_KEY))
+                            .get(format!("{server}{}", protocol::SIGNING_KEYS))
                             .header("Authorization", &auth)
                             .call(),
                     )
@@ -3474,7 +4047,17 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
                         "{} the key comes from the server itself: pass --key with a key you trust",
                         paint.wrap("33", "!")
                     );
-                    view.public_key
+                    // The one it says, if the server still trusts it: its own, or one before.
+                    match keys.iter().find(|k| k.public_key == *signed_by) {
+                        Some(k) if k.state == protocol::KeyState::Distrusted => {
+                            return Err(format!(
+                                "release {version} is signed by a key distrusted since ({}…)",
+                                &signed_by[..signed_by.len().min(16)]
+                            ));
+                        }
+                        Some(k) => k.public_key.clone(),
+                        None => String::new(),
+                    }
                 }
             };
             if *signed_by != key {
@@ -3485,9 +4068,15 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             }
             runix_secrets::verify(&key, &release.statement(), signature)
                 .map_err(|e| format!("release {version}: {e}"))?;
+            if release.state != protocol::ReleaseState::Published {
+                return Err(format!(
+                    "release {version} is not published any more: it was withdrawn after it was signed"
+                ));
+            }
             println!(
-                "{} release {version} signed by {}… · commit {} · pipeline #{}",
+                "{} release {version} of {} signed by {}… · commit {} · pipeline #{}",
                 paint.ok("✓"),
+                release.provenance.repository,
                 &key[..16],
                 &release.provenance.commit[..release.provenance.commit.len().min(12)],
                 release.provenance.pipeline
@@ -3640,6 +4229,8 @@ pub fn release(command: crate::ReleaseCommand, paint: &Paint) -> ExitCode {
             print_release(&r, paint);
             println!("\n{}\n", r.notes);
             print!("{}", r.sha256sums());
+            println!();
+            print_dependencies(&r, paint);
         }),
         _ => unreachable!(),
     };
@@ -3722,6 +4313,20 @@ impl Calls {
                 .build()
                 .header("Authorization", &self.auth)
                 .call(),
+        )
+    }
+
+    /// [`Calls::get_patiently`], of what changes something.
+    fn post_patiently(&self, path: &str) -> Result<String, String> {
+        self.answer(
+            http()
+                .post(format!("{}{path}", self.server))
+                .config()
+                .timeout_global(None)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .build()
+                .header("Authorization", &self.auth)
+                .send_empty(),
         )
     }
 
@@ -4179,8 +4784,13 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
                 } else {
                     String::new()
                 };
+                let machines = if o.agents.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · its machines: {}", o.agents.join(", "))
+                };
                 println!(
-                    "{} · {} pipeline{} · {quota}{held} · {}",
+                    "{} · {} pipeline{} · {quota}{held} · {}{machines}",
                     o.name,
                     o.pipelines,
                     if o.pipelines == 1 { "" } else { "s" },
@@ -4195,13 +4805,13 @@ pub fn organisations(command: crate::OrgCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
-/// `runix policy list|set`.
+/// `runix policy list|set|except`.
 pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
     use crate::PolicyCommand as C;
     let (server, token) = match &command {
-        C::List { server, token, .. } | C::Set { server, token, .. } => {
-            (server.clone(), token.clone())
-        }
+        C::List { server, token, .. }
+        | C::Set { server, token, .. }
+        | C::Except { server, token, .. } => (server.clone(), token.clone()),
     };
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
@@ -4252,6 +4862,12 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             or_off(p.min_agent_version.clone())
         );
         println!("offline-jobs              {}", ids(&p.offline_jobs));
+        for e in &p.exceptions {
+            println!(
+                "except                    {} until {} ({})",
+                e.id, e.until, e.reason
+            );
+        }
     };
     let result = match command {
         C::List { json: true, .. } => api.get(protocol::POLICIES).and_then(print_json),
@@ -4259,6 +4875,50 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
             .get(protocol::POLICIES)
             .and_then(parse::<protocol::Policies>)
             .map(|p| show(&p)),
+        C::Except {
+            id,
+            until,
+            reason,
+            remove,
+            ..
+        } => api
+            .get(protocol::POLICIES)
+            .and_then(parse::<protocol::Policies>)
+            .and_then(|p| {
+                let mut exceptions = p.exceptions;
+                let before = exceptions.len();
+                exceptions.retain(|e| !e.id.eq_ignore_ascii_case(id.trim()));
+                if remove && exceptions.len() == before {
+                    return Err(format!("{id} has no exception"));
+                }
+                if let (Some(until), Some(reason)) = (until, reason) {
+                    // One that ended already would accept nothing.
+                    let one = runix_security::vulns::Exception::new(&id, &until)?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    if !one.holds(now) {
+                        return Err(format!(
+                            "{until} is over: the exception would accept nothing"
+                        ));
+                    }
+                    exceptions.push(protocol::Exception {
+                        id: one.id,
+                        until: until.trim().to_owned(),
+                        reason: reason.trim().to_owned(),
+                    });
+                }
+                let set = protocol::SetPolicies {
+                    exceptions: Some(exceptions),
+                    ..Default::default()
+                };
+                api.put(protocol::POLICIES, &set)
+            })
+            .and_then(parse::<protocol::Policies>)
+            .map(|p| {
+                println!("{} policies changed", paint.ok("✓"));
+                show(&p);
+            }),
         C::Set {
             require_sbom,
             block_vulnerabilities,
@@ -4323,6 +4983,7 @@ pub fn policies(command: crate::PolicyCommand, paint: &Paint) -> ExitCode {
                 runner_capabilities: names(runner_capabilities),
                 min_agent_version,
                 offline_jobs: names(offline_jobs),
+                exceptions: None,
             };
             if set == protocol::SetPolicies::default() {
                 eprintln!(
@@ -4426,49 +5087,6 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
     let Some(api) = calls(&server, token, paint) else {
         return ExitCode::FAILURE;
     };
-    let line = |a: &protocol::AgentView| {
-        let mut state = vec![if a.online { "online" } else { "offline" }.to_owned()];
-        if a.paused {
-            state.push("paused".into());
-        }
-        if let Some(why) = &a.noncompliant {
-            state.push(format!("not compliant: {why}"));
-        }
-        if !a.organisations.is_empty() || !a.projects.is_empty() {
-            let reserved: Vec<&str> = a
-                .organisations
-                .iter()
-                .chain(&a.projects)
-                .map(String::as_str)
-                .collect();
-            state.push(format!("reserved to {}", reserved.join(", ")));
-        }
-        if !a.tags.is_empty() {
-            state.push(format!("tags {}", a.tags.join(", ")));
-        }
-        let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
-        let machine = a.machine.as_ref().map_or(String::new(), |m| {
-            format!(
-                " · memory {} free of {}{} · disk {} free of {}",
-                gb(m.memory_available),
-                gb(m.memory_total),
-                m.load
-                    .map_or(String::new(), |l| format!(" · load {:.2}", l[0])),
-                gb(m.disk_available),
-                gb(m.disk_total)
-            )
-        });
-        format!(
-            "{} {} · {} {} · {}/{} running{machine} · {}",
-            a.id,
-            a.name,
-            a.platform,
-            a.architecture,
-            a.running,
-            a.capacity,
-            state.join(", ")
-        )
-    };
     let result = match (agent, action) {
         (None, _) if json => api.get(protocol::AGENTS).and_then(print_json),
         (None, _) => api
@@ -4479,7 +5097,7 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
                     println!("no agent");
                 }
                 for a in &list {
-                    println!("{}", line(a));
+                    println!("{}", agent_line(a));
                 }
             }),
         (Some(agent), "show") if json => api.get(&protocol::agent(&agent)).and_then(print_json),
@@ -4487,7 +5105,17 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
             .get(&protocol::agent(&agent))
             .and_then(parse::<protocol::AgentDetail>)
             .map(|d| {
-                println!("{}", line(&d.agent));
+                println!("{}", agent_line(&d.agent));
+                let tools: Vec<String> = d
+                    .agent
+                    .capabilities
+                    .iter()
+                    .filter(|c| c.available)
+                    .map(|c| format!("{} ({})", c.name, c.detail))
+                    .collect();
+                if !tools.is_empty() {
+                    println!("tools: {}", tools.join(", "));
+                }
                 let t = &d.totals;
                 println!(
                     "{} job(s): {} passed, {} failed, {} other, {} running · ran {}",
@@ -4545,8 +5173,240 @@ pub fn agents(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
                 &serde_json::json!({}),
             )
             .and_then(parse::<protocol::AgentView>)
-            .map(|a| println!("{} {}", paint.ok("✓"), line(&a))),
+            .map(|a| println!("{} {}", paint.ok("✓"), agent_line(&a))),
     };
+    done(result, paint)
+}
+
+/// An agent, on one line.
+fn agent_line(a: &protocol::AgentView) -> String {
+    let mut state = vec![if a.online {
+        "online".to_owned()
+    } else {
+        format!("offline for {}", protocol::ago(a.last_seen))
+    }];
+    if let Some(clock) = a.clock {
+        state.push(format!(
+            "clock {} that of the server",
+            protocol::clock_said(clock)
+        ));
+    }
+    if a.paused {
+        state.push("paused".into());
+    }
+    if let Some(group) = &a.group {
+        state.push(format!(
+            "group {group}{}",
+            if a.group_paused { " (paused)" } else { "" }
+        ));
+    }
+    if let Some(why) = &a.noncompliant {
+        state.push(format!("not compliant: {why}"));
+    }
+    if !a.organisations.is_empty() || !a.projects.is_empty() {
+        let reserved: Vec<&str> = a
+            .organisations
+            .iter()
+            .chain(&a.projects)
+            .map(String::as_str)
+            .collect();
+        state.push(format!("reserved to {}", reserved.join(", ")));
+    }
+    if !a.tags.is_empty() {
+        state.push(format!("tags {}", a.tags.join(", ")));
+    }
+    let r = &a.reserved;
+    let reserved = runix_scheduler::Taken {
+        cpus: r.cpus,
+        memory: r.memory,
+        disk: r.disk,
+        gpus: r.gpus,
+    }
+    .of_machine(a.cpus, a.memory, a.gpus)
+    .map_or(String::new(), |r| format!(" · {r}"));
+    // In the units of what is reserved, on the same line.
+    let gb = runix_scheduler::size;
+    // One that is gone uses nothing any more.
+    let machine = a.machine.as_ref().filter(|_| a.online);
+    let machine = machine.map_or(String::new(), |m| {
+        format!(
+            " · memory {} free of {}{} · disk {} free of {}",
+            gb(m.memory_available),
+            gb(m.memory_total),
+            m.load
+                .map_or(String::new(), |l| format!(" · load {:.2}", l[0])),
+            gb(m.disk_available),
+            gb(m.disk_total)
+        )
+    });
+    format!(
+        "{} {} · {} {} · {}/{} running{reserved}{machine} · {}",
+        a.id,
+        a.name,
+        a.platform,
+        a.architecture,
+        a.running,
+        a.capacity,
+        state.join(", ")
+    )
+}
+
+/// `runix agent set`.
+pub fn agent_set(command: crate::AgentCommand, paint: &Paint) -> ExitCode {
+    use crate::AgentSetting as S;
+    let crate::AgentCommand::Set {
+        agent,
+        tags,
+        organisations,
+        projects,
+        group,
+        capacity,
+        reset,
+        server,
+        token,
+    } = command
+    else {
+        return ExitCode::FAILURE;
+    };
+    let given = [
+        ("tags", S::Tags, tags.is_some()),
+        ("organisations", S::Organisations, organisations.is_some()),
+        ("projects", S::Projects, projects.is_some()),
+        ("group", S::Group, group.is_some()),
+        ("capacity", S::Capacity, capacity.is_some()),
+    ];
+    if let Some((name, ..)) = given.iter().find(|(_, s, set)| *set && reset.contains(s)) {
+        eprintln!(
+            "{} --{name} and --reset {name}: one or the other",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    if reset.is_empty() && !given.iter().any(|(_, _, set)| *set) {
+        eprintln!(
+            "{} nothing to change: --tags, --organisations, --projects, --group, --capacity, or --reset one of them",
+            paint.err("✗")
+        );
+        return ExitCode::FAILURE;
+    }
+    // `none`: an empty list, which is not what the machine registered.
+    let list = |given: Option<Vec<String>>, setting: S| match given {
+        Some(only) if only.len() == 1 && only[0] == "none" => Some(Some(Vec::new())),
+        Some(all) => Some(Some(all)),
+        None => reset.contains(&setting).then_some(None),
+    };
+    let set = protocol::SetAgent {
+        tags: list(tags, S::Tags),
+        organisations: list(organisations, S::Organisations),
+        projects: list(projects, S::Projects),
+        group: group
+            .map(Some)
+            .or_else(|| reset.contains(&S::Group).then_some(None)),
+        capacity: capacity
+            .map(Some)
+            .or_else(|| reset.contains(&S::Capacity).then_some(None)),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let result = api
+        .put(&protocol::agent(&agent), &set)
+        .and_then(parse::<protocol::AgentView>)
+        .map(|a| println!("{} {}", paint.ok("✓"), agent_line(&a)));
+    done(result, paint)
+}
+
+/// A runner group, on one line.
+fn group_line(g: &protocol::RunnerGroup) -> String {
+    let reserved: Vec<&str> = g
+        .organisations
+        .iter()
+        .chain(&g.projects)
+        .map(String::as_str)
+        .collect();
+    format!(
+        "{}{} · {} · {} · {}/{} running",
+        g.name,
+        if g.paused { " · paused" } else { "" },
+        if reserved.is_empty() {
+            "reserved to nobody".to_owned()
+        } else {
+            format!("reserved to {}", reserved.join(", "))
+        },
+        if g.agents.is_empty() {
+            "no machine".to_owned()
+        } else {
+            format!(
+                "{} ({} online of {})",
+                g.agents.join(", "),
+                g.online,
+                g.agents.len()
+            )
+        },
+        g.running,
+        g.capacity
+    )
+}
+
+/// `runix agent group …`.
+pub fn groups(command: crate::GroupCommand, paint: &Paint) -> ExitCode {
+    use crate::GroupCommand as C;
+    let (server, token) = match &command {
+        C::Set { server, token, .. }
+        | C::List { server, token, .. }
+        | C::Pause { server, token, .. }
+        | C::Resume { server, token, .. }
+        | C::Delete { server, token, .. } => (server.clone(), token.clone()),
+    };
+    let Some(api) = calls(&server, token, paint) else {
+        return ExitCode::FAILURE;
+    };
+    let path = |name: &str| format!("{}/{name}", protocol::RUNNER_GROUPS);
+    let turn =
+        |name: &str, to: &str| api.post(&format!("{}/{to}", path(name)), &serde_json::json!({}));
+    let changed = match command {
+        C::List { json: true, .. } => {
+            return done(api.get(protocol::RUNNER_GROUPS).and_then(print_json), paint);
+        }
+        C::List { .. } => {
+            let result = api
+                .get(protocol::RUNNER_GROUPS)
+                .and_then(parse::<Vec<protocol::RunnerGroup>>)
+                .map(|list| {
+                    if list.is_empty() {
+                        println!("no runner group");
+                    }
+                    for g in &list {
+                        println!("{}", group_line(g));
+                    }
+                });
+            return done(result, paint);
+        }
+        C::Delete { name, .. } => {
+            let result = api
+                .delete(&path(&name))
+                .and_then(parse::<protocol::RunnerGroup>)
+                .map(|g| println!("{} group {} removed", paint.ok("✓"), g.name));
+            return done(result, paint);
+        }
+        C::Set {
+            name,
+            organisations,
+            projects,
+            ..
+        } => api.put(
+            &path(&name),
+            &protocol::SetRunnerGroup {
+                organisations,
+                projects,
+            },
+        ),
+        C::Pause { name, .. } => turn(&name, "pause"),
+        C::Resume { name, .. } => turn(&name, "resume"),
+    };
+    let result = changed
+        .and_then(parse::<protocol::RunnerGroup>)
+        .map(|g| println!("{} {}", paint.ok("✓"), group_line(&g)));
     done(result, paint)
 }
 
@@ -5635,6 +6495,7 @@ pub fn lab_fault(
 /// An agent for files: no limit on how long a transfer takes, only on connecting.
 fn transfers() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(runix_runner::tls::config().unwrap_or_default())
         .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
@@ -6535,7 +7396,7 @@ pub fn caches(
     } else if caches.is_empty() {
         println!(
             "{}",
-            paint.dim("no folders kept (`cache: { directories }` in a workflow)")
+            paint.dim("no folders kept (`cache: cargo`, or `directories`, in a workflow)")
         );
         return ExitCode::SUCCESS;
     } else {
@@ -7102,6 +7963,7 @@ pub fn download_artifacts(
         }
         // Read the body without a limit of time: an artifact can be large.
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(runix_runner::tls::config().unwrap_or_default())
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .http_status_as_error(false)
@@ -7171,6 +8033,14 @@ pub fn download_artifacts(
                         }
                     })
                     .and_then(|()| {
+                        // A program runs as it did where it was built.
+                        #[cfg(unix)]
+                        if file.executable == Some(true) {
+                            use std::os::unix::fs::PermissionsExt;
+                            let runs = std::fs::Permissions::from_mode(0o755);
+                            std::fs::set_permissions(&partial, runs)
+                                .map_err(|e| format!("{}: {e}", partial.display()))?;
+                        }
                         std::fs::rename(&partial, &target)
                             .map_err(|e| format!("{}: {e}", target.display()))
                     });
@@ -7270,6 +8140,7 @@ pub fn archive_artifacts(
         }
         // Read the body without a limit of time: an archive can be large.
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(runix_runner::tls::config().unwrap_or_default())
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(300)))
             .http_status_as_error(false)
@@ -7347,6 +8218,7 @@ mod download_tests {
             sha256: runix_artifacts::sha256_of(&local).unwrap(),
             size: 3,
             hashes: Default::default(),
+            executable: None,
         };
         assert_eq!(other_hashes(&local, &file), Ok(()));
         file.hashes.insert(
@@ -7369,6 +8241,22 @@ mod download_tests {
         assert_eq!(bundle_format(Path::new("b.tgz")), Ok("tar.gz"));
         assert_eq!(bundle_format(Path::new("b.tar")), Ok("tar"));
         assert!(bundle_format(Path::new("b.rar")).is_err());
+    }
+
+    #[test]
+    fn a_server_without_tls_elsewhere_is_said() {
+        for safe in [
+            "https://ci.example.org",
+            "http://127.0.0.1:7878",
+            "http://localhost:7878",
+            "http://[::1]:7878",
+        ] {
+            assert!(in_the_clear(safe).is_empty(), "{safe}");
+        }
+        assert_eq!(
+            in_the_clear("https://a.example.org, http://10.0.0.2:7878,http://b.example.org"),
+            ["http://10.0.0.2:7878", "http://b.example.org"]
+        );
     }
 
     #[test]

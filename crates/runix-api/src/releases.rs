@@ -13,10 +13,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use runix_executor::{Outcome, Status};
 use runix_runner::protocol::{
-    Asset, JobProvenance, JobState, Lineage, LineageDeployment, Link, LinkCheck, NewRelease,
-    Provenance, Release, ReleaseState, Source, StoredArtifact,
+    Asset, Checked, JobProvenance, JobState, Lineage, LineageDeployment, Link, LinkCheck,
+    NewRelease, Provenance, Release, ReleaseState, Source, StoredArtifact,
 };
 
+use runix_security::vulns::Finding;
+use std::collections::HashSet;
+
+use crate::keys::Judged;
 use crate::{Pipeline, Refusal, Shared, refuse, view};
 
 /// `1.2.0`, `v1.2.0`, `2.0.0-beta.1`, `1.0.0+build.5`: a semantic version.
@@ -63,6 +67,18 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
             format!(
                 "`{}` is not a version: MAJOR.MINOR.PATCH, e.g. 1.2.0 or v2.0.0-beta.1",
                 request.version
+            ),
+        ));
+    }
+    if let (Some(of), Some(_)) = (
+        pipeline.replay_of,
+        pipeline.rebuild.as_ref().and_then(|r| r.job),
+    ) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "pipeline #{} only builds a job of #{of} again, to compare: the release is made from #{of}",
+                pipeline.id
             ),
         ));
     }
@@ -188,16 +204,10 @@ pub(crate) fn make(request: &NewRelease, pipeline: &Pipeline) -> Result<Release,
         signature: None,
         signed_by: None,
         sbom: None,
+        attested: pipeline.attested.clone(),
+        dependencies: None,
+        checked: None,
     })
-}
-
-/// `GET /api/v1/releases`.
-pub(crate) async fn list(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
-    let inner = server.inner.lock().await;
-    Json(inner.releases.iter().rev().cloned().collect::<Vec<_>>()).into_response()
 }
 
 /// `POST /api/v1/releases`.
@@ -209,25 +219,74 @@ pub(crate) async fn create(
     if let Err(refusal) = server.user(&headers) {
         return refusal.into_response();
     }
-    let mut inner = server.inner.lock().await;
-    if inner.releases.iter().any(|r| r.version == request.version) {
-        return refuse(
-            StatusCode::CONFLICT,
-            format!(
-                "release {} exists already: a version is made once",
-                request.version
-            ),
+    crate::provenance::compared(&server, request.pipeline).await;
+    let made = |inner: &crate::Inner| {
+        if inner.releases.iter().any(|r| r.version == request.version) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "release {} exists already: a version is made once",
+                    request.version
+                ),
+            ));
+        }
+        let pipeline = inner.pipelines.iter().find(|p| p.id == request.pipeline);
+        make(
+            &request,
+            pipeline.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such pipeline"))?,
         )
-        .into_response();
-    }
-    let Some(pipeline) = inner.pipelines.iter().find(|p| p.id == request.pipeline) else {
-        return refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response();
     };
-    let mut release = match make(&request, pipeline) {
+    let first = made(&*server.inner.lock().await);
+    let first = match first {
         Ok(r) => r,
         Err(refusal) => return refusal.into_response(),
     };
-    release.sbom = find_sbom(&server, &release);
+    // Its files, then its repository, are read away from the lock of the state.
+    let (sbom, listed) = {
+        let (server, release) = (server.clone(), first.clone());
+        tokio::task::spawn_blocking(move || {
+            let sbom = find_sbom(&server, &release);
+            let listed = sbom.is_some().then(|| {
+                sbom_candidates(&release)
+                    .filter_map(|a| crate::dependencies::packages(&server.store, &a.sha256).ok())
+                    .flatten()
+                    .collect()
+            });
+            (sbom, listed)
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let read = match first.simulated {
+        true => None,
+        false => Some(crate::dependencies::read(&server, &first, listed).await),
+    };
+    let mut inner = server.inner.lock().await;
+    let mut release = match made(&inner) {
+        // A job that ran again meanwhile: what was read may not be of these files.
+        Ok(now) if now.assets != first.assets => {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!("pipeline #{} has just changed: ask again", request.pipeline),
+            )
+            .into_response();
+        }
+        Ok(r) => r,
+        Err(refusal) => return refusal.into_response(),
+    };
+    release.sbom = sbom;
+    if let Some(read) = read {
+        if let Some(file) = read.sbom {
+            release.sbom = Some(runix_runner::protocol::Sbom {
+                format: "cyclonedx".into(),
+                file: file.name(),
+                sha256: file.sha256.clone(),
+                packages: read.said.packages,
+            });
+            release.assets.push(file);
+        }
+        release.dependencies = Some(read.said);
+    }
     if let Some(db) = &server.db
         && let Err(e) = db.save_release(&release).await
     {
@@ -273,30 +332,36 @@ pub(crate) async fn sums(
     }
 }
 
-/// The SBOM among the files of a release: the first JSON file that is a CycloneDX or
-/// SPDX document.
-fn find_sbom(server: &crate::Server, release: &Release) -> Option<runix_runner::protocol::Sbom> {
+/// The files of a release that may be an SBOM.
+pub(crate) fn sbom_candidates(
+    release: &Release,
+) -> impl Iterator<Item = &runix_runner::protocol::Asset> {
     release
         .assets
         .iter()
         .filter(|a| a.path.ends_with(".json") && a.size <= 64 << 20)
-        .find_map(|a| {
-            let path = server.store.checked(&a.sha256).ok()?;
-            let text = std::fs::read_to_string(path).ok()?;
-            let (format, packages) = runix_security::read_sbom(&text)?;
-            Some(runix_runner::protocol::Sbom {
-                format: format.to_owned(),
-                file: format!("{}/{}", a.artifact, a.path),
-                sha256: a.sha256.clone(),
-                packages: packages.len(),
-            })
+}
+
+/// The SBOM a release is shown with: the first JSON file that is a CycloneDX or SPDX
+/// document. The policies judge them all.
+fn find_sbom(server: &crate::Server, release: &Release) -> Option<runix_runner::protocol::Sbom> {
+    sbom_candidates(release).find_map(|a| {
+        let path = server.store.checked(&a.sha256).ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let sbom = runix_security::read_sbom(&text)?;
+        Some(runix_runner::protocol::Sbom {
+            format: sbom.format.to_owned(),
+            file: format!("{}/{}", a.artifact, a.path),
+            sha256: a.sha256.clone(),
+            packages: sbom.packages.len(),
         })
+    })
 }
 
 /// The policies of the server, before a release is published: an SBOM, and no known
 /// vulnerability at or above the level that blocks (checked against OSV now; when
 /// OSV cannot be asked, nothing is published).
-async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> {
+async fn policies(server: &crate::Server, version: &str) -> Result<Option<Vec<Finding>>, Refusal> {
     let policy = server.rules();
     let osv = &server.config.policy.osv;
     if !policy.require_sbom
@@ -307,13 +372,13 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
         && policy.min_tests.is_none()
         && policy.min_coverage.is_none()
     {
-        return Ok(());
+        return Ok(None);
     }
-    let (sbom, simulated, pipeline, leaked, unsigned, passed, coverage) = {
+    let (candidates, list, simulated, pipeline, leaked, unsigned, passed, coverage) = {
         let inner = server.inner.lock().await;
         let Some(r) = inner.releases.iter().find(|r| r.version == version) else {
             // Refused afterwards, for what it is.
-            return Ok(());
+            return Ok(None);
         };
         // The credentials found in the artifacts whose files the release holds.
         let mut leaked: Vec<String> = Vec::new();
@@ -360,7 +425,10 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
             }
         }
         (
-            r.sbom.clone(),
+            sbom_candidates(r)
+                .map(|a| (format!("{}/{}", a.artifact, a.path), a.sha256.clone()))
+                .collect::<Vec<_>>(),
+            r.dependencies.as_ref().and_then(|d| d.list.clone()),
             r.simulated,
             r.provenance.pipeline,
             leaked,
@@ -370,7 +438,7 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
         )
     };
     if simulated {
-        return Ok(());
+        return Ok(None);
     }
     if !unsigned.is_empty() {
         return Err(refuse(
@@ -424,76 +492,105 @@ async fn policies(server: &crate::Server, version: &str) -> Result<(), Refusal> 
     }
     if !policy.require_sbom && policy.block_vulnerabilities.is_none() && policy.licenses.is_empty()
     {
-        return Ok(());
+        return Ok(None);
     }
-    let Some(sbom) = sbom else {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            format!(
-                "policy: a release needs an SBOM, and none of the artifacts of pipeline #{pipeline} is one (CycloneDX or SPDX, in JSON: `runix sbom`)"
-            ),
-        ));
-    };
-    let unreadable = || {
-        refuse(
-            StatusCode::CONFLICT,
-            format!("the SBOM {} cannot be read", sbom.file),
-        )
-    };
-    let text = server
-        .store
-        .checked(&sbom.sha256)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .ok_or_else(unreadable)?;
-    let packages = runix_security::read_sbom(&text)
-        .map(|(_, c)| c)
-        .ok_or_else(unreadable)?;
-    // The licences of its packages, as the SBOM declares them (`runix sbom --licenses`).
-    if !policy.licenses.is_empty() {
-        let refused = crate::compliance::licenses_refused(&policy.licenses, &text, &packages);
-        if !refused.is_empty() {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                format!(
+    // All its SBOMs: the flaw of a part of it is not hidden by the SBOM of another. What
+    // reads files and asks OSV may take long.
+    let osv = osv.clone();
+    let store = server.store.clone();
+    let version = version.to_owned();
+    let judged = tokio::task::spawn_blocking(move || {
+        judge(&policy, &store, &osv, &version, pipeline, &candidates, list)
+    });
+    judged
+        .await
+        .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+/// The policies about what a release is made of, held to the SBOMs among its files; and
+/// what OSV said, when it was asked. `list` is what its commit locks: only a malicious
+/// package counts there, the rest may be that of another application of the repository.
+fn judge(
+    policy: &crate::policies::Rules,
+    store: &runix_artifacts::Store,
+    osv: &str,
+    version: &str,
+    pipeline: u64,
+    candidates: &[(String, String)],
+    list: Option<String>,
+) -> Result<Option<Vec<Finding>>, Refusal> {
+    let conflict = |why: String| refuse(StatusCode::CONFLICT, why);
+    let mut sboms = Vec::new();
+    for (file, sha256) in candidates {
+        // One that is there and cannot be read may be the SBOM.
+        let text = store
+            .checked(sha256)
+            .map_err(|e| e.to_string())
+            .and_then(|path| std::fs::read(path).map_err(|e| e.to_string()))
+            .map_err(|e| conflict(format!("the file {file} cannot be read ({e})")))?;
+        let Some(sbom) = std::str::from_utf8(&text)
+            .ok()
+            .and_then(runix_security::read_sbom)
+        else {
+            continue;
+        };
+        if sbom.says_nothing() {
+            return Err(conflict(format!(
+                "policy: release {version}: its SBOM {file} {}",
+                crate::compliance::SAYS_NOTHING
+            )));
+        }
+        // The licences of its packages, as it declares them (`runix sbom --licenses`).
+        if !policy.licenses.is_empty() {
+            let text = String::from_utf8_lossy(&text);
+            let refused =
+                crate::compliance::licenses_refused(&policy.licenses, &text, &sbom.packages);
+            if !refused.is_empty() {
+                return Err(conflict(format!(
                     "policy: release {version} has {} package{} whose licence is not allowed: {}",
                     refused.len(),
                     if refused.len() == 1 { "" } else { "s" },
                     crate::compliance::first(&refused, 20)
-                ),
-            ));
+                )));
+            }
         }
+        sboms.push(sbom);
+    }
+    if sboms.is_empty() {
+        return Err(conflict(format!(
+            "policy: a release needs an SBOM, and none of the artifacts of pipeline #{pipeline} is one (CycloneDX or SPDX, in JSON: `runix sbom`)"
+        )));
     }
     let Some(level) = policy.block_vulnerabilities else {
-        return Ok(());
+        return Ok(None);
     };
-    let osv = osv.clone();
-    let findings = tokio::task::spawn_blocking(move || {
-        runix_security::vulns::scan(&osv, &packages)
-    })
-    .await
-    .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| {
+    let (mut packages, _) = crate::compliance::all_packages(sboms.into_iter());
+    let named: HashSet<String> = packages.iter().map(|c| c.purl.clone()).collect();
+    if let Some(list) = list {
+        let locked = crate::dependencies::packages(store, &list)
+            .map_err(|e| conflict(format!("the packages of its commit cannot be read ({e})")))?;
+        packages.extend(locked.into_iter().filter(|c| !named.contains(&c.purl)));
+    }
+    let scan = runix_security::vulns::scan(osv, &packages).map_err(|e| {
         refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("policy: the vulnerabilities cannot be checked, so nothing is published ({e})"),
         )
     })?;
-    let blocking = crate::compliance::blocking(&findings, level);
-    if blocking.is_empty() {
-        Ok(())
-    } else {
-        Err(refuse(
-            StatusCode::CONFLICT,
-            format!(
-                "policy: release {version} has {} known vulnerabilit{} at or above {}: {}",
-                blocking.len(),
-                if blocking.len() == 1 { "y" } else { "ies" },
-                level.name(),
-                blocking.join(", ")
-            ),
-        ))
+    let mut findings = scan.findings;
+    findings.retain(|f| f.malicious || named.contains(&f.purl));
+    let left = crate::compliance::left(policy, findings.clone());
+    let (in_sbom, only_locked): (Vec<_>, Vec<_>) =
+        left.into_iter().partition(|f| named.contains(&f.purl));
+    if let Some(why) = crate::compliance::refused(&in_sbom, level, 20) {
+        return Err(conflict(format!("policy: release {version} has {why}")));
     }
+    if let Some(why) = crate::compliance::refused(&only_locked, level, 20) {
+        return Err(conflict(format!(
+            "policy: the commit of release {version} locks, and its SBOM does not say, {why}"
+        )));
+    }
+    Ok(Some(findings))
 }
 
 /// Publishes or unpublishes a release, for a person or a tool allowed to.
@@ -502,9 +599,11 @@ pub(crate) async fn change(
     version: &str,
     publish: bool,
 ) -> Result<Release, Refusal> {
-    if publish {
-        policies(server, version).await?;
-    }
+    let found = if publish {
+        policies(server, version).await?
+    } else {
+        None
+    };
     let mut inner = server.inner.lock().await;
     let Some(release) = inner.releases.iter_mut().find(|r| r.version == version) else {
         return Err(refuse(StatusCode::NOT_FOUND, "no such release"));
@@ -518,6 +617,12 @@ pub(crate) async fn change(
         }
         if release.state == ReleaseState::Published {
             return Ok(release.clone());
+        }
+        if let Some(found) = found {
+            release.checked = Some(Checked {
+                at: now(),
+                findings: crate::recheck::flaws(found.iter(), release.checked.as_ref()),
+            });
         }
         // Signed, or not published.
         let key = server
@@ -888,9 +993,11 @@ fn trace(server: &crate::Server, held: Held) -> Lineage {
                     .ok()
                     .and_then(|t| runix_security::read_sbom(&t))
                 {
-                    Some((_, packages)) if packages.len() == sbom.packages => LinkCheck::Holds,
-                    Some((_, packages)) => {
-                        LinkCheck::Broken(format!("it now lists {} packages", packages.len()))
+                    // More, for a release of before: the packages within others were not
+                    // counted then.
+                    Some(read) if read.packages.len() >= sbom.packages => LinkCheck::Holds,
+                    Some(read) => {
+                        LinkCheck::Broken(format!("it now lists {} packages", read.packages.len()))
                     }
                     None => LinkCheck::Broken("it can no longer be read".into()),
                 },
@@ -905,16 +1012,25 @@ fn trace(server: &crate::Server, held: Held) -> Lineage {
     });
 
     // Its own signature, over all of the above.
-    let check = match (&release.signature, &server.signing) {
-        (None, _) if release.state == ReleaseState::Draft => {
+    let check = match &release.signature {
+        None if release.state == ReleaseState::Draft => {
             LinkCheck::Unchecked("a draft: signed when it is published".into())
         }
-        (None, _) => LinkCheck::Broken("published without a signature".into()),
-        (Some(_), Err(e)) => LinkCheck::Unchecked(format!("the key of the server: {e}")),
-        (Some(signature), Ok(key)) => {
-            match runix_secrets::verify(&key.public(), &release.statement(), signature) {
-                Ok(()) => LinkCheck::Holds,
-                Err(e) => LinkCheck::Broken(format!("it no longer holds ({e})")),
+        None => LinkCheck::Broken("published without a signature".into()),
+        Some(signature) => {
+            match server.trust.judge(
+                &release.statement(),
+                signature,
+                release.signed_by.as_deref(),
+            ) {
+                Judged::Holds => LinkCheck::Holds,
+                Judged::Unknown(key) => {
+                    LinkCheck::Broken(format!("this server does not know the key {key}"))
+                }
+                Judged::Broken(e) => LinkCheck::Broken(format!("it no longer holds ({e})")),
+                Judged::Unchecked(e) => {
+                    LinkCheck::Unchecked(format!("the keys of the server: {e}"))
+                }
             }
         }
     };

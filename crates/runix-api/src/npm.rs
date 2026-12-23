@@ -46,9 +46,21 @@ fn base(headers: &HeaderMap) -> String {
 }
 
 /// Where a tarball is kept, under `data/registry` (and in the bucket).
-fn tarball_path(name: &str, file: &str) -> String {
+pub(crate) fn tarball_path(name: &str, file: &str) -> String {
     // `+` is in no package name: `@scope/name` is kept as `@scope+name`.
     format!("npm/{}/{file}", name.replace('/', "+"))
+}
+
+/// What a tarball must be, from the integrity it was published with (`sha512-` and the
+/// digest in base64), if it was with one.
+pub(crate) fn recorded(integrity: &str) -> runix_artifacts::Recorded {
+    use base64::Engine;
+    integrity
+        .strip_prefix("sha512-")
+        .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+        .map_or(runix_artifacts::Recorded::Unknown, |digest| {
+            runix_artifacts::Recorded::Sha512(digest.iter().map(|b| format!("{b:02x}")).collect())
+        })
 }
 
 #[derive(Deserialize, Default)]
@@ -112,9 +124,7 @@ pub(crate) async fn any(
             let files = server.registry_files.clone();
             let kept = tarball_path(&name, &file);
             let read = tokio::task::spawn_blocking(move || {
-                files.read_checked(&kept, &|bytes| {
-                    integrity.is_empty() || npm::integrity(bytes) == integrity
-                })
+                files.read_checked(&kept, recorded(&integrity))
             })
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))
@@ -159,8 +169,11 @@ async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response
         Ok(a) => a,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let mut inner = server.inner.lock().await;
-    if inner
+    let _alone = server.publishing.lock().await;
+    if server
+        .inner
+        .lock()
+        .await
         .npm
         .iter()
         .any(|p| p.name == accepted.name && p.versions.contains_key(&accepted.version))
@@ -180,6 +193,7 @@ async fn publish(server: &Shared, by: &str, name: &str, body: &[u8]) -> Response
             format!("the tarball cannot be kept: {e}"),
         );
     }
+    let mut inner = server.inner.lock().await;
     let at = match inner.npm.iter().position(|p| p.name == accepted.name) {
         Some(at) => at,
         None => {

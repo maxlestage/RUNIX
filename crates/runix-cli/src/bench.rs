@@ -147,6 +147,8 @@ fn scheduler(size: &Size) -> Report {
             online: true,
             running: i % 3,
             capacity: 4,
+            taken: Default::default(),
+            measured: None,
         })
         .collect();
     let workflow = runix_workflow::parse(
@@ -234,6 +236,7 @@ fn register(
             capacity: 4,
             organisations: Vec::new(),
             profile: machine(i),
+            secret: None,
         });
         latencies.push(t.elapsed());
         match done {
@@ -414,6 +417,8 @@ fn pipeline(size: &Size, name: &str) -> Report {
                                     cache: None,
                                     usage: None,
                                     toolchains: Vec::new(),
+                                    images: Vec::new(),
+                                    clean: false,
                                 };
                                 if client.finish(assignment.task, finished).is_err() {
                                     failed.fetch_add(1, Ordering::Relaxed);

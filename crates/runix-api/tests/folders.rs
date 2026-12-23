@@ -697,7 +697,8 @@ fn folders_unused_for_longer_than_the_retention_are_forgotten() {
 
 #[test]
 fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
-    let server = start(temp("sealed-data"));
+    let data = temp("sealed-data");
+    let server = start(data.clone());
     let (repo, commit) = quota_repo("sealed-repo");
     let id = submit_text(&server, &repo, &commit, "main", workflow(&[("a", 1_000)]));
     let work = temp("sealed-work");
@@ -710,6 +711,7 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
             capacity: 1,
             organisations: Vec::new(),
             profile: runix_runner_agent::detect(&work),
+            secret: None,
         })
         .unwrap();
     let assignment = agent.next().unwrap().expect("the job");
@@ -737,6 +739,9 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
                 key: "0123456789abcdef".into(),
                 files: Default::default(),
                 directories: vec!["deps".into()],
+                image: None,
+                at: None,
+                downloads: None,
             },
             sha256: runix_artifacts::sha256_of_bytes(&list),
             // What the agent says is not what counts.
@@ -768,12 +773,48 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
             assignment.task,
             &protocol::FolderArchive {
                 sha256: clear.clone(),
-                ..archive
+                ..archive.clone()
             },
         )
         .unwrap_err()
         .to_string();
     assert!(refused.contains("not the list of them"), "{refused}");
+    // Pieces the server still had, each damaged since: asked for again, all at once, as
+    // if they had not been sent.
+    let pieces: Vec<Vec<u8>> = (0..20u8).map(|i| sealer.seal(&[i; 9]).unwrap()).collect();
+    let sha256s: Vec<String> = pieces
+        .iter()
+        .map(|p| runix_artifacts::sha256_of_bytes(p))
+        .collect();
+    let list: Vec<protocol::SealedPiece> = (pieces.iter().zip(&sha256s).enumerate())
+        .map(|(i, (piece, sha256))| protocol::SealedPiece {
+            name: sealer.name(&i.to_string()),
+            sha256: sha256.clone(),
+            size: piece.len() as u64,
+        })
+        .collect();
+    let list = serde_json::to_vec(&list).unwrap();
+    let several = protocol::FolderArchive {
+        sha256: runix_artifacts::sha256_of_bytes(&list),
+        ..archive.clone()
+    };
+    agent.upload_bytes(&several.sha256, list).unwrap();
+    let send = || {
+        for (piece, sha256) in pieces.iter().zip(&sha256s) {
+            agent.upload_bytes(sha256, piece.clone()).unwrap();
+        }
+    };
+    send();
+    for (piece, sha256) in pieces.iter().zip(&sha256s) {
+        let file = data.join("artifacts/blobs").join(&sha256[..2]).join(sha256);
+        std::fs::write(file, vec![b'x'; piece.len()]).unwrap();
+    }
+    assert!(agent.missing(&sha256s).unwrap().is_empty());
+    let refused = agent.keep_folders(assignment.task, &several).unwrap_err();
+    assert!(refused.to_string().contains("refused (409)"), "{refused}");
+    assert_eq!(agent.missing(&sha256s).unwrap().len(), sha256s.len());
+    send();
+    agent.keep_folders(assignment.task, &several).unwrap();
     // Encrypted with the key of its repository: kept, and found again.
     let sealed = sealer.seal(b"the content").unwrap();
     let (sha256, archive, kept) = keep(&sealed, true);
@@ -797,6 +838,7 @@ fn the_server_keeps_only_folders_encrypted_with_the_key_of_their_repository() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("refused (404)"), "{refused}");
+    let _ = std::fs::remove_dir_all(data);
     let _ = std::fs::remove_dir_all(work);
     let _ = std::fs::remove_dir_all(repo);
 }
@@ -902,6 +944,206 @@ fn what_cargo_built_on_one_machine_is_not_built_again_on_another() {
     let _ = std::fs::remove_dir_all(repo);
 }
 
+/// `cache: [cargo, npm]` and a job in a container: what one machine downloaded, another
+/// one that has nothing finds, its network cut.
+#[test]
+fn what_one_machine_downloaded_is_not_downloaded_by_another() {
+    let server = start(temp("tools-data"));
+    let repo = temp("tools-repo");
+    let home = temp("tools-home");
+    let write = |file: &str, text: &str| {
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "api/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nitoa = \"1\"\n",
+    );
+    write(
+        "api/Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"itoa\",\n]\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.19\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4\"\n",
+    );
+    write(
+        "api/src/main.rs",
+        "fn main() { println!(\"{} apples\", itoa::Buffer::new().format(3)); }\n",
+    );
+    write(
+        "web/package.json",
+        r#"{ "name": "app", "version": "1.0.0", "private": true, "license": "MIT", "dependencies": { "is-number": "6.0.0" } }"#,
+    );
+    write(
+        "web/package-lock.json",
+        r#"{ "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {
+  "": { "name": "app", "version": "1.0.0", "license": "MIT", "dependencies": { "is-number": "6.0.0" } },
+  "node_modules/is-number": { "version": "6.0.0", "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz", "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==" }
+} }"#,
+    );
+    let npm = Command::new("npm").arg("--version").output();
+    let npm = npm.is_ok_and(|o| o.status.success());
+    if !npm {
+        eprintln!("skipped the npm part: no npm here");
+    }
+    let rustup = std::env::var("RUSTUP_HOME").unwrap_or_else(|_| {
+        let home = std::env::home_dir().unwrap();
+        home.join(".rustup").display().to_string()
+    });
+    let os = std::env::consts::OS;
+    let workflow = |alone: bool| {
+        format!(
+            "pipeline:\n  name: tools\n  jobs:\n    build:\n      runner: {os}\n      cache: {}\n{}      env: {{ HOME: '{}', RUSTUP_HOME: '{rustup}', CARGO_TERM_COLOR: never }}\n      steps:\n        - checkout\n        - run: cd api && cargo run --locked\n{}",
+            if npm { "[cargo, npm]" } else { "cargo" },
+            if alone {
+                "      resources: { network: none }\n"
+            } else {
+                ""
+            },
+            home.display(),
+            if npm {
+                "        - run: cd web && npm ci && ls node_modules\n"
+            } else {
+                ""
+            },
+        )
+    };
+    write(".runix/pipeline.yml", &workflow(false));
+    git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "--quiet", "-m", "app"]);
+    let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let first = run_on(&server, &repo, &commit, "t-alpha");
+    assert!(first.contains("Compiling itoa v1.0.19"), "{first}");
+    assert!(first.contains("3 apples"), "{first}");
+    assert!(first.contains("sent to the server"), "{first}");
+
+    let id = submit_text(&server, &repo, &commit, "main", workflow(true));
+    let second = run(&server, id, "t-beta");
+    if second.contains("not enforced: no network") {
+        eprintln!("the network is not cut on this machine: only the logs are read");
+    }
+    assert!(second.contains("): fetched and decrypted"), "{second}");
+    assert!(second.contains("3 apples"), "{second}");
+    for never in ["Downloading", "Updating", "Compiling"] {
+        assert!(!second.contains(never), "{never}\n{second}");
+    }
+    assert!(!npm || second.contains("is-number"), "{second}");
+    for folder in [repo, home] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// What a job downloads under a key the server already has goes to the server too: the
+/// first job of that key may have needed nothing of it.
+#[test]
+fn what_is_downloaded_later_under_the_same_key_is_shared_too() {
+    let npm = Command::new("npm").arg("--version").output();
+    if !npm.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no npm here");
+        return;
+    }
+    let server = start(temp("later-data"));
+    let (repo, home) = (temp("later-repo"), temp("later-home"));
+    let workflow = |script: &str, more: &str| {
+        format!(
+            "pipeline:\n  name: later\n  jobs:\n    build:\n      runner: {}\n      cache: npm\n{more}      env: {{ HOME: '{}' }}\n      steps:\n        - checkout\n        - run: {script}\n",
+            std::env::consts::OS,
+            home.display()
+        )
+    };
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    for (file, text) in [
+        (
+            "package.json",
+            r#"{ "name": "app", "version": "1.0.0", "private": true, "license": "MIT", "dependencies": { "is-number": "6.0.0" } }"#,
+        ),
+        (
+            "package-lock.json",
+            r#"{ "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {
+  "": { "name": "app", "version": "1.0.0", "license": "MIT", "dependencies": { "is-number": "6.0.0" } },
+  "node_modules/is-number": { "version": "6.0.0", "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz", "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==" }
+} }"#,
+        ),
+        (".runix/pipeline.yml", &workflow("node --version", "")),
+    ] {
+        std::fs::write(repo.join(file), text).unwrap();
+    }
+    git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "--quiet", "-m", "app"]);
+    let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+    let first = run_on(&server, &repo, &commit, "l-alpha");
+    assert!(first.contains("sent to the server"), "{first}");
+
+    let install = "npm ci && ls node_modules";
+    let later = |more: &str| submit_text(&server, &repo, &commit, "main", workflow(install, more));
+    let second = run(&server, later(""), "l-beta");
+    assert!(second.contains("is-number"), "{second}");
+    assert!(second.contains("sent to the server"), "{second}");
+    let alone = later("      resources: { network: none }\n");
+    let third = run(&server, alone, "l-gamma");
+    assert!(third.contains("): fetched and decrypted"), "{third}");
+    assert!(third.contains("is-number"), "{third}");
+    assert!(!third.contains("sent to the server"), "{third}");
+    for folder in [repo, home] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// The folders of a job in a container go from one machine to another too; those of
+/// another image stay on the server.
+#[test]
+fn a_job_in_a_container_finds_the_folders_of_another_machine() {
+    if let Err(e) = runix_executor::docker::available() {
+        eprintln!("skipped: Docker: {e}");
+        return;
+    }
+    let server = start(temp("boxed-data"));
+    let repo = temp("boxed-repo");
+    let workflow = |image: &str| {
+        format!(
+            "pipeline:\n  name: boxed\n  jobs:\n    build:\n      runner: linux\n      container: {image}\n      cache: {{ directories: [deps], key: [deps.lock] }}\n      steps:\n        - run: if [ -f deps/one ]; then echo \"found $(cat deps/one)\"; else mkdir deps && echo made > deps/one; fi\n"
+        )
+    };
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    std::fs::write(repo.join("deps.lock"), "v1\n").unwrap();
+    std::fs::write(repo.join(".runix/pipeline.yml"), workflow("alpine:3")).unwrap();
+    git_in(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "--quiet", "-m", "app"]);
+    let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let first = run_on(&server, &repo, &commit, "x-alpha");
+    assert!(
+        first.contains("cache directories: deps kept (key "),
+        "{first}"
+    );
+    assert!(first.contains("sent to the server"), "{first}");
+    let second = run_on(&server, &repo, &commit, "x-beta");
+    assert!(second.contains("): fetched and decrypted"), "{second}");
+    assert!(second.contains("found made"), "{second}");
+    assert!(!second.contains("sent to the server"), "{second}");
+
+    let other = submit_text(&server, &repo, &commit, "main", workflow("alpine:3.19.0"));
+    let other = run(&server, other, "x-gamma");
+    assert!(!other.contains("fetched and decrypted"), "{other}");
+    assert!(!other.contains("found made"), "{other}");
+    assert!(other.contains("sent to the server"), "{other}");
+    let _ = std::fs::remove_dir_all(repo);
+}
+
+/// Git in `repo`; what it wrote.
+fn git_in(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
 /// Only what changed travels, both ways; a piece damaged on a machine comes again.
 #[test]
 fn only_the_pieces_that_changed_travel_and_a_damaged_one_comes_back() {
@@ -978,5 +1220,100 @@ fn only_the_pieces_that_changed_travel_and_a_damaged_one_comes_back() {
     assert_eq!(sum(&first), sum(&fourth));
     for folder in [repo, one, two] {
         let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[test]
+fn a_file_of_the_folders_that_no_copy_can_give_back_is_sent_again() {
+    let data = temp("lost-data");
+    let server = start(data.clone());
+    let repo = temp("lost-repo");
+    std::fs::create_dir_all(repo.join(".runix")).unwrap();
+    std::fs::write(repo.join("deps.lock"), "v1\n").unwrap();
+    let os = std::env::consts::OS;
+    std::fs::write(
+        repo.join(".runix/pipeline.yml"),
+        format!(
+            r#"pipeline:
+  name: build
+  jobs:
+    build:
+      runner: {os}
+      cache:
+        directories: [deps]
+        key: [deps.lock]
+      steps:
+        - checkout
+        - run: if [ -f deps/fetched ]; then echo "deps from the cache"; else mkdir -p deps && cp deps.lock deps/fetched && echo "deps fetched"; fi
+"#
+        ),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "one"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let first = run_on(&server, &repo, &commit, "lost-one");
+    assert!(first.contains("sent to the server"), "{first}");
+
+    // Every file of the archive in turn: its list, then its piece.
+    let held = || -> Vec<protocol::CacheView> {
+        http()
+            .get(format!("{server}{}", protocol::CACHES))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    let place = |sha: &str| data.join("artifacts/blobs").join(&sha[..2]).join(sha);
+    for what in ["list", "piece"] {
+        let list = held()[0].sha256.clone();
+        let pieces: Vec<protocol::SealedPiece> =
+            serde_json::from_slice(&std::fs::read(place(&list)).unwrap()).unwrap();
+        let lost = if what == "list" {
+            &list
+        } else {
+            &pieces[0].sha256
+        };
+        let damaged = vec![b'x'; std::fs::metadata(place(lost)).unwrap().len() as usize];
+        std::fs::write(place(lost), &damaged).unwrap();
+        // A machine that never ran the job: it does the work, and sends what is lost.
+        let log = run_on(&server, &repo, &commit, &format!("lost-{what}"));
+        assert!(
+            log.contains("the folders were not fetched"),
+            "{what}: {log}"
+        );
+        assert!(log.contains("deps fetched"), "{what}: {log}");
+        assert!(log.contains("sent to the server"), "{what}: {log}");
+        assert_ne!(std::fs::read(place(lost)).ok(), Some(damaged), "{what}");
+        assert_eq!(held().len(), 1);
+        // The next one gets it.
+        let log = run_on(&server, &repo, &commit, &format!("after-{what}"));
+        assert!(log.contains("fetched and decrypted"), "{what}: {log}");
+        assert!(log.contains("deps from the cache"), "{what}: {log}");
+    }
+    let alerts = http()
+        .get(format!("{server}/api/v1/alerts"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(!alerts.contains("files-lost"), "{alerts}");
+    for dir in [data, repo] {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

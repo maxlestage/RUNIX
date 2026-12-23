@@ -96,7 +96,7 @@ fn start_on(cpus: usize, data: PathBuf, bucket: Bucket) -> String {
         notify: runix_notifications::Settings::default(),
         oidc: None,
         github: None,
-        bucket: Some(bucket),
+        bucket: Some(bucket.into()),
     };
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
@@ -264,6 +264,7 @@ fn artifacts_are_kept_in_a_bucket_and_served_from_it() {
             profile: runix_runner_agent::detect(&work),
             organisations: Vec::new(),
             projects: Vec::new(),
+            secret: None,
         })
         .unwrap()
         .body_mut()
@@ -668,6 +669,7 @@ fn the_agents_are_answered_while_a_file_goes_to_the_bucket() {
             profile: runix_runner_agent::detect(&dir),
             organisations: Vec::new(),
             projects: Vec::new(),
+            secret: None,
         })
         .unwrap();
     let file = dir.join("app");

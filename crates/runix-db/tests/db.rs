@@ -1,9 +1,9 @@
 //! Against a real PostgreSQL, in Docker. Skipped where Docker is not available.
 
 use runix_db::scratch::Postgres;
-use runix_db::{AgentRow, Db, JobRow, PipelineRow};
+use runix_db::{AgentRow, Db, GroupRow, JobRow, PipelineRow};
 use runix_executor::{Status, Stream};
-use runix_runner::protocol::{JobState, Line, Source};
+use runix_runner::protocol::{AgentSettings, JobState, Line, Source};
 use runix_runner_agent::{Capability, Machine, Profile};
 use runix_workflow::Context;
 
@@ -60,6 +60,8 @@ fn job(state: JobState) -> JobRow {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: true,
     }
 }
 
@@ -87,6 +89,13 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             (1_700_000_000_000, 1_700_000_360_000),
             (1_700_000_900_000, 1_700_001_000_000),
         ],
+        settings: AgentSettings {
+            tags: Some(vec!["gpu".into()]),
+            organisations: Some(Vec::new()),
+            projects: None,
+            group: Some("macs".into()),
+            capacity: Some(1),
+        },
     };
     db.save_agent(&agent).await.unwrap();
     assert_eq!(db.agents().await.unwrap(), vec![agent.clone()]);
@@ -115,6 +124,12 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         branch: Some("main".into()),
         tag: Some("v1.0.0".into()),
         replay_of: None,
+        rebuild: Some(runix_runner::protocol::Rebuild {
+            job: Some(1),
+            on: None,
+            away_from: vec![Some("mac-mini".into())],
+            automatic: true,
+        }),
         paused: false,
         held: true,
         pull_request: None,
@@ -122,6 +137,8 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         status_url: None,
         comments_url: None,
         workflow: Some("ab".repeat(32)),
+        proven: None,
+        attested: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
@@ -162,7 +179,16 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             language: "node".into(),
             wanted: "lts".into(),
             version: "22.12.0".into(),
+            sha256: Some("ab".into()),
+            locked: true,
+            ..Default::default()
         }],
+        images: vec![runix_executor::UsedImage {
+            name: "rust:1".into(),
+            digest: Some("sha256:ab".into()),
+            locked: false,
+        }],
+        clean: true,
     };
     db.save_job(1, 0, "build", &running).await.unwrap();
     let lines = vec![
@@ -189,6 +215,7 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
             name: "logs".into(),
             files: vec![runix_runner::protocol::StoredFile {
                 hashes: Default::default(),
+                executable: None,
                 path: "build/report.txt".into(),
                 sha256: "ab".repeat(32),
                 size: 42,
@@ -228,6 +255,20 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
     db.set_held(pipeline.id, false, false).await.unwrap();
     let approved = &db.pipelines().await.unwrap()[0].pipeline;
     assert!(!approved.held && !approved.paused);
+
+    // Where it comes from, then what the server signed of it, and signs no longer.
+    let (proven, signed) = (
+        serde_json::json!({ "origin": "commit" }),
+        serde_json::json!({ "key": "ab" }),
+    );
+    for signed in [None, Some(&signed), None] {
+        db.save_provenance(pipeline.id, Some(&proven), signed)
+            .await
+            .unwrap();
+        let kept = &db.pipelines().await.unwrap()[0].pipeline;
+        assert_eq!(kept.proven.as_ref(), Some(&proven));
+        assert_eq!(kept.attested.as_ref(), signed);
+    }
 }
 
 #[tokio::test]
@@ -250,6 +291,7 @@ async fn the_database_refuses_what_makes_no_sense() {
         revoked_at: None,
         left: false,
         presence: Vec::new(),
+        settings: Default::default(),
     };
     db.save_agent(&agent).await.unwrap();
     // The same secret for another agent.
@@ -426,10 +468,27 @@ async fn releases_are_kept_and_updated() {
         signature: None,
         signed_by: None,
         sbom: None,
+        attested: serde_json::from_value(serde_json::json!({
+            "key": "ab",
+            "envelope": { "payload": "e30=", "payloadType": "t", "signatures": [{ "sig": "AA==" }] },
+        }))
+        .unwrap(),
+        dependencies: serde_json::from_value(serde_json::json!({
+            "packages": 2, "list": "abc", "read": ["Cargo.lock"], "unread": ["bun.lock"],
+            "not_in_sbom": 1, "missing": ["pkg:npm/chalk@5.6.1"], "unpinned": 1,
+        }))
+        .unwrap(),
+        checked: None,
     };
     db.save_release(&release).await.unwrap();
     release.state = runix_runner::protocol::ReleaseState::Published;
     release.published_at = Some(20);
+    release.checked = serde_json::from_value(serde_json::json!({
+        "at": 30,
+        "findings": [{ "package": "pkg:npm/chalk@5.6.1", "ids": ["MAL-1"], "severity": "unknown",
+            "malicious": true, "since": 25 }],
+    }))
+    .unwrap();
     db.save_release(&release).await.unwrap();
     assert_eq!(db.releases().await.unwrap(), vec![release]);
 }
@@ -605,6 +664,34 @@ async fn quotas_are_kept_changed_and_removed() {
             ("other".to_owned(), None),
         ]
     );
+}
+
+#[tokio::test]
+async fn runner_groups_are_kept_changed_and_removed() {
+    let Some(postgres) = database() else { return };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    assert!(db.groups().await.unwrap().is_empty());
+    let macs = GroupRow {
+        name: "macs".into(),
+        organisations: vec!["acme".into()],
+        projects: vec!["other/lib".into()],
+        paused: false,
+    };
+    let builders = GroupRow {
+        name: "builders".into(),
+        ..GroupRow::default()
+    };
+    db.save_group(&macs).await.unwrap();
+    db.save_group(&builders).await.unwrap();
+    let macs = GroupRow {
+        projects: Vec::new(),
+        paused: true,
+        ..macs
+    };
+    db.save_group(&macs).await.unwrap();
+    assert_eq!(db.groups().await.unwrap(), vec![builders.clone(), macs]);
+    db.delete_group("macs").await.unwrap();
+    assert_eq!(db.groups().await.unwrap(), vec![builders]);
 }
 
 #[tokio::test]
@@ -897,6 +984,7 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         branch: None,
         tag: None,
         replay_of: None,
+        rebuild: None,
         paused: false,
         held: false,
         pull_request: None,
@@ -904,6 +992,8 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         status_url: None,
         comments_url: None,
         workflow: None,
+        proven: None,
+        attested: None,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued)])
         .await

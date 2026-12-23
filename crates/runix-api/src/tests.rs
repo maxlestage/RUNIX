@@ -95,6 +95,10 @@ pub(crate) fn coverages(
         {
             continue;
         }
+        // Of one job, it is not that of the project.
+        if pipeline.alone() {
+            continue;
+        }
         let mut total: Option<runix_tests::coverage::Coverage> = None;
         for job in &pipeline.jobs {
             let Some(coverage) = &job.coverage else {

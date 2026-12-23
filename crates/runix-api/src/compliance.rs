@@ -35,14 +35,49 @@ pub(crate) fn licenses_refused(
         .collect()
 }
 
-/// The findings at or above the level that blocks.
-pub(crate) fn blocking(findings: &[Finding], level: Severity) -> Vec<String> {
-    findings
+/// The findings a policy that blocks at `level` refuses, in words; none when it refuses
+/// none. A malicious package is said for what it is: no level lets it through.
+pub(crate) fn refused(findings: &[Finding], level: Severity, shown: usize) -> Option<String> {
+    let (malicious, flaws): (Vec<&Finding>, Vec<&Finding>) = findings
         .iter()
-        .filter(|f| f.severity >= level)
-        .map(|f| format!("{} {} ({})", f.severity.name(), f.ids[0], f.purl))
-        .collect()
+        .filter(|f| f.blocks(level))
+        .partition(|f| f.malicious);
+    let list = |of: &[&Finding]| {
+        let named: Vec<String> = of
+            .iter()
+            .map(|f| format!("{} {} ({})", f.rating(), f.id(), f.purl))
+            .collect();
+        first(&named, shown)
+    };
+    let mut said = Vec::new();
+    if !malicious.is_empty() {
+        said.push(format!(
+            "{}: {}",
+            plural(malicious.len(), "malicious package", "malicious packages"),
+            list(&malicious)
+        ));
+    }
+    if !flaws.is_empty() {
+        said.push(format!(
+            "{} at or above {}: {}",
+            plural(flaws.len(), "known vulnerability", "known vulnerabilities"),
+            level.name(),
+            list(&flaws)
+        ));
+    }
+    (!said.is_empty()).then(|| said.join("; "))
 }
+
+/// The findings nobody accepted.
+pub(crate) fn left(rules: &Rules, mut findings: Vec<Finding>) -> Vec<Finding> {
+    findings.retain(|f| !crate::policies::accepted(&rules.exceptions, &f.ids, f.malicious));
+    findings
+}
+
+/// An SBOM that names nothing satisfies no policy: a tool run where there was nothing to
+/// read writes the same.
+pub(crate) const SAYS_NOTHING: &str =
+    "lists no package, and does not say which lockfiles it was made from (`runix sbom` does)";
 
 /// The first `shown` of a list, and how many more.
 pub(crate) fn first(list: &[String], shown: usize) -> String {
@@ -72,8 +107,8 @@ pub(crate) struct Check {
     coverage: Option<(u64, u64)>,
     leaked: Vec<String>,
     unsigned: Vec<String>,
-    /// The JSON files of its artifacts (`artifact/path`, SHA-256): its SBOM is the
-    /// first that is one.
+    /// The JSON files of its artifacts (`artifact/path`, SHA-256): its SBOMs are those
+    /// that are one.
     candidates: Vec<(String, String)>,
 }
 
@@ -194,61 +229,56 @@ impl Check {
                 }
             }
         }
-        // Its SBOM: the first JSON file of its artifacts that is one.
-        let sbom = self.candidates.iter().find_map(|(file, sha256)| {
-            let path = self.store.checked(sha256).ok()?;
-            let text = std::fs::read_to_string(path).ok()?;
-            let (format, packages) = runix_security::read_sbom(&text)?;
-            Some((file.clone(), format, text, packages))
-        });
+        // Its SBOMs: the JSON files of its artifacts that are one, all of them.
+        let sboms: Vec<(&String, String, runix_security::Sbom)> = self
+            .candidates
+            .iter()
+            .filter_map(|(file, sha256)| {
+                let path = self.store.checked(sha256).ok()?;
+                let text = std::fs::read_to_string(path).ok()?;
+                let sbom = runix_security::read_sbom(&text)?;
+                Some((file, text, sbom))
+            })
+            .collect();
         let mut report: Vec<String> = Vec::new();
-        match &sbom {
-            None if rules.needs_sbom() => refusals.push(
+        if sboms.is_empty() && rules.needs_sbom() {
+            refusals.push(
                 "no SBOM among its artifacts (CycloneDX or SPDX, in JSON: `runix sbom`)".into(),
-            ),
-            None => {}
-            Some((file, format, text, packages)) => {
-                let format = match *format {
-                    "cyclonedx" => "CycloneDX",
-                    "spdx" => "SPDX",
-                    other => other,
-                };
-                report.push(format!(
-                    "SBOM `{file}` ({format}, {})",
-                    plural(packages.len(), "package", "packages")
-                ));
-                if !rules.licenses.is_empty() {
-                    let refused = licenses_refused(&rules.licenses, text, packages);
-                    if !refused.is_empty() {
-                        refusals.push(format!(
-                            "{} whose licence is not allowed: {}",
-                            plural(refused.len(), "package", "packages"),
-                            first(&refused, 10)
-                        ));
-                    }
+            );
+        }
+        for (file, text, sbom) in &sboms {
+            report.push(format!(
+                "SBOM `{file}` ({}, {})",
+                format_name(sbom.format),
+                plural(sbom.packages.len(), "package", "packages")
+            ));
+            if rules.needs_sbom() && sbom.says_nothing() {
+                refusals.push(format!("its SBOM `{file}` {SAYS_NOTHING}"));
+            }
+            if !rules.licenses.is_empty() {
+                let refused = licenses_refused(&rules.licenses, text, &sbom.packages);
+                if !refused.is_empty() {
+                    refusals.push(format!(
+                        "{} whose licence is not allowed: {}",
+                        plural(refused.len(), "package", "packages"),
+                        first(&refused, 10)
+                    ));
                 }
-                if let Some(level) = rules.block_vulnerabilities {
-                    match runix_security::vulns::scan(&self.osv, packages) {
-                        Err(e) => {
-                            refusals.push(format!("its vulnerabilities cannot be checked ({e})"))
-                        }
-                        Ok(findings) => {
-                            report.push(vulnerabilities(&findings));
-                            let blocking = blocking(&findings, level);
-                            if !blocking.is_empty() {
-                                refusals.push(format!(
-                                    "{} at or above {}: {}",
-                                    plural(
-                                        blocking.len(),
-                                        "known vulnerability",
-                                        "known vulnerabilities"
-                                    ),
-                                    level.name(),
-                                    first(&blocking, 10)
-                                ));
-                            }
-                        }
-                    }
+            }
+        }
+        if let Some(level) = rules.block_vulnerabilities
+            && !sboms.is_empty()
+        {
+            let (packages, unidentified) = all_packages(sboms.into_iter().map(|(_, _, s)| s));
+            match runix_security::vulns::scan(&self.osv, &packages) {
+                Err(e) => refusals.push(format!("its vulnerabilities cannot be checked ({e})")),
+                Ok(scan) => {
+                    report.push(vulnerabilities(
+                        &scan.findings,
+                        scan.uncovered.len() + unidentified,
+                    ));
+                    let left = left(rules, scan.findings);
+                    refusals.extend(refused(&left, level, 10));
                 }
             }
         }
@@ -272,12 +302,55 @@ impl Check {
     }
 }
 
-/// The known vulnerabilities, counted by severity, the most serious first.
-fn vulnerabilities(findings: &[Finding]) -> String {
-    if findings.is_empty() {
-        return "no known vulnerability (OSV)".into();
+fn format_name(format: &str) -> &str {
+    match format {
+        "cyclonedx" => "CycloneDX",
+        "spdx" => "SPDX",
+        other => other,
+    }
+}
+
+/// The packages of several SBOMs, each once, and how many of what they list nothing can
+/// be asked about.
+pub(crate) fn all_packages(
+    sboms: impl Iterator<Item = runix_security::Sbom>,
+) -> (Vec<Component>, usize) {
+    let mut packages = Vec::new();
+    let mut unidentified = Vec::new();
+    for sbom in sboms {
+        packages.extend(sbom.packages);
+        unidentified.extend(sbom.unidentified);
+    }
+    packages.sort();
+    packages.dedup_by(|a, b| a.purl == b.purl);
+    unidentified.sort();
+    unidentified.dedup();
+    (packages, unidentified.len())
+}
+
+/// The known vulnerabilities, counted by severity, the most serious first, and how many
+/// packages OSV was not or could not be asked about.
+fn vulnerabilities(findings: &[Finding], uncovered: usize) -> String {
+    let uncovered = match uncovered {
+        0 => String::new(),
+        n => format!(
+            "; {} not covered by OSV, whose flaws are not known",
+            plural(n, "package", "packages")
+        ),
+    };
+    let (malicious, findings): (Vec<&Finding>, Vec<&Finding>) =
+        findings.iter().partition(|f| f.malicious);
+    if findings.is_empty() && malicious.is_empty() {
+        return format!("no known vulnerability (OSV){uncovered}");
     }
     let mut counts: Vec<String> = Vec::new();
+    if !malicious.is_empty() {
+        counts.push(plural(
+            malicious.len(),
+            "malicious package",
+            "malicious packages",
+        ));
+    }
     for level in [
         Severity::Critical,
         Severity::High,
@@ -291,7 +364,7 @@ fn vulnerabilities(findings: &[Finding]) -> String {
         }
     }
     format!(
-        "{} (OSV): {}",
+        "{} (OSV): {}{uncovered}",
         plural(
             findings.len(),
             "known vulnerability",

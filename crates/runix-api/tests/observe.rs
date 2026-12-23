@@ -482,6 +482,7 @@ fn metrics_health_and_alerts_follow_what_happens() {
         profile: runix_runner_agent::detect(&work),
         organisations: Vec::new(),
         projects: Vec::new(),
+        secret: None,
     })
     .unwrap();
     let mut load = protocol::MachineLoad {

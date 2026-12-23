@@ -69,19 +69,30 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The permission a route asks for; none for those that are not a person's (the agents
-/// about their jobs, the webhooks of the forge) or that anyone may reach.
-pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
-    use Permission::*;
-    // Pausing, resuming or revoking an agent, reading its log: managing the runners.
-    if matches!(
+/// The routes that manage the runners: setting, pausing, resuming or revoking an agent,
+/// reading its log; the groups of them.
+fn manages(route: &str) -> bool {
+    matches!(
         route,
         "/api/v1/agents/{agent}"
             | "/api/v1/agents/{agent}/pause"
             | "/api/v1/agents/{agent}/resume"
             | "/api/v1/agents/{agent}/log"
             | "/agents/{agent}"
-    ) {
+            | "/agents/{agent}/pause"
+            | "/agents/{agent}/resume"
+            | protocol::RUNNER_GROUPS
+            | "/api/v1/runner-groups/{name}"
+            | "/api/v1/runner-groups/{name}/pause"
+            | "/api/v1/runner-groups/{name}/resume"
+    )
+}
+
+/// The permission a route asks for; none for those that are not a person's (the agents
+/// about their jobs, the webhooks of the forge) or that anyone may reach.
+pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
+    use Permission::*;
+    if manages(route) {
         return Some(Permission::Runners);
     }
     // The agents about their jobs use the secret of their registration; registering
@@ -105,6 +116,8 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
             | protocol::ACCEPT
             // Its token may be in its address: checked where it is served.
             | "/badge.svg"
+            // A public key: for whoever checks what the server built.
+            | protocol::SIGNING_KEY_PEM
             // What the server can do, never what it holds.
             | protocol::OPENAPI
     ) {
@@ -148,13 +161,16 @@ pub(crate) fn required(method: &Method, route: &str) -> Option<Permission> {
         "/api/v1/environments/{name}"
         | "/api/v1/environments/{name}/deploy"
         | "/api/v1/environments/{name}/{action}"
-        | "/api/v1/incidents/{id}/{action}" => Deploy,
+        | "/api/v1/incidents/{id}/{action}"
+        // Someone is on it, as for an incident.
+        | "/api/v1/alerts/{id}/acknowledge"
+        | "/alerts/{id}/acknowledge" => Deploy,
         protocol::RELEASES
         | "/api/v1/releases/{version}/publish"
         | "/api/v1/releases/{version}/unpublish"
         | "/releases/{version}/{action}" => Release,
         "/api/v1/secrets/{name}" => Secrets,
-        protocol::POLICIES => Policies,
+        protocol::POLICIES | "/api/v1/signing-keys/{key}" => Policies,
         // Forgetting the folders kept costs only the time to make them again.
         protocol::CACHES => Run,
         // Publishing a crate (or yanking one) is releasing it.
@@ -340,9 +356,12 @@ async fn beyond(
             )
         });
     }
-    // The lists, a new pipeline and the secrets of a repository are checked where they
-    // are handled.
+    // The lists, a new pipeline, the secrets of a repository and the machines are checked
+    // where they are handled.
     let reached = match route {
+        // The machines and the groups reserved to its projects, for who manages runners.
+        _ if manages(route) => true,
+        protocol::AGENTS => who.role.can(Permission::Runners),
         protocol::PIPELINES | protocol::SECRETS | protocol::PROJECTS | protocol::CACHES => true,
         "/api/v1/secrets/{name}" | "/api/v1/projects/{*name}" => true,
         // The analytics count the pipelines of its projects only.
@@ -353,8 +372,15 @@ async fn beyond(
         | protocol::LATEST_ARTIFACT
         | protocol::LATEST_ARTIFACT_FILE
         | protocol::SCHEDULES
+        // The organisations it reaches whole only.
+        | protocol::ORGANISATIONS
         | "/"
         | "/analytics"
+        // The advice on their pipelines only.
+        | protocol::ADVICE
+        | "/advice"
+        | "/organisations"
+        | "/organisations/{name}"
         | "/notifications"
         | protocol::NOTIFICATIONS => method == Method::GET || method == Method::HEAD,
         _ => false,
@@ -575,78 +601,149 @@ pub(crate) async fn revoke(
         Ok(w) => w,
         Err(r) => return r.into_response(),
     };
+    match withdraw(&server, &who, &name).await {
+        Ok(info) => Json(info).into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// A named token revoked by `who`; its sessions end.
+pub(crate) async fn withdraw(
+    server: &Shared,
+    who: &Identity,
+    name: &str,
+) -> Result<TokenInfo, crate::Refusal> {
     let info = {
         let Ok(mut named) = server.named.write() else {
-            return refuse(
+            return Err(refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the tokens are unreadable",
-            )
-            .into_response();
+            ));
         };
         let Some(token) = named.iter_mut().find(|t| t.info.name == name) else {
-            return refuse(StatusCode::NOT_FOUND, format!("no token named {name}")).into_response();
+            return Err(refuse(
+                StatusCode::NOT_FOUND,
+                format!("no token named {name}"),
+            ));
         };
         // The role it holds now: that of its team, if it has one.
         let role = server.held(&token.info).map_or(token.info.role, |(r, _)| r);
         if !who.role.may_grant(role) {
-            return refuse(
+            return Err(refuse(
                 StatusCode::FORBIDDEN,
                 format!(
                     "the token `{}` ({}) may not revoke a token of the role {role}",
                     who.name, who.role
                 ),
-            )
-            .into_response();
+            ));
         }
         if token.info.revoked_at.is_some() {
-            return refuse(StatusCode::CONFLICT, format!("{name} is revoked already"))
-                .into_response();
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("{name} is revoked already"),
+            ));
         }
         token.info.revoked_at = Some(now());
         (token.info.clone(), token.hash)
     };
-    crate::ui::end_sessions(&mut *server.inner.lock().await, &name);
+    crate::ui::end_sessions(&mut *server.inner.lock().await, name);
     if let Some(db) = &server.db
         && let Err(e) = db.save_token(&info.0, &info.1).await
     {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
-    Json(info.0).into_response()
+    Ok(info.0)
 }
 
-/// Whether `role` may register agents.
-pub(crate) fn may_register(role: Role) -> bool {
-    role.can(Permission::Runners)
+/// Who registers an agent, as a refusal names it: a token, or the invitation whose code a
+/// machine has.
+pub(crate) fn registrant(who: &Identity, code: bool) -> String {
+    if code {
+        format!("the invitation {}", who.name)
+    } else {
+        format!("the token `{}`", who.name)
+    }
 }
 
-/// Refused (403) when `who` is limited to projects and the agent it registers is not
-/// reserved to them: it would take the jobs of others, with their code and their
-/// secrets.
-pub(crate) fn may_reserve(
+/// The organisations a machine or a group is reserved to, as they are written: each once.
+pub(crate) fn organisations(given: &[String]) -> Result<Vec<String>, crate::Refusal> {
+    let mut organisations = Vec::new();
+    for o in given {
+        let o = o.trim().to_ascii_lowercase();
+        if o == "*" || crate::Quota::parse(&format!("{o}=1")).is_err() {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "`{o}` is not an organisation: the owner of projects, as acme for acme/api"
+                ),
+            ));
+        }
+        if !organisations.contains(&o) {
+            organisations.push(o);
+        }
+    }
+    organisations.sort();
+    Ok(organisations)
+}
+
+/// The projects it is reserved to: paths of repositories, `acme/api`, or groups of them,
+/// `acme/mobile/*`; each once.
+pub(crate) fn projects(given: &[String]) -> Result<Vec<String>, crate::Refusal> {
+    let mut projects = Vec::new();
+    for p in given {
+        let p = runix_auth::project_of(p);
+        if !runix_auth::valid_project(&p) {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "`{p}` is not a project: the path of a repository, as acme/api, or of a group of them, as acme/mobile/*"
+                ),
+            ));
+        }
+        if !projects.contains(&p) {
+            projects.push(p);
+        }
+    }
+    projects.sort();
+    Ok(projects)
+}
+
+/// Why what is reserved to these takes the jobs of projects `who` does not reach, if it
+/// does: a token limited to some would have the code and the secrets of others there.
+pub(crate) fn outside(
     who: &Identity,
     organisations: &[String],
     projects: &[String],
-) -> Result<(), crate::Refusal> {
+) -> Option<String> {
     if who.projects.is_empty() {
-        return Ok(());
+        return None;
     }
-    let wrong = if projects.is_empty() {
-        Some("the agent is not reserved to projects".to_owned())
-    } else if let Some(p) = projects.iter().find(|p| !who.covers(p)) {
-        Some(format!("{p} is not one of them"))
-    } else {
-        organisations
-            .iter()
-            .find(|o| !runix_auth::covers_organisation(&who.projects, o))
-            .map(|o| format!("it does not reach the whole organisation {o}"))
-    };
-    match wrong {
+    if organisations.is_empty() && projects.is_empty() {
+        return Some("it would take the jobs of every project, reserved to none".to_owned());
+    }
+    if let Some(p) = projects.iter().find(|p| !who.covers(p)) {
+        return Some(format!("{p} is not one of them"));
+    }
+    organisations
+        .iter()
+        .find(|o| !runix_auth::covers_organisation(&who.projects, o))
+        .map(|o| format!("it does not reach the whole organisation {o}"))
+}
+
+/// Refused (403) when `who`, named `registrant`, is limited to projects and the agent it
+/// registers is not reserved to them.
+pub(crate) fn may_reserve(
+    who: &Identity,
+    registrant: &str,
+    organisations: &[String],
+    projects: &[String],
+) -> Result<(), crate::Refusal> {
+    match outside(who, organisations, projects) {
         None => Ok(()),
         Some(wrong) => Err(refuse(
             StatusCode::FORBIDDEN,
             format!(
-                "the token `{}` is limited to the projects {}: {wrong}. It registers only an agent reserved to its projects: add --projects '{}', or some of them",
-                who.name,
+                "{registrant} is limited to the projects {}: {wrong}. It registers only an agent reserved to its projects: add --projects '{}', or some of them",
                 who.projects.join(", "),
                 who.projects.join(","),
             ),

@@ -335,6 +335,7 @@ fn a_file_just_received_is_never_deleted() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: runix_runner_agent::detect(&temp("grace-probe")),
+            secret: None,
         })
         .unwrap();
     let file = temp("grace-file").join("stray");

@@ -48,7 +48,7 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "When::is_success")]
         when: When,
     },
-    /// A test report to read (JUnit XML): a file, or a folder of them.
+    /// A test report to read (JUnit XML, or the JSON of `rythme test`): a file, or a folder of them.
     Tests {
         report: String,
         /// The artifact the reports are kept in too (whether the job passes or not).
@@ -129,9 +129,12 @@ pub struct CacheRule {
 
 /// `cache: { directories: [target], key: [Cargo.lock] }`: folders of the workspace of a
 /// job restored before its steps and kept after it passed, under a key made of the job,
-/// its machine and the content of its key files.
+/// its machine and the content of its key files. `tools` ([`crate::model::CACHED_TOOLS`])
+/// add theirs, once the project is there to be looked at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folders {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
     pub directories: Vec<String>,
     #[serde(default)]
     pub key: Vec<String>,
@@ -227,6 +230,10 @@ pub struct PlannedJob {
     /// in `$RUNIX_STEPS`). Its `timeout` is how long the shell may stay open.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub debug: bool,
+    /// Built from nothing (no cache, the date of its commit, the same names of folders),
+    /// then again elsewhere and compared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reproducible: bool,
     /// What the server changed in it by its policy, said at the start of its log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy: Vec<String>,
@@ -379,6 +386,29 @@ fn target(job: &Job, values: &IndexMap<String, String>) -> (String, Execution) {
     }
 }
 
+/// The tags the machine of a job must have. A name that is no operating system is one of
+/// them (`runner: gpu`): a job never runs on a machine it did not ask for, were it for a
+/// word mistyped.
+fn labels(job: &Job, values: &IndexMap<String, String>) -> Vec<String> {
+    let (system, tags) = match (&job.runner, &job.machine) {
+        (Some(Runner::Label(name)), _) => (name, &[][..]),
+        (Some(Runner::Spec(spec)), _) => (&spec.os, spec.labels.as_slice()),
+        (None, Some(machine)) => (&machine.os, &[][..]),
+        (None, None) => return Vec::new(),
+    };
+    let system = fill(system, values).trim().to_owned();
+    let mut labels: Vec<String> = Vec::new();
+    if !system.is_empty() && os_of(&system).is_none() {
+        labels.push(system);
+    }
+    for tag in tags.iter().map(|t| fill(t, values)) {
+        if !labels.contains(&tag) {
+            labels.push(tag);
+        }
+    }
+    labels
+}
+
 fn action(step: &Step, values: &IndexMap<String, String>) -> Option<Action> {
     Some(match step {
         Step::Action(name) => Action::Builtin { name: name.clone() },
@@ -451,6 +481,15 @@ pub fn normalize_arch(arch: &str) -> String {
         "amd64" | "x86_64" | "x64" => "x86_64".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// The architecture a target names after its system: `arm64` for `macos-arm64`, `x86_64`
+/// for `linux-x64`. What follows may be something else (`macos-15`, `ubuntu-24.04`): none.
+fn arch_of(target: &str) -> Option<String> {
+    let first = target.split(" · ").next().unwrap_or("");
+    let (system, arch) = first.split_once(['-', '_'])?;
+    os_of(system)?;
+    Some(normalize_arch(arch)).filter(|a| matches!(a.as_str(), "arm64" | "x86_64"))
 }
 
 /// The operating system a target names: `linux`, `macos` or `windows`.
@@ -569,24 +608,14 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                     (None, Some(machine)) => machine.architecture.as_ref(),
                     _ => None,
                 }
-                .map(|a| normalize_arch(&fill(a, &values))),
+                .map(|a| normalize_arch(&fill(a, &values)))
+                .or_else(|| arch_of(&target)),
                 pool: job
                     .machine
                     .as_ref()
                     .and_then(|m| m.pool.as_ref())
                     .map(|p| fill(p, &values)),
-                labels: match &job.runner {
-                    Some(Runner::Spec(spec)) => {
-                        let mut labels: Vec<String> = Vec::new();
-                        for label in spec.labels.iter().map(|l| fill(l, &values)) {
-                            if !labels.contains(&label) {
-                                labels.push(label);
-                            }
-                        }
-                        labels
-                    }
-                    _ => Vec::new(),
-                },
+                labels: labels(job, &values),
                 timeout: timeout_of(job),
                 retry: job.retry.as_ref().map(|r| RetryPolicy {
                     max: r.max,
@@ -632,25 +661,33 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                         Some(inputs) => Some(CacheRule {
                             inputs: inputs.clone(),
                         }),
-                        None if spec.directories.is_empty() => {
+                        None if spec.directories.is_empty() && spec.tools.is_empty() => {
                             Some(CacheRule { inputs: Vec::new() })
                         }
                         None => None,
                     },
                     _ => None,
-                },
-                folders: match &job.cache {
-                    Some(crate::model::Cache::Spec(spec)) if !spec.directories.is_empty() => {
-                        Some(Folders {
-                            directories: spec.directories.clone(),
-                            key: spec.key.clone(),
+                }
+                .filter(|_| !job.reproducible),
+                folders: job
+                    .cache
+                    .as_ref()
+                    .filter(|_| !job.reproducible)
+                    .and_then(|cache| {
+                        let (directories, key) = match cache {
+                            crate::model::Cache::Spec(s) => (s.directories.clone(), s.key.clone()),
+                            _ => Default::default(),
+                        };
+                        let tools = cache.tools();
+                        (!tools.is_empty() || !directories.is_empty()).then(|| Folders {
+                            tools,
+                            directories,
+                            key,
                             read_only: false,
                             branch: context.branch.clone(),
                             fallback: None,
                         })
-                    }
-                    _ => None,
-                },
+                    }),
                 matrix: values,
                 allow_failure,
                 needs: Vec::new(),
@@ -658,6 +695,7 @@ pub fn plan(workflow: &Workflow, context: &Context) -> Plan {
                 target,
                 execution,
                 manual: job.manual,
+                reproducible: job.reproducible,
                 skip,
             });
         }
@@ -744,6 +782,112 @@ mod tests {
     }
 
     #[test]
+    fn a_runner_keeps_the_architecture_it_names() {
+        let of = |job: &str| {
+            let workflow = crate::parse(&format!(
+                "jobs:\n  a:\n{job}    steps:\n      - run: make\n"
+            ))
+            .unwrap();
+            plan(&workflow, &crate::Context::default())
+                .jobs
+                .into_iter()
+                .map(|j| (j.os.unwrap_or_default(), j.arch.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        for (runner, os, arch) in [
+            ("macos-arm64", "macos", "arm64"),
+            ("macos-x86_64", "macos", "x86_64"),
+            ("linux-arm64", "linux", "arm64"),
+            ("linux-aarch64", "linux", "arm64"),
+            ("linux-amd64", "linux", "x86_64"),
+            ("linux-x64", "linux", "x86_64"),
+            ("Linux_ARM64", "linux", "arm64"),
+            ("linux", "linux", ""),
+            ("macos-15", "macos", ""),
+            ("ubuntu-24.04", "linux", ""),
+            ("{ os: linux, arch: aarch64 }", "linux", "arm64"),
+            ("{ os: macos-arm64 }", "macos", "arm64"),
+            // Said twice, and not the same: `arch` is the word for it.
+            ("{ os: linux-arm64, arch: x64 }", "linux", "x86_64"),
+        ] {
+            assert_eq!(
+                of(&format!("    runner: {runner}\n")),
+                [(os.to_owned(), arch.to_owned())],
+                "{runner}"
+            );
+        }
+        // From a matrix, read once its values are there.
+        let two = [
+            ("linux".to_owned(), "arm64".to_owned()),
+            ("macos".to_owned(), "x86_64".to_owned()),
+        ];
+        assert_eq!(
+            of(
+                "    runner: '${{ matrix.on }}'\n    matrix:\n      on: [linux-arm64, macos-x86_64]\n"
+            ),
+            two
+        );
+        assert_eq!(
+            of("    runner: 'linux-${{ matrix.arch }}'\n    matrix:\n      arch: [arm64, amd64]\n"),
+            [two[0].clone(), ("linux".to_owned(), "x86_64".to_owned())]
+        );
+    }
+
+    #[test]
+    fn tools_are_named_alone_in_a_list_or_beside_the_other_fields() {
+        let planned = |cache: &str| {
+            let text = format!(
+                "jobs:\n  a:\n    runner: linux\n    cache: {cache}\n    steps:\n      - run: 'true'\n"
+            );
+            crate::parse(&text).map(|w| plan(&w, &crate::Context::default()).jobs[0].clone())
+        };
+        let one = planned("cargo").unwrap();
+        // Its steps run each time: no result is reused.
+        assert_eq!(one.cache, None);
+        let json = serde_json::to_value(&one).unwrap();
+        let folders = serde_json::json!({ "tools": ["cargo"], "directories": [], "key": [] });
+        assert_eq!(json["folders"], folders);
+        assert_eq!(serde_json::from_value::<PlannedJob>(json).unwrap(), one);
+        let two = planned("[cargo, npm, cargo]").unwrap().folders.unwrap();
+        assert_eq!(two.tools, ["cargo", "npm"]);
+        let all = "{ tools: [swift], directories: [out], key: [v], inputs: ['src/**'] }";
+        let all = planned(all).unwrap();
+        assert_eq!(all.cache.unwrap().inputs, ["src/**"]);
+        let folders = all.folders.unwrap();
+        assert_eq!(folders.tools, ["swift"]);
+        assert_eq!(
+            (folders.directories, folders.key),
+            (vec!["out".into()], vec!["v".into()])
+        );
+        // The key of a tool may have more files, without any folder.
+        assert!(planned("{ tools: [cargo], key: [rust-toolchain.toml] }").is_ok());
+        // A plan made before there were tools.
+        let before = r#"{ "directories": ["target"], "key": [] }"#;
+        assert!(
+            serde_json::from_str::<Folders>(before)
+                .unwrap()
+                .tools
+                .is_empty()
+        );
+
+        for cache in ["bazel", "[cargo, bazel]", "{ tools: [bazel] }"] {
+            let error = planned(cache).unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "job `a`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme"
+                ),
+                "{error}"
+            );
+        }
+        for cache in ["{ tools: cargo }", "3"] {
+            let error = planned(cache).unwrap_err().to_string();
+            assert!(error.contains("a list of them ([cargo, npm])"), "{error}");
+        }
+        let error = planned("[]").unwrap_err().to_string();
+        assert!(error.contains("cache: the list names no tool"), "{error}");
+    }
+
+    #[test]
     fn the_labels_of_a_runner_are_the_tags_its_machine_needs() {
         let workflow = crate::parse(
             "jobs:\n  train:\n    runner: { os: linux, labels: [gpu, 'cuda-${{ matrix.cuda }}', gpu] }\n    matrix:\n      cuda: ['12']\n    steps:\n      - run: nvidia-smi\n  lint:\n    runner: linux\n    steps:\n      - run: make lint\n",
@@ -756,6 +900,30 @@ mod tests {
         assert_eq!(train.os.as_deref(), Some("linux"));
         let lint = planned.jobs.iter().find(|j| j.job == "lint").unwrap();
         assert!(lint.labels.is_empty());
+        // No operating system: a tag.
+        for (runner, os, labels) in [
+            ("runner: gpu", None, &["gpu"][..]),
+            ("runner: ubuntu-24.04", Some("linux"), &[]),
+            (
+                "runner: { os: freebsd, labels: [big] }",
+                None,
+                &["freebsd", "big"],
+            ),
+            ("machine: { os: linux, pool: macs }", Some("linux"), &[]),
+        ] {
+            let text = format!("jobs:\n  a:\n    {runner}\n    steps:\n      - run: make\n");
+            let job = plan(&crate::parse(&text).unwrap(), &Context::default())
+                .jobs
+                .remove(0);
+            assert_eq!(
+                (job.os.as_deref(), &job.labels[..]),
+                (
+                    os,
+                    &labels.iter().map(|l| l.to_string()).collect::<Vec<_>>()[..]
+                ),
+                "{runner}"
+            );
+        }
         // Kept as JSON without them when there are none, and read back.
         let json = serde_json::to_value(lint).unwrap();
         assert!(json.get("labels").is_none(), "{json}");

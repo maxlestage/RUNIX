@@ -5,7 +5,9 @@
 //!
 //! The schema is in `migrations/`, applied when the server connects.
 
-use runix_runner::protocol::{AuditEntry, JobState, Line, Release, Source, StoredArtifact, Tool};
+use runix_runner::protocol::{
+    AgentSettings, AuditEntry, JobState, Line, Release, Source, StoredArtifact, Tool,
+};
 use runix_runner_agent::Profile;
 pub use runix_secrets::Sealed;
 use runix_workflow::Plan;
@@ -45,6 +47,21 @@ pub struct AgentRow {
     pub left: bool,
     /// The periods it was online that ended, [from, to) in milliseconds since 1970.
     pub presence: Vec<(u64, u64)>,
+    /// What the server changed of it, apart from what its machine registered (the rest of
+    /// this row).
+    pub settings: AgentSettings,
+}
+
+/// A runner group, as it is kept: its machines are those whose settings name it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupRow {
+    pub name: String,
+    /// The organisations its machines are reserved to; none when it reserves nothing.
+    pub organisations: Vec<String>,
+    /// The projects they are reserved to, as they are to its organisations.
+    pub projects: Vec<String>,
+    /// Its machines take no new job.
+    pub paused: bool,
 }
 
 /// A request sent with an `Idempotency-Key`, and its answer once it has one, as it is
@@ -77,6 +94,8 @@ pub struct PipelineRow {
     pub tag: Option<String>,
     /// The pipeline it replays.
     pub replay_of: Option<u64>,
+    /// How it was asked for, for a replay in part or on machines chosen for it.
+    pub rebuild: Option<runix_runner::protocol::Rebuild>,
     pub plan: Plan,
     pub approve: Vec<String>,
     /// None of its jobs is handed out.
@@ -94,6 +113,10 @@ pub struct PipelineRow {
     /// The SHA-256 of the text of its workflow; none for a replay, a debug run or a
     /// deployment, which no workflow of the repository made.
     pub workflow: Option<String>,
+    /// Where it comes from, as far as the server saw, and its provenance once signed:
+    /// JSON the server reads.
+    pub proven: Option<serde_json::Value>,
+    pub attested: Option<serde_json::Value>,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -115,6 +138,10 @@ pub struct JobRow {
     pub usage: Option<runix_executor::Usage>,
     /// The toolchains it was given, at the versions installed for it.
     pub toolchains: Vec<runix_executor::UsedToolchain>,
+    /// The images it ran.
+    pub images: Vec<runix_executor::UsedImage>,
+    /// Built from nothing, for a `reproducible:` job.
+    pub clean: bool,
     /// Lines of its log received from the agent of its current attempt (to take a batch
     /// sent again only once).
     pub received: u64,
@@ -342,34 +369,21 @@ impl Db {
     }
 
     pub async fn save_agent(&self, agent: &AgentRow) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO agents
-                 (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
-                  revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
-                  certificate_sha256, projects)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
-                 capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
-                 presence = $10, previous_sha256 = $11, renewed_at = $12,
-                 left_by_itself = $13, certificate_sha256 = $14, projects = $15",
-        )
-        .bind(&agent.id)
-        .bind(int(agent.seq))
-        .bind(&agent.name)
-        .bind(agent.secret.as_slice())
-        .bind(Json(&agent.profile))
-        .bind(int32(agent.capacity))
-        .bind(Json(&agent.organisations))
-        .bind(agent.paused)
-        .bind(agent.revoked_at.map(int))
-        .bind(Json(&agent.presence))
-        .bind(agent.previous.as_ref().map(|p| p.as_slice()))
-        .bind(agent.renewed_at.map(int))
-        .bind(agent.left)
-        .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
-        .bind(Json(&agent.projects))
-        .execute(&self.pool)
-        .await?;
+        upsert_agent(&self.pool, agent).await
+    }
+
+    /// An agent registered with the code of an invitation: it is kept and the invitation
+    /// is taken, both or neither.
+    pub async fn enrol(
+        &self,
+        agent: &AgentRow,
+        invitation: &runix_auth::InvitationInfo,
+        hash: &[u8],
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        upsert_agent(&mut *tx, agent).await?;
+        upsert_invitation(&mut *tx, invitation, hash).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -378,7 +392,7 @@ impl Db {
         let rows = sqlx::query(
             "SELECT id, seq, name, secret_sha256, profile, capacity, organisations, paused,
                     revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
-                    certificate_sha256, projects
+                    certificate_sha256, projects, settings
              FROM agents ORDER BY seq",
         )
         .fetch_all(&self.pool)
@@ -416,6 +430,7 @@ impl Db {
                         .and_then(|t| u64::try_from(t).ok()),
                     left: row.try_get("left_by_itself")?,
                     presence: decode("presence", row.try_get("presence")?)?,
+                    settings: decode("settings", row.try_get("settings")?)?,
                 })
             })
             .collect()
@@ -425,8 +440,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -444,6 +459,9 @@ impl Db {
         .bind(&pipeline.tag)
         .bind(&pipeline.workflow)
         .bind(pipeline.held)
+        .bind(pipeline.proven.as_ref().map(Json))
+        .bind(pipeline.attested.as_ref().map(Json))
+        .bind(pipeline.rebuild.as_ref().map(Json))
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -691,6 +709,22 @@ impl Db {
         sqlx::query("UPDATE pipelines SET approve = $2 WHERE id = $1")
             .bind(int(pipeline))
             .bind(Json(approve))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// What the server saw of where a pipeline comes from, and its signed provenance.
+    pub async fn save_provenance(
+        &self,
+        pipeline: u64,
+        proven: Option<&serde_json::Value>,
+        attested: Option<&serde_json::Value>,
+    ) -> Result<(), Error> {
+        sqlx::query("UPDATE pipelines SET proven = $2, attested = $3 WHERE id = $1")
+            .bind(int(pipeline))
+            .bind(proven.map(Json))
+            .bind(attested.map(Json))
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1231,6 +1265,38 @@ impl Db {
             .collect()
     }
 
+    /// Creates or updates an alert; those numbered up to `forgotten` are deleted.
+    pub async fn save_alert(
+        &self,
+        id: u64,
+        a: &runix_runner::protocol::AlertView,
+        forgotten: u64,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO alerts (id, body) VALUES ($1, $2)
+             ON CONFLICT (id) DO UPDATE SET body = $2, updated_at = now()",
+        )
+        .bind(int(id))
+        .bind(Json(a))
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("DELETE FROM alerts WHERE id <= $1")
+            .bind(int(forgotten))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The alerts raised, the oldest first.
+    pub async fn alerts(&self) -> Result<Vec<runix_runner::protocol::AlertView>, Error> {
+        let rows = sqlx::query("SELECT body FROM alerts ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| decode("alert", row.try_get("body")?))
+            .collect()
+    }
+
     /// Creates or updates a named token, by the SHA-256 of its value.
     pub async fn save_token(&self, info: &runix_auth::TokenInfo, hash: &[u8]) -> Result<(), Error> {
         sqlx::query(
@@ -1261,16 +1327,7 @@ impl Db {
         info: &runix_auth::InvitationInfo,
         hash: &[u8],
     ) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO invitations (id, hash, body) VALUES ($1, $2, $3)
-             ON CONFLICT (id) DO UPDATE SET body = $3, updated_at = now()",
-        )
-        .bind(&info.id)
-        .bind(hash)
-        .bind(Json(info))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        upsert_invitation(&self.pool, info, hash).await
     }
 
     /// The invitations and the SHA-256 of their codes, the oldest first.
@@ -1449,6 +1506,51 @@ impl Db {
             .collect()
     }
 
+    /// Creates or changes a runner group.
+    pub async fn save_group(&self, group: &GroupRow) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO runner_groups (name, organisations, projects, paused)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (name) DO UPDATE SET organisations = $2, projects = $3, paused = $4,
+                 updated_at = now()",
+        )
+        .bind(&group.name)
+        .bind(Json(&group.organisations))
+        .bind(Json(&group.projects))
+        .bind(group.paused)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes a runner group.
+    pub async fn delete_group(&self, name: &str) -> Result<(), Error> {
+        sqlx::query("DELETE FROM runner_groups WHERE name = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The runner groups, by name.
+    pub async fn groups(&self) -> Result<Vec<GroupRow>, Error> {
+        let rows = sqlx::query(
+            "SELECT name, organisations, projects, paused FROM runner_groups ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(GroupRow {
+                    name: row.try_get("name")?,
+                    organisations: decode("organisations", row.try_get("organisations")?)?,
+                    projects: decode("projects", row.try_get("projects")?)?,
+                    paused: row.try_get("paused")?,
+                })
+            })
+            .collect()
+    }
+
     /// Keeps a project made.
     pub async fn save_project(&self, project: &runix_auth::Project) -> Result<(), Error> {
         sqlx::query(
@@ -1559,7 +1661,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1588,10 +1690,16 @@ impl Db {
                 status_url: row.try_get("status_url")?,
                 comments_url: row.try_get("comments_url")?,
                 workflow: row.try_get("workflow")?,
+                proven: row.try_get("proven")?,
+                attested: row.try_get("attested")?,
+                rebuild: row
+                    .try_get::<Option<serde_json::Value>, _>("rebuild")?
+                    .map(|v| decode("rebuild", v))
+                    .transpose()?,
             };
             let jobs = sqlx::query(
                 "SELECT index, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage,
-                        cache, usage, toolchains, queued_at, started_at, ended_at
+                        cache, usage, toolchains, images, clean, queued_at, started_at, ended_at
                  FROM jobs WHERE pipeline = $1 ORDER BY index",
             )
             .bind(id)
@@ -1637,6 +1745,12 @@ impl Db {
                             .map(|v| decode("toolchains", v))
                             .transpose()?
                             .unwrap_or_default(),
+                        images: job
+                            .try_get::<Option<serde_json::Value>, _>("images")?
+                            .map(|v| decode("images", v))
+                            .transpose()?
+                            .unwrap_or_default(),
+                        clean: job.try_get("clean")?,
                         received: u64::try_from(job.try_get::<i64, _>("received")?).unwrap_or(0),
                         queued_at: millis(job.try_get("queued_at")?),
                         started_at: millis(job.try_get("started_at")?),
@@ -1736,6 +1850,57 @@ async fn insert_lines<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     Ok(())
 }
 
+async fn upsert_agent(on: impl sqlx::PgExecutor<'_>, agent: &AgentRow) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO agents
+                 (id, seq, name, secret_sha256, profile, capacity, organisations, paused,
+                  revoked_at, presence, previous_sha256, renewed_at, left_by_itself,
+                  certificate_sha256, projects, settings)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             ON CONFLICT (id) DO UPDATE SET name = $3, secret_sha256 = $4, profile = $5,
+                 capacity = $6, organisations = $7, paused = $8, revoked_at = $9,
+                 presence = $10, previous_sha256 = $11, renewed_at = $12,
+                 left_by_itself = $13, certificate_sha256 = $14, projects = $15,
+                 settings = $16",
+    )
+    .bind(&agent.id)
+    .bind(int(agent.seq))
+    .bind(&agent.name)
+    .bind(agent.secret.as_slice())
+    .bind(Json(&agent.profile))
+    .bind(int32(agent.capacity))
+    .bind(Json(&agent.organisations))
+    .bind(agent.paused)
+    .bind(agent.revoked_at.map(int))
+    .bind(Json(&agent.presence))
+    .bind(agent.previous.as_ref().map(|p| p.as_slice()))
+    .bind(agent.renewed_at.map(int))
+    .bind(agent.left)
+    .bind(agent.certificate.as_ref().map(|c| c.as_slice()))
+    .bind(Json(&agent.projects))
+    .bind(Json(&agent.settings))
+    .execute(on)
+    .await?;
+    Ok(())
+}
+
+async fn upsert_invitation(
+    on: impl sqlx::PgExecutor<'_>,
+    info: &runix_auth::InvitationInfo,
+    hash: &[u8],
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO invitations (id, hash, body) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET body = $3, updated_at = now()",
+    )
+    .bind(&info.id)
+    .bind(hash)
+    .bind(Json(info))
+    .execute(on)
+    .await?;
+    Ok(())
+}
+
 async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     executor: E,
     pipeline: u64,
@@ -1744,13 +1909,13 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     job: &JobRow,
 ) -> Result<(), Error> {
     sqlx::query(
-        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+        "INSERT INTO jobs (pipeline, index, job_id, state, agent_id, agent_name, attempts, waiting, artifacts, tools, tests, received, coverage, queued_at, started_at, ended_at, cache, usage, toolchains, images, clean)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
          ON CONFLICT (pipeline, index) DO UPDATE SET
            state = $4, agent_id = $5, agent_name = $6, attempts = $7, waiting = $8,
            artifacts = $9, tools = $10, tests = $11, received = $12, coverage = $13,
            queued_at = $14, started_at = $15, ended_at = $16, cache = $17, usage = $18,
-           toolchains = $19, updated_at = now()",
+           toolchains = $19, images = $20, clean = $21, updated_at = now()",
     )
     .bind(int(pipeline))
     .bind(int32(index))
@@ -1771,6 +1936,8 @@ async fn upsert_job<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     .bind(job.cache.as_ref().map(Json))
     .bind(job.usage.as_ref().map(Json))
     .bind((!job.toolchains.is_empty()).then_some(Json(&job.toolchains)))
+    .bind((!job.images.is_empty()).then_some(Json(&job.images)))
+    .bind(job.clean)
     .execute(executor)
     .await?;
     Ok(())

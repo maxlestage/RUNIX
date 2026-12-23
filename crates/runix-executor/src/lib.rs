@@ -12,6 +12,7 @@
 
 mod checkout;
 pub mod docker;
+mod ending;
 pub mod federation;
 pub mod folders;
 mod inside;
@@ -20,13 +21,14 @@ pub mod pieces;
 mod process;
 
 /// How a command of the agent itself is run.
-pub use process::{End, run_quietly};
+pub use process::{End, run_quietly, run_read};
 /// What the shell of a job run to be debugged reads (see [`Single::input`]).
 pub use process::{Input, Shell};
 /// Removes a folder a job may have made read-only in part.
 pub use runix_sandbox::remove;
 mod services;
 mod sources;
+pub mod tools;
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
@@ -123,15 +125,48 @@ pub struct JobResult {
     /// installs again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolchains: Vec<UsedToolchain>,
+    /// The images its container and its services were started from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<UsedImage>,
+    /// A `reproducible:` job that was built from nothing, as its agent says: an older one,
+    /// that does not know the word, does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
 }
 
 /// A toolchain a job was given: its language, the version its workflow asked for
 /// (`lts`, `22`) and the one it got (`22.12.0`).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsedToolchain {
     pub language: String,
     pub wanted: String,
     pub version: String,
+    /// The date of its build, for Python.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The SHA-256 of the archive it was installed from, on this machine, one day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Where this archive was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// It is the one of `.runix/lock.toml`: the agent says so, an older one does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+}
+
+/// An image a job ran in, or a service of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsedImage {
+    /// As its workflow names it.
+    pub name: String,
+    /// What it was, as its registry names it (`sha256:…`): none for an image built on the
+    /// machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// It was asked for by this digest, from `.runix/lock.toml` or the workflow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 /// What the steps of a job consumed on their machine (Linux, macOS), all its attempts
@@ -425,6 +460,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
+                        images: Vec::new(),
+                        clean: false,
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -462,6 +499,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                         cache: None,
                         usage: None,
                         toolchains: Vec::new(),
+                        images: Vec::new(),
+                        clean: false,
                     };
                     emit(&Event::Finished(Box::new(result.clone())));
                     results[i] = Some(result);
@@ -524,6 +563,8 @@ pub fn run(plan: &Plan, options: &Options) -> std::io::Result<Report> {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             })
         })
         .collect();
@@ -894,6 +935,10 @@ struct Output {
     usage: Mutex<Option<Usage>>,
     /// The toolchains it was given, in its last attempt.
     toolchains: Mutex<Vec<UsedToolchain>>,
+    /// The images it ran.
+    images: Mutex<Vec<UsedImage>>,
+    /// What its steps create has the usual modes (a job built twice).
+    plain: bool,
 }
 
 impl Output {
@@ -926,20 +971,21 @@ impl Output {
     }
 
     fn line(&self, stream: Stream, text: &str) {
-        let masked = runix_secrets::mask(text, &self.masks);
-        let text = masked.as_str();
+        let text = runix_secrets::mask(text, &self.masks);
+        let mark = match stream {
+            Stream::Runix => "runix",
+            Stream::Stdout => "out",
+            Stream::Stderr => "err",
+        };
+        // Whole, in one write: `writeln!` to a file makes one of each of its parts.
+        let line = format!("{mark:>5} | {text}\n");
         if let Ok(mut log) = self.log.lock() {
-            let mark = match stream {
-                Stream::Runix => "runix",
-                Stream::Stdout => "out",
-                Stream::Stderr => "err",
-            };
-            let _ = writeln!(log, "{mark:>5} | {text}");
+            let _ = log.write_all(line.as_bytes());
         }
         (self.emit)(&Event::Line {
             job: self.job.clone(),
             stream,
-            text: text.to_owned(),
+            text,
         });
     }
 }
@@ -971,6 +1017,8 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             cancel: context.cancel.clone(),
             usage: Mutex::new(None),
             toolchains: Mutex::new(Vec::new()),
+            images: Mutex::new(Vec::new()),
+            plain: job.reproducible,
         },
         Err(e) => {
             (context.emit)(&Event::Line {
@@ -993,14 +1041,42 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             };
         }
     };
+    // What it is built with, as the repository locks it: before anything else.
+    let (job, given) = match given(job, &context.project) {
+        Ok(given) => given,
+        Err(why) => {
+            output.line(Stream::Runix, &why);
+            return JobResult {
+                id: job.id.clone(),
+                status: Status::Failed {
+                    step: 0,
+                    code: None,
+                },
+                attempts: 0,
+                duration: started.elapsed(),
+                log: Some(log_path),
+                artifacts: Vec::new(),
+                tests: Vec::new(),
+                coverage: None,
+                cache: None,
+                usage: None,
+                toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
+            };
+        }
+    };
+    let job = &*job;
     // The cache: reuse the earlier result when nothing it depends on changed.
     let mut caching = None;
     let mut note = None;
     if let Some(rule) = &job.cache {
-        match look_up(job, rule, &context.project, &context.cache) {
+        match look_up(job, &given, rule, &context.project, &context.cache) {
             Ok((verdict, entry, key, signature, inputs)) => {
                 let decision = match &verdict {
                     Ok((run, saved)) => runix_cache::Decision::Hit {
@@ -1027,6 +1103,8 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
                             cache: Some(runix_cache::Note::hit(run, saved)),
                             usage: None,
                             toolchains: Vec::new(),
+                            images: Vec::new(),
+                            clean: false,
                         };
                     }
                     Err(cause) => note = Some(runix_cache::Note::miss(cause)),
@@ -1055,7 +1133,7 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             );
         }
         let mut diagnostics = Vec::new();
-        let result = run_attempt(job, context, &output, attempt, &mut diagnostics);
+        let result = run_attempt(job, &given, context, &output, attempt, &mut diagnostics);
         let reason = match &result {
             Attempt::Passed(artifacts) => {
                 break (Status::Passed, artifacts.clone());
@@ -1113,22 +1191,30 @@ fn run_job(job: &PlannedJob, context: &RunContext) -> JobResult {
             .lock()
             .map(|mut t| std::mem::take(&mut *t))
             .unwrap_or_default(),
+        images: output
+            .images
+            .lock()
+            .map(|mut i| std::mem::take(&mut *i))
+            .unwrap_or_default(),
+        clean: job.reproducible && date_of(&context.project).is_some(),
     }
 }
 
-/// The tests of a JUnit report, or of every `.xml` report of a folder.
+/// The tests of a report (JUnit XML, or the JSON of `rythme test`), or of every one of a
+/// folder: its `.xml` files, and those of its `.json` files that are of `rythme test`.
 fn read_reports(
     base: &Path,
     relative: &Path,
     held: bool,
 ) -> Result<Vec<runix_tests::TestCase>, String> {
     let path = inside::read(base, relative, held)?;
-    let files: Vec<PathBuf> = if path.is_dir() {
+    let folder = path.is_dir();
+    let files: Vec<PathBuf> = if folder {
         let mut found: Vec<PathBuf> = fs::read_dir(&path)
             .map_err(|e| e.to_string())?
             .flatten()
             .map(|e| relative.join(e.file_name()))
-            .filter(|p| p.extension().is_some_and(|x| x == "xml"))
+            .filter(|p| p.extension().is_some_and(|x| x == "xml" || x == "json"))
             .collect();
         found.sort();
         found
@@ -1139,10 +1225,18 @@ fn read_reports(
     };
     let mut cases = Vec::new();
     for file in files {
-        let text = inside::text(base, &file, held)?;
-        cases.extend(
-            runix_tests::parse_junit(&text).map_err(|e| format!("{}: {e}", file.display()))?,
-        );
+        let read = inside::text(base, &file, held);
+        // A folder of reports may hold other JSON files, that are none of ours.
+        if folder
+            && file.extension().is_some_and(|x| x == "json")
+            && !read
+                .as_ref()
+                .is_ok_and(|text| runix_tests::rythme::is(text))
+        {
+            continue;
+        }
+        let text = read?;
+        cases.extend(runix_tests::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?);
     }
     Ok(cases)
 }
@@ -1168,15 +1262,79 @@ pub type CacheVerdict = (
 /// for a job that keeps no cache.
 pub fn cache_verdict(job: &PlannedJob, project: &Path) -> Option<Result<CacheVerdict, String>> {
     let rule = job.cache.as_ref()?;
-    Some(
-        look_up(job, rule, project, &project.join(runix_cache::DIR))
-            .map(|(verdict, entry, ..)| (verdict, entry)),
-    )
+    Some(given(job, project).and_then(|(job, given)| {
+        look_up(&job, &given, rule, project, &project.join(runix_cache::DIR))
+            .map(|(verdict, entry, ..)| (verdict, entry))
+    }))
+}
+
+/// A toolchain a job asks for: its language, its version, and the build its repository
+/// locks, if it locks any.
+struct Given {
+    language: String,
+    wanted: String,
+    locked: Option<runix_toolchains::lock::Locked>,
+}
+
+/// A job as `.runix/lock.toml` says it is built, when its repository has one: its images
+/// by their digest, and its toolchains. What the lock does not hold is an error: a file
+/// that is there is a promise for all of them.
+fn given<'a>(
+    job: &'a PlannedJob,
+    project: &Path,
+) -> Result<(std::borrow::Cow<'a, PlannedJob>, Vec<Given>), String> {
+    use std::borrow::Cow;
+    let used = !job.toolchains.is_empty() || job.container.is_some() || !job.services.is_empty();
+    let lock = if used { lock_of(project)? } else { None };
+    let toolchains = job
+        .toolchains
+        .iter()
+        .map(|(language, wanted)| {
+            Ok(Given {
+                language: language.clone(),
+                wanted: wanted.clone(),
+                locked: match &lock {
+                    Some(lock) => Some(lock.toolchain(language, wanted)?.clone()),
+                    None => None,
+                },
+            })
+        })
+        .collect::<Result<Vec<Given>, String>>()?;
+    let Some(lock) = lock else {
+        return Ok((Cow::Borrowed(job), toolchains));
+    };
+    let mut job = job.clone();
+    if let Some(image) = &mut job.container {
+        *image = lock.image(image)?;
+    }
+    for service in &mut job.services {
+        service.image = lock.image(&service.image)?;
+    }
+    Ok((Cow::Owned(job), toolchains))
+}
+
+/// The lock of a repository; none when it has none. Never a link: it would show what is
+/// on the machine.
+fn lock_of(project: &Path) -> Result<Option<runix_toolchains::lock::Lock>, String> {
+    use runix_toolchains::lock::{FILE, LARGEST, Lock};
+    let path = project.join(FILE);
+    let about = match fs::symlink_metadata(&path) {
+        Ok(about) => about,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{FILE}: {e}")),
+    };
+    let folder = path.parent().map(fs::symlink_metadata);
+    if !about.is_file() || !matches!(folder, Some(Ok(f)) if f.is_dir()) || about.len() > LARGEST {
+        return Err(format!("{FILE}: not a file `runix lock` wrote"));
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("{FILE}: {e}"))?;
+    Lock::parse(&text).map(Some)
 }
 
 /// The decision of the cache for a job on this machine, with what to record if it runs.
 fn look_up(
     job: &PlannedJob,
+    given: &[Given],
     rule: &runix_workflow::CacheRule,
     project: &Path,
     cache: &Path,
@@ -1187,15 +1345,27 @@ fn look_up(
     let inputs = runix_cache::inputs(project, &files, &rule.inputs)?;
     // What the job does: its steps, its image, its matrix values, its variables.
     let does = (&job.actions, &job.container, &job.matrix, &job.services);
-    let signature = runix_cache::sha256(
-        if job.env.is_empty() {
-            serde_json::to_string(&does)
-        } else {
-            serde_json::to_string(&(does, &job.env))
+    let mut said = if job.env.is_empty() {
+        serde_json::to_string(&does)
+    } else {
+        serde_json::to_string(&(does, &job.env))
+    }
+    .map_err(|e| e.to_string())?;
+    // And what it does it with: a test that passed with a compiler says nothing of
+    // another one.
+    if let Some(shell) = &job.shell {
+        said += &format!("\nshell {shell}");
+    }
+    for g in given {
+        said += &format!("\ntoolchain {} {}", g.language, g.wanted);
+        if let Some(locked) = &g.locked {
+            let of = runix_toolchains::here()
+                .ok()
+                .and_then(|p| locked.sha256.get(p.name));
+            said += &format!(" {} {}", locked.version, of.map_or("", String::as_str));
         }
-        .map_err(|e| e.to_string())?
-        .as_bytes(),
-    );
+    }
+    let signature = runix_cache::sha256(said.as_bytes());
     let cache = runix_cache::Cache::in_dir(cache.to_path_buf());
     let mut verdict = cache.verdict(&key, &signature, &inputs);
     let entry = cache.get(&key);
@@ -1366,10 +1536,30 @@ impl Place<'_> {
     }
 }
 
+/// The commit checked out in `project`, when Git says it plainly (a clone of an agent):
+/// read there, no command is run for it.
+fn commit_of(project: &Path) -> Option<String> {
+    let head = fs::read_to_string(project.join(".git/HEAD")).ok()?;
+    let head = head.trim();
+    let whole = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    whole.then(|| head.to_owned())
+}
+
+/// The date of the commit of `project`, in seconds since 1970.
+fn date_of(project: &Path) -> Option<u64> {
+    let out = std::process::Command::new("git")
+        .args(["-c", "log.showSignature=false", "log", "-1", "--format=%ct"])
+        .current_dir(project)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// Runs an attempt of `job`. When it does not pass, `diagnostics` gets the artifacts
 /// it kept all the same (those of its steps `when: failure` or `always`).
 fn run_attempt(
     job: &PlannedJob,
+    given: &[Given],
     context: &RunContext,
     output: &Output,
     attempt: u32,
@@ -1409,7 +1599,7 @@ fn run_attempt(
     };
     // Its marker is removed last, once nothing it lists is there any more.
     let made = fs::create_dir_all(std::env::temp_dir()).and_then(|()| {
-        if job.folders.is_some() && job.container.is_none() && !context.keep {
+        if (job.folders.is_some() || job.reproducible) && job.container.is_none() && !context.keep {
             place.same(&context.identity(), &job.id)
         } else {
             place.make(&name)
@@ -1433,16 +1623,24 @@ fn run_attempt(
         output.line(Stream::Runix, &format!("policy: {note}"));
     }
     // The folders it keeps from one run to the next, back in its workspace.
-    let mut kept = job
-        .folders
-        .as_ref()
-        .filter(|_| job.container.is_none())
-        .map(|f| {
-            let (restored, line) =
-                folders::restore(f, &job.id, &context.cache, &context.project, &workdir);
-            output.line(Stream::Runix, &line);
-            (f, restored)
-        });
+    let restore = |workspace| {
+        let kit = tools::kit(job, &context.project)?;
+        for note in &kit.notes {
+            output.line(Stream::Runix, note);
+        }
+        let (restored, line) =
+            folders::restore(kit, job, &context.cache, &context.project, workspace);
+        output.line(Stream::Runix, &line);
+        Some(restored)
+    };
+    let mut kept = if job.container.is_none() {
+        restore(folders::Workspace::Machine {
+            workdir: &workdir,
+            held: context.private.is_some(),
+        })
+    } else {
+        None
+    };
     let deadline = job.timeout.map(|t| Instant::now() + Duration::from_secs(t));
     // Cut from the network, by a policy of its server (a workflow that asks for it is
     // refused): a container cannot join its services, and a job on the machine finds
@@ -1494,6 +1692,7 @@ fn run_attempt(
         Some(image) => {
             match docker::Container::start(
                 image,
+                job.arch.as_deref(),
                 &boxed,
                 job.resources.as_ref(),
                 &context.internal,
@@ -1513,6 +1712,9 @@ fn run_attempt(
         }
         None => None,
     };
+    if let Some(container) = &container {
+        kept = restore(folders::Workspace::Container(container, deadline, output));
+    }
     // Kept apart, on the machine itself: its workspace, in what it sees of it.
     let view = context
         .private
@@ -1580,8 +1782,47 @@ fn run_attempt(
         ("RUNIX_WORKSPACE".into(), workspace),
         (leftovers::ATTEMPT.into(), name),
     ];
+    if let Some(commit) = commit_of(&context.project) {
+        env.push(("RUNIX_COMMIT".into(), commit));
+    }
+    // The same for its two builds; the variables of the workflow win.
+    let dated = if job.reproducible {
+        date_of(&context.project)
+    } else {
+        None
+    };
+    if job.reproducible {
+        env.extend([("TZ", "UTC"), ("LC_ALL", "C")].map(|(k, v)| (k.into(), v.into())));
+        match dated {
+            Some(at) => {
+                for name in ["RUNIX_COMMIT_DATE", "SOURCE_DATE_EPOCH"] {
+                    env.push((name.into(), at.to_string()));
+                }
+                output.line(
+                    Stream::Runix,
+                    "reproducible: built from nothing, no cache, SOURCE_DATE_EPOCH and the files at the date of the commit",
+                );
+            }
+            None => output.line(
+                Stream::Runix,
+                "reproducible: this project has no commit, whose date its files would have",
+            ),
+        }
+    }
     // The variables of its workflow.
     env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // Those that put the downloads of its tools in the folders it keeps: none of the
+    // workflow's is among them, but options they are added to.
+    if let Some(kept) = &kept {
+        let (variables, notes) = match &container {
+            Some(container) => kept.kit().in_container(container),
+            None => kept.kit().on_machine(&workdir, view.is_some()),
+        };
+        for note in notes {
+            output.line(Stream::Runix, &note);
+        }
+        env.extend(variables);
+    }
     // Its way out to the hosts it may reach (`network: restricted`).
     if let Some(sandbox) = &sandbox {
         env.extend(sandbox.env());
@@ -1600,14 +1841,27 @@ fn run_attempt(
         let home = runix_toolchains::home();
         let mut bins = Vec::new();
         let mut used = Vec::new();
-        for (language, version) in &job.toolchains {
-            match runix_toolchains::ensure(&home, language, version) {
+        for one in given {
+            let ready = match &one.locked {
+                Some(locked) => runix_toolchains::ensure_locked(&home, locked),
+                None => runix_toolchains::ensure(&home, &one.language, &one.wanted),
+            };
+            match ready {
                 Ok(toolchain) => {
-                    output.line(Stream::Runix, &toolchain.describe());
+                    let locked = if one.locked.is_some() {
+                        " · locked"
+                    } else {
+                        ""
+                    };
+                    output.line(Stream::Runix, &format!("{}{locked}", toolchain.describe()));
                     used.push(UsedToolchain {
                         language: toolchain.language.clone(),
                         wanted: toolchain.wanted.clone(),
                         version: toolchain.version.clone(),
+                        build: toolchain.build.clone(),
+                        sha256: toolchain.sha256.clone(),
+                        url: toolchain.url.clone(),
+                        locked: one.locked.is_some(),
                     });
                     env.extend(toolchain.env);
                     bins.push(toolchain.bin);
@@ -1704,16 +1958,23 @@ fn run_attempt(
                 output.line(Stream::Runix, "$ checkout");
                 let copied = checkout::copy_project(&context.project, &workdir, context.cloned)
                     .map_err(|e| e.to_string())
-                    .and_then(|files| match &container {
-                        Some(c) => c.copy_in(&workdir, deadline, output).map(|()| files),
-                        None => Ok(files),
+                    .and_then(|files| {
+                        if let Some(at) = dated {
+                            sources::date(&files, &workdir, held, at);
+                        }
+                        let dated = kept
+                            .as_mut()
+                            .and_then(|kept| kept.checked_out(&files, &workdir, held));
+                        // With their dates.
+                        if let Some(c) = &container {
+                            c.copy_in(&workdir, deadline, output)?;
+                        }
+                        Ok((files, dated))
                     });
                 match copied {
-                    Ok(files) => {
+                    Ok((files, dated)) => {
                         output.line(Stream::Runix, &format!("{} files copied", files.len()));
-                        if let Some((_, restored)) = &mut kept
-                            && let Some(line) = restored.checked_out(&files, &workdir, held)
-                        {
+                        if let Some(line) = dated {
                             output.line(Stream::Runix, &line);
                         }
                     }
@@ -2095,9 +2356,16 @@ fn run_attempt(
     // Its folders, once it passed, for the next run.
     if result.is_none()
         && !job.debug
-        && let Some((f, restored)) = &kept
+        && let Some(kept) = &kept
     {
-        output.line(Stream::Runix, &folders::keep(restored, f, &workdir, held));
+        let workspace = match &container {
+            Some(container) => folders::Workspace::Container(container, deadline, output),
+            None => folders::Workspace::Machine {
+                workdir: &workdir,
+                held,
+            },
+        };
+        output.line(Stream::Runix, &folders::keep(kept, workspace));
     }
     // What the job left running is stopped with it.
     if let Some(sandbox) = sandbox.take() {
@@ -2377,6 +2645,16 @@ fn keep_artifact(
             .into_iter()
             .filter_map(|file| {
                 let inside = file.strip_prefix(&source).ok()?;
+                // The whole workspace is not what its tools downloaded, unless that is
+                // what is asked for.
+                let downloaded = |path: &Path| {
+                    let mut parts = path.components();
+                    let first = parts.find(|c| *c != std::path::Component::CurDir);
+                    first.is_some_and(|c| c.as_os_str() == tools::FOLDER)
+                };
+                if !downloaded(relative) && downloaded(&relative.join(inside)) {
+                    return None;
+                }
                 Some((
                     relative.join(inside),
                     inside.to_string_lossy().replace('\\', "/"),
@@ -2422,6 +2700,15 @@ fn keep_artifact(
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut to = fs::File::create_new(&target).map_err(failed)?;
+        // A program stays one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if from.metadata().map_err(failed)?.permissions().mode() & 0o100 != 0 {
+                to.set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(failed)?;
+            }
+        }
         let mut hash = Sha256::new();
         let mut buffer = vec![0; 128 * 1024];
         loop {
@@ -2493,5 +2780,35 @@ mod tests {
         assert_eq!(slug("test (linux, stable)"), "test-linux-stable");
         assert_eq!(slug("ios_build"), "ios_build");
         assert_eq!(variable("dry-run"), "DRY_RUN");
+    }
+
+    /// Several writes a line cost as many system calls, for a log of thousands of them.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_goes_to_the_log_in_one_write() {
+        // One datagram for each write.
+        let (log, read) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let output = Output {
+            job: "a".into(),
+            log: Mutex::new(File::from(std::os::fd::OwnedFd::from(log))),
+            emit: Arc::new(|_| {}),
+            masks: vec!["hunter22".into()],
+            tests: Mutex::default(),
+            coverage: Mutex::default(),
+            cancel: Arc::default(),
+            usage: Mutex::default(),
+            toolchains: Mutex::default(),
+            images: Mutex::default(),
+            plain: false,
+        };
+        output.line(Stream::Stdout, "one");
+        output.line(Stream::Runix, "with hunter22");
+        let mut bytes = [0; 256];
+        let mut write = || {
+            let n = read.recv(&mut bytes).unwrap();
+            String::from_utf8(bytes[..n].to_vec()).unwrap()
+        };
+        assert_eq!(write(), "  out | one\n");
+        assert_eq!(write(), "runix | with ***\n");
     }
 }

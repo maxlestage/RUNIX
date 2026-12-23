@@ -10,8 +10,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use runix_runner::protocol::{Policies, SetPolicies};
-use runix_security::vulns::Severity;
+use runix_runner::protocol::{Checked, Exception, Flaw, Policies, SetPolicies};
+use runix_security::vulns::{self, Severity};
 use serde_json::Value;
 
 use crate::{Policy, Shared, refuse};
@@ -32,6 +32,7 @@ pub(crate) struct Rules {
     pub(crate) runner_capabilities: Vec<String>,
     pub(crate) min_agent_version: Option<String>,
     pub(crate) offline_jobs: Vec<String>,
+    pub(crate) exceptions: Vec<Exception>,
 }
 
 impl Rules {
@@ -51,6 +52,14 @@ impl Rules {
             runner_capabilities: policy.runner_capabilities.clone(),
             min_agent_version: policy.min_agent_version.clone(),
             offline_jobs: policy.offline_jobs.clone(),
+            exceptions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn refusing(&self) -> Refusing {
+        Refusing {
+            level: self.block_vulnerabilities,
+            exceptions: self.exceptions.clone(),
         }
     }
 
@@ -70,6 +79,7 @@ impl Rules {
             runner_capabilities: self.runner_capabilities.clone(),
             min_agent_version: self.min_agent_version.clone(),
             offline_jobs: self.offline_jobs.clone(),
+            exceptions: self.exceptions.clone(),
         }
     }
 
@@ -186,10 +196,57 @@ impl Rules {
                     .filter(|p| *p > 0),
                 }
             }
+            "exceptions" => {
+                let given: Vec<Exception> = serde_json::from_value(value.clone())
+                    .map_err(|_| format!("{name}: a list of {{ id, until, reason }}"))?;
+                for (at, e) in given.iter().enumerate() {
+                    vulns::Exception::new(&e.id, &e.until)?;
+                    if e.reason.trim().is_empty() || e.reason.len() > 500 {
+                        return Err(format!(
+                            "the exception for {} needs a reason, of 500 characters at most",
+                            e.id
+                        ));
+                    }
+                    if given[..at].iter().any(|o| o.id.eq_ignore_ascii_case(&e.id)) {
+                        return Err(format!("{} has two exceptions", e.id));
+                    }
+                }
+                self.exceptions = given;
+            }
             _ => return Err(format!("no policy named {name}")),
         }
         Ok(())
     }
+}
+
+/// What the policy on the known vulnerabilities refuses, as the state holds it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Refusing {
+    level: Option<Severity>,
+    exceptions: Vec<Exception>,
+}
+
+impl Refusing {
+    /// A malicious package, that nobody accepted: whatever the level.
+    pub(crate) fn malicious<'a>(&self, checked: Option<&'a Checked>) -> Option<&'a Flaw> {
+        let mut findings = checked?.findings.iter();
+        findings.find(|f| f.malicious && !accepted(&self.exceptions, &f.ids, true))
+    }
+
+    pub(crate) fn refuses(&self, flaw: &Flaw) -> bool {
+        let severity = Severity::parse(&flaw.severity).unwrap_or(Severity::Unknown);
+        self.level
+            .is_some_and(|level| vulns::blocks(severity, flaw.malicious, level))
+            && !accepted(&self.exceptions, &flaw.ids, flaw.malicious)
+    }
+}
+
+/// Whether one of `exceptions` accepts, now, a finding of these ids.
+pub(crate) fn accepted(exceptions: &[Exception], ids: &[String], malicious: bool) -> bool {
+    let now = crate::retention::now();
+    exceptions.iter().any(|e| {
+        vulns::Exception::new(&e.id, &e.until).is_ok_and(|e| e.accepts(ids, malicious, now))
+    })
 }
 
 /// Whether `text` matches `pattern`, where `*` stands for any characters (none too).
@@ -312,6 +369,10 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
                 .map(|v| Value::from(v.trim().to_owned())),
         ),
         ("offline_jobs", set.offline_jobs.map(Value::from)),
+        (
+            "exceptions",
+            set.exceptions.map(|list| serde_json::json!(list)),
+        ),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -345,6 +406,9 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
         let mut inner = server.inner.lock().await;
         inner.comply(&rules);
         inner.offline_jobs = rules.offline_jobs.clone();
+        inner.refusing = rules.refusing();
+        crate::notify::notify(&server, &inner);
+        server.waits.look();
     }
     let changed = named
         .iter()
@@ -354,7 +418,15 @@ pub(crate) async fn set(State(server): State<Shared>, Json(set): Json<SetPolicie
             Value::Array(ids) => format!(
                 "{name}={}",
                 ids.iter()
-                    .filter_map(Value::as_str)
+                    .filter_map(|v| match (v.as_str(), v["id"].as_str()) {
+                        (Some(id), _) => Some(id.to_owned()),
+                        (_, Some(id)) => Some(format!(
+                            "{id} until {} ({})",
+                            v["until"].as_str().unwrap_or_default(),
+                            v["reason"].as_str().unwrap_or_default()
+                        )),
+                        _ => None,
+                    })
                     .collect::<Vec<_>>()
                     .join(",")
             ),

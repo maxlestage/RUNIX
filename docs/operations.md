@@ -24,11 +24,12 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   encrypted under a key derived from it; a new key only means their jobs start without
   them). And the key the releases are signed with,
   `signing.key` (or `RUNIX_SIGNING_KEY`), created on the first start too: a new key
-  makes new signatures, and the old releases then check only with the old public key.
-  And `folders.json`: the archives of the folders jobs keep (`cache: { directories }`),
-  shared between the machines, the three newest of each job and branch; their pieces,
-  and the list of them for each, are in the store with the artifacts, and are not
-  collected while an archive has them.
+  makes new signatures, and the public key it had stays in `signing-keys.pub`, so that
+  what it signed still holds ([a key changed or stolen](provenance.md#when-the-key-changes-or-is-stolen)).
+  And `folders.json`: the archives of the folders jobs keep (`cache: cargo`, or
+  `cache: { directories }`), shared between the machines, the three newest of each job
+  and branch; their pieces, and the list of them for each, are in the store with the
+  artifacts, and are not collected while an archive has them.
 - **Retention of the folders kept**: an archive of folders no job asked for or kept for
   `--cache-retention` (30 days by default; `never` keeps them) is forgotten. With
   `--cache-quota 5GB`, the archives of a repository take at most that much (a piece
@@ -48,7 +49,9 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   that nothing was written to for an hour (the server was killed as they came).
 - **Agents** are lost after `--offline-after` seconds without a request (30 by default);
   their jobs go back to the queue when their `retry` allows it (`runner_lost`), or fail.
-  An agent that stops as asked (its jobs done) says so: from then on no job is kept for it.
+  Stopping an agent (`runix agent stop`, its machine shut down, Ctrl-C) ends it in the
+  middle of its jobs, and it tells the server nothing: they are given back so too. To lose
+  none, `runix agent pause` it first, and stop it once `runix agent list` says it runs none.
 - **Orphan jobs**: each heartbeat lists the jobs the agent runs, and those that ended
   whose result the server does not have yet. A job given to an agent that three
   heartbeats in a row leave out (it restarted, or lost it, while it still answers) is an
@@ -71,7 +74,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   dropped at once; the log of the agent says each of these. A result names up to some
   hundred thousand files (128 MB of names).
 - **An agent out of touch** (its network cut, its machine asleep) for longer than
-  `--offline-after`: the server gives its jobs back, and those with `retry: { on:
+  `--offline-after`: the server sees it by itself, whether or not anybody asks it for
+  anything, and tells the channels that asked for it; it gives its jobs back, and those with `retry: { on:
   [runner_lost] }` run again elsewhere. Back in touch, the agent learns that they are no
   longer expected of it and stops them (`the server gave it to another agent, or forgot
   it: stopping it here`); given one of them again, it ends its first attempt before it
@@ -159,7 +163,7 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   organisation without a quota of its own (repeatable). Beyond it, its ready jobs wait
   and say why (`the quota of the organisation acme: 4 jobs at once, 4 running`), and go
   as soon as one of its jobs ends; the jobs of the other organisations are not held by
-  it. `runix org list` (`GET /api/v1/organisations`) says each organisation, its
+  it. A simulated job uses no machine: it takes no place in a quota. `runix org list` (`GET /api/v1/organisations`) says each organisation, its
   projects, its pipelines, its jobs running, those held by its quota, and its quota.
   `runix org quota acme 6` (`PUT /api/v1/organisations/acme/quota`, admin) changes it
   while the server runs, `runix org quota '*' 8` that of every other organisation, and
@@ -269,7 +273,8 @@ secrets are never on its command line: `RUNIX_TOKEN` and, when they are set wher
 installed, `RUNIX_DATABASE_URL`, `RUNIX_WEBHOOK_SECRET`, `RUNIX_FORGE_TOKEN`,
 `RUNIX_SECRETS_KEY`, `RUNIX_SIGNING_KEY`, `RUNIX_ASSISTANT_KEY`, `VAULT_ADDR` and
 `VAULT_TOKEN` (a HashiCorp Vault the secrets set with `--from-vault` are read from, and those set with `--dynamic-from-vault` issued by; its token may read those paths and revoke leases, `sys/leases/revoke`) go in `~/.config/runix/server.env` (Linux)
-or in the property list (macOS), readable by its owner only; `--database`, `--token`
+or in the property list (macOS), readable by its owner only, with the proxies and
+the authorities of the shell, as for an agent; `--database`, `--token`
 and the like are refused after `--`. `runix server start` starts the service installed
 (`systemctl start`, or `launchctl bootstrap`), `runix server stop` stops it, still
 installed (`systemctl stop`, or `launchctl bootout`). `runix server status` says it is
@@ -389,8 +394,16 @@ folder.
 
 Each one is a full copy, keys included: the folder is made readable by its owner only,
 and a backup that would fill its disk is not begun. Put it on another disk, or copy it
-elsewhere: on the disk of the server, it goes with it. The files kept in a bucket
-(`--bucket`) and no longer in `--data` are not in it. When a backup fails, the log of the
+elsewhere: on the disk of the server, it goes with it. With `--bucket`, `--data` is only
+the cache of the buckets: a file it lacks, or has damaged, is taken for the backup from
+the bucket or from a replica of it, so a backup may hold much more than `--data`, and its
+disk needs the room. A file listed there that no copy can give is left out, and the log
+of the server names it, as it names a bucket that did not answer: what only that one has
+is not in the backup. A package of the registries is taken as the bucket has it: what
+it must be is in the database, and it is checked when it is served. `runix backup` and
+`runix server upgrade` do the same when they are given the `--bucket` and the
+`--bucket-replica` of the server, with their keys in the same variables; without them,
+only what `--data` holds is in the backup. When a backup fails, the log of the
 server says why, `GET /api/v1/alerts` (and `runix status`) raises `backup-failed`, and
 it is tried again within 15 minutes; the alert goes with the next one that succeeds.
 Whatever the reason, `backup-late` is raised when the newest backup is older than
@@ -415,6 +428,12 @@ new version. If a migration fails, the backup restores the database as it was
 (`runix restore`, with the version that made it). A server started on an older database
 applies the missing migrations itself; the upgrade does it beforehand, after a backup.
 
+The role `runner` is unknown to a RUNIX that came before it: that one does not start on a
+database with a token, an invitation or a team of this role. Going back to it takes the
+backup made before the upgrade. Its agents and the new ones work with either server: an
+older server makes a new agent of a machine that registers again, as it always did, and
+refuses the code of an invitation given to register one.
+
 ## Agents
 
 ```sh
@@ -429,13 +448,15 @@ registers: the scheduler only gives it the jobs it can run, and says why a job w
 projects, `acme` for `acme/api`): it takes their jobs only, and keeps that over a restart
 of the server. The other agents are shared: they take every job, and the jobs of other
 organisations are placed among them alone; one no shared machine can take waits and says
-which are reserved (`acme-box: reserved to acme`). `--projects acme/api` reserves it to
+how many are reserved (`1 machine is reserved to others`), never which nor to whom.
+`--projects acme/api` reserves it to
 projects (the path of their repository, `acme/api` for
 `https://github.com/acme/api.git`), or to groups of projects (`acme/mobile/*`: every
 project under `acme/mobile/`, however deep, not `acme/mobile` itself nor
 `acme/mobile-web/app`), as well, or instead: with both, it takes the jobs of
-the organisations and of the projects named, and those of no other
-(`api-box: reserved to tools, acme/api`); kept over a restart too. `GET /api/v1/agents`
+the organisations and of the projects named, and those of no other; kept over a restart too. A project is named by its
+path alone, not by its forge: a machine reserved to `acme` also takes the jobs of
+`https://gitlab.com/acme/…`, on a server that runs those too. `GET /api/v1/agents`
 (`organisations`, `projects`) and the web interface say what each agent is reserved to.
 
 `--tags gpu,eu-west` (on `agent run`, `register` and `install`) gives it tags: what no
@@ -445,7 +466,7 @@ names tags is only given to a machine that has them all; the others say why it i
 theirs (`linux-01: no tag gpu (it has none)`), and `runix pipeline inspect --here` says
 it of this machine. A machine with tags still takes the jobs that name none.
 `runix agent list` and `GET /api/v1/agents` (`tags`) say the tags of each agent; when
-they change, the agent registers again.
+they change, the agent registers again, as the agent it is.
 
 `--job-cpus 2 --job-memory 4GB --job-disk 20GB` (same commands) say the most a job gets
 of the machine: one that names no limit has these, whatever its workflow leaves out, and
@@ -457,17 +478,55 @@ Without these options, a job that limits nothing may use all the machine has: se
 where the workflows are not all yours. They leave its processes as they are: 16,384 at
 once for a job on the machine that sets no `resources` itself.
 
+An agent with a free place has one request open on the server, which answers it as soon as
+there is a job for the agent, or after 20 seconds without one, and it asks again: a job
+does not wait for an agent that is idle. That is one more connection an agent on the
+server (count two, with that of its heartbeats, against its limit of open files,
+`LimitNOFILE` in a unit of systemd). A proxy in front of the server must let a request say
+nothing for that long; when one cuts two in a row sooner, the agent says so and its
+requests wait half as long as they could for an hour. An agent or a server older than this
+asks, or is asked, every second.
+
+An agent starts a job once the server knows that it has it: one whose network is lost just
+as it is given a job does not run it beside another agent. The lines of a job that prints
+faster than they are sent keep neither the other jobs of the agent nor its cancellation
+waiting; above 500,000 lines not sent yet (a server away for long, a command that prints
+without end), the job is slowed rather than its lines filling the memory of the machine.
+
+`--capacity` is the most jobs an agent runs at once. Within it, a job that asks for
+`resources` is given only what is free: what each running job asked for is held until it
+ends (or the limit of `--job-cpus`, `--job-memory` and `--job-disk` when it asked for
+nothing, and that limit again for each of its services), and a job that asks for more
+than the rest waits, saying for what (`linux-01: 2 of 8 CPUs free, the job asks for 4`).
+Give a machine as many places as it can run small jobs: the large ones count for what they
+are. A machine that runs nothing always has room for a job it can run. A job that asks for
+nothing, where there is no `--job-` limit, holds nothing but its place: such jobs share
+all the machine has. GPUs are counted, not chosen: Docker gives a container as many as it
+asks for, not always others than those of another job. A job that has waited five minutes
+for room is not left behind smaller ones for ever: the machine that can run it and has the
+fewest jobs takes none that comes after it (of the same priority or a lower one) until it
+has room, those saying why they wait (`linux-01: left to empty itself for pipeline 12,
+which waited longer for room`). They wait for room as well: after five minutes, each goes
+before those that began to wait after it. Every place taken, or the quota of its
+organisation reached for a while, does not start a wait again; a server that starts again
+does. What is held is worked out from the jobs that run, so a restart or another
+node changes nothing of it. `runix agent list` says it (`2/4 running · 4 of 8 CPUs, 8 GB of
+16 GB reserved`), as do the web interface, `GET /api/v1/agents` (`reserved`) and `/metrics`
+(`runix_agent_resource`).
+
 The agent says the limits in force as it starts (`a job gets 2 CPUs, 4GB of memory at
 most`). Those given to `runix agent register` are kept with its identity (`agent.json`):
 `runix agent run`, resumed without a token, holds its jobs to each of them its own command
-line leaves out, and says so (`as this machine was registered`). With a token, only those
+line leaves out, and says so (`as this machine was registered`); its name and `--capacity`
+are kept the same way. With a token, only those
 of its command line count: one left out is lifted, for the next times too. When they
 change, the agent registers again, as for its tags.
 
 A token with the `runners` permission (owner, admin, runner-admin) manages them:
-`runix agent list` says each agent, online or not, paused, reserved, its jobs, and what
-its machine uses (memory, load, the disk it works on: measured by the agent and sent
-with each heartbeat);
+`runix agent list` says each agent, online or for how long it is not, paused, reserved, its
+jobs, what they hold of its machine, and what that machine uses (memory, load, the disk it
+works on: measured by the agent and sent with each heartbeat; in a container, the memory
+is what the container is given);
 `runix agent show mac-mini` (`GET /api/v1/agents/{agent}`) gives its history: the jobs
 it ran, the newest first (the last 100: pipeline, job, how it ended, how long it ran,
 the attempt), and what they add up to (`2 job(s): 1 passed, 1 failed, 0 other, 0
@@ -477,7 +536,58 @@ and lets it finish those it runs, the jobs waiting saying so (`mac-mini: paused`
 `runix agent resume mac-mini`; `runix agent revoke agent-3` refuses it from then on (it
 is told `the agent … is revoked`, and stops, instead of registering again), and the jobs
 it ran go back to the queue, whatever their retry. Paused and revoked stay so over a
-restart of the server, and the audit trail keeps each of these actions.
+restart of the server, and the audit trail keeps each of these actions: who did it, and to
+which agent.
+
+#### What a machine becomes while its agent runs
+
+- **Its tools.** The agent looks at Docker again every 30 seconds at most (as often as
+  `--offline-after` when that is shorter), and at all its tools every 10 minutes, between
+  two jobs. What changed goes to the server with the next heartbeat, and is in the log of
+  the agent (`docker: gone: Docker does not answer here`): the jobs in a container then go
+  to other machines, or wait and say so, and come back with Docker. A tool is said to be
+  gone at its second miss in a row. `runix agent show` lists the tools. The tags, the
+  reservations and the system of a machine are only taken from its registration.
+- **Its disk.** A machine with less than 500 MB free on the disk of its working folder
+  takes no new job, and the jobs waiting say so (`mac-mini: its disk is nearly full (80 MB
+  free of 50 GB)`), until there is room.
+- **Its clock.** One wrong by more than 30 seconds is said (`runix agent list`, the page of
+  the agent, the alert `agent-clock-wrong`), never refused; the lines of the log of the
+  agent are then dated by the clock of the server.
+- **A server that starts again** finds each machine as it left it: one that was offline
+  stays so until it is heard from, and one that was online goes on with the same period.
+
+#### Machines set from the server
+
+```sh
+runix agent set mac-mini --tags gpu,eu-west --capacity 1 --server http://127.0.0.1:7878
+runix agent group set macs --organisations acme --server http://127.0.0.1:7878
+runix agent set mac-mini --group macs --server http://127.0.0.1:7878
+runix agent group pause macs --server http://127.0.0.1:7878
+runix agent group list --server http://127.0.0.1:7878
+runix agent set mac-mini --reset tags,group --server http://127.0.0.1:7878
+```
+
+The same tokens change, from the server and without a shell on the machine, the tags of
+an agent, the organisations and projects it is reserved to, its group and how many jobs it
+runs at once (`PUT /api/v1/agents/{agent}`). It holds at once, for the jobs that wait too,
+whatever the version of the agent; a job already running ends where it is. The server
+keeps it apart from what the machine registered: an agent that registers again, its
+machine or its command line changed, keeps it, as does a server that restarts (PostgreSQL),
+and `--reset` gives a setting back to what the machine registered last. The capacity is
+only lowered from here: more jobs at once than its machine offers is refused, and is
+changed on the machine.
+
+A runner group is a name for machines reserved and paused together; a machine is in one at
+most. The machines of `macs`, reserved to acme, take the jobs of acme only. A machine
+reserved by itself too takes only the jobs both accept: a group never opens a machine that
+its owner reserved. Its name is also a pool: `machine: { os: macos, pool: macs }` in a
+workflow asks for one of its machines (so a group cannot have the name of a [pool the
+agents detect](workflow.md#architectures-and-pools)). Paused, its machines finish what they
+run and take no new job, the jobs waiting saying so (`mac-mini: its group macs is paused`);
+resumed, they take jobs again, but those paused by themselves. A group is removed once no
+machine is in it. The audit trail keeps who changed which machine and which group, and the
+log of each agent what changed.
 
 ```sh
 runix server --runner-capabilities docker,git --min-agent-version 0.2.0
@@ -549,9 +659,20 @@ files take): beyond it, what the job runs is stopped (`sandbox: stopped for lack
 disk …`); what it writes elsewhere is not counted. What the system does not
 allow is said in the log.
 
-Between the compatible machines that have room, a job with `cache` goes first to a
-machine that holds its cache: an agent keeps the cache of each repository from one job
-to the next (in `cache/` of its work folder, out of the fresh clone of each job), and
+Between the compatible machines that have room, those under strain come last: a load over
+one minute of at least twice their CPUs, or less memory available than the job asks for,
+as their agent measured them with its last heartbeat (a measure older than
+`--offline-after` says nothing; there is no load on Windows). It only orders them: when all
+are under strain, or none says, the rest decides alone, and an idle machine is never
+refused a job for it. A machine that already runs a job is refused one that asks for more
+memory than it has available (`linux-01: 2 GB of memory available now, the job asks for
+8 GB`). In a container, the load is that of the whole machine of the container. The log of
+the job says when it decided: `placed on mac-b, the least loaded: load 0.4 on 8 CPUs (mac-a
+holds its cache, but is at load 30.1 on 8 CPUs)`.
+
+Then, a job with `cache` goes first to a machine that holds its cache: an agent keeps
+the cache of each repository from one job to the next (in `cache/` of its work folder,
+out of the fresh clone of each job), and
 the server remembers, for 30 days, which machine kept the result of a job; the result
 is reused there when the steps and the inputs did not change (`reused from #N`). A
 result that had artifacts is not reused by an agent, as they were in the clone. The
@@ -567,7 +688,8 @@ machine, or what invalidated it), which `runix cache` reports over a period. The
 a job goes to the machine where it passed the fastest: the server keeps the last 5
 times of each job (repository, pipeline, job) on each machine, in the database, and
 takes their median. It never waits for such a machine while it is busy; a job no
-machine has run yet goes to the least loaded one. The log of the job says why:
+machine has run yet goes to the one that runs the fewest jobs for its capacity. The log
+of the job says why:
 `placed on mac-mini, which holds its cache: its result may be reused`, or `placed on
 mac-mini, where it passed in 42.0 s (the median of its last runs; timed on 2
 machines)`.
@@ -685,15 +807,110 @@ system in `/etc/systemd/system`), on a Mac a LaunchAgent of launchd
 `~/Library/Logs/runix-agent.log`), in the session of the user, where Xcode and the
 simulators are. The service runs this `runix` with the options given, and the `PATH` of
 the shell it was installed from (and its `RUNIX_PLUGIN_PATH` and
-`RUNIX_INTERNAL_NETWORKS`), so it finds the same tools and plugins. The token is never on its
+`RUNIX_INTERNAL_NETWORKS`), so it finds the same tools and plugins. What that shell has of
+the network goes with it too: its proxies (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
+`NO_PROXY`, in capitals or not), `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` and `RUNIX_TLS_KEY`, and
+the authorities its tools trust (`SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `CURL_CA_BUNDLE`…);
+installed again, it has those of the shell then. The command says which it kept, never
+what they hold, and refuses a TLS file it cannot read. Its working folder,
+where its identity is, is `--work`, or one that lasts: `~/.local/state/runix/agent` on
+Linux (`$XDG_STATE_HOME/runix/agent` when that is set), `/var/lib/runix-agent` with
+`--system`, `~/.runix/agent` on a Mac, readable by its owner only; an identity left by this
+user in the folder an agent has when it is given none (`runix-agent` in the temporary
+folder) is moved there. Its name is written too, `--name` or the one the machine has then,
+as that of a Mac may change with its network.
+
+A machine registered already (`runix agent register`) is installed without any token, and
+none is kept with its service; with the code of an invitation (see [Roles and
+tokens](#roles-and-tokens)), it is registered as it is installed, and neither is one kept.
+Otherwise the token it is given is kept, never on its
 command line: in `~/.config/runix/agent.env` (Linux) or in the property list (macOS),
-readable by its owner only. Without `--start`, it says how to start it (`systemctl
---user enable --now runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
+readable by its owner only. With it, the machine registers again by itself when it changes,
+or when a server without a database started again and forgot its agents; without it, it
+stays as it was registered (another name, capacity, tag or reservation given then reaches
+its server only with a token or a code: the command says so), and such a server refuses it
+until it registers again. Without `--start`, it says how to start it (`systemctl
+--user enable` then `restart` of `runix-agent.service`, `launchctl bootstrap gui/UID …`); a user
 service of Linux runs when the user is logged in, or always after `loginctl
 enable-linger`. `runix agent start` and `runix agent stop` start and stop the service
 installed (`systemctl start`/`stop`, or `launchctl bootstrap`/`bootout`), which stays
 installed and starts again with its machine; what its manager refuses is said, and the
-command fails. `runix agent uninstall` stops it and removes its files.
+command fails. `runix agent uninstall` stops it and removes its files; its working folder
+stays, with its identity: installed again, it is the same agent.
+
+### Your own Mac
+
+A Mac of yours becomes a machine of the server in two commands. On any machine, with a token
+that may invite (owner, admin), a code for one machine:
+
+```sh
+runix invite create --role runner --expires 1h --server https://ci.example.org
+```
+
+Then on the Mac, with that code, in a terminal opened from its screen:
+
+```sh
+RUNIX_TOKEN=rnxi_… runix agent install --server https://ci.example.org --name mac-mini --start
+runix agent status
+```
+
+It is listed (`runix agent list`) and takes the jobs whose `runner` is `macos`; with Xcode, the
+pool `mac-native` too. No token is left on it: only its own credential, in `~/.runix/agent`.
+
+- **It stays the same agent**: after a restart, an update of macOS or of Xcode, another
+  name or capacity (installed again), it is the one it was, with its history, paused if it
+  was. Revoked, it stays out.
+- **Its user is logged in**: a LaunchAgent runs in the session of its user, where Xcode, the
+  simulators and the keychain are, and only while that session is open. For a Mac that
+  starts alone, have its user logged in automatically (System Settings, Users & Groups; not
+  offered while FileVault is on). Through SSH, `runix agent install --start` and `runix agent
+  start` work while that user is logged in at the screen; otherwise launchd refuses, and the
+  command says so.
+- **Its sleep**: while its jobs run, the agent holds the Mac awake (`caffeinate -i`, which
+  ends with them). It does not keep a laptop whose lid is closed from sleeping, nor wake up
+  a Mac that sleeps: without a job, it sleeps as its settings say, its agent is offline, and
+  the jobs wait for it. One that serves others is set never to sleep (`sudo pmset -a sleep
+  0`).
+- **Its architecture**: `arm64` on Apple silicon, `x86_64` on Intel (`runix agent list`). A
+  job that needs one says so: `machine: { architecture: arm64 }`.
+- **Its Xcode** is the one selected on it (`xcode-select -p`). Open it once after each
+  update, or run `sudo xcodebuild -runFirstLaunch`: until its licence is accepted, it
+  builds nothing.
+- **Its jobs run as its user**: they read what that user reads. Give the agent a user of its
+  own on a Mac that is also yours, and reserve it (`--projects acme/app`).
+
+### Behind a firewall
+
+An agent only opens connections, to the address of its server (`--server`): it listens on
+no port, and nothing has to be opened towards its machine. Its jobs open those their
+workflow needs: the repository, the registries.
+
+Where the way out is a proxy, the agent takes the first set of `ALL_PROXY`, `HTTPS_PROXY`
+and `HTTP_PROXY` (or in small letters), for `http://` and `https://` addresses alike:
+
+```sh
+export HTTPS_PROXY=http://proxy.example.org:3128
+export NO_PROXY=localhost,127.0.0.1,.internal.example.org
+RUNIX_TOKEN=rnxi_… runix agent install --server https://ci.example.org --start
+```
+
+- `http://` and `https://` proxies (with `USER:PASSWORD@` when they ask for it) and SOCKS
+  ones (`socks4://`, `socks5://`, and `socks4a://` or `socks5h://`, where the proxy resolves
+  the names: for a machine that resolves none of outside). The proxy must let `CONNECT`
+  through to the port of the server.
+- `NO_PROXY` holds what is reached without it: names (`git.example.org`), what is under a
+  name (`.example.org` or `*.example.org`), or `*` for everything; separated by commas,
+  without spaces. A network (`10.0.0.0/8`) is not understood there by the agent: write the
+  addresses.
+- The service keeps these variables as they are in the shell it is installed from:
+  changed, install it again.
+- A proxy that reads what goes through it presents certificates of its own: name its
+  authority with `RUNIX_TLS_CA` (PEM), for the agent and every `runix` command, and with
+  `SSL_CERT_FILE` or `GIT_SSL_CAINFO` for the tools of the jobs. Mutual TLS (`--agent-ca`)
+  does not go through such a proxy, nor through one that ends TLS in front of the server:
+  the certificate of the agent must reach `runix server` itself.
+- An `http://` address that is not of the machine itself is warned about: the credential of
+  the agent, the secrets and the results of its jobs would go in the clear.
 
 ## A cluster of nodes
 
@@ -714,7 +931,8 @@ stopped, three seconds at most. One node serves at a time (active/passive). Ever
 answers `GET /api/v1/nodes` (who leads, who is there): a `viewer` token is enough to
 watch them. The nodes share their
 `--data` folder (the artifacts, the files of the registries and the keys), or only the
-keys when those files are kept in a bucket.
+keys when those files are kept in a bucket; every node is given the same `--bucket` and
+the same `--bucket-replica`, in the same order, with their keys.
 
 ## Object storage
 
@@ -732,26 +950,101 @@ keys may use it, and does not start otherwise. A file is in the bucket before th
 says it received it; when it cannot be sent there, it is not kept at all, and the agent
 sends it again. `--data/artifacts` is then a cache: a file missing there, or damaged, is
 fetched again from the bucket and checked against its SHA-256 on the way; a copy damaged
-in the bucket is refused, never served. An agent does not send a file the bucket already
-has, whichever node received it. The collection of files nothing references deletes them
+in the bucket is never served, and a sound one takes its place when there is one (below).
+An agent does not send a file the bucket already has, whichever node received it. The collection of files nothing references deletes them
 from the bucket too, and `GET /api/v1/health` says whether the bucket answers.
 
-`runix artifacts check` (an admin) reconciles the store with the database the other way:
-each file the pipelines, the releases and the kept folders reference is read again and
-checked against its SHA-256 (a copy lost or damaged in the folder is fetched again from
-the bucket, when there is one). Those still missing or damaged are named with what uses
-them (`#12 build/dist: bin/app`, `release 1.0.0: dist/app`), and it fails; it also says
-how many files nothing references, which the next collection deletes. `--json` for a
-tool. It reads the whole store, so it takes as long as that takes: the command waits for
-the answer, and the server does it once at a time (a second one is refused with 409
-meanwhile; it goes on when who asked for it is gone).
+### Replicas
+
+```sh
+export RUNIX_BUCKET_ACCESS_KEY=… RUNIX_BUCKET_SECRET_KEY=…
+export RUNIX_BUCKET_REPLICA_1_ACCESS_KEY=… RUNIX_BUCKET_REPLICA_1_SECRET_KEY=…
+runix server --bucket https://s3.eu-west-3.amazonaws.com/runix-artifacts --bucket-region eu-west-3 --bucket-replica https://s3.example.org/runix-artifacts --bucket-replica-region us-east-1
+```
+
+One bucket is one place to lose. `--bucket-replica` (repeatable) names another one, best
+in another store, that gets a copy of every file: the artifacts, the deliverables, the
+files of the registries, the pieces of the folders the jobs keep and their lists. Each
+has its own keys, numbered in the order of the options
+(`RUNIX_BUCKET_REPLICA_1_ACCESS_KEY` and `RUNIX_BUCKET_REPLICA_1_SECRET_KEY`, then
+`RUNIX_BUCKET_REPLICA_2_…`), and its region: `--bucket-replica-region`, once for all of
+them or once for each, `us-east-1` by default. The server, its metrics and its commands
+call the places `folder`, `bucket`, `replica-1`, `replica-2`…
+
+- **Receiving.** A file is received once the bucket has it; the replicas are sent it
+  right after. While the bucket does not answer, a file is received once a replica has
+  it. When no place takes it, it is refused, as without a replica. A file received an
+  instant before the bucket is lost for good may be in no replica yet: it is still in
+  `--data`.
+- **Reading.** From `--data`, else from the bucket, else from a replica: whichever has a
+  copy whose digest is right. A place that did not answer the last time is asked last,
+  until it answers again. One that hangs is given fifteen seconds to begin its answer
+  (a minute or more to take a file): whoever needs it waits that long, once, and nobody
+  else; the packages are published one at a time, so those wait together.
+- **Catching up.** A place that did not answer is tried again after a second, then less
+  often, every thirty seconds at least. Once it answers, the server lists what each place
+  holds, compares it with what it uses, and sends each one what it lacks: from `--data`,
+  or from another place. The files a place refuses are tried again and hold no other
+  back; `GET /api/v1/health` says why. It does the same when it starts, and every ten
+  minutes. Nothing
+  depends on what was noted before: a server killed while a replica is behind, or another
+  node that takes the lead, sends it the same files. This holds for the bucket as for the
+  replicas, and for a new replica, empty, given to a server that has files already.
+- **Deleting.** From every place. Only what the server uses is ever sent, so a file
+  deleted while a replica was down does not come back from it: the next collection deletes
+  it there once the replica answers. The collection waits for the bucket (what it holds is
+  not known otherwise), not for the replicas.
+- **Starting.** The server does not start when one of the places says it has no such
+  bucket or refuses the keys, nor when none answers. When only some do not answer, it
+  says so and starts.
+
+A copy damaged or missing in any place is put back from a sound one, checked against its
+digest as it is sent: a damaged copy never replaces another. This happens when the file
+is read and the copies asked before are not sound, with `runix artifacts check --repair`,
+and in the background (below). A copy its place can no longer read is damaged too: a
+store whose disk damaged an object answers that it failed, or stops in the middle, rather
+than give another content (RustFS says 503). While no other copy is sound, it is asked
+twice more, over five seconds, before it is taken for lost.
+
+### Checking and repairing
+
+`runix artifacts check` (an admin) reconciles the store with the database: each file the
+pipelines, the releases, the registries and the kept folders reference is read again in
+every place and checked against its digest. Those that have no sound copy left are named
+with what uses them (`#12 build/dist: bin/app`, `release 1.0.0: dist/app`, `generic
+tools@1.0.0/tool.bin`); a copy missing or damaged of a file that has a sound one is named
+with its place, as is a place that does not answer; and it fails. A file `--data` merely
+lacks, when there is a bucket, is no problem: it is a cache. It also says how many files
+nothing references, which the next collection deletes. `--json` for a tool. It reads the
+whole store, so it takes as long as that takes: the command waits for the answer, and the
+server does it once at a time (a second one is refused with 409 meanwhile; it goes on when
+who asked for it is gone).
+
+`runix artifacts check --repair` puts back each of those copies from a sound one, says
+which, and fails only for what is left: the files no copy can give back, a place that does
+not answer. The folders the jobs keep can be made again: when no copy of one of their
+files is sound, the archives that need it are forgotten, its damaged copies deleted, and
+the next job sends it again (the job that finds out does its work and sends it itself).
+
+The server does the same by itself, slowly, so that a damaged copy is found while a sound
+one is left: every `--store-check-every` (30 days by default, `0` for never), it reads
+every copy of every file, `--store-check-rate` bytes a second at most (`10MB` by default;
+a small file counts for 64 kB), and repairs what it can. Its log says each copy it put
+back. The copies in a place that does not answer then are left for the next time. It goes
+on where it was after a restart (`store-check.json` in `--data`). At 10 MB a
+second, 30 days are enough for 25 TB, copies counted: raise the rate beyond. Reading a
+bucket may be billed by its provider.
+
+A file in use that has no sound copy left raises the alert `files-lost`, which names it
+and what uses it, until a sound copy is found again (put back by hand in `--data`, or in a
+replica that comes back: it is looked for every ten minutes) or nothing uses it any more.
 
 The packages of those registries are kept as `registry/cargo/NAME/VERSION.crate`,
 `registry/npm/NAME/FILE.tgz`, `registry/pypi/FILE` and `registry/rubygems/FILE.gem`: a
 package missing from `--data/registry`, or that no longer has there the digest recorded
 when it was published (the checksum of the Cargo index, the npm integrity, the SHA-256 of
-a Python file or a gem), is fetched again from the bucket, and refused when the copy of
-the bucket does not have it either. The files of the Maven and generic registries
+a Python file or a gem), is fetched again from the bucket or a replica of it, and refused
+when no copy there has it either. The files of the Maven and generic registries
 (`registry/maven/PATH`, `registry/generic/PACKAGE/VERSION/FILE`), served as a stream,
 are checked against their SHA-256 the first time they are served and whenever their size
 or time of change differ, fetched from the bucket when `--data/registry` lacks them or
@@ -764,6 +1057,19 @@ uploads under way stay on the node that receives them.
 `head`, `get`, `put`, `delete`, `list`) and result (`ok`, `missing` when the object is not
 there, `error`), in `runix_object_storage_requests_total`, and the bytes sent to it and
 received from it in `runix_object_storage_bytes_total{direction="sent"|"received"}`.
+`runix_object_storage_up` says whether it answered the last time, and
+`runix_object_storage_files_behind` how many files it is known to lack. With a replica,
+each of these series says its place (`place="bucket"`, `place="replica-1"`).
+`runix_store_copies_checked_total` and `runix_store_copies_repaired_total` count, by
+place, the copies read and those put back since the server started; `runix_store_files_lost`
+the files in use that have no sound copy left; `runix_store_check_files`,
+`runix_store_check_running` and `runix_store_check_completed_timestamp_seconds` say where
+the background check is, and when it last read everything.
+
+`GET /api/v1/health` has a check for each: `object storage`, `object storage replica 1`…,
+with how many files it is behind; a replica down makes the health `degraded` (503) and
+raises the alert `object-storage-replica-1-unhealthy`, a `warning`, as the server goes on
+without it; for the bucket, `object-storage-unhealthy` is `critical`.
 
 ## Observability
 
@@ -773,7 +1079,10 @@ runix status --server http://127.0.0.1:7878
 
 - `GET /metrics` (with a token), in the Prometheus text format: the HTTP requests by
   route, method and status with a histogram of their durations; the agents online and
-  offline, real and simulated, their running jobs and capacity; the jobs by state, the
+  offline, real and simulated, their running jobs and capacity, what the machine of each
+  has and what its running jobs hold of it (`runix_agent_resource`, by `resource`: `cpus`,
+  `memory`, `disk`, `gpus`, and `kind`: `total` as it registered, but for the disk, and
+  `reserved`); the jobs by state, the
   pipelines by outcome; how long the jobs ran on their machine, by result and real or
   simulated (`runix_job_duration_seconds`), and the pipelines took, from the queueing
   of their first job to the end of their last, by outcome
@@ -787,8 +1096,10 @@ runix status --server http://127.0.0.1:7878
   (`runix_registry_entries`: cargo, maven, npm, oci, pypi, rubygems, generic); the
   deliveries of the forges by forge and answer (`runix_webhook_deliveries_total`); with
   `--bucket`, the requests to the bucket by operation and result and the bytes exchanged
-  with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`); the
-  jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
+  with it (`runix_object_storage_requests_total`, `runix_object_storage_bytes_total`), by
+  place with its replicas; the copies of the files checked, repaired and lost (see
+  [Object storage](#object-storage)); the
+  real jobs running and the quota of each organisation (`runix_organisation_running_jobs`,
   `runix_organisation_quota`); the agents paused; what the server process uses (the
   standard `process_cpu_seconds_total`, `process_resident_memory_bytes`,
   `process_virtual_memory_bytes`, `process_start_time_seconds`, and on Linux
@@ -806,9 +1117,11 @@ runix status --server http://127.0.0.1:7878
   the cache (what it reused and missed, the results shared), the registries (what each
   holds), the webhooks (enabled or not, the last delivery and its answer; down when the
   server could not handle it); 503 when a service is down.
-- `GET /api/v1/alerts`: a service down, the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
+- `GET /api/v1/alerts`: a service down, a file in use with no sound copy left (`files-lost`), the last automatic backup failed or too old, jobs waiting with no agent online, jobs no
   online machine can run, the disk of an agent online nearly full (`agent-disk-full`:
-  below 1 % or 100 MB free), most of the last pipelines failed, faults in force.
+  below 1 % or 500 MB free), its clock wrong (`agent-clock-wrong`), most of the last pipelines failed, faults in force.
+  What the server finds wrong all along, and the rules of one's own: see
+  [Alerts](#alerts).
 - `runix status` shows both, and exits with 1 when a service is down or an alert is
   critical.
 - **Logs**: the server writes its log on the standard error, as text or, with
@@ -824,7 +1137,10 @@ runix status --server http://127.0.0.1:7878
   (`info,runix::http=warn`). The server also keeps its last 1000 events, as they
   were kept: `runix server logs` (`--level warning`, `--timestamps`, `--json`), the
   page of the server linked from the home page, or `GET /api/v1/system/log`, for an
-  admin, with no access to the machine.
+  admin, with no access to the machine. `--log-file server.log` writes it in a file
+  instead of the standard error: once it holds `--log-rotate` (100 MB) it becomes
+  `server.log.1`, the one before `server.log.2`…, and beyond `--log-keep` (9) the oldest
+  is deleted. An event is never cut between two files.
 - **Traces**: with `--otlp-endpoint http://collector:4318` (or the standard
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`), each pipeline
   that ends is sent to an OpenTelemetry collector over OTLP/HTTP (JSON): one trace, its
@@ -837,6 +1153,57 @@ runix status --server http://127.0.0.1:7878
 runix server --otlp-endpoint http://localhost:4318
 ```
 
+### Alerts
+
+```sh
+runix alerts --server http://127.0.0.1:7878
+runix alerts --all --server http://127.0.0.1:7878
+runix alerts --acknowledge 12 --note "adding a machine" --server http://127.0.0.1:7878
+```
+
+The server looks at what is wrong every 30 seconds, though nobody asks it anything. What
+lasts for a minute is raised: numbered, written in its log, told to the channels
+(`alert`, below), shown on the page `/alerts` and by `runix alerts`, with since when. It
+is over once it was gone for a minute, and the channels are told how long it lasted. The
+last 500 are kept, over a restart too with a database. `--acknowledge` (or the button of
+the page) says who is on it; it takes the `deploy` permission, as an incident does.
+`runix alerts` exits with 1 while one that is not over is critical.
+
+The rules built in are those of `GET /api/v1/alerts` above. `alerts:` in the file of
+`--notify` sets the times, leaves some of them out, and adds rules on anything `/metrics`
+gives:
+
+```yaml
+alerts:
+  every: 30s
+  for: 1m
+  ignore: [lab-faults]
+  rules:
+    - name: queue-slow
+      metric: runix_queue_oldest_wait_seconds
+      above: 600
+      for: 5m
+      severity: critical
+      summary: the jobs wait for more than ten minutes
+    - name: agent-memory-low
+      metric: runix_agent_memory_bytes
+      labels: { kind: available }
+      below: 1000000000
+    - name: hooks-refused
+      metric: runix_webhook_deliveries_total
+      labels: { status: "401" }
+      rises: 10
+      within: 10m
+```
+
+A rule has a metric, the labels its series must have, and one of `above`, `below`, or
+`rises` (by more than that) `within` a time. Each series is looked at on its own (an
+agent low on memory is not hidden by the others), and the alert names those that are
+wrong, with their values. `severity` is `critical`, `warning` (the default) or `info`: an
+`info` alert is kept and shown, not told to the channels. A rule on a metric the server
+does not give is an alert itself (`rule-without-metric`), so that a wrong name is not
+taken for all being well.
+
 ## Notifications
 
 `runix server --notify notify.yml` sends what matters where people already are:
@@ -844,6 +1211,7 @@ runix server --otlp-endpoint http://localhost:4318
 ```yaml
 stuck_after: 10m
 slow_after: 1h
+slower_than_usual: 3
 channels:
   - kind: slack
     url: https://hooks.slack.com/services/T000/B000/XXXX
@@ -870,7 +1238,7 @@ channels:
     digest: weekly
   - kind: webhook
     url: https://example.org/runix-events
-    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow, runner, quota, incident]
+    events: [failed, passed, cancelled, approval, deployment, security, stuck, slow, runner, quota, incident, alert]
   - kind: plugin
     plugin: pager@1
     events: [failed, stuck]
@@ -884,15 +1252,20 @@ the newest first (a token limited to some projects sees those of their pipelines
 
 Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job waits
 for one), `deployment` (a deployment succeeded or failed, rollbacks included),
-`security` (a credential found in a log or an artifact), `stuck` (a job no online
+`security` (a credential found in a log or an artifact; a package of a published release
+declared malicious or vulnerable since), `stuck` (a job no online
 machine can run, for `stuck_after`, 10 minutes by default), `slow` (a job that runs for
-`slow_after`, an hour by default), both checked even when nobody asks anything,
+`slow_after`, an hour by default, or for `slower_than_usual` times, 3 by default, what it
+usually takes and a minute more: the median of its last runs that passed, once there are
+three; 0 for never), both checked even when nobody asks anything,
 `runner` (an agent went offline, not heard from for `--offline-after`, with when it was
 last heard from and how long it had been online; or came back, with how long it was
 away; a link to its page), `quota` (a pipeline whose jobs wait for the quota of its
 organisation, told once for the pipeline with the jobs held; such a job is not
 `stuck`), `incident` (an incident of an environment: opened by a failed deployment,
-with its reason; acknowledged, then resolved, each with who and the note given); all
+with its reason; acknowledged, then resolved, each with who and the note given), `alert`
+(an [alert](#alerts) raised, acknowledged or over; not those told as `security` or
+`stuck` already); all
 but `passed`, `cancelled` and `quota` when a channel does not say. A channel with `digest: daily` (or
 `weekly`) gets instead, once a day or a week, a summary of the period: the pipelines
 that ended (passed, failed, cancelled, and which failed), the deployments, the jobs
@@ -900,7 +1273,39 @@ that wait for an approval. Each kind
 gets its format (Slack and Discord messages, a Teams Adaptive Card for a Workflows
 webhook, a Matrix message, an email over SMTP or SMTPS, a JSON document for a webhook),
 with a link to the pipeline (`--public-url`), each event once, in the order they
-happened.
+happened, whatever the other channels do. What a channel does not take because it cannot
+be reached or is down (408, 429, a 5xx, a passing refusal of the mail server) is sent
+again, after a second, then two, a minute at the most (or what its `Retry-After` says),
+for an hour; what it refuses otherwise is lost, and written in the log of the server.
+`/metrics` counts them (`runix_notifications_total` by channel, `sent`, `lost` and
+`again`; `runix_notifications_waiting`). They wait in the memory of the server: those
+that still do when it stops are lost.
+
+A webhook may send a document of its own, for a tool that expects its own words, with
+the headers it wants, signed:
+
+```yaml
+channels:
+  - kind: webhook
+    url: https://tickets.example.org/api/issues
+    events: [failed, incident]
+    headers:
+      Authorization: Bearer abc
+    secret: whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw
+    body:
+      summary: "CI: {{title}}"
+      description: "{{text}}"
+      link: "{{link}}"
+      labels: [ci]
+```
+
+In the texts of `body`, `{{event}}`, `{{title}}`, `{{text}}`, `{{link}}`,
+`{{pipeline}}`, `{{branch}}` and `{{environment}}` are what the notification says; a text
+that is one of them alone is `null` when there is none. A `body` that is a text is sent
+as `text/plain`. Each webhook has the headers `webhook-id`, the same when it is sent
+again, and `webhook-timestamp`; with a `secret` (`echo whsec_$(openssl rand -base64 32)`
+makes one), `webhook-signature` too, as [Standard
+Webhooks](https://www.standardwebhooks.com) has it: its libraries check it.
 
 A channel of kind `plugin` sends them where RUNIX has no channel of its own: it runs a
 [plugin](workflow.md#plugins) of the machine of the server, found in the folders of
@@ -1009,12 +1414,56 @@ runix server --require-sbom --block-vulnerabilities critical --block-leaks
 
 A release finds its SBOM among the files of its pipeline's artifacts (the first JSON
 file that is a CycloneDX or SPDX document: `runix sbom` writes one), and its signature
-covers it. With `--require-sbom`, a release without one is not published. With
+covers it. When there are several, the policies judge them all. With `--require-sbom`, a
+release without one is not published, nor one whose SBOM lists nothing without saying
+which lockfiles it was made from (`runix sbom` says it). With
 `--block-vulnerabilities LEVEL` (`critical`, `high`, `medium`, `low`), its packages are
 checked against OSV when it is published, and a known vulnerability at or above that
-level stops it, named in the refusal; when OSV cannot be asked, nothing is published
-(`--osv` sets the API). With `--block-leaks`, a release whose files hold a credential
+level stops it, named in the refusal; a package known to be malicious stops it at any
+level, and a vulnerability nobody rated at `low`. When OSV cannot be asked, nothing is
+published (`--osv` sets the API); the comment of a pull request says how many packages it
+does not cover. With `--block-leaks`, a release whose files hold a credential
 is not published.
+
+None of these policies is on by default: until one is asked for, a release is published
+whatever its packages are, malicious ones included.
+
+```sh
+runix release show 1.2.0 --server http://127.0.0.1:7878
+runix release list --package pkg:npm/chalk@5.6.1 --server http://127.0.0.1:7878
+runix server --block-vulnerabilities critical --recheck-every 12h
+```
+
+An SBOM says what a job wrote. When a release is made, the server also reads the
+lockfiles of its commit itself, in the repository, as Git objects: nothing is checked out,
+a link is not followed, and at most 500 lockfiles of 32 MB (128 MB together) are read
+within a minute. `runix release show` and the page of the release say how many packages they lock,
+the lockfiles that were not read, how many packages have no checksum, and those that are
+not in the SBOM. A malicious package found there stops the release under
+`--block-vulnerabilities`, even when its SBOM does not name it; a vulnerability found only
+there does not, since a repository may hold several applications. A release without an SBOM
+is given one (`attached/sbom.cdx.json`) when at least one lockfile was read and none was
+left out. When the repository cannot be read, the release is made all the same and says so.
+
+A package may be declared malicious after a release was published. Under
+`--block-vulnerabilities`, the releases that run in an environment, and those published
+for less than 90 days, are checked against OSV again every day (`--recheck-every`; in a
+cluster, by the leader). What the policy refuses is told once to the channels that take `security`,
+with the environments where the release runs. A release that holds a malicious package
+is not deployed any more; going back to it is let through, said in the reason of the
+deployment, and opens an incident. When OSV does not answer, its last answer stays, with
+its date, shown as old after two days. `runix release list --package` names the releases that hold a
+package, at one version or at any, and where they run.
+
+```sh
+runix policy except GHSA-xvch-5gv4-984h --until 2027-01-31 --reason "not reachable" --server http://127.0.0.1:7878
+runix policy except GHSA-xvch-5gv4-984h --remove --server http://127.0.0.1:7878
+```
+
+An exception accepts one vulnerability until a day, included (UTC): the policy lets it
+through until then and stops it again the day after. The release still shows it. A
+malicious package is accepted by its `MAL-` id only. `runix vulns --except ID=DATE` does
+the same in a pipeline.
 
 ```sh
 runix server --allow-licenses MIT,Apache-2.0,BSD-3-Clause --deny-licenses GPL-3.0-only,AGPL-3.0-only
@@ -1105,8 +1554,9 @@ its SHA-256; the option is set when the server starts.
 
 The tokens given to `runix server` (`--token`, `RUNIX_TOKEN`) are owner tokens. For
 everyone and everything else, make a named token with the role it needs: `owner`,
-`admin`, `maintainer`, `developer`, `viewer`, `runner-admin` (registers agents) or
-`security-admin` (the audit trail, the secrets and the security policies); see [the API](api.md) for what each
+`admin`, `maintainer`, `developer`, `viewer`, `runner-admin` (registers and
+manages agents), `security-admin` (the audit trail, the secrets and the security
+policies) or `runner` (registers agents, and nothing else, not even reading); see [the API](api.md) for what each
 may do. An owner makes tokens of any role, an admin of the roles below admin. A token is
 shown once, kept as its SHA-256 only (in PostgreSQL when there is one, so it outlives a
 restart), and refused once revoked or expired. What was opened with it ends with it: its
@@ -1120,11 +1570,26 @@ projects: it lists them alone, reads, cancels, replays or debugs them as its rol
 submits pipelines of these projects only, and in the web interface sees theirs only. Of
 the secrets, it lists those of its projects, and sets or removes them if its role allows
 (`security-admin --projects 'acme/*'` keeps the secrets of acme alone). What belongs to
-every project (agents, environments, releases, registries, tokens, the audit trail…) is
+every project (environments, releases, registries, tokens, the audit trail…) is
 refused to it whatever its role (403, naming its projects). With the role
-`runner-admin`, it registers only agents reserved to its projects (`runix agent run
+`runner-admin` or `runner`, it registers only agents reserved to its projects (`runix agent run
 --projects acme/app`, some of its projects or all): another would take the jobs of
 everybody, with their code and their secrets.
+
+An organisation so manages its own machines: `runix token create acme-machines --role
+runner-admin --projects 'acme/*'` makes a token that lists the machines reserved to acme,
+reads their log, sets them, puts them in its own groups, pauses, resumes and revokes them,
+from the command line and the web interface. The machines and the groups of others, and the
+shared machines, are not there for it, and it can neither open a machine of its own to
+others nor take it out of its reservation. `runix org list` tells it of its organisation
+alone, with its machines and its quota.
+
+The page `/organisations` of the web interface shows the organisations, what runs for each
+out of its quota, its projects and its machines. There an owner or an admin changes the
+quota, sees who reaches the projects of the organisation, with which role and until when,
+revokes a token (for every project it had, elsewhere too), and invites someone to some of
+its projects: the code is shown once. What each may give or revoke is what the command
+line lets them, and it is written in the audit trail the same way.
 
 A replay is held to the role of whoever asks for it: the manual jobs approved in the
 original run again when they may `approve`, and wait for an approval otherwise.
@@ -1139,6 +1604,13 @@ unknown, taken, revoked or expired is a failed authentication (401, counted with
 others). An admin invites to the roles below its own, as it makes tokens; `runix invite
 list` says which invitations are open, taken (and by which token) or revoked, and `runix
 invite revoke ID` closes one.
+
+A machine is enrolled the same way: `runix invite create --role runner --expires 1h`, then,
+on that machine, `RUNIX_TOKEN=rnxi_… runix agent install --server … --start` (or `runix agent
+register`). The code registers one agent, once, which is the one it is taken by, and gives
+nothing else; no token is ever on the machine. When the answer is lost on its way, the code
+may be used up all the same: make another one. (`runix invite accept` makes a named token
+of the role `runner` of it instead, which registers as many machines as wanted.)
 
 A team is a role and its projects that its members take: `runix team set backend --role
 developer --projects 'acme/api'`, then `runix token create alice --team backend` (or
@@ -1181,6 +1653,8 @@ runix token create ci-bot --role developer --expires 90d --server http://127.0.0
 runix token create build-machines --role runner-admin --server http://127.0.0.1:7878
 runix token create acme-ci --role developer --projects 'acme/*' --server http://127.0.0.1:7878
 runix invite create --role developer --projects 'acme/*' --expires 3d --server http://127.0.0.1:7878
+runix token create enrol --role runner --projects 'acme/*' --server http://127.0.0.1:7878
+runix invite create --role runner --expires 1h --server http://127.0.0.1:7878
 runix team set backend --role developer --projects 'acme/api' --server http://127.0.0.1:7878
 runix token create alice --team backend --server http://127.0.0.1:7878
 runix invite accept "$RUNIX_INVITATION" --name alice --server http://127.0.0.1:7878
@@ -1322,7 +1796,9 @@ mvn deploy
 Every published release is served at addresses that do not move:
 `/registry/releases/VERSION/ARTIFACT/PATH` for the files of its pipeline's artifacts,
 `/registry/releases/VERSION/attached/FILE` for those attached to its draft, and
-`SHA256SUMS` beside them; `latest` instead of a version is the newest published. A
+`SHA256SUMS` beside them, with the [provenance](provenance.md) anybody checks offline
+(`provenance.sigstore.json`, `provenance.intoto.jsonl`: `runix verify`, cosign); `latest`
+instead of a version is the newest published. A
 release made from a pipeline of a Git tag (a tag pushed, through the webhook) carries the
 tag, and it is signed with it. Files are attached to a draft only (`release`
 permission), never replaced; a published release never changes, an unpublished one is
@@ -1384,11 +1860,14 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   header, `token=` in the address of a badge, the form to sign in, the registration of an
   agent, an invitation, the token or the signature of a webhook (a request without
   credentials, answered 401 so that its client sends them, is not a failure). In a
-  cluster, `/api/v1/nodes` counts with the rest, on each node.
+  cluster, `/api/v1/nodes` counts with the rest, on each node. The same credential refused
+  again in that minute counts once (a machine whose token was revoked does not lock out the
+  others behind its address); a signature counts each time, as it is of its body.
 - Every action (POST, PUT, PATCH, DELETE, except the traffic of the agents about their
   jobs) is written to the audit trail, refusals included: when, who (`token:NAME` for a
   named token, a fingerprint for a token the server started with, never the token;
-  `web` or `web:NAME`, `webhook` or `anonymous`), from which address, the route, the path,
+  `invitation:ID` for a machine registered with its code, `web` or `web:NAME`, `webhook` or
+  `anonymous`), from which address, the route, the path,
   what it was and on what (`secret.set` on `secret DEPLOY_KEY`, `token.revoke` on
   `token ci-bot`, `pipeline.cancel` on `pipeline 12`…), through what it came (`origin`:
   `api`, `cli` when the `runix` command sent it, `web`, `webhook`, `agent`), the project
@@ -1397,7 +1876,8 @@ is told are insecure (`insecure-registries` in `daemon.json`).
   there is one. Of the traffic of the agents, what they did is kept too, by
   `agent:NAME`: `job.start` (the job it took, and which attempt), `job.finish` (its
   result) and `artifact.publish` (each artifact kept: its files and bytes); their
-  heartbeats and the lines of their logs are not. A request answered again by its
+  heartbeats and the lines of their logs are not. A registration (`agent.register`) names
+  the agent it made, or the one that came back, and by which token or code. A request answered again by its
   `Idempotency-Key` is kept as `ACTION.replayed` (`pipeline.create.replayed`): it was not
   done a second time.
 - A change of the workflow of a repository is kept as `workflow.change`, by whoever

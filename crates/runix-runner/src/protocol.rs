@@ -24,7 +24,8 @@ pub const RENEW: &str = "/api/v1/agents/renew";
 pub const LEAVE: &str = "/api/v1/agents/leave";
 /// `POST`: an agent is alive. Body [`Heartbeat`], answer `204`.
 pub const HEARTBEAT: &str = "/api/v1/agents/heartbeat";
-/// `POST`: an agent asks for a job. Answer [`Assignment`], or `204` when there is none.
+/// `POST`: an agent asks for a job. Body [`Ask`], answer [`Assignment`], or `204` when
+/// there is none, after as long as it accepts to wait for one.
 pub const NEXT: &str = "/api/v1/agents/jobs/next";
 /// `POST` / `GET`: the pipelines. Body [`Submit`], answer [`Submitted`]; or the list.
 pub const PIPELINES: &str = "/api/v1/pipelines";
@@ -374,7 +375,15 @@ pub struct Register {
     /// `organisations`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// The secret of the agent it is already, when it registers again: that agent is
+    /// updated (its id, paused or not, its history stay). None: a new agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
+
+/// What the server says (403) of an agent whose requests come with another certificate
+/// than its own: with its token, it registers again, for the one it has now.
+pub const BOUND: &str = "is bound to the certificate it registered with";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Registered {
@@ -399,6 +408,17 @@ pub struct Renewed {
     pub renew_every: u64,
 }
 
+/// What an agent that asks for a job says ([`NEXT`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    /// How many seconds it accepts to wait for one, answered at once when a job becomes
+    /// ready for it. Such an agent says in a heartbeat that it has the job before it
+    /// starts it: one never said is given to another. 0, or an agent of before, which says nothing: it does not wait. A
+    /// server of before answers at once too.
+    #[serde(default)]
+    pub wait: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Heartbeat {
     /// The jobs it is running.
@@ -410,9 +430,43 @@ pub struct Heartbeat {
     /// it took and how they ended, the server it could not reach…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<Line>,
-    /// It stops, its last heartbeat: no job is kept for it to come back.
+    /// It stops: it is given no other job, and none is kept for it to come back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopping: bool,
+    /// What time its clock says (milliseconds since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// What its machine can run, when that changed since the server was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Tools>,
+}
+
+/// What the machine of an agent can run, as the agent found it again while it runs. Never
+/// its tags, its limits, its platform or whom it is reserved to: those are registered.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tools {
+    pub capabilities: Vec<runix_runner_agent::Capability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulators: Vec<String>,
+}
+
+/// How long ago something was last heard from, in words: `42 s`, `5 min`, `3 h`, `2 days`.
+pub fn ago(seconds: u64) -> String {
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..7_200 => format!("{} min", seconds / 60),
+        7_200..172_800 => format!("{} h", seconds / 3_600),
+        _ => format!("{} days", seconds / 86_400),
+    }
+}
+
+/// A clock wrong by that many seconds, in words: `412 s behind`.
+pub fn clock_said(seconds: i64) -> String {
+    format!(
+        "{} s {}",
+        seconds.unsigned_abs(),
+        if seconds < 0 { "behind" } else { "ahead of" }
+    )
 }
 
 /// What the machine of an agent uses now, measured on the machine by the agent.
@@ -638,6 +692,15 @@ pub struct JobView {
     /// `22.12.0`): those a replay installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolchains: Vec<runix_executor::UsedToolchain>,
+    /// The images its container and its services were started from, with their digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<runix_executor::UsedImage>,
+    /// A `reproducible:` job, built from nothing as its agent says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
+    /// Its second build, for a `reproducible:` job (in the view of its pipeline alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt: Option<Rebuilt>,
     /// Its failure does not fail the pipeline, nor stop the jobs that depend on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_failure: bool,
@@ -769,6 +832,72 @@ pub struct Release {
     /// Its software bill of materials: a file of its pipeline's artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sbom: Option<Sbom>,
+    /// The provenance its pipeline had when it was made, signed: a job that runs again
+    /// later does not change it. Left out of the lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested: Option<runix_provenance::Signed>,
+    /// What the server read itself in the lockfiles of its commit, when it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<Dependencies>,
+    /// Its packages checked against OSV: when it was published, then once a day while it
+    /// is in service, under a policy on the known vulnerabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
+}
+
+/// The dependencies of a commit, from its lockfiles as the server read them in the
+/// repository: whatever the SBOM of a job says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependencies {
+    /// The third-party packages they lock.
+    pub packages: usize,
+    /// The list of them, an SBOM the server wrote: its SHA-256 among its files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
+    /// The lockfiles read.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Those that are not: nothing is known of their packages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<String>,
+    /// How many of the packages are in no SBOM of the release, when it has one, and the
+    /// first of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_in_sbom: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// The packages whose lockfile has no checksum.
+    #[serde(default)]
+    pub unpinned: usize,
+    /// Why nothing of it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+/// What OSV said of the packages of a release.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checked {
+    /// The last time it answered, in seconds since 1970.
+    pub at: u64,
+    pub findings: Vec<Flaw>,
+}
+
+/// A known vulnerability of a package of a release, or a malicious package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flaw {
+    /// The package, as its package URL.
+    pub package: String,
+    /// The first one names it.
+    pub ids: Vec<String>,
+    /// `critical`, `high`, `medium`, `low`, `unknown`.
+    pub severity: String,
+    #[serde(default)]
+    pub malicious: bool,
+    /// The versions that fix it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed: Vec<String>,
+    /// When it was first found in this release.
+    pub since: u64,
 }
 
 /// The SBOM of a release.
@@ -1061,12 +1190,54 @@ impl ReleaseComparison {
 /// `GET`: the public key the server signs its releases with ([`SigningKeyView`]).
 pub const SIGNING_KEY: &str = "/api/v1/signing-key";
 
+/// `GET`, without a token: the same key as a PEM file, for cosign, openssl and
+/// `runix verify`.
+pub const SIGNING_KEY_PEM: &str = "/api/v1/signing-key.pem";
+
+/// `GET`: the public keys the server knows (a list of [`KnownKey`]).
+pub const SIGNING_KEYS: &str = "/api/v1/signing-keys";
+
+/// `PUT` ([`TrustKey`]): a public key, in hexadecimal, trusted or not any more.
+pub fn signing_key(key: &str) -> String {
+    format!("{SIGNING_KEYS}/{key}")
+}
+
+/// `GET`: the provenance of what a pipeline that passed built, signed: a DSSE envelope,
+/// or with `?format=sigstore` a Sigstore bundle.
+pub fn provenance(pipeline: u64) -> String {
+    format!("{PIPELINES}/{pipeline}/provenance")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningKeyView {
     /// `ed25519`.
     pub algorithm: String,
     /// In hexadecimal.
     pub public_key: String,
+}
+
+/// What the server makes of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyState {
+    /// It signs with it.
+    Current,
+    /// It signed with it, or was told to trust it: what it signed holds.
+    Former,
+    /// Nothing it signed holds.
+    Distrusted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownKey {
+    /// In hexadecimal.
+    pub public_key: String,
+    pub state: KeyState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustKey {
+    pub trusted: bool,
 }
 
 /// `GET`: the environments (a list of `runix_deploy::Environment`).
@@ -1097,32 +1268,58 @@ pub fn deployment(id: u64) -> String {
 /// the faults of RUNIX LAB, on a server started with `--lab` only.
 pub const FAULTS: &str = "/api/v1/lab/faults";
 
-/// `GET`: the files of the artifact store checked against what the database references
-/// (a [`StoreCheck`]): each file the pipelines, the releases and the kept folders use,
-/// read again and checked against its SHA-256.
+/// `GET`: the files kept checked against what the database references (a
+/// [`StoreCheck`]): each file the pipelines, the releases, the registries and the kept
+/// folders use, every copy of it read again and checked against its digest.
 pub const ARTIFACTS_CHECK: &str = "/api/v1/artifacts/check";
 
-/// The artifact store reconciled with what the database references.
+/// `POST`: the same, and each copy missing or damaged put back from a sound one.
+pub const ARTIFACTS_REPAIR: &str = "/api/v1/artifacts/repair";
+
+/// The files kept reconciled with what the database references.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreCheck {
-    /// The files referenced (each SHA-256 once).
+    /// The files referenced (each once).
     pub files: usize,
-    /// Those there, and as their SHA-256 says (fetched again from the bucket when the
-    /// folder lost or damaged one the bucket has).
+    /// Those of which a copy at least is as its digest says.
     pub sound: usize,
-    /// Those missing or damaged, with what uses them.
+    /// Those of which no copy is, with what uses them.
     pub problems: Vec<StoreProblem>,
+    /// The copies missing or damaged of the files that have a sound one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<StoreCopy>,
+    /// The places that did not answer, and why: `replica-1: …`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent: Vec<String>,
+    /// The archives of folders forgotten, as no copy of one of their files is sound:
+    /// the next jobs make them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forgotten: Vec<String>,
     /// The files nothing references: the next collection deletes them, once their grace
     /// period is over.
     pub unreferenced: usize,
     pub unreferenced_bytes: u64,
 }
 
+/// A copy that is not as it was received, of a file that has a sound one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreCopy {
+    /// The name of the file in the buckets: `blobs/ab/abcdef…`.
+    pub key: String,
+    /// `folder`, `bucket`, `replica-1`…
+    pub place: String,
+    /// `missing` or `damaged`; with why, when it could not be put back.
+    pub state: String,
+    /// It was put back from a sound one.
+    pub repaired: bool,
+}
+
 /// A file referenced that the store cannot give as it was received.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreProblem {
     pub sha256: String,
-    /// `missing` or `damaged`.
+    /// `missing` or `damaged`, or `unknown` when a place that may have it does not
+    /// answer.
     pub state: String,
     pub detail: String,
     /// What uses it: `#12 build/dist: bin/app`, `release 1.0.0: app.tar.gz`.
@@ -1270,6 +1467,20 @@ pub struct Policies {
     /// their workflow says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline_jobs: Vec<String>,
+    /// The vulnerabilities accepted until a day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<Exception>,
+}
+
+/// A known vulnerability accepted until a day, included (UTC): the policy on them lets it
+/// through until then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exception {
+    /// `GHSA-…`, `CVE-…`, `RUSTSEC-…`; for a malicious package, its `MAL-…`.
+    pub id: String,
+    /// `2027-01-31`.
+    pub until: String,
+    pub reason: String,
 }
 
 /// A change of the security policies: only those it names change.
@@ -1311,6 +1522,9 @@ pub struct SetPolicies {
     /// The patterns of the jobs kept off the network; an empty list: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_jobs: Option<Vec<String>>,
+    /// The vulnerabilities accepted: all of them, those that stay included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exceptions: Option<Vec<Exception>>,
 }
 
 /// The quota of an organisation, set while the server runs (`PUT
@@ -1335,13 +1549,16 @@ pub struct OrganisationView {
     /// Its projects, made or with pipelines, by name.
     pub projects: Vec<String>,
     pub pipelines: usize,
-    /// Its jobs running now.
+    /// Its real jobs running now: a simulated one takes no place in its quota.
     pub running: usize,
     /// Its jobs ready but waiting for its quota.
     pub held: usize,
     /// The most of its jobs that run at once, if it has a quota.
     #[serde(default)]
     pub quota: Option<usize>,
+    /// The machines reserved to it, or to projects of it.
+    #[serde(default)]
+    pub agents: Vec<String>,
 }
 
 /// The API described as an OpenAPI 3.1 document (JSON); anyone may read it.
@@ -1475,7 +1692,8 @@ pub struct NodeView {
 
 /// The health of the server: every service checked.
 pub const HEALTH: &str = "/api/v1/health";
-/// What needs attention now.
+/// What needs attention now ([`AlertView`]); with `?all=true`, what did before too, the
+/// latest first.
 pub const ALERTS: &str = "/api/v1/alerts";
 /// The metrics, in the Prometheus text format.
 pub const METRICS: &str = "/metrics";
@@ -1503,6 +1721,41 @@ pub struct Alert {
     /// `critical`, `warning` or `info`.
     pub severity: String,
     pub summary: String,
+}
+
+/// An alert, and what is known of it: the server looks all along at what is wrong, and
+/// raises it once it lasts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertView {
+    #[serde(flatten)]
+    pub alert: Alert,
+    /// Its number; none for what was only just seen, and is not raised yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// When it was first seen, in milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// When it was over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// Who is on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<Acknowledged>,
+}
+
+/// Someone said they are on an alert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acknowledged {
+    pub by: String,
+    /// In milliseconds since 1970.
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// `POST`: someone is on the alert (a `runix_deploy::IncidentNote`, or nothing).
+pub fn acknowledge_alert(id: u64) -> String {
+    format!("{ALERTS}/{id}/acknowledge")
 }
 
 /// What a fault does.
@@ -1574,13 +1827,18 @@ pub fn compare(id: u64) -> String {
 }
 
 /// Whether a job of a replay did the same as in the original.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// The same result and the same artifacts, byte for byte.
     Identical,
     /// Not the same: see the differences.
     Different,
+    /// The same result, but neither kept a file: that says nothing of what they built.
+    NothingToCompare,
+    /// Their files are not of the same build: another architecture, or a job answered from
+    /// the cache instead of run.
+    NotComparable,
     /// Not done yet, in one of the two.
     Pending,
 }
@@ -1591,15 +1849,84 @@ pub struct JobComparison {
     pub verdict: Verdict,
     /// What differs: the result, the artifacts (by SHA-256), the tools and system.
     pub differences: Vec<String>,
+    /// Why its files differ, and the usual cure, when they show it: the folder they were
+    /// built in, a date.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<String>,
+    /// The machine of the original, then that of the replay, when both are known. The same
+    /// machine giving the same bytes twice says less than another one doing so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
+}
+
+impl JobComparison {
+    /// `on builder, the same machine`; `on a, then on b`; nothing when it is not known.
+    pub fn on(&self) -> Option<String> {
+        match self.machines.as_slice() {
+            [a, b] if a == b => Some(format!("on {a}, the same machine")),
+            [a, b] => Some(format!("on {a}, then on {b}")),
+            _ => None,
+        }
+    }
+}
+
+/// What a replay is asked: nothing, for the whole pipeline wherever it goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replaying {
+    /// This job alone, by its id or its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// On this agent, by its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Each job on another agent than the first time, when one can run it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
+}
+
+/// What a replay in part, or on machines chosen for it, is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebuild {
+    /// The job it runs again, by its index in the original; all of them otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<usize>,
+    /// The only agent its jobs go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// The agent each of its jobs goes to last: the one of the first time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub away_from: Vec<Option<String>>,
+    /// Queued by the server, for a `reproducible:` job that passed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
+}
+
+/// The second build of a `reproducible:` job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebuilt {
+    pub pipeline: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub verdict: Verdict,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comparison {
     pub pipeline: u64,
     pub original: u64,
-    /// Once every job is done in both: whether every job is identical.
+    /// Whether the files it kept are the same: false as soon as one job differs, true
+    /// when at least one was compared and none differs. Null while a job is pending, and
+    /// when nothing could be compared.
     pub reproducible: Option<bool>,
     pub jobs: Vec<JobComparison>,
+}
+
+impl Comparison {
+    /// Every job is done in both.
+    pub fn done(&self) -> bool {
+        self.jobs.iter().all(|j| j.verdict != Verdict::Pending)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1616,6 +1943,9 @@ pub struct PipelineView {
     /// The pipeline it replays.
     #[serde(default)]
     pub replay_of: Option<u64>,
+    /// How a replay was asked for, when it is not of the whole pipeline wherever it goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<Rebuild>,
     /// The pull request it tests.
     #[serde(default)]
     pub pull_request: Option<u64>,
@@ -1632,7 +1962,15 @@ pub struct PipelineView {
     /// `--approve-forks`): paused until someone with `approve` approves it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// How long it still has to go, in milliseconds, if its jobs take what they usually
+    /// do and find a machine at once; none when there is too little to tell from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_ms: Option<u64>,
 }
+
+/// `GET`: what would make the pipelines faster ([`crate::advice::Advice`]), what saves the
+/// most first; `?project=`, `branch=`.
+pub const ADVICE: &str = "/api/v1/advice";
 
 /// `GET`: the artifacts of every pipeline the token reaches, newest first, answer
 /// `Vec<ArtifactEntry>`; `?project=`, `branch=`, `name=` (of the pipeline), `artifact=`,
@@ -1699,6 +2037,18 @@ pub struct JobRun {
     pub ended_at: Option<u64>,
 }
 
+/// What the jobs running on a machine hold of it: what their `resources` ask for, or the
+/// most its owner gives a job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reserved {
+    pub cpus: u64,
+    /// Bytes.
+    pub memory: u64,
+    /// Bytes.
+    pub disk: u64,
+    pub gpus: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentView {
     pub id: String,
@@ -1711,9 +2061,27 @@ pub struct AgentView {
     pub pools: Vec<String>,
     pub capacity: usize,
     pub running: usize,
+    /// What its machine has, as it registered: its CPUs, its memory in bytes (0 when it
+    /// did not say), its GPUs.
+    #[serde(default)]
+    pub cpus: usize,
+    #[serde(default)]
+    pub memory: u64,
+    #[serde(default)]
+    pub gpus: u32,
+    /// What the jobs it runs hold of that: a job that asks for more than the rest waits.
+    #[serde(default)]
+    pub reserved: Reserved,
     pub online: bool,
     /// Seconds since its last request.
     pub last_seen: u64,
+    /// How many seconds its clock is ahead of that of the server, or behind it when
+    /// negative: only when it is wrong by more than 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<i64>,
+    /// What its machine can run, or why not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<runix_runner_agent::Capability>,
     /// The organisations it is reserved to; none when it is shared.
     #[serde(default)]
     pub organisations: Vec<String>,
@@ -1741,9 +2109,107 @@ pub struct AgentView {
     /// it is bound; none without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,
-    /// The tags its owner gave it (`runix agent run --tags gpu`).
+    /// The tags its owner gave it (`runix agent run --tags gpu`, or `runix agent set`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// The runner group it is in, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// That group is paused: it takes no new job either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_paused: bool,
+}
+
+/// What the server changed of an agent, kept apart from what its machine registered:
+/// what is none is as the machine says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organisations: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<String>>,
+    /// The runner group it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The most jobs it is given at once: never above what its machine offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<usize>,
+}
+
+/// `PUT` of an agent (`/api/v1/agents/{agent}`): only the fields it names change; `null`
+/// gives back what the machine registered (and takes it out of its group).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgent {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub tags: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub organisations: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub projects: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub group: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named"
+    )]
+    pub capacity: Option<Option<usize>>,
+}
+
+/// A field that is there, `null` or not: absent, it is none.
+fn named<'de, D, T>(field: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(field).map(Some)
+}
+
+/// The runner groups: machines reserved, paused and asked for (as a pool) together. Not
+/// under `/api/v1/agents/`, where the agents themselves are.
+pub const RUNNER_GROUPS: &str = "/api/v1/runner-groups";
+
+/// `PUT` of a runner group (`/api/v1/runner-groups/{name}`): to whom its machines are
+/// reserved; nobody named, it reserves nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRunnerGroup {
+    #[serde(default)]
+    pub organisations: Vec<String>,
+    #[serde(default)]
+    pub projects: Vec<String>,
+}
+
+/// A runner group, as the API shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerGroup {
+    pub name: String,
+    pub organisations: Vec<String>,
+    pub projects: Vec<String>,
+    /// Its machines take no new job; they finish those they run.
+    pub paused: bool,
+    /// Its machines, by name: those the token may see. What follows counts these.
+    pub agents: Vec<String>,
+    pub online: usize,
+    pub running: usize,
+    pub capacity: usize,
 }
 
 /// `GET`: an agent, the jobs it ran (the newest first) and what they add up to, an

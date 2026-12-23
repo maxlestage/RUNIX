@@ -1027,10 +1027,11 @@ fn folders_outside_the_workspace_are_refused_when_the_workflow_is_read() {
         "cache: directories: `~/.cargo` is not a folder of the workspace",
         "cache: key: `../Cargo.lock` is not a file of the project",
         "job `b`: cache: key: names the content of `directories`, which are missing",
-        "job `c`: cache: directories: kept on the machine, not in a container",
     ] {
         assert!(error.contains(said), "{said}\n{error}");
     }
+    // In a container too, they are kept.
+    assert!(!error.contains("job `c`"), "{error}");
     assert!(!error.contains("`target`"), "{error}");
 }
 
@@ -1174,6 +1175,66 @@ fn the_test_reports_are_kept_as_an_artifact() {
     assert!(
         log.contains("tests: 1 report file kept as artifact test-reports"),
         "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The report of `rythme test --format json` (that of Rythme 4.0.0, kept with the crate
+/// that reads it), alone and in a folder that holds others and JSON files that are none.
+#[test]
+fn the_report_of_rythme_is_read_as_the_others() {
+    let dir = project("rythme-report");
+    let text = include_str!("../../runix-tests/tests/rythme-4.0.0.json");
+    std::fs::create_dir_all(dir.join("reports")).unwrap();
+    std::fs::write(dir.join("rythme.json"), text).unwrap();
+    std::fs::write(dir.join("reports/rythme.json"), text).unwrap();
+    std::fs::write(dir.join("reports/summary.json"), "{\"total\": 5}").unwrap();
+    std::fs::write(dir.join("reports/bytes.json"), [0xff, 0xfe]).unwrap();
+    std::fs::write(
+        dir.join("reports/unit.xml"),
+        r#"<testsuite name="unit"><testcase classname="a" name="works"/></testsuite>"#,
+    )
+    .unwrap();
+    let (report, _) = go(
+        &dir,
+        r#"jobs:
+  file:
+    runner: linux
+    steps:
+      - checkout
+      - run: exit 1
+      - tests: rythme.json
+  folder:
+    runner: linux
+    steps:
+      - checkout
+      - tests: reports
+  other:
+    runner: linux
+    steps:
+      - checkout
+      - tests: reports/summary.json
+"#,
+        |_| {},
+    );
+    let job = |id: &str| report.jobs.iter().find(|j| j.id == id).unwrap();
+    let log =
+        |id: &str| std::fs::read_to_string(dir.join(format!(".runix/runs/1/{id}.log"))).unwrap();
+    assert_eq!(job("file").tests.len(), 5);
+    let file = log("file");
+    for said in [
+        "tests: 1 passed, 4 failed, 0 skipped",
+        "failed: tests/numbers_test.ry::six (assertion failed: the values are different; got: 6, expected: 7 [E015 tests/numbers_test.ry:3:14])",
+    ] {
+        assert!(file.contains(said), "{file}");
+    }
+    assert_eq!(job("folder").status, Status::Passed, "{}", log("folder"));
+    assert_eq!(job("folder").tests.len(), 6);
+    // Named itself, a file that is no report is an error.
+    let other = log("other");
+    assert!(
+        other.contains("summary.json: not a report of `rythme test --format json`: "),
+        "{other}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

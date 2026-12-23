@@ -5,7 +5,9 @@
 //!   beyond, 429 with `Retry-After`.
 //! - An address whose authentications fail `Limits::auth_failures` times within a
 //!   minute gets 429 for every request until the minute ends: tokens, agent secrets and
-//!   the secret of the webhooks cannot be guessed at speed, wherever they are given.
+//!   the secret of the webhooks cannot be guessed at speed, wherever they are given. The
+//!   same credential refused again counts once: a machine that asks again and again with
+//!   one that expired guesses nothing, and does not lock out the others of its address.
 //! - Every request that changes something (POST, PUT, PATCH, DELETE), except the
 //!   traffic of the agents about their jobs, goes into the audit trail: when, who (the
 //!   name of the token, or a fingerprint, never the token), from where (as the server
@@ -28,6 +30,7 @@ use runix_runner::protocol::{self, AuditEntry};
 pub use runix_audit::Addresses;
 pub(crate) use runix_audit::iso8601;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::Shared;
 
@@ -38,8 +41,8 @@ pub struct Limits {
     pub per_second: u32,
     /// Requests at once, above the average.
     pub burst: u32,
-    /// Failed authentications in a minute before the address is locked out until the
-    /// minute ends; 0: never.
+    /// Failed authentications in a minute, the same credential counting once, before the
+    /// address is locked out until the minute ends; 0: never.
     pub auth_failures: u32,
 }
 
@@ -66,6 +69,16 @@ impl Limits {
 /// request says it.
 #[derive(Clone)]
 pub(crate) struct Object(pub(crate) String);
+
+/// Who did it, as its handler tells the audit trail when the credential was in the body
+/// of the request: `token:build-machines`.
+#[derive(Clone)]
+pub(crate) struct Actor(pub(crate) String);
+
+/// The credential the body of a request gave, as its handler tells the count of the failed
+/// authentications: its SHA-256.
+#[derive(Clone)]
+pub(crate) struct Tried(pub(crate) [u8; 32]);
 
 /// More the audit trail keeps of a request than what it was: each action on its object,
 /// by the same actor (a change of the workflow a pipeline was made of).
@@ -151,6 +164,9 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             (format!("environment.{last}"), on("environment"))
         }
         ("POST", "/api/v1/incidents/{id}/{action}") => (format!("incident.{last}"), on("incident")),
+        ("POST", "/api/v1/alerts/{id}/acknowledge" | "/alerts/{id}/acknowledge") => {
+            (format!("alert.{last}"), on("alert"))
+        }
         ("POST", "/api/v1/deployments/{id}/{action}" | "/deployments/{id}/{action}") => {
             (format!("deployment.{last}"), on("deployment"))
         }
@@ -165,10 +181,23 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
         ("DELETE", "/api/v1/secrets/{name}") => ("secret.delete".to_owned(), on("secret")),
         ("POST", protocol::TOKENS) => ("token.create".to_owned(), None),
         ("PUT", protocol::POLICIES) => ("policy.set".to_owned(), None),
-        ("POST", "/api/v1/agents/{agent}/pause" | "/api/v1/agents/{agent}/resume") => {
-            (format!("agent.{last}"), on("agent"))
-        }
+        ("PUT", "/api/v1/signing-keys/{key}") => ("signing-key.set".to_owned(), on("signing key")),
+        (
+            "POST",
+            "/api/v1/agents/{agent}/pause"
+            | "/api/v1/agents/{agent}/resume"
+            | "/agents/{agent}/pause"
+            | "/agents/{agent}/resume",
+        ) => (format!("agent.{last}"), on("agent")),
+        ("PUT", "/api/v1/agents/{agent}") => ("agent.set".to_owned(), on("agent")),
         ("DELETE", "/api/v1/agents/{agent}") => ("agent.revoke".to_owned(), on("agent")),
+        ("PUT", "/api/v1/runner-groups/{name}") => ("group.set".to_owned(), on("runner group")),
+        ("DELETE", "/api/v1/runner-groups/{name}") => {
+            ("group.delete".to_owned(), on("runner group"))
+        }
+        ("POST", "/api/v1/runner-groups/{name}/pause" | "/api/v1/runner-groups/{name}/resume") => {
+            (format!("group.{last}"), on("runner group"))
+        }
         ("PUT", "/api/v1/teams/{name}") => ("team.set".to_owned(), on("team")),
         ("DELETE", "/api/v1/teams/{name}") => ("team.delete".to_owned(), on("team")),
         ("POST", protocol::PROJECTS) => ("project.create".to_owned(), None),
@@ -182,13 +211,21 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             ("invitation.revoke".to_owned(), on("invitation"))
         }
         ("POST", protocol::ACCEPT) => ("invitation.accept".to_owned(), None),
-        ("PUT", "/api/v1/organisations/{name}/quota") => {
+        ("PUT", "/api/v1/organisations/{name}/quota") | ("POST", "/organisations/{name}/quota") => {
             ("organisation.quota".to_owned(), on("organisation"))
         }
+        ("POST", "/organisations/{name}/invite") => {
+            ("invitation.create".to_owned(), on("organisation"))
+        }
+        ("POST", "/organisations/{name}/members/{token}/revoke") => (
+            "token.revoke".to_owned(),
+            values.get(1).map(|t| format!("token {t}")),
+        ),
         ("DELETE", "/api/v1/tokens/{name}") => ("token.revoke".to_owned(), on("token")),
         ("POST", protocol::FAULTS) => ("lab.fault.inject".to_owned(), None),
         ("DELETE", protocol::FAULTS) => ("lab.fault.clear".to_owned(), None),
         ("POST", protocol::COLLECT) => ("artifacts.collect".to_owned(), None),
+        ("POST", protocol::ARTIFACTS_REPAIR) => ("artifacts.repair".to_owned(), None),
         ("PUT", "/registry/cargo/api/v1/crates/new") => ("package.publish".to_owned(), None),
         (
             "DELETE" | "PUT",
@@ -308,8 +345,10 @@ pub(crate) async fn expire(server: &crate::Server, keep: Option<Duration>) -> u6
 struct Client {
     tokens: f64,
     refilled: Instant,
-    /// Failed authentications since `window`.
+    /// Failed authentications since `window`, each credential once.
     failures: u32,
+    /// Those credentials: the start of their SHA-256.
+    refused: Vec<[u8; 8]>,
     window: Instant,
 }
 
@@ -346,11 +385,7 @@ fn too_many(seconds: u64, why: &str) -> Response {
 fn tries(request: &Request) -> bool {
     let headers = request.headers();
     headers.contains_key(header::AUTHORIZATION)
-        // In the body: a token, the code of an invitation.
-        || matches!(
-            request.uri().path(),
-            "/login" | protocol::ACCEPT | protocol::REGISTER
-        )
+        || in_body(request)
         // The secret of the webhooks, or what it signed.
         || ["x-gitlab-token", "x-hub-signature", "x-hub-signature-256"]
             .iter()
@@ -358,6 +393,40 @@ fn tries(request: &Request) -> bool {
         // In the address (a badge), read as the handlers read it.
         || Query::<HashMap<String, String>>::try_from_uri(request.uri())
             .is_ok_and(|query| query.contains_key("token"))
+}
+
+/// Whether its credential is in its body: a token, the code of an invitation.
+fn in_body(request: &Request) -> bool {
+    matches!(
+        request.uri().path(),
+        "/login" | protocol::ACCEPT | protocol::REGISTER
+    )
+}
+
+/// All the credentials it gives out of its body, to tell a guess from the same one again.
+/// None for a signature: the same one over another body is another guess.
+fn given(request: &Request) -> Option<Vec<u8>> {
+    let headers = request.headers();
+    if ["x-hub-signature", "x-hub-signature-256"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return None;
+    }
+    let mut given = Vec::new();
+    for name in ["authorization", "x-gitlab-token"] {
+        for value in headers.get_all(name) {
+            given.extend_from_slice(name.as_bytes());
+            given.extend_from_slice(&crate::hash(&String::from_utf8_lossy(value.as_bytes())));
+        }
+    }
+    if let Ok(query) = Query::<HashMap<String, String>>::try_from_uri(request.uri())
+        && let Some(token) = query.get("token")
+    {
+        given.extend_from_slice(b"token");
+        given.extend_from_slice(&crate::hash(token));
+    }
+    Some(given)
 }
 
 /// The limits, around every request.
@@ -384,10 +453,12 @@ pub(crate) async fn limited(
             tokens: f64::from(limits.burst.max(limits.per_second)),
             refilled: now,
             failures: 0,
+            refused: Vec::new(),
             window: now,
         });
         if now.duration_since(client.window) >= MINUTE {
             client.failures = 0;
+            client.refused.clear();
             client.window = now;
         }
         if limits.auth_failures > 0 && client.failures >= limits.auth_failures {
@@ -409,13 +480,32 @@ pub(crate) async fn limited(
         }
     }
     let tried = tries(&request);
+    let (given, in_body) = (given(&request).filter(|_| tried), in_body(&request));
     let mut response = next.run(request).await;
+    // Nothing to remember when nothing locks out.
     if tried
+        && limits.auth_failures > 0
         && response.status() == StatusCode::UNAUTHORIZED
         && let Ok(mut guard) = counts.lock()
         && let Some(client) = guard.clients.get_mut(&ip)
     {
-        client.failures += 1;
+        // One whose body was not read is a guess each time.
+        let body = response.extensions().get::<Tried>();
+        let same = given.filter(|_| body.is_some() == in_body).map(|mut all| {
+            all.extend(body.iter().flat_map(|Tried(sha)| sha));
+            let sha: [u8; 32] = Sha256::digest(&all).into();
+            let mut start = [0; 8];
+            start.copy_from_slice(&sha[..8]);
+            start
+        });
+        match same {
+            Some(same) if client.refused.contains(&same) => {}
+            Some(same) => {
+                client.refused.push(same);
+                client.failures += 1;
+            }
+            None => client.failures += 1,
+        }
     }
     let headers = response.headers_mut();
     for (name, value) in [
@@ -428,6 +518,26 @@ pub(crate) async fn limited(
             .or_insert(HeaderValue::from_static(value));
     }
     response
+}
+
+/// Who holds this token, without any secret.
+pub(crate) fn holder(server: &crate::Server, token: &str) -> String {
+    // The code of an invitation, even one that opens nothing any more.
+    if token.starts_with(runix_auth::INVITATION_PREFIX)
+        && let Some(invitation) = crate::invitations::of(server, token)
+    {
+        return format!("invitation:{}", invitation.id);
+    }
+    match server.identity(token) {
+        // A token the server started with: told apart by the start of its SHA-256.
+        Some(who) if who.name == runix_auth::SERVER => {
+            let sha = crate::hash(token);
+            let hex: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
+            format!("token:{hex}")
+        }
+        Some(who) => format!("token:{}", who.name),
+        None => "unknown credentials".into(),
+    }
 }
 
 /// Who sent the request, without any secret.
@@ -446,16 +556,7 @@ async fn actor(server: &crate::Server, headers: &HeaderMap, route: &str) -> Stri
         return who;
     }
     if let Some(token) = crate::bearer(headers) {
-        return match server.identity(&token) {
-            // A token the server started with: told apart by the start of its SHA-256.
-            Some(who) if who.name == runix_auth::SERVER => {
-                let sha = crate::hash(&token);
-                let hex: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
-                format!("token:{hex}")
-            }
-            Some(who) => format!("token:{}", who.name),
-            None => "unknown credentials".into(),
-        };
+        return holder(server, &token);
     }
     if route == "/api/v1/hooks/git" {
         return "webhook".into();
@@ -517,9 +618,14 @@ async fn project(
 }
 
 /// The routes of the agents about their jobs: kept only for what their handler says
-/// the agent did ([`AgentActions`]).
+/// the agent did ([`AgentActions`]). The others under `/api/v1/agents/` are what people do
+/// to an agent.
 fn agent_traffic(route: &str) -> bool {
-    route.starts_with("/api/v1/agents/") && route != protocol::REGISTER
+    matches!(
+        route,
+        protocol::RENEW | protocol::LEAVE | protocol::HEARTBEAT
+    ) || route.starts_with("/api/v1/agents/jobs/")
+        || route.starts_with("/api/v1/agents/blobs/")
 }
 
 /// Every action, into the audit trail.
@@ -594,9 +700,12 @@ async fn act(
     ip: String,
 ) -> Response {
     let method = request.method().clone();
-    let who = actor(&server, request.headers(), &route).await;
+    let mut who = actor(&server, request.headers(), &route).await;
     let origin = origin(&who, &route, request.headers());
     let response = next.run(request).await;
+    if let Some(Actor(said)) = response.extensions().get::<Actor>() {
+        who.clone_from(said);
+    }
     let (mut action, mut object) = describe(&method, &route, &path);
     // The answer of a request done before, given again: not done a second time.
     if response
@@ -797,6 +906,30 @@ mod audit_tests {
             ("agent.pause".into(), Some("agent mac-mini".into()))
         );
         assert_eq!(
+            d(
+                Method::PUT,
+                "/api/v1/agents/{agent}",
+                "/api/v1/agents/mac-mini"
+            ),
+            ("agent.set".into(), Some("agent mac-mini".into()))
+        );
+        assert_eq!(
+            d(
+                Method::PUT,
+                "/api/v1/runner-groups/{name}",
+                "/api/v1/runner-groups/macs"
+            ),
+            ("group.set".into(), Some("runner group macs".into()))
+        );
+        assert_eq!(
+            d(
+                Method::POST,
+                "/api/v1/runner-groups/{name}/pause",
+                "/api/v1/runner-groups/macs/pause"
+            ),
+            ("group.pause".into(), Some("runner group macs".into()))
+        );
+        assert_eq!(
             d(Method::PUT, "/api/v1/teams/{name}", "/api/v1/teams/backend"),
             ("team.set".into(), Some("team backend".into()))
         );
@@ -878,6 +1011,29 @@ mod audit_tests {
             d(Method::PATCH, "/api/v1/new", "/api/v1/new"),
             ("patch /api/v1/new".into(), None)
         );
+    }
+
+    #[test]
+    fn what_is_done_to_an_agent_is_kept_and_not_its_own_traffic() {
+        for route in [
+            protocol::REGISTER,
+            "/api/v1/agents/{agent}",
+            "/api/v1/agents/{agent}/pause",
+            "/api/v1/agents/{agent}/resume",
+        ] {
+            assert!(!agent_traffic(route), "{route}");
+        }
+        for route in [
+            protocol::RENEW,
+            protocol::LEAVE,
+            protocol::HEARTBEAT,
+            protocol::NEXT,
+            protocol::BLOBS_MISSING,
+            "/api/v1/agents/blobs/{sha256}",
+            "/api/v1/agents/jobs/{pipeline}/{job}/finish",
+        ] {
+            assert!(agent_traffic(route), "{route}");
+        }
     }
 
     #[test]

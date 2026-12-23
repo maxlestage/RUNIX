@@ -208,39 +208,42 @@ fn view(server: &str, id: u64) -> PipelineView {
     serde_json::from_str(&body).unwrap()
 }
 
+fn registration(name: &str, capacity: usize) -> Register {
+    Register {
+        token: TOKEN.into(),
+        name: name.into(),
+        capacity,
+        organisations: Vec::new(),
+        projects: Vec::new(),
+        profile: Profile {
+            tags: Vec::new(),
+            most: Default::default(),
+            machine: Machine {
+                gpus: 0,
+                name: name.into(),
+                platform: "linux".into(),
+                execution: "real".into(),
+                architecture: "x86_64".into(),
+                os_version: String::new(),
+                cpus: 2,
+                memory: 4 << 30,
+                disk_free: 20 << 30,
+            },
+            capabilities: vec![Capability {
+                name: "git".into(),
+                available: true,
+                detail: "test".into(),
+            }],
+            simulators: Vec::new(),
+            pools: runix_runner_agent::pools("linux", |n| n == "git"),
+        },
+        secret: None,
+    }
+}
+
 fn register(server: &str, name: &str, capacity: usize) -> Client {
     let mut agent = Client::new(server);
-    agent
-        .register(&Register {
-            token: TOKEN.into(),
-            name: name.into(),
-            capacity,
-            organisations: Vec::new(),
-            projects: Vec::new(),
-            profile: Profile {
-                tags: Vec::new(),
-                most: Default::default(),
-                machine: Machine {
-                    gpus: 0,
-                    name: name.into(),
-                    platform: "linux".into(),
-                    execution: "real".into(),
-                    architecture: "x86_64".into(),
-                    os_version: String::new(),
-                    cpus: 2,
-                    memory: 4 << 30,
-                    disk_free: 20 << 30,
-                },
-                capabilities: vec![Capability {
-                    name: "git".into(),
-                    available: true,
-                    detail: "test".into(),
-                }],
-                simulators: Vec::new(),
-                pools: runix_runner_agent::pools("linux", |n| n == "git"),
-            },
-        })
-        .unwrap();
+    agent.register(&registration(name, capacity)).unwrap();
     agent
 }
 
@@ -257,6 +260,8 @@ fn passed(id: &str) -> JobResult {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
     }
 }
 
@@ -359,6 +364,71 @@ fn what_cannot_be_written_is_refused_and_nothing_of_it_is_lost() {
     );
     assert!(log.contains("one\u{fffd}two"), "{log}");
     assert_eq!(view(&server, other).jobs[0].state, JobState::Running);
+}
+
+#[test]
+fn a_registration_the_database_does_not_keep_is_refused_and_changes_nothing() {
+    let Some(postgres) = postgres() else { return };
+    let wire = wire(&postgres.url);
+    let data = temp("registered");
+    let (server, stop) = start(ANY, &wire.url, None, &data, 60);
+    let first = Client::new(&server)
+        .register(&registration("mac", 1))
+        .unwrap();
+    let mut again = registration("studio", 4);
+    again.secret = Some(first.secret.clone());
+    // Another machine has the code of an invitation: refused, it is not used up.
+    let mut other = registration("other", 1);
+    let invited: serde_json::Value = http()
+        .post(format!("{server}{}", protocol::INVITATIONS))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send_json(serde_json::json!({ "role": "runner" }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    other.token = invited["code"].as_str().unwrap().to_owned();
+
+    wire.cut();
+    std::thread::scope(|all| {
+        all.spawn(|| away(Client::new(&server).register(&other)));
+        all.spawn(|| away(Client::new(&server).register(&again)));
+    });
+    wire.join();
+
+    // Neither a machine more, nor a change of the one there is.
+    let agents = |server: &str| -> Vec<(String, String, usize)> {
+        let (code, body) = get(server, protocol::AGENTS);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Vec<protocol::AgentView>>(&body)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.id, a.name, a.capacity))
+            .collect()
+    };
+    let one = |id: &str, name: &str, capacity| (id.to_owned(), name.to_owned(), capacity);
+    assert_eq!(agents(&server), [one("agent-1", "mac", 1)]);
+    assert!(
+        Client::resume(&server, &first.secret)
+            .next()
+            .unwrap()
+            .is_none()
+    );
+    // Asked again: done, and there after a restart.
+    let done = Client::new(&server).register(&again).unwrap();
+    assert_eq!(done.agent, "agent-1");
+    let done = Client::new(&server).register(&other).unwrap();
+    assert_eq!(done.agent, "agent-2");
+    drop(stop);
+    let (server, _stop) = start(ANY, &wire.url, None, &data, 60);
+    // Taken, after a restart too.
+    let twice = Client::new(&server).register(&other);
+    assert!(matches!(twice, Err(Error::Refused(401, _))), "{twice:?}");
+    assert_eq!(
+        agents(&server),
+        [one("agent-1", "studio", 4), one("agent-2", "other", 1)]
+    );
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 #[test]
@@ -470,9 +540,9 @@ fn a_node_that_lost_the_lead_ends_what_it_had_open() {
             .iter()
             .any(|n| n.name == name && n.role == "leader" && n.online)
     };
-    let (a, _keep_a) = start(ANY, &wire.url, Some("a"), &data, 30);
+    let (a, _keep_a) = start(ANY, &wire.url, Some("a"), &data, 60);
     wait("node a leads", || leads(&a, "a"));
-    let (b, _keep_b) = start(ANY, &postgres.url, Some("b"), &data, 30);
+    let (b, _keep_b) = start(ANY, &postgres.url, Some("b"), &data, 60);
     wait("node b is there", || nodes(&b).len() == 2);
 
     // Someone follows the events, and never lets go.
@@ -492,8 +562,19 @@ fn a_node_that_lost_the_lead_ends_what_it_had_open() {
         let _ = ended.send(());
     });
     assert!(end.recv_timeout(Duration::from_secs(1)).is_err());
+    // And an agent waits there for a job, 20 seconds.
+    let agent = register(&a, "builder", 1);
+    let waiting = std::thread::spawn(move || {
+        let began = Instant::now();
+        (agent.next_within(runix_runner::WAIT), began.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!waiting.is_finished());
 
     wire.cut();
+    let (answer, waited) = waiting.join().unwrap();
+    away(answer);
+    assert!(waited < Duration::from_secs(15), "let go after {waited:?}");
     wait("node b leads", || leads(&b, "b"));
     assert!(
         end.recv_timeout(Duration::from_secs(10)).is_ok(),

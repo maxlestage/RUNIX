@@ -1,6 +1,7 @@
 //! The policies of the releases, with a real agent and a stand-in for OSV: no SBOM, no
 //! publication; a critical vulnerability, no publication; OSV out of reach, no
-//! publication; a clean SBOM, published and signed with it. Then the licences allowed
+//! publication; a clean SBOM, published and signed with it. An SBOM that says nothing, a
+//! malicious package, a flaw in the second SBOM of a release: no publication. Then the licences allowed
 //! and refused, changed while it runs: a package under a refused licence, or with none,
 //! no publication; all of them allowed, published. And the thresholds of the tests:
 //! too few passing tests, too few lines covered or no coverage report, no publication.
@@ -65,6 +66,10 @@ fn osv() -> String {
                         .map(|p| {
                             if p == "pkg:npm/minimist@1.2.0" {
                                 json!({ "vulns": [{ "id": "GHSA-xvch-5gv4-984h" }] })
+                            } else if p == "pkg:npm/taken-over@5.6.1" {
+                                json!({ "vulns": [{ "id": "MAL-2025-1" }] })
+                            } else if p == "pkg:npm/unrated@1.0.0" {
+                                json!({ "vulns": [{ "id": "GHSA-unrated" }] })
                             } else {
                                 json!({})
                             }
@@ -76,6 +81,9 @@ fn osv() -> String {
             .route(
                 "/v1/vulns/{id}",
                 get(|Path(id): Path<String>| async move {
+                    if id != "GHSA-xvch-5gv4-984h" {
+                        return Json(json!({ "id": id, "summary": "Not rated" }));
+                    }
                     Json(json!({
                         "id": id,
                         "summary": "Prototype Pollution in minimist",
@@ -191,6 +199,28 @@ fn a_release_is_published_only_as_the_policies_say() {
         .to_string(),
     )
     .unwrap();
+    std::fs::write(
+        repo.join("malicious.cdx.json"),
+        cyclonedx("pkg:npm/taken-over@5.6.1"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("unrated.cdx.json"),
+        cyclonedx("pkg:npm/unrated@1.0.0"),
+    )
+    .unwrap();
+    // What a tool writes where there is nothing to read; and what `runix sbom` writes for
+    // a project without a dependency.
+    let empty = json!({ "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1 });
+    std::fs::write(repo.join("empty.cdx.json"), empty.to_string()).unwrap();
+    let none = runix_security::cyclonedx(&runix_security::Inventory {
+        name: "app".into(),
+        version: "1.0.0".into(),
+        lockfiles: vec!["Cargo.lock".into()],
+        components: Vec::new(),
+        licenses: Default::default(),
+    });
+    std::fs::write(repo.join("none.cdx.json"), none.to_string()).unwrap();
     // With their licences, as `runix sbom --licenses` writes them.
     let licensed = |components: Value| {
         json!({ "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components })
@@ -385,6 +415,53 @@ fn a_release_is_published_only_as_the_policies_say() {
         )
         .is_err()
     );
+
+    // An SBOM that says nothing: refused, unless it names the lockfiles it was made from.
+    release("1.3.1", run(Some("empty.cdx.json")));
+    let (code, body) = publish("1.3.1");
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains("its SBOM sbom/empty.cdx.json lists no package"),
+        "{body}"
+    );
+    release("1.3.2", run(Some("none.cdx.json")));
+    let (code, body) = publish("1.3.2");
+    assert_eq!(code, 200, "{body}");
+
+    // A flaw in the second SBOM of the release.
+    let r = release("1.3.3", run(Some("clean.spdx.json critical.cdx.json")));
+    assert_eq!(r.assets.len(), 3);
+    let (code, body) = publish("1.3.3");
+    assert_eq!(code, 409, "{body}");
+    assert!(body.contains("critical GHSA-xvch-5gv4-984h"), "{body}");
+
+    // A malicious package, which nobody rates: refused at `critical`. A flaw nobody rated
+    // is not; it is at `low`.
+    release("1.3.4", run(Some("malicious.cdx.json")));
+    let (code, body) = publish("1.3.4");
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body.contains(
+            "release 1.3.4 has 1 malicious package: malicious MAL-2025-1 (pkg:npm/taken-over@5.6.1)"
+        ),
+        "{body}"
+    );
+    release("1.3.5", run(Some("unrated.cdx.json")));
+    let blocking = |level: &str| {
+        let (code, body) = call(
+            "PUT",
+            &format!("{server}{}", protocol::POLICIES),
+            Some(json!({ "block_vulnerabilities": level })),
+        );
+        assert_eq!(code, 200, "{body}");
+    };
+    blocking("low");
+    let (code, body) = publish("1.3.5");
+    assert_eq!(code, 409, "{body}");
+    assert!(body.contains("unknown GHSA-unrated"), "{body}");
+    blocking("critical");
+    let (code, body) = publish("1.3.5");
+    assert_eq!(code, 200, "{body}");
 
     // The licences, changed while the server runs: an id it does not know as one is
     // refused, and nothing changes.

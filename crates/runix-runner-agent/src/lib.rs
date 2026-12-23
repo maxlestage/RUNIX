@@ -108,6 +108,18 @@ pub fn architecture(arch: &str) -> String {
     }
 }
 
+/// The pools of [`pools`], all of them: a runner group takes none of these names.
+pub const POOLS: [&str; 8] = [
+    "linux-general",
+    "linux-heavy",
+    "mac-native",
+    "mac-ios",
+    "mac-tvos",
+    "mac-watchos",
+    "mac-visionos",
+    "mac-release",
+];
+
 /// The pools a machine may join, from what it can do: the pools of the RUNIX design.
 pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
     let mut pools: Vec<String> = Vec::new();
@@ -143,11 +155,38 @@ pub fn pools(platform: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
     pools
 }
 
+/// The pools of a machine that was in `pools` with the capabilities `before`, now that it
+/// has those of `now`: the pools its capabilities put it in follow them, the others stay.
+pub fn pools_after(
+    platform: &str,
+    pools: &[String],
+    before: &[Capability],
+    now: &[Capability],
+) -> Vec<String> {
+    let of = |capabilities: &[Capability]| {
+        self::pools(platform, |name| {
+            capabilities.iter().any(|c| c.name == name && c.available)
+        })
+    };
+    let (left, mut after) = (of(before), of(now));
+    for pool in pools {
+        if !left.contains(pool) && !after.contains(pool) {
+            after.push(pool.clone());
+        }
+    }
+    after
+}
+
+/// The name of this machine: that of its agent, when none is given.
+pub fn host_name() -> String {
+    System::host_name().unwrap_or_else(|_| "unknown".to_owned())
+}
+
 /// What this machine is, and what it can run.
 pub fn detect(workdir: &Path) -> Profile {
     let memory = System::new().map_or(0, |mut system| {
         system.refresh_memory();
-        system.total_memory()
+        system::memory(&system).0
     });
     let platform = std::env::consts::OS.to_owned();
     let os_version = System::long_os_version()
@@ -157,7 +196,7 @@ pub fn detect(workdir: &Path) -> Profile {
     let disk_free = system::disk(workdir).map_or(0, |d| d.available);
     let mut machine = Machine {
         gpus: 0,
-        name: System::host_name().unwrap_or_else(|_| "unknown".to_owned()),
+        name: host_name(),
         platform: platform.clone(),
         execution: "real".to_owned(),
         architecture: architecture(std::env::consts::ARCH),
@@ -264,6 +303,8 @@ mod tests {
             ]
         );
         assert!(pools("windows", |_| true).is_empty());
+        let all = ["linux", "macos"].map(|platform| pools(platform, |_| true));
+        assert_eq!(all.concat(), POOLS);
         assert_eq!(architecture("aarch64"), "arm64");
         assert_eq!(architecture("x86_64"), "x86_64");
     }

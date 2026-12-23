@@ -85,6 +85,60 @@ fn init_then_validate_then_inspect() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What each job keeps of its tools, as they are in the project, before anything runs.
+#[test]
+fn the_plan_says_what_is_kept_for_the_tools_of_a_job() {
+    let dir = folder("tools");
+    for folder in [".runix", "api", "web"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    std::fs::write(dir.join("api/Cargo.toml"), "").unwrap();
+    std::fs::write(dir.join("api/Cargo.lock"), "").unwrap();
+    std::fs::write(dir.join("web/package-lock.json"), "{}").unwrap();
+    let file = dir.join(".runix/pipeline.yml");
+    let workflow = |cache: &str| {
+        format!(
+            "jobs:\n  build:\n    runner: linux\n    container: rust:1\n    cache: {cache}\n    steps: [checkout, {{ run: cargo build }}]\n  lint:\n    runner: linux\n    steps: [{{ run: 'true' }}]\n"
+        )
+    };
+    let all = "{ tools: [cargo, npm], directories: [dist], key: [rust-toolchain.toml] }";
+    std::fs::write(&file, workflow(all)).unwrap();
+    assert!(runix(&dir, &["validate"]).status.success());
+    let out = runix(&dir, &["pipeline", "inspect"]);
+    let stdout = text(&out.stdout);
+    let kept: Vec<_> = stdout.lines().filter(|l| l.contains("cache")).collect();
+    assert_eq!(
+        kept,
+        [
+            "      cache cargo: CARGO_HOME in .runix-cache/cargo, api/target; key: api/Cargo.lock",
+            "      cache npm: npm_config_cache in .runix-cache/npm; key: web/package-lock.json",
+            "      cache directories: dist",
+        ],
+        "{stdout}"
+    );
+    let out = runix(&dir, &["pipeline", "inspect", "--json"]);
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        plan["jobs"][0]["folders"],
+        serde_json::json!({
+            "tools": ["cargo", "npm"],
+            "directories": ["dist"],
+            "key": ["rust-toolchain.toml"],
+        })
+    );
+
+    std::fs::write(&file, workflow("[cargo, bazel]")).unwrap();
+    let out = runix(&dir, &["validate"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains(
+            "job `build`: cache: no tool `bazel`: those known are cargo, npm, pnpm, yarn, python, maven, gradle, swift, rythme"
+        ),
+        "{out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn runs_a_pipeline_on_this_machine() {
@@ -1449,6 +1503,8 @@ fn the_vulnerabilities_of_a_container_image() {
             "severity": "medium",
             "score": 5.5,
             "fixed": ["1.36.1-r17"],
+            "malicious": false,
+            "accepted": false,
         }])
     );
     // Neither an archive nor an image.
@@ -3073,6 +3129,53 @@ fn the_server_logs_its_requests_as_json_at_the_level_asked() {
     // At `warn`: none of them.
     let log = json_log_of_a_server("log-warn", "warn");
     assert!(requests(&log).is_empty(), "{log:?}");
+
+    // In a file, turned over once it is full, and nothing on the standard error.
+    let dir = folder("log-file");
+    let errors = dir.join("errors");
+    let server = Child(
+        bin()
+            .args(["server", "--listen", "127.0.0.1:0", "--log-format", "json"])
+            .args(["--data", "data", "--log-file", "logs/server.log"])
+            .args(["--log-rotate", "2KB", "--log-keep", "2"])
+            .current_dir(&dir)
+            .env("RUNIX_TOKEN", "log-test-token-0123456789abcdef")
+            .env("RUNIX_LOG", "runix::http=trace")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(&errors).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let mut server = server;
+    let mut first = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(server.0.stdout.take().unwrap()),
+        &mut first,
+    )
+    .unwrap();
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap()
+        .to_owned();
+    for _ in 0..60 {
+        ureq::get(format!("{address}/health")).call().unwrap();
+    }
+    drop(server);
+    let mut lines = 0;
+    for name in ["server.log", "server.log.1", "server.log.2"] {
+        let text = std::fs::read_to_string(dir.join("logs").join(name)).unwrap();
+        assert!(!text.is_empty() && text.len() <= 2000, "{name}: {text}");
+        for line in text.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["target"], "runix::http");
+            lines += 1;
+        }
+    }
+    assert!((3..60).contains(&lines), "{lines}");
+    assert!(!dir.join("logs/server.log.3").exists());
+    let errors = std::fs::read_to_string(&errors).unwrap();
+    assert!(!errors.contains("runix::http"), "{errors}");
 
     // A format or a level it does not know: refused, and said.
     let dir = folder("log-refused");
@@ -6177,28 +6280,57 @@ fn agents_present_a_certificate_to_a_server_over_mutual_tls() {
         Some((&agent_cert, &agent_key)),
     );
     assert_eq!(code, Some(0), "{out}{err}");
-    let (code, out, err) = runix(
-        &[
-            "runner",
-            "run",
-            "--name",
-            "keeper",
-            "--work",
-            kept.to_str().unwrap(),
-        ],
-        &dir,
-        Some((&other_cert, &other_key)),
-    );
-    assert_eq!(code, Some(1), "{out}");
+    let keeper = |token: Option<&str>| {
+        let mut command = bin();
+        command
+            .args(["runner", "run", "--name", "keeper", "--server", &address])
+            .arg("--work")
+            .arg(&kept)
+            .env("NO_COLOR", "1")
+            .env_remove("RUNIX_TOKEN")
+            .env("RUNIX_TLS_CA", &ca)
+            .env("RUNIX_TLS_CERT", &other_cert)
+            .env("RUNIX_TLS_KEY", &other_key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(token) = token {
+            command.env("RUNIX_TOKEN", token);
+        }
+        command.spawn().unwrap()
+    };
+    let out = keeper(None).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
     assert!(
         err.contains("the agent keeper is bound to the certificate it registered with"),
         "{err}"
     );
-    let (code, list, err) = runix(&["runner", "list", "--json"], &dir, None);
-    assert_eq!(code, Some(0), "{err}");
-    let agents: serde_json::Value = serde_json::from_str(&list).unwrap();
-    let bound = agents[0]["certificate"].as_str().unwrap_or_default();
-    assert_eq!(bound.len(), 64, "{list}");
+    let agents = || -> serde_json::Value {
+        let (code, list, err) = runix(&["runner", "list", "--json"], &dir, None);
+        assert_eq!(code, Some(0), "{err}");
+        serde_json::from_str(&list).unwrap()
+    };
+    let bound = agents()[0]["certificate"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(bound.len(), 64, "{}", agents());
+    // Its certificate renewed: with its token as well, it is the same agent, bound to the
+    // one it has now.
+    let renewed = Child(keeper(Some(TOKEN)));
+    let mut now = agents();
+    for _ in 0..300 {
+        if now[0]["certificate"] != bound.as_str() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        now = agents();
+    }
+    assert_ne!(now[0]["certificate"], bound.as_str(), "{now}");
+    assert_eq!(now[0]["id"], "agent-1", "{now}");
+    assert_eq!(now.as_array().map(Vec::len), Some(1), "{now}");
+    drop(renewed);
     let (code, _, err) = runix(&["runner", "revoke", "keeper", "--yes"], &dir, None);
     assert_eq!(code, Some(0), "{err}");
 
@@ -6489,6 +6621,16 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
         text(&out.stdout),
         "✓ created .runix/pipeline.yml · rust (Cargo.toml)\n  also python (requirements.txt): runix init --force --template python\n"
     );
+    // What the lockfile says is what is built, once there is one.
+    let locked = |dir: &Path| {
+        let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+        workflow.matches(" --locked ").count()
+    };
+    assert_eq!(locked(&dir), 0);
+    std::fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+    assert!(runix(&dir, &["init", "--force"]).status.success());
+    assert_eq!(locked(&dir), 3);
+    std::fs::remove_file(dir.join("Cargo.lock")).unwrap();
     let out = runix(&dir, &["init", "--force", "--template", "python"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(
@@ -6507,6 +6649,59 @@ fn init_writes_the_workflow_of_the_language_of_the_project_and_it_runs() {
     } else {
         eprintln!("skipped running: no python3 here");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With the last Rythme published, installed as a toolchain in the folder of the test.
+#[cfg(unix)]
+#[test]
+fn init_writes_the_workflow_of_a_rythme_project_and_it_runs() {
+    let dir = folder("init-rythme");
+    let write = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("rythme.toml", "name = \"sum\"\nversion = \"0.1.0\"\n");
+    write("src/numbers.ry", "fn sum(a b) = a + b\n");
+    write("src/main.ry", "use numbers\n\nprint(numbers.sum(2 3))\n");
+    write(
+        "tests/numbers_test.ry",
+        "use sum/numbers\n\ntest \"adds\" = assert_eq(numbers.sum(2 3) 5)\n",
+    );
+    let out = runix(&dir, &["init"]);
+    assert_eq!(
+        text(&out.stdout),
+        "✓ created .runix/pipeline.yml · rythme (rythme.toml)\n",
+        "{}",
+        text(&out.stderr)
+    );
+    let workflow = std::fs::read_to_string(dir.join(".runix/pipeline.yml")).unwrap();
+    // Written for the Rythme of the machine; here, one is not expected on it.
+    let with = workflow.replace(
+        "      runner: linux\n",
+        &format!(
+            "      runner: {}\n      toolchains: {{ rythme: latest }}\n",
+            std::env::consts::OS
+        ),
+    );
+    assert_ne!(with, workflow);
+    write(".runix/pipeline.yml", &with);
+    let run = || {
+        let out = bin()
+            .args(["pipeline", "run", "--branch", "main"])
+            .current_dir(&dir)
+            .env("RUNIX_TOOLCHAINS", dir.join(".runix/toolchains"))
+            .output()
+            .unwrap();
+        (out.status.success(), text(&out.stdout) + &text(&out.stderr))
+    };
+    let (passed, said) = run();
+    assert!(passed, "{said}");
+    write("src/numbers.ry", "fn sum(a b) = a - b\n");
+    let (passed, said) = run();
+    assert!(!passed, "{said}");
+    assert!(said.contains("adds"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7626,4 +7821,229 @@ fn the_vulnerabilities_of_an_sbom_npm_wrote() {
             .status
             .success()
     );
+}
+
+/// chalk 5.6.1 as OSV knows it: malicious, and rated by nobody.
+fn osv_of_chalk() -> String {
+    stand_in(move |path, body| {
+        if path == "/v1/querybatch" {
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let results: Vec<serde_json::Value> = body["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| match q["package"]["purl"].as_str().unwrap() {
+                    "pkg:npm/chalk@5.6.1" => {
+                        serde_json::json!({ "vulns": [{ "id": "MAL-2025-46969" }] })
+                    }
+                    _ => serde_json::json!({}),
+                })
+                .collect();
+            (200, serde_json::json!({ "results": results }))
+        } else {
+            let id = "MAL-2025-46969";
+            let summary = "Malicious code in chalk (npm)";
+            (200, serde_json::json!({ "id": id, "summary": summary }))
+        }
+    })
+}
+
+#[test]
+fn a_malicious_package_fails_at_every_level_but_never() {
+    let dir = folder("malicious");
+    let lock = |version: &str| {
+        format!(
+            r#"{{"lockfileVersion":3,"packages":{{"":{{}},"node_modules/chalk":{{"version":"{version}"}}}}}}"#
+        )
+    };
+    // In a sub-folder: read all the same.
+    std::fs::create_dir_all(dir.join("web")).unwrap();
+    std::fs::write(dir.join("web/package-lock.json"), lock("5.6.1")).unwrap();
+    let osv = osv_of_chalk();
+    for level in ["critical", "low"] {
+        let out = runix(&dir, &["vulns", "--osv", &osv, "--fail-on", level]);
+        assert!(!out.status.success(), "{level}");
+        assert_eq!(
+            text(&out.stdout),
+            "MALICIOUS pkg:npm/chalk@5.6.1 MAL-2025-46969 Malicious code in chalk (npm) · remove it, and change what it could read\n\
+             without a checksum in its lockfile: 1 package (pkg:npm/chalk@5.6.1)\n\
+             ✗ 1 malicious package, 0 vulnerabilities in 1 packages (web/package-lock.json)\n"
+        );
+    }
+    // Accepted until a day, by the id that says it is malicious, and by no other.
+    let except = |id: &str| runix(&dir, &["vulns", "--osv", &osv, "--except", id]);
+    let out = except("MAL-2025-46969=2999-12-31");
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains("could read · accepted for now\n"));
+    for no in [
+        "MAL-2025-46969=2020-01-01",
+        "GHSA-2v46-p5h4-248w=2999-12-31",
+    ] {
+        assert!(!except(no).status.success(), "{no}");
+    }
+    let out = except("MAL-2025-46969=soon");
+    assert!(text(&out.stderr).contains("`soon` is not a date"));
+    let out = runix(
+        &dir,
+        &["vulns", "--osv", &osv, "--fail-on", "never", "--json"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let found: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(found[0]["malicious"], true);
+    std::fs::write(dir.join("web/package-lock.json"), lock("5.6.2")).unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv]);
+    assert!(out.status.success(), "{}", text(&out.stdout));
+}
+
+#[test]
+fn a_project_read_in_part_is_not_a_clean_one() {
+    let dir = folder("in-part");
+    let osv = osv_of_chalk();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/ms":{"version":"2.1.3","integrity":"sha512-AAAA"}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("api")).unwrap();
+    std::fs::write(dir.join("api/pdm.lock"), "").unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv]);
+    assert!(!out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        "not read: api/pdm.lock\n✗ 0 vulnerabilities in 1 packages (package-lock.json)\n"
+    );
+    assert!(
+        text(&out.stderr).contains("nothing is known of the packages of api/pdm.lock"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Accepted, or only shown: it passes, and says it still.
+    for accepted in [["--allow-unread"].as_slice(), &["--fail-on", "never"]] {
+        let args = [["vulns", "--osv", &osv].as_slice(), accepted].concat();
+        let out = runix(&dir, &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).starts_with("not read: api/pdm.lock\n✓"));
+    }
+    // The SBOM of the project does not hold them, and says so beside it.
+    let out = runix(&dir, &["sbom"]);
+    assert!(out.status.success());
+    assert!(serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok());
+    assert!(
+        text(&out.stderr).contains("not in this SBOM: the packages of api/pdm.lock"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Nothing it reads: what there is is named.
+    std::fs::remove_file(dir.join("package-lock.json")).unwrap();
+    let out = runix(&dir, &["vulns", "--osv", &osv]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("no lockfile it reads (Cargo.lock, package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock, uv.lock, poetry.lock, go.mod), but api/pdm.lock"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// What OSV would answer nothing about, as if it had no flaw.
+#[test]
+fn the_packages_osv_does_not_cover_are_counted() {
+    let dir = folder("uncovered");
+    std::fs::write(
+        dir.join("bom.json"),
+        r#"{"bomFormat":"CycloneDX","components":[
+            {"type":"library","name":"ms","purl":"pkg:npm/ms@2.1.3"},
+            {"type":"library","name":"openssl","purl":"pkg:generic/openssl@1.0.1"},
+            {"type":"library","name":"zlib"}]}"#,
+    )
+    .unwrap();
+    let out = runix(
+        &dir,
+        &["vulns", "--sbom", "bom.json", "--osv", &osv_of_chalk()],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "not covered by OSV: 2 packages (pkg:generic/openssl@1.0.1, zlib)\n\
+         ✓ 0 vulnerabilities in 2 packages (bom.json: CycloneDX)\n"
+    );
+}
+
+/// A server may lie: the signature of a release is true for that release alone.
+#[test]
+fn a_release_is_verified_for_the_version_asked_and_while_it_is_published() {
+    use runix_executor::Outcome;
+    use runix_runner::protocol::{Provenance, Release, ReleaseState};
+    let dir = folder("verify-lies");
+    let key = runix_secrets::SigningKey::open(&dir.join("signing.key")).unwrap();
+    let signed = |state: ReleaseState| {
+        let mut release = Release {
+            version: "1.0.0".into(),
+            state,
+            simulated: false,
+            notes: String::new(),
+            assets: Vec::new(),
+            provenance: Provenance {
+                repository: "https://git.example/acme/app".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                branch: None,
+                tag: None,
+                pipeline: 7,
+                pipeline_name: "main".into(),
+                outcome: Outcome::Passed,
+                jobs: Vec::new(),
+            },
+            created_at: 1,
+            published_at: Some(2),
+            signature: None,
+            signed_by: Some(key.public()),
+            sbom: None,
+            attested: None,
+            dependencies: None,
+            checked: None,
+        };
+        release.signature = Some(key.sign(&release.statement()));
+        release
+    };
+    // It answers 1.0.0 whatever is asked, but 0.9.0, which was withdrawn.
+    let published = serde_json::to_value(signed(ReleaseState::Published)).unwrap();
+    let mut withdrawn = signed(ReleaseState::Unpublished);
+    withdrawn.version = "0.9.0".into();
+    withdrawn.signature = Some(key.sign(&withdrawn.statement()));
+    let withdrawn = serde_json::to_value(withdrawn).unwrap();
+    let server = stand_in(move |path, _| {
+        if path.ends_with("/0.9.0") {
+            (200, withdrawn.clone())
+        } else {
+            (200, published.clone())
+        }
+    });
+    let verify = |version: &str| {
+        let public = key.public();
+        let args = ["release", "verify", version, "--key", &public];
+        let args = [args.as_slice(), &["--server", &server, "--token", "token"]].concat();
+        runix(&dir, &args)
+    };
+    let out = verify("1.0.0");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).starts_with("✓ release 1.0.0 of https://git.example/acme/app signed by "),
+        "{}",
+        text(&out.stdout)
+    );
+    for (version, said) in [
+        (
+            "2.0.0",
+            "the server answered release 1.0.0 when asked for 2.0.0",
+        ),
+        ("0.9.0", "release 0.9.0 is not published any more"),
+    ] {
+        let out = verify(version);
+        assert_eq!(out.status.code(), Some(1), "{version}");
+        assert!(
+            text(&out.stderr).contains(said) && out.stdout.is_empty(),
+            "{version}: {}{}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+    }
 }

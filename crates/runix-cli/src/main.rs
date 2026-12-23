@@ -37,10 +37,13 @@ mod docs;
 mod doctor;
 mod host;
 mod kubernetes;
+mod lock;
+mod logfile;
 mod profile;
 mod remote;
 mod service;
 mod starter;
+mod verify;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use runix_executor::{Event, Options, Outcome, Status, Stream};
@@ -66,7 +69,7 @@ struct Cli {
 enum Command {
     /// Create a workflow to start from, in .runix/pipeline.yml: for the kind of project
     /// its files say (Cargo.toml, package.json, go.mod, pyproject.toml or
-    /// requirements.txt, pom.xml or build.gradle), with the version of the language it
+    /// requirements.txt, pom.xml or build.gradle, rythme.toml), with the version of the language it
     /// pins (rust-toolchain.toml, .nvmrc, go.mod, .python-version, pom.xml) as its
     /// toolchains.
     Init {
@@ -82,6 +85,19 @@ enum Command {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
         file: PathBuf,
+    },
+    /// Lock what the workflow is built with, in .runix/lock.toml, to commit: the exact
+    /// version and the SHA-256 of each toolchain, the digest of each image. The jobs then
+    /// get these and no others, on every machine, until --update; one that is not in it
+    /// does not start.
+    Lock {
+        /// Write nothing: exit code 1 when the lock is not that of the workflow.
+        #[arg(long, conflicts_with = "update")]
+        check: bool,
+        /// Move to the versions of the day: everything, or one language (`node`) or one
+        /// image (`rust:1`).
+        #[arg(long, value_name = "NAME", num_args = 0..=1)]
+        update: Option<Option<String>>,
     },
     /// Sign in to a server: its token is checked, then kept with the server as a profile
     /// (readable by this user only) that the commands which talk to a server use when not
@@ -180,9 +196,12 @@ enum Command {
     /// The known vulnerabilities of the packages of the project (its lockfiles), from
     /// OSV (osv.dev: RustSec, GitHub, npm and other advisories): each one with its
     /// severity, its ids and the versions that fix it. Exit code 1 when one is at least
-    /// as serious as --fail-on: a step that blocks a release. With --image, those of the
-    /// packages installed in a container image (Alpine, Debian, Ubuntu); with --sbom,
-    /// those an SBOM lists.
+    /// as serious as --fail-on: a step that blocks a release. A package known to be
+    /// malicious fails at every level but never, and a vulnerability nobody rated at low.
+    /// The lockfiles of its sub-folders are read too; one that RUNIX does not read
+    /// (Gemfile.lock, bun.lock…) is named, and fails as well: nothing is known of its packages.
+    /// With --image, those of the packages installed in a container image (Alpine, Debian,
+    /// Ubuntu); with --sbom, those an SBOM lists.
     Vulns {
         /// The project.
         #[arg(default_value = ".")]
@@ -198,10 +217,59 @@ enum Command {
         /// critical, high, medium, low, or never.
         #[arg(long, default_value = "critical")]
         fail_on: String,
+        /// Pass although some lockfiles of the project were not read: they are named.
+        #[arg(long)]
+        allow_unread: bool,
+        /// A vulnerability accepted until a day, included (`GHSA-…=2027-01-31`): it is
+        /// shown, and fails again the day after. A malicious package, by its `MAL-` id
+        /// only. As many times as needed.
+        #[arg(long = "except", value_name = "ID=DATE", value_parser = exception)]
+        exceptions: Vec<runix_security::vulns::Exception>,
         /// The OSV API (or RUNIX_OSV_URL).
         #[arg(long)]
         osv: Option<String>,
         /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check files against their provenance, offline: signed by this key, built from this
+    /// repository (and for this tag, at this commit, by this server when asked), by the
+    /// workflow of the commit. No server, no network, no account. The key must come from
+    /// elsewhere than the server that gives the files. Exit code 0 when everything holds,
+    /// 5 when something is refused (each reason said), 1 when something cannot be read.
+    Verify {
+        /// The files, or folders of them: each one must be in the provenance.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The provenance: `provenance.sigstore.json` or `provenance.intoto.jsonl`, beside
+        /// the files of a release.
+        #[arg(long, value_name = "FILE")]
+        provenance: PathBuf,
+        /// The public key of the server that built them (`runix release key --pem`); a
+        /// file that holds several accepts any of them.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// The repository they must come from.
+        #[arg(long, value_name = "REPOSITORY")]
+        source: String,
+        /// The tag they must have been built for.
+        #[arg(long)]
+        tag: Option<String>,
+        /// The branch they must have been built for.
+        #[arg(long, conflicts_with = "tag")]
+        branch: Option<String>,
+        /// The commit they must have been built at (at least its first 7 digits).
+        #[arg(long)]
+        commit: Option<String>,
+        /// The server that must have built them, as its provenance names it.
+        #[arg(long, value_name = "ID")]
+        builder: Option<String>,
+        /// Accept too a workflow the server could not tie to a branch or a tag
+        /// (`unreferenced`), that is not the one of the commit (`caller`), or that it
+        /// could not compare (`unresolved`).
+        #[arg(long, value_name = "ORIGIN", value_delimiter = ',')]
+        allow_origin: Vec<String>,
+        /// As JSON: what holds, what is refused, and the whole provenance.
         #[arg(long)]
         json: bool,
     },
@@ -363,7 +431,9 @@ enum Command {
     },
     /// Back up a RUNIX server: its database (every table, row by row) and its files
     /// (the artifacts, the key of the secrets, the key of the releases), into a folder.
-    /// The server may keep running: the database is read as one snapshot.
+    /// The server may keep running: the database is read as one snapshot. With the
+    /// --bucket and the --bucket-replica of the server, what --data lacks is taken from
+    /// them.
     Backup {
         /// The database (postgres://…, or RUNIX_DATABASE_URL).
         #[arg(long)]
@@ -374,6 +444,8 @@ enum Command {
         /// The folder of the backup (new, or empty).
         #[arg(long)]
         output: PathBuf,
+        #[command(flatten)]
+        buckets: Buckets,
     },
     /// Restore a backup into a new server: an empty database (brought to the schema of
     /// this version first) and a folder of files without other keys.
@@ -455,6 +527,27 @@ enum Command {
         /// As JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// What would make the pipelines of a server faster, read from how the last ones
+    /// went: a job slower since a commit, one that waits for another for nothing, cells
+    /// of a matrix that never fail alone, dependencies downloaded at each run, jobs that
+    /// wait for a machine. What saves the most first.
+    Advise {
+        /// Of this project only (acme/app).
+        #[arg(long)]
+        project: Option<String>,
+        /// From the pipelines of this branch only.
+        #[arg(long)]
+        branch: Option<String>,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
     },
     /// How a period went, from what a server keeps: the pipelines that passed, failed
     /// or were cancelled and how long they took (median, 90th percentile), the same job
@@ -541,6 +634,29 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The alerts of a server: what is wrong now with it, its machines and its queue,
+    /// since when and who is on it; with --all, those that are over too, the latest
+    /// first. Fails when one is critical.
+    Alerts {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// Those that are over too.
+        #[arg(long, conflicts_with = "acknowledge")]
+        all: bool,
+        /// Say that you are on it: its number.
+        #[arg(long, value_name = "ALERT")]
+        acknowledge: Option<u64>,
+        /// With --acknowledge: what is being done.
+        #[arg(long, requires = "acknowledge")]
+        note: Option<String>,
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+    },
     /// The schedules of `trigger: cron:` a server keeps, by repository and branch (those
     /// of the last push to the branch): their next minute, and what the last started.
     Schedules {
@@ -620,7 +736,7 @@ enum Command {
         command: PackageCommand,
     },
     /// The named tokens of a server and their roles (owner, admin, maintainer,
-    /// developer, viewer, runner-admin, security-admin): made, listed, revoked.
+    /// developer, viewer, runner-admin, security-admin, runner): made, listed, revoked.
     Token {
         #[command(subcommand)]
         command: TokenCommand,
@@ -775,7 +891,7 @@ enum Command {
         /// The files of the releases are always kept.
         #[arg(long)]
         artifact_quota: Option<String>,
-        /// How long an archive of folders a job keeps (`cache: { directories }`) stays on
+        /// How long an archive of folders a job keeps (`cache: cargo`, or `directories`) stays on
         /// the server once no job used it: 30d, 12h…, or `never`.
         #[arg(long, default_value = "30d")]
         cache_retention: String,
@@ -820,6 +936,11 @@ enum Command {
         /// The OSV API the vulnerabilities are checked against.
         #[arg(long, default_value = "https://api.osv.dev")]
         osv: String,
+        /// How often the releases in service are checked again, under
+        /// --block-vulnerabilities: those that run in an environment, and those published
+        /// for less than 90 days.
+        #[arg(long, value_name = "DURATION", default_value = "24h")]
+        recheck_every: String,
         /// Policy: a release is not published when a credential of a known service was
         /// found in its files.
         #[arg(long)]
@@ -897,6 +1018,11 @@ enum Command {
         /// The address of this server as people reach it, for the link of a status.
         #[arg(long)]
         public_url: Option<String>,
+        /// How the provenance of what this server builds names it: an address of yours
+        /// that does not change (`https://acme.example/builder`). Its --public-url when
+        /// absent, or else its key. Whoever checks a provenance compares it.
+        #[arg(long, value_name = "URI")]
+        builder_id: Option<String>,
         /// Where notifications go: a YAML file of channels (webhook, slack, discord,
         /// teams, matrix), each with its events, pipelines, branches, environments.
         #[arg(long)]
@@ -936,16 +1062,16 @@ enum Command {
         /// The API of GitHub, when it is not where it usually is.
         #[arg(long, requires = "github_client_id")]
         github_api_url: Option<String>,
-        /// Keep the artifacts and the files of the registries in a bucket of an
-        /// S3-compatible object store too
-        /// (`https://HOST[:PORT]/BUCKET`): --data is then their cache, and the nodes of a
-        /// cluster need not share their artifacts. Its keys: RUNIX_BUCKET_ACCESS_KEY and
-        /// RUNIX_BUCKET_SECRET_KEY.
-        #[arg(long)]
-        bucket: Option<String>,
-        /// The region of the bucket.
-        #[arg(long, default_value = "us-east-1", requires = "bucket")]
-        bucket_region: String,
+        #[command(flatten)]
+        buckets: Buckets,
+        /// How often every copy of the files kept (in --data, the bucket and its
+        /// replicas) is read again and checked, slowly, while the server runs; those
+        /// damaged or missing are put back from a sound one. 30d, 7d…, or 0 for never.
+        #[arg(long, default_value = "30d")]
+        store_check_every: String,
+        /// The most that check reads in a second (e.g. 50MB).
+        #[arg(long, default_value = "10MB")]
+        store_check_rate: String,
         /// An assistant that explains failed jobs (optional): the base of a chat
         /// completions API, such as a local model server
         /// (`http://127.0.0.1:11434/v1`). Its key, if it needs one: RUNIX_ASSISTANT_KEY.
@@ -980,6 +1106,16 @@ enum Command {
         /// or RUNIX_LOG.
         #[arg(long)]
         log_level: Option<String>,
+        /// The log in this file, instead of the standard error. Once it is full
+        /// (--log-rotate) it becomes FILE.1, the one before FILE.2…
+        #[arg(long, value_name = "FILE")]
+        log_file: Option<PathBuf>,
+        /// The most the file of the log holds before a new one is begun.
+        #[arg(long, default_value = "100MB", requires = "log_file")]
+        log_rotate: String,
+        /// How many full ones are kept.
+        #[arg(long, default_value_t = 9, requires = "log_file")]
+        log_keep: usize,
     },
 }
 
@@ -1044,7 +1180,8 @@ enum ServerCommand {
         token: Option<String>,
     },
     /// Upgrade the database of a server to this version of RUNIX: say which migrations
-    /// are missing, back the server up, apply them. Refused on a database a later RUNIX
+    /// are missing, back the server up (with its --bucket and --bucket-replica, what
+    /// --data lacks is taken from them), apply them. Refused on a database a later RUNIX
     /// wrote, and while a server is connected to it.
     Upgrade {
         /// The database (postgres://…, or RUNIX_DATABASE_URL).
@@ -1062,6 +1199,8 @@ enum ServerCommand {
         /// Only say what would be done.
         #[arg(long)]
         check: bool,
+        #[command(flatten)]
+        buckets: Buckets,
     },
     /// Install the server as a service of this machine, started with it and again when
     /// it stops: a unit of systemd on Linux (of the user; of the system with --system),
@@ -1147,10 +1286,16 @@ pub(crate) enum ArtifactsCommand {
         token: Option<String>,
     },
     /// Reconcile the artifact store with the database: each file the pipelines, the
-    /// releases and the kept folders reference, read again and checked against its
-    /// SHA-256; those missing or damaged, with what uses them; the files nothing
+    /// releases, the registries and the kept folders reference, every copy of it (in the
+    /// folder of the server, its bucket, the replicas) read again and checked against its
+    /// digest; those missing or damaged, with what uses them; the files nothing
     /// references. Exit code 1 when one is missing or damaged. Needs `admin`.
     Check {
+        /// Put back each copy missing or damaged from a sound one. The archives of
+        /// folders no copy can give back are forgotten: the next jobs make them again.
+        /// Exit code 1 when something cannot be put back.
+        #[arg(long)]
+        repair: bool,
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
@@ -1164,6 +1309,25 @@ pub(crate) enum ArtifactsCommand {
     /// Collect now (the server does every ten minutes): expire what is due, delete the
     /// files nothing references any more.
     Collect {
+        /// The server, e.g. http://127.0.0.1:7878.
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        /// The token (better: RUNIX_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The provenance of the artifacts of a pipeline that passed, signed by the server:
+    /// where they come from, for `runix verify` or cosign to check later without it.
+    Provenance {
+        /// The pipeline.
+        #[arg(long)]
+        pipeline: u64,
+        /// `sigstore` (a bundle, for cosign) or `dsse` (an in-toto line).
+        #[arg(long, default_value = "sigstore")]
+        format: String,
+        /// Where to write it; the standard output when absent.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
         /// The server, e.g. http://127.0.0.1:7878.
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
@@ -1320,6 +1484,11 @@ pub(crate) enum ReleaseCommand {
     },
     /// The releases of a server.
     List {
+        /// Only those that hold this package, named by their SBOM or locked by their
+        /// commit, and where they run: `pkg:npm/chalk@5.6.1`, or `pkg:npm/chalk` for every
+        /// version.
+        #[arg(long, value_name = "PURL")]
+        package: Option<String>,
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
@@ -1342,6 +1511,21 @@ pub(crate) enum ReleaseCommand {
     /// The public key the server signs its releases with (Ed25519): keep it, to check
     /// the releases with it later.
     Key {
+        /// As a PEM file, for `runix verify`, cosign and openssl.
+        #[arg(long)]
+        pem: bool,
+        /// Every key the server knows: the current one, those it had before (what they
+        /// signed still holds), and those distrusted.
+        #[arg(long, conflicts_with = "pem")]
+        all: bool,
+        /// A key the server had before it kept them: what it signed holds again (the
+        /// `policies` permission).
+        #[arg(long, value_name = "HEX", conflicts_with_all = ["pem", "all"])]
+        trust_former: Option<String>,
+        /// A key that was stolen: nothing it signed holds any more (the `policies`
+        /// permission). The server must sign with another one first.
+        #[arg(long, value_name = "HEX", conflicts_with_all = ["pem", "all", "trust_former"])]
+        distrust: Option<String>,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1409,6 +1593,88 @@ pub(crate) enum ReleaseCommand {
         /// Files or folders to put in it.
         files: Vec<PathBuf>,
     },
+}
+
+/// Where the files of a server are kept beside its folder.
+#[derive(clap::Args, Clone, Debug, Default)]
+struct Buckets {
+    /// The bucket of an S3-compatible object store (`https://HOST[:PORT]/BUCKET`) where
+    /// the artifacts and the files of the registries are kept too: --data is then their
+    /// cache, and the nodes of a cluster need not share their artifacts. Its keys:
+    /// RUNIX_BUCKET_ACCESS_KEY and RUNIX_BUCKET_SECRET_KEY.
+    #[arg(long)]
+    bucket: Option<String>,
+    /// The region of the bucket.
+    #[arg(long, default_value = "us-east-1", requires = "bucket")]
+    bucket_region: String,
+    /// Another bucket, of another store, that is a replica of the first (repeatable):
+    /// files go on being received and read when one of them does not answer, and it is
+    /// sent what it missed once it does. The keys of the first replica:
+    /// RUNIX_BUCKET_REPLICA_1_ACCESS_KEY and RUNIX_BUCKET_REPLICA_1_SECRET_KEY; of the
+    /// second: RUNIX_BUCKET_REPLICA_2_…
+    #[arg(long, value_name = "URL", requires = "bucket")]
+    bucket_replica: Vec<String>,
+    /// The region of the replicas: one for all, or one for each, in their order
+    /// (us-east-1 by default).
+    #[arg(long, value_name = "REGION", requires = "bucket_replica")]
+    bucket_replica_region: Vec<String>,
+}
+
+impl Buckets {
+    /// The variables of the keys of the replica `n`, from 1; of the bucket itself, 0.
+    fn variables(n: usize) -> [String; 2] {
+        let of = match n {
+            0 => "RUNIX_BUCKET".to_owned(),
+            n => format!("RUNIX_BUCKET_REPLICA_{n}"),
+        };
+        [format!("{of}_ACCESS_KEY"), format!("{of}_SECRET_KEY")]
+    }
+
+    /// The variables of all their keys.
+    fn keys(&self) -> Vec<String> {
+        let places = self.bucket.iter().chain(&self.bucket_replica).enumerate();
+        places.flat_map(|(n, _)| Self::variables(n)).collect()
+    }
+
+    /// The bucket and its replicas, with their keys; none without `--bucket`.
+    fn open(&self) -> Result<runix_artifacts::Copies, String> {
+        let Some(first) = &self.bucket else {
+            return Ok(runix_artifacts::Copies::default());
+        };
+        let open = |n: usize, option: &str, url: &str, region: &str| {
+            let names = Self::variables(n);
+            let [access, secret] = names
+                .each_ref()
+                .map(|v| std::env::var(v).unwrap_or_default());
+            runix_artifacts::Bucket::new(url, region, &access, &secret)
+                .map_err(|e| format!("{option}: {e} (its keys: {}, {})", names[0], names[1]))
+        };
+        let regions = &self.bucket_replica_region;
+        if regions.len() > 1 && regions.len() != self.bucket_replica.len() {
+            return Err(format!(
+                "--bucket-replica-region: {} regions for {} replicas: one for all, or one for each",
+                regions.len(),
+                self.bucket_replica.len()
+            ));
+        }
+        let bucket = open(0, "--bucket", first, &self.bucket_region)?;
+        let mut urls = vec![bucket.url()];
+        let mut replicas = Vec::new();
+        for (i, url) in self.bucket_replica.iter().enumerate() {
+            let region = regions.get(i).or(regions.first());
+            let region = region.map_or("us-east-1", String::as_str);
+            let replica = open(i + 1, &format!("--bucket-replica {url}"), url, region)?;
+            if urls.contains(&replica.url()) {
+                return Err(format!(
+                    "--bucket-replica {}: given twice: a replica is another bucket",
+                    replica.url()
+                ));
+            }
+            urls.push(replica.url());
+            replicas.push(replica);
+        }
+        Ok(runix_artifacts::Copies::new(bucket, replicas))
+    }
 }
 
 /// What makes an environment a template of previews.
@@ -1814,7 +2080,8 @@ pub(crate) enum TokenCommand {
     Create {
         /// Its name: lowercase letters, digits, `-`, `_` and `.`.
         name: String,
-        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        /// owner, admin, maintainer, developer, viewer, runner-admin, security-admin, or
+        /// runner, which registers agents and does nothing else.
         #[arg(long, required_unless_present = "team", conflicts_with = "team")]
         role: Option<String>,
         /// The team it joins: its role and projects are the team's, whatever they become.
@@ -1866,6 +2133,14 @@ pub(crate) enum TokenCommand {
     },
 }
 
+/// `GHSA-…=2027-01-31`.
+fn exception(text: &str) -> Result<runix_security::vulns::Exception, String> {
+    let (id, until) = text
+        .split_once('=')
+        .ok_or("an id and its last day: GHSA-…=2027-01-31")?;
+    runix_security::vulns::Exception::new(id, until)
+}
+
 /// `on` or `off`.
 fn switch(text: &str) -> Result<bool, String> {
     match text {
@@ -1882,6 +2157,26 @@ pub(crate) enum PolicyCommand {
         /// As JSON, the answer of the server as it is (for `jq`).
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Accept a known vulnerability until a day, included (the `policies` permission):
+    /// the policy on them lets it through until then, and blocks again the day after. A
+    /// malicious package is accepted by its `MAL-` id only.
+    Except {
+        /// `GHSA-…`, `CVE-…`, `RUSTSEC-…`, `MAL-…`.
+        id: String,
+        /// Its last day, UTC: `2027-01-31`.
+        #[arg(long, value_name = "DATE", required_unless_present = "remove")]
+        until: Option<String>,
+        /// Why: kept with it, and in the audit trail.
+        #[arg(long, required_unless_present = "remove")]
+        reason: Option<String>,
+        /// Accept it no more.
+        #[arg(long, conflicts_with_all = ["until", "reason"])]
+        remove: bool,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -1990,7 +2285,8 @@ pub(crate) enum TeamCommand {
     Set {
         /// Its name: lowercase letters, digits, `-`, `_` and `.`.
         name: String,
-        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        /// owner, admin, maintainer, developer, viewer, runner-admin, security-admin, or
+        /// runner, which registers agents and does nothing else.
         #[arg(long)]
         role: String,
         /// Its role holds only for the pipelines of these projects (`acme/app,acme/*`).
@@ -2071,7 +2367,8 @@ pub(crate) enum ProjectCommand {
 pub(crate) enum InviteCommand {
     /// Invite someone: a code of a role, printed this once, to hand to them.
     Create {
-        /// owner, admin, maintainer, developer, viewer, runner-admin or security-admin.
+        /// owner, admin, maintainer, developer, viewer, runner-admin, security-admin, or
+        /// runner, which registers agents and does nothing else.
         #[arg(long, required_unless_present = "team", conflicts_with = "team")]
         role: Option<String>,
         /// The team the token it gives joins, instead of a role of its own.
@@ -2277,9 +2574,11 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// Jobs it runs at the same time.
-        #[arg(long, default_value_t = 1)]
-        capacity: usize,
+        /// The most jobs it runs at the same time (by default, what it registered with when it is
+        /// resumed without a token, else 1). Within it, a job
+        /// that asks for `resources` waits until the jobs running there leave it that much.
+        #[arg(long)]
+        capacity: Option<usize>,
         /// Where the sources of the jobs go while they run.
         #[arg(long)]
         work: Option<PathBuf>,
@@ -2318,6 +2617,7 @@ pub(crate) enum AgentCommand {
     /// identity (the agent it is, and its credential) is kept in its working folder,
     /// readable by its owner only. `runix agent run` with that folder then needs no
     /// token, and its restarts are the same agent (paused or not, its history).
+    /// Registered already in that folder, it is the same agent, as it is now.
     Register {
         /// The server, e.g. https://ci.example.org.
         #[arg(long, default_value = profile::server(), required = profile::required())]
@@ -2328,9 +2628,10 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// Jobs it runs at the same time.
-        #[arg(long, default_value_t = 1)]
-        capacity: usize,
+        /// The most jobs it runs at the same time (1 when not said). Within it, a job
+        /// that asks for `resources` waits until the jobs running there leave it that much.
+        #[arg(long)]
+        capacity: Option<usize>,
         /// Its working folder, where its identity is kept.
         #[arg(long)]
         work: Option<PathBuf>,
@@ -2362,9 +2663,11 @@ pub(crate) enum AgentCommand {
         /// The name of this agent (by default, the name of the machine).
         #[arg(long)]
         name: Option<String>,
-        /// Jobs it runs at the same time.
-        #[arg(long, default_value_t = 1)]
-        capacity: usize,
+        /// The most jobs it runs at the same time (by default, what this machine registered
+        /// with, else 1). Within it, a job
+        /// that asks for `resources` waits until the jobs running there leave it that much.
+        #[arg(long)]
+        capacity: Option<usize>,
         /// Where the sources of the jobs go while they run.
         #[arg(long)]
         work: Option<PathBuf>,
@@ -2400,7 +2703,8 @@ pub(crate) enum AgentCommand {
         #[arg(long)]
         start: bool,
     },
-    /// Stop the service of the agent and remove it.
+    /// Stop the service of the agent and remove it (its working folder stays, with its
+    /// identity).
     Uninstall {
         /// The service of the system (Linux, as root).
         #[arg(long)]
@@ -2490,6 +2794,106 @@ pub(crate) enum AgentCommand {
         /// Without being asked first, on a terminal.
         #[arg(long, short)]
         yes: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Change an agent from its server, without touching its machine: its tags, to whom
+    /// it is reserved, its group, how many jobs it is given at once. What is not named
+    /// stays; what is changed holds at once, and when the agent registers again.
+    Set {
+        /// Its id (agent-3), or its name.
+        agent: String,
+        /// Its tags (`gpu,eu-west`) instead of those its machine registered; `none`: no tag.
+        #[arg(long, value_delimiter = ',', value_name = "TAGS|none")]
+        tags: Option<Vec<String>>,
+        /// Reserved to these organisations; `none`: to none.
+        #[arg(long, value_delimiter = ',', value_name = "ORGANISATIONS|none")]
+        organisations: Option<Vec<String>>,
+        /// Reserved to these projects (`acme/api`, `acme/mobile/*`); `none`: to none.
+        #[arg(long, value_delimiter = ',', value_name = "PROJECTS|none")]
+        projects: Option<Vec<String>>,
+        /// The runner group it goes in (`runix agent group list`).
+        #[arg(long)]
+        group: Option<String>,
+        /// The most jobs it is given at once: at most what its machine registered with.
+        #[arg(long, value_name = "N")]
+        capacity: Option<usize>,
+        /// Give these back: as its machine registered them, and in no group.
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "WHAT")]
+        reset: Vec<AgentSetting>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The runner groups: machines reserved or paused together, which a job asks for by
+    /// name (`machine: { os: macos, pool: macs }`). `runix agent set NAME --group macs`
+    /// puts one there.
+    Group {
+        #[command(subcommand)]
+        command: GroupCommand,
+    },
+}
+
+/// What `runix agent set --reset` gives back.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AgentSetting {
+    Tags,
+    Organisations,
+    Projects,
+    Group,
+    Capacity,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GroupCommand {
+    /// Make a group, or change to whom its machines are reserved: nobody, when it is not
+    /// said. A machine reserved itself takes only the jobs both accept.
+    Set {
+        /// Its name: lowercase letters, digits, `-`, `_` and `.`.
+        name: String,
+        /// Its machines take the jobs of these organisations (`acme` for `acme/api`) only.
+        #[arg(long, value_delimiter = ',')]
+        organisations: Vec<String>,
+        /// Or of these projects (`acme/api`, `acme/mobile/*`).
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The groups: to whom they are reserved, their machines, what these run.
+    List {
+        /// As JSON, the answer of the server as it is (for `jq`).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Pause a group: its machines take no new job, and finish those they run.
+    Pause {
+        name: String,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Resume a group: its machines take jobs again, but those paused themselves.
+    Resume {
+        name: String,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove a group, once no machine is in it.
+    Delete {
+        name: String,
         #[arg(long, default_value = profile::server(), required = profile::required())]
         server: String,
         #[arg(long)]
@@ -2639,7 +3043,7 @@ enum CacheCommand {
         #[arg(long)]
         json: bool,
     },
-    /// The folders jobs keep (`cache: { directories }`) that a server holds: by
+    /// The folders jobs keep (`cache: cargo`, or `directories`) that a server holds: by
     /// repository, branch and job, with their key, size, the machine that kept them,
     /// and when a job last used them.
     List {
@@ -2708,7 +3112,8 @@ enum ProfileCommand {
 #[derive(Subcommand)]
 enum PipelineCommand {
     /// Show the plan of a pipeline before it runs: its jobs, in stages, where they run,
-    /// and the ones its conditions skip.
+    /// the folders they keep from one run to the next (`cache: cargo`, or
+    /// `directories`), and the ones its conditions skip.
     Inspect {
         /// The workflow file.
         #[arg(default_value = DEFAULT_FILE)]
@@ -2841,7 +3246,8 @@ enum PipelineCommand {
     },
     /// Replay a pipeline of a RUNIX server at the same commit with the same plan, then
     /// compare it with the original, job by job (result, artifacts by SHA-256, tools).
-    /// Exit code with --wait: 0 reproducible, 1 not.
+    /// Exit code with --wait: 0 reproducible, 1 not, 5 when no file of the two could be
+    /// compared (no job kept one, or not of the same build).
     Replay {
         /// The pipeline to replay.
         pipeline: u64,
@@ -2852,6 +3258,16 @@ enum PipelineCommand {
         /// Wait for the replay, then print the comparison.
         #[arg(long)]
         wait: bool,
+        /// Only this job (its name, or its full id for a job of a matrix), without those it
+        /// needs.
+        #[arg(long)]
+        job: Option<String>,
+        /// On this agent only.
+        #[arg(long, value_name = "AGENT", conflicts_with = "elsewhere")]
+        on: Option<String>,
+        /// On another agent than the first time, when one can run it.
+        #[arg(long)]
+        elsewhere: bool,
     },
     /// Cancel a pipeline of a RUNIX server (or one of its jobs, with --job): what had
     /// not ended ends cancelled, and the agents stop what they run of it.
@@ -3642,25 +4058,18 @@ fn vulns(
     image: Option<&str>,
     sbom: Option<&Path>,
     fail_on: &str,
+    allow_unread: bool,
+    exceptions: &[runix_security::vulns::Exception],
     osv: Option<String>,
     json: bool,
     paint: &Paint,
 ) -> ExitCode {
     use runix_security::vulns::Severity;
-    let threshold = match fail_on {
-        "never" => None,
-        other => match Severity::parse(other) {
-            Some(s) => Some(s),
-            None => {
-                eprintln!(
-                    "{} --fail-on: critical, high, medium, low or never",
-                    paint.err("✗")
-                );
-                return ExitCode::FAILURE;
-            }
-        },
+    let Some(threshold) = threshold_of(fail_on, paint) else {
+        return ExitCode::FAILURE;
     };
-    // The packages, and what they were read from.
+    // The packages, what they were read from, those nothing can be asked about, and the
+    // lockfiles that were not read.
     let read = match (image, sbom) {
         (_, Some(sbom)) => std::fs::read_to_string(sbom)
             .map_err(|e| format!("{}: {e}", sbom.display()))
@@ -3672,26 +4081,48 @@ fn vulns(
                     )
                 })
             })
-            .map(|(format, components)| {
-                let format = if format == "cyclonedx" {
+            .map(|read| {
+                let format = if read.format == "cyclonedx" {
                     "CycloneDX"
                 } else {
                     "SPDX"
                 };
-                (components, format!("{}: {format}", sbom.display()))
+                (
+                    read.packages,
+                    format!("{}: {format}", sbom.display()),
+                    read.unidentified,
+                    Vec::new(),
+                )
             }),
         (Some(image), None) => image_packages(image).map(|i| {
             let mut name = format!("{} {}", i.distro.id, i.distro.version);
             if let Some(tag) = i.tags.first().filter(|t| t.as_str() != image) {
                 name = format!("{tag}, {name}");
             }
-            (i.components, format!("{image}: {name}"))
+            (
+                i.components,
+                format!("{image}: {name}"),
+                Vec::new(),
+                Vec::new(),
+            )
         }),
-        (None, None) => {
-            runix_security::inventory(project).map(|i| (i.components, i.lockfiles.join(", ")))
-        }
+        (None, None) => runix_security::everything(project).and_then(|(components, found)| {
+            if found.read.is_empty() {
+                return Err(format!(
+                    "{}: no lockfile it reads ({}){}",
+                    project.display(),
+                    runix_security::lockfiles::READ.join(", "),
+                    if found.unread.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", but {}", found.unread.join(", "))
+                    }
+                ));
+            }
+            Ok((components, found.read.join(", "), Vec::new(), found.unread))
+        }),
     };
-    let (components, origin) = match read {
+    let (components, origin, unidentified, unread) = match read {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
@@ -3701,14 +4132,51 @@ fn vulns(
     let osv = osv
         .or_else(|| std::env::var("RUNIX_OSV_URL").ok())
         .unwrap_or_else(|| "https://api.osv.dev".into());
-    let findings = match runix_security::vulns::scan(&osv, &components) {
-        Ok(f) => f,
+    let runix_security::vulns::Scan {
+        findings,
+        mut uncovered,
+    } = match runix_security::vulns::scan(&osv, &components) {
+        Ok(scan) => scan,
         Err(e) => {
             eprintln!("{} {e}", paint.err("✗"));
             return ExitCode::FAILURE;
         }
     };
-    let failing = threshold.is_some_and(|t| findings.iter().any(|f| f.severity >= t));
+    uncovered.extend(unidentified);
+    let incomplete = threshold.is_some() && !allow_unread && !unread.is_empty();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let accepted = |f: &runix_security::vulns::Finding| {
+        exceptions
+            .iter()
+            .any(|e| e.accepts(&f.ids, f.malicious, now))
+    };
+    let failing = incomplete
+        || threshold.is_some_and(|t| findings.iter().any(|f| f.blocks(t) && !accepted(f)));
+    // Beside the list, on the error output with --json.
+    let mut beside: Vec<String> = unread.iter().map(|f| format!("not read: {f}")).collect();
+    if !uncovered.is_empty() {
+        beside.push(format!(
+            "not covered by OSV: {} package{} ({})",
+            uncovered.len(),
+            if uncovered.len() == 1 { "" } else { "s" },
+            first_of(&uncovered, 5)
+        ));
+    }
+    let unpinned: Vec<String> = components
+        .iter()
+        .filter(|c| c.unpinned)
+        .map(|c| c.purl.clone())
+        .collect();
+    if !unpinned.is_empty() {
+        beside.push(format!(
+            "without a checksum in its lockfile: {} package{} ({})",
+            unpinned.len(),
+            if unpinned.len() == 1 { "" } else { "s" },
+            first_of(&unpinned, 5)
+        ));
+    }
     if json {
         let list: Vec<serde_json::Value> = findings
             .iter()
@@ -3720,47 +4188,103 @@ fn vulns(
                     "severity": f.severity.name(),
                     "score": f.score,
                     "fixed": f.fixed,
+                    "malicious": f.malicious,
+                    "accepted": accepted(f),
                 })
             })
             .collect();
         println!("{}", serde_json::Value::Array(list));
+        for line in &beside {
+            eprintln!("{line}");
+        }
     } else {
         for f in &findings {
             let label = f.severity.name();
             let mark = match f.severity {
+                _ if f.malicious => paint.err("MALICIOUS"),
+                _ if f.informational => paint.dim("notice"),
                 Severity::Critical | Severity::High => paint.err(label),
                 Severity::Medium => paint.wrap("33", label),
                 _ => paint.dim(label),
             };
+            // Judged by its name and version all the same: that may not be what it holds.
+            let elsewhere = components
+                .iter()
+                .find(|c| c.purl == f.purl)
+                .and_then(|c| c.from_elsewhere())
+                .map(|from| paint.dim(&format!(" · from {from}")))
+                .unwrap_or_default();
             println!(
-                "{mark} {} {} {}{}",
+                "{mark} {} {} {}{}{elsewhere}{}",
                 f.purl,
                 f.ids.join(" "),
                 f.summary,
-                if f.fixed.is_empty() {
+                if f.malicious {
+                    paint.dim(" · remove it, and change what it could read")
+                } else if f.fixed.is_empty() {
                     paint.dim(" · no fixed version")
                 } else {
                     paint.dim(&format!(" · fixed in {}", f.fixed.join(", ")))
+                },
+                if accepted(f) {
+                    paint.dim(" · accepted for now")
+                } else {
+                    String::new()
                 }
             );
+        }
+        for line in &beside {
+            println!("{}", paint.wrap("33", line));
         }
         let mark = if failing {
             paint.err("✗")
         } else {
             paint.ok("✓")
         };
+        let malicious = findings.iter().filter(|f| f.malicious).count();
+        let unrated = findings
+            .iter()
+            .filter(|f| !f.malicious && !f.informational && f.severity == Severity::Unknown)
+            .count();
+        let flaws = findings.len() - malicious;
         println!(
-            "{mark} {} vulnerabilit{} in {} packages ({})",
-            findings.len(),
-            if findings.len() == 1 { "y" } else { "ies" },
+            "{mark} {}{flaws} vulnerabilit{}{} in {} packages ({origin})",
+            match malicious {
+                0 => String::new(),
+                1 => "1 malicious package, ".into(),
+                n => format!("{n} malicious packages, "),
+            },
+            if flaws == 1 { "y" } else { "ies" },
+            if unrated == 0 {
+                String::new()
+            } else {
+                format!(" ({unrated} not rated)")
+            },
             components.len(),
-            origin
+        );
+    }
+    if incomplete {
+        eprintln!(
+            "{} the project was read in part: nothing is known of the packages of {}. Check them with an SBOM their tool writes (--sbom), or pass --allow-unread",
+            paint.err("✗"),
+            first_of(&unread, 5)
         );
     }
     if failing {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// The first `shown` of a list, and how many more.
+pub(crate) fn first_of(list: &[String], shown: usize) -> String {
+    let more = list.len().saturating_sub(shown);
+    let named = list[..list.len().min(shown)].join(", ");
+    if more == 0 {
+        named
+    } else {
+        format!("{named} and {more} more")
     }
 }
 
@@ -3840,6 +4364,25 @@ fn sbom(
             );
         }
         None => print!("{text}"),
+    }
+    // It describes the project at its root: the lockfiles it does not hold are said.
+    match runix_security::lockfiles::find(project) {
+        Ok(found) => {
+            let others: Vec<String> = found
+                .read
+                .into_iter()
+                .filter(|l| !inventory.lockfiles.contains(l))
+                .chain(found.unread)
+                .collect();
+            if !others.is_empty() {
+                eprintln!(
+                    "{} not in this SBOM: the packages of {}",
+                    paint.wrap("33", "!"),
+                    first_of(&others, 10)
+                );
+            }
+        }
+        Err(e) => eprintln!("{} {e}", paint.wrap("33", "!")),
     }
     ExitCode::SUCCESS
 }
@@ -4084,6 +4627,14 @@ fn print_plan(plan: &Plan, here: Option<&runix_runner_agent::Profile>, paint: &P
                 None => {}
             }
             println!("{line}");
+            // The folders it keeps, those of its tools as they are in this project.
+            if job.skip.is_none()
+                && let Some(kit) = runix_executor::tools::kit(job, &project())
+            {
+                for line in kit.lines() {
+                    println!("{}", paint.dim(&format!("      {line}")));
+                }
+            }
         }
     }
     let simulated = plan
@@ -4236,7 +4787,7 @@ fn inspect_cache(plan: &runix_workflow::Plan, json: bool, paint: &Paint) -> Exit
     }
     if jobs.is_empty() {
         println!(
-            "no job of {} keeps a cache: add `cache: true` (or `cache: {{ inputs: [...] }}`) to a job",
+            "no job of {} keeps its result: add `cache: true` (or `cache: {{ inputs: [...] }}`) to a job",
             plan.name
         );
     }
@@ -4546,6 +5097,7 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Init { force, template } => init(force, template, &paint),
         Command::Validate { file } => validate(&file, &paint),
+        Command::Lock { check, update } => lock::run(check, update, &paint),
         Command::Update {
             check,
             server,
@@ -4827,6 +5379,12 @@ fn main() -> ExitCode {
                 | AgentCommand::Revoke { .. }),
         } => remote::agents(command, &paint),
         Command::Agent {
+            command: command @ AgentCommand::Set { .. },
+        } => remote::agent_set(command, &paint),
+        Command::Agent {
+            command: AgentCommand::Group { command },
+        } => remote::groups(command, &paint),
+        Command::Agent {
             command:
                 AgentCommand::Logs {
                     agent,
@@ -5016,6 +5574,21 @@ fn main() -> ExitCode {
             token,
             json,
         } => remote::status(&server, token, json, &paint),
+        Command::Alerts {
+            server,
+            token,
+            all,
+            acknowledge,
+            note,
+            json,
+        } => remote::alerts(
+            &server,
+            token,
+            all,
+            acknowledge.map(|id| (id, note)),
+            json,
+            &paint,
+        ),
         Command::Schedules {
             repository,
             json,
@@ -5060,12 +5633,23 @@ fn main() -> ExitCode {
         } => remote::collect(&server, token, &paint),
         Command::Artifacts {
             command:
+                ArtifactsCommand::Provenance {
+                    pipeline,
+                    format,
+                    output,
+                    server,
+                    token,
+                },
+        } => remote::provenance(&server, token, pipeline, &format, output.as_deref(), &paint),
+        Command::Artifacts {
+            command:
                 ArtifactsCommand::Check {
+                    repair,
                     json,
                     server,
                     token,
                 },
-        } => remote::check_store(&server, token, json, &paint),
+        } => remote::check_store(&server, token, repair, json, &paint),
         Command::Artifacts {
             command:
                 ArtifactsCommand::Download {
@@ -5146,6 +5730,8 @@ fn main() -> ExitCode {
             image,
             sbom,
             fail_on,
+            allow_unread,
+            exceptions,
             osv,
             json,
         } => vulns(
@@ -5153,8 +5739,36 @@ fn main() -> ExitCode {
             image.as_deref(),
             sbom.as_deref(),
             &fail_on,
+            allow_unread,
+            &exceptions,
             osv,
             json,
+            &paint,
+        ),
+        Command::Verify {
+            files,
+            provenance,
+            key,
+            source,
+            tag,
+            branch,
+            commit,
+            builder,
+            allow_origin,
+            json,
+        } => verify::verify(
+            &verify::Asked {
+                files,
+                provenance,
+                key,
+                source,
+                tag,
+                branch,
+                commit,
+                builder,
+                allow_origin,
+                json,
+            },
             &paint,
         ),
         Command::Dast {
@@ -5229,7 +5843,14 @@ fn main() -> ExitCode {
             database,
             data,
             output,
-        } => backup::backup(database, &data, &output, &paint),
+            buckets,
+        } => match buckets.open() {
+            Ok(copies) => backup::backup(database, &data, &output, &copies, &paint),
+            Err(e) => {
+                eprintln!("{} {e}", paint.err("✗"));
+                ExitCode::FAILURE
+            }
+        },
         Command::Restore {
             input, check: true, ..
         } => backup::check_only(&input, &paint),
@@ -5277,6 +5898,20 @@ fn main() -> ExitCode {
             &since,
             until.as_deref(),
             &rates,
+            json,
+            &paint,
+        ),
+        Command::Advise {
+            project,
+            branch,
+            json,
+            server,
+            token,
+        } => remote::advise(
+            &server,
+            token,
+            project.as_deref(),
+            branch.as_deref(),
             json,
             &paint,
         ),
@@ -5409,8 +6044,18 @@ fn main() -> ExitCode {
                     server,
                     token,
                     wait,
+                    job,
+                    on,
+                    elsewhere,
                 },
-        } => remote::replay(pipeline, &server, token, wait, &paint),
+        } => remote::replay(
+            pipeline,
+            &server,
+            token,
+            wait,
+            &runix_runner::protocol::Replaying { job, on, elsewhere },
+            &paint,
+        ),
         Command::Pipeline {
             command:
                 PipelineCommand::Logs {
@@ -5488,7 +6133,17 @@ fn main() -> ExitCode {
                 backup,
                 no_backup: _,
                 check,
-            } => backup::upgrade(database, &data, backup.as_deref(), check, &paint),
+                buckets,
+            } => match buckets.open() {
+                Ok(copies) => {
+                    let backup = backup.as_deref().map(|output| (output, &copies));
+                    backup::upgrade(database, &data, backup, check, &paint)
+                }
+                Err(e) => {
+                    eprintln!("{} {e}", paint.err("✗"));
+                    ExitCode::FAILURE
+                }
+            },
             ServerCommand::Install {
                 listen,
                 data,
@@ -5551,6 +6206,7 @@ fn main() -> ExitCode {
             require_sbom,
             block_vulnerabilities,
             osv,
+            recheck_every,
             block_leaks,
             allow_licenses,
             deny_licenses,
@@ -5569,6 +6225,7 @@ fn main() -> ExitCode {
             artifact_hashes,
             forge_token,
             public_url,
+            builder_id,
             notify,
             oidc_issuer,
             oidc_client_id,
@@ -5579,8 +6236,9 @@ fn main() -> ExitCode {
             github_role,
             github_url,
             github_api_url,
-            bucket,
-            bucket_region,
+            buckets,
+            store_check_every,
+            store_check_rate,
             assistant_url,
             assistant_model,
             assistant_lines,
@@ -5589,6 +6247,9 @@ fn main() -> ExitCode {
             git_credentials,
             log_format,
             log_level,
+            log_file,
+            log_rotate,
+            log_keep,
         } => remote::server(
             remote::ServerOptions {
                 listen,
@@ -5627,6 +6288,7 @@ fn main() -> ExitCode {
                 require_sbom,
                 block_vulnerabilities,
                 osv,
+                recheck_every,
                 block_leaks,
                 allow_licenses,
                 deny_licenses,
@@ -5708,28 +6370,17 @@ fn main() -> ExitCode {
                     }
                     None => None,
                 },
-                bucket: match bucket {
-                    Some(url) => {
-                        let key = |name: &str| std::env::var(name).unwrap_or_default();
-                        match runix_artifacts::Bucket::new(
-                            &url,
-                            &bucket_region,
-                            &key("RUNIX_BUCKET_ACCESS_KEY"),
-                            &key("RUNIX_BUCKET_SECRET_KEY"),
-                        ) {
-                            Ok(b) => Some(b),
-                            Err(e) => {
-                                eprintln!(
-                                    "{} --bucket: {e} (its keys: RUNIX_BUCKET_ACCESS_KEY, RUNIX_BUCKET_SECRET_KEY)",
-                                    paint.err("✗")
-                                );
-                                return ExitCode::FAILURE;
-                            }
-                        }
+                copies: match buckets.open() {
+                    Ok(copies) => copies,
+                    Err(e) => {
+                        eprintln!("{} {e}", paint.err("✗"));
+                        return ExitCode::FAILURE;
                     }
-                    None => None,
                 },
+                store_check_every,
+                store_check_rate,
                 public_url,
+                builder_id,
                 notify,
                 assistant: assistant_url.zip(assistant_model).map(|(url, model)| {
                     runix_api::Assistant {
@@ -5748,6 +6399,7 @@ fn main() -> ExitCode {
                 log_level: log_level
                     .or_else(|| std::env::var("RUNIX_LOG").ok().filter(|l| !l.is_empty()))
                     .unwrap_or_else(|| "info".to_owned()),
+                log_file: log_file.map(|file| (file, log_rotate, log_keep)),
             },
             &paint,
         ),
@@ -5965,7 +6617,7 @@ fn tests_report(runs: usize, first: bool, paint: &Paint) -> ExitCode {
         .collect();
     if with_tests.is_empty() {
         println!(
-            "no test report yet: add a `tests:` step to a job (a JUnit XML report), then `runix pipeline run`"
+            "no test report yet: add a `tests:` step to a job (a JUnit XML report, or that of `rythme test --format json`), then `runix pipeline run`"
         );
         return ExitCode::SUCCESS;
     }
@@ -6485,6 +7137,7 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
                     peers,
                     git_credentials,
                     backup_dir,
+                    buckets,
                     ..
                 },
         }) => {
@@ -6494,7 +7147,7 @@ fn server_options(options: &[String]) -> Result<Vec<(String, String)>, String> {
                     dir.display()
                 ));
             }
-            let mut names = Vec::new();
+            let mut names = buckets.keys();
             for (option, path) in [("--peers", peers), ("--git-credentials", git_credentials)] {
                 let Some(path) = path else {
                     continue;

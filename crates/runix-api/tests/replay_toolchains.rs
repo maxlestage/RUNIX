@@ -232,7 +232,10 @@ fn a_replay_installs_the_toolchains_at_the_versions_of_the_original() {
         .body_mut()
         .read_json()
         .unwrap();
-    assert_eq!(c.reproducible, Some(true), "{c:?}");
+    // It kept no file: the same result says nothing of what it built.
+    assert_eq!(c.reproducible, None, "{c:?}");
+    assert_eq!(c.jobs[0].verdict, protocol::Verdict::NothingToCompare);
+    assert!(c.done());
     let _ = std::fs::remove_dir_all(repo);
     let _ = std::fs::remove_dir_all(work);
     let _ = std::fs::remove_dir_all(home);

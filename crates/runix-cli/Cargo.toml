@@ -31,6 +31,7 @@ runix-executor = { path = "../runix-executor" }
 runix-monorepo = { path = "../runix-monorepo" }
 runix-notifications = { path = "../runix-notifications" }
 runix-plugin = { path = "../runix-plugin" }
+runix-provenance = { path = "../runix-provenance" }
 runix-runner = { path = "../runix-runner" }
 runix-runner-agent = { path = "../runix-runner-agent" }
 runix-sandbox = { path = "../runix-sandbox" }
@@ -39,11 +40,13 @@ runix-secrets = { path = "../runix-secrets" }
 runix-security = { path = "../runix-security" }
 runix-simulator = { path = "../runix-simulator" }
 runix-tests = { path = "../runix-tests" }
+runix-toolchains = { path = "../runix-toolchains" }
 runix-workflow = { path = "../runix-workflow" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "socks-proxy"] }
 
 [dev-dependencies]
+axum = "0.8"
 rcgen = "0.14.12"
 serde-saphyr = "2"

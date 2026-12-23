@@ -20,6 +20,49 @@ use rusty_s3::{Credentials, S3Action, UrlStyle};
 /// transfer may outlast it.
 const SIGNED_FOR: Duration = Duration::from_secs(600);
 
+/// The longest a request goes without a byte passing: a bucket that stopped answering
+/// holds nobody for ever.
+const STALLED: Duration = Duration::from_secs(60);
+/// The longest wait for the answer to what sends and handles nothing: shorter than an
+/// agent waits for the server, which then asks a replica.
+const ANSWERED: Duration = Duration::from_secs(15);
+/// The longest wait for the answer of [`Bucket::check`], and to reach a bucket.
+const CHECKED: Duration = Duration::from_secs(5);
+const REACHED: Duration = Duration::from_secs(10);
+/// The bytes a second a bucket goes through, at the least, before it says it has a file.
+const HANDLED: u64 = 20_000_000;
+
+/// What an error of a bucket that did not answer is: nothing is known of what it holds.
+const SILENT: io::ErrorKind = io::ErrorKind::NotConnected;
+
+/// What an error a bucket says is its own is (HTTP 5xx): the whole of it cannot answer
+/// now, or it cannot give that object, which its disk damaged.
+const FAILED: io::ErrorKind = io::ErrorKind::ResourceBusy;
+
+/// Whether a bucket did not answer (or said it cannot now), rather than refused.
+pub(crate) fn silent(e: &io::Error) -> bool {
+    e.kind() == SILENT || failed(e)
+}
+
+/// Whether a bucket answered that it failed.
+pub(crate) fn failed(e: &io::Error) -> bool {
+    e.kind() == FAILED
+}
+
+/// An object of a bucket, as it lists it.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub key: String,
+    pub size: u64,
+    /// When it was written there.
+    pub written: SystemTime,
+    /// What names its content there; the same in two buckets, it is the same content.
+    pub etag: Option<String>,
+}
+
+/// The content of an object: its size, when the bucket says it, and its bytes.
+pub(crate) type Content = (Option<u64>, Box<dyn Read + Send>);
+
 /// A bucket, with the keys to use it.
 #[derive(Clone)]
 pub struct Bucket {
@@ -72,6 +115,20 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+fn unanswered(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(SILENT, e.to_string())
+}
+
+/// A request whose answer begins soon, or never.
+fn soon(
+    request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    request
+        .config()
+        .timeout_recv_response(Some(ANSWERED))
+        .build()
+}
+
 /// What a request answered: its status, and its body when it failed.
 fn status(response: &mut ureq::http::Response<ureq::Body>, doing: &str) -> io::Result<u16> {
     let code = response.status().as_u16();
@@ -89,7 +146,15 @@ fn status(response: &mut ureq::http::Response<ureq::Body>, doing: &str) -> io::R
             .or_else(|| body.split("<Code>").nth(1)?.split("</Code>").next())
             .unwrap_or("")
             .to_owned();
-        return Err(other(format!("{doing}: HTTP {code} {reason}").trim_end()));
+        let kind = match code {
+            401 | 403 => io::ErrorKind::PermissionDenied,
+            // It cannot now: later, perhaps.
+            429 => SILENT,
+            500.. => FAILED,
+            _ => io::ErrorKind::Other,
+        };
+        let said = format!("{doing}: HTTP {code} {reason}");
+        return Err(io::Error::new(kind, said.trim_end()));
     }
     Ok(code)
 }
@@ -122,7 +187,9 @@ impl Bucket {
             .map_err(|e| format!("{url}: {e}"))?;
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(REACHED))
+            .timeout_per_read(Some(STALLED))
+            .timeout_per_write(Some(STALLED))
             .build()
             .into();
         Ok(Bucket {
@@ -179,7 +246,7 @@ impl Bucket {
             .to_owned()
     }
 
-    fn key(sha256: &str) -> String {
+    pub(crate) fn key(sha256: &str) -> String {
         format!("blobs/{}/{sha256}", &sha256[..2])
     }
 
@@ -193,7 +260,15 @@ impl Bucket {
             .bucket
             .head_bucket(Some(&self.credentials))
             .sign(SIGNED_FOR);
-        let mut response = self.agent.head(url.as_str()).call().map_err(other)?;
+        let mut response = self
+            .agent
+            .head(url.as_str())
+            .config()
+            .timeout_connect(Some(CHECKED))
+            .timeout_recv_response(Some(CHECKED))
+            .build()
+            .call()
+            .map_err(unanswered)?;
         match status(&mut response, "bucket")? {
             404 => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -213,7 +288,11 @@ impl Bucket {
             .bucket
             .create_bucket(&self.credentials)
             .sign(SIGNED_FOR);
-        let mut response = self.agent.put(url.as_str()).send_empty().map_err(other)?;
+        let mut response = self
+            .agent
+            .put(url.as_str())
+            .send_empty()
+            .map_err(unanswered)?;
         status(&mut response, "creating the bucket").map(|_| ())
     }
 
@@ -232,7 +311,9 @@ impl Bucket {
             .bucket
             .head_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
-        let mut response = self.agent.head(url.as_str()).call().map_err(other)?;
+        let mut response = soon(self.agent.head(url.as_str()))
+            .call()
+            .map_err(unanswered)?;
         if status(&mut response, key)? == 404 {
             return Ok(None);
         }
@@ -249,58 +330,75 @@ impl Bucket {
 
     /// Sends a file to the bucket, as the object `key`.
     pub fn put_object(&self, key: &str, file: &Path) -> io::Result<()> {
-        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-        let result = self.count("put", self.put_object_uncounted(key, file), |_| false);
-        if result.is_ok() {
-            self.counts.sent.fetch_add(size, Ordering::Relaxed);
-        }
-        result
+        let mut content = File::open(file)?;
+        let size = content.metadata()?.len();
+        self.put_content(key, &mut content, size)
     }
 
-    fn put_object_uncounted(&self, key: &str, file: &Path) -> io::Result<()> {
-        let size = std::fs::metadata(file)?.len();
+    /// Sends the `size` bytes `content` reads, as the object `key`: whole, or not at all.
+    pub(crate) fn put_content(
+        &self,
+        key: &str,
+        content: &mut dyn Read,
+        size: u64,
+    ) -> io::Result<()> {
+        let sent = self.put_content_uncounted(key, content, size);
+        self.count("put", sent, |_| false)?;
+        self.counts.sent.fetch_add(size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn put_content_uncounted(
+        &self,
+        key: &str,
+        mut content: &mut dyn Read,
+        size: u64,
+    ) -> io::Result<()> {
         let url = self
             .bucket
             .put_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
-        let mut reader = File::open(file)?;
+        // Its answer comes once it has the whole file, and has written it.
+        let patience = STALLED + Duration::from_secs(size / HANDLED);
         let mut response = self
             .agent
             .put(url.as_str())
+            .config()
+            .timeout_per_read(Some(patience))
+            .build()
             .header("content-length", size)
             .header("content-type", "application/octet-stream")
-            .send(ureq::SendBody::from_reader(&mut reader))
-            .map_err(other)?;
+            .send(ureq::SendBody::from_reader(&mut content))
+            .map_err(unanswered)?;
         match status(&mut response, key)? {
             404 => Err(other(format!("{key}: no bucket {}", self.url()))),
             _ => Ok(()),
         }
     }
 
-    /// The content of a file, if the bucket has a copy (unchecked: the store checks it).
-    pub fn get(&self, sha256: &str) -> io::Result<Option<impl Read + use<>>> {
-        self.get_object(&Bucket::key(sha256))
-    }
-
-    /// The content of an object, if the bucket has it.
-    pub fn get_object(&self, key: &str) -> io::Result<Option<impl Read + use<>>> {
-        let content = self.count("get", self.get_object_uncounted(key), Option::is_none)?;
-        Ok(content.map(|inner| Counted {
-            inner,
-            counts: self.counts.clone(),
+    /// The content of an object, if the bucket has it (unchecked: whoever reads it
+    /// checks it).
+    pub(crate) fn content(&self, key: &str) -> io::Result<Option<Content>> {
+        let content = self.count("get", self.content_uncounted(key), Option::is_none)?;
+        Ok(content.map(|(size, inner)| {
+            let counts = self.counts.clone();
+            (size, Box::new(Counted { inner, counts }) as Box<_>)
         }))
     }
 
-    fn get_object_uncounted(&self, key: &str) -> io::Result<Option<impl Read + use<>>> {
+    fn content_uncounted(&self, key: &str) -> io::Result<Option<Content>> {
         let url = self
             .bucket
             .get_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
-        let mut response = self.agent.get(url.as_str()).call().map_err(other)?;
+        let mut response = soon(self.agent.get(url.as_str()))
+            .call()
+            .map_err(unanswered)?;
         if status(&mut response, key)? == 404 {
             return Ok(None);
         }
-        Ok(Some(response.into_body().into_reader()))
+        let body = response.into_body();
+        Ok(Some((body.content_length(), Box::new(body.into_reader()))))
     }
 
     /// Deletes the copy of a file (none is not an error).
@@ -318,26 +416,40 @@ impl Bucket {
             .bucket
             .delete_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
-        let mut response = self.agent.delete(url.as_str()).call().map_err(other)?;
+        let mut response = soon(self.agent.delete(url.as_str()))
+            .call()
+            .map_err(unanswered)?;
         status(&mut response, key).map(|_| ())
     }
 
     /// Every file of the bucket: its SHA-256, its size, and when it was written there.
     pub fn list(&self) -> io::Result<Vec<(String, u64, SystemTime)>> {
-        self.count("list", self.list_uncounted(), |_| false)
+        let listed = self.objects("blobs/")?.into_iter();
+        Ok(listed
+            .filter_map(|o| {
+                let sha = o.key.rsplit('/').next()?;
+                (crate::valid(sha) && o.key == Bucket::key(sha))
+                    .then(|| (sha.to_owned(), o.size, o.written))
+            })
+            .collect())
     }
 
-    fn list_uncounted(&self) -> io::Result<Vec<(String, u64, SystemTime)>> {
+    /// Every object whose key starts with `prefix`.
+    pub(crate) fn objects(&self, prefix: &str) -> io::Result<Vec<Listed>> {
+        self.count("list", self.objects_uncounted(prefix), |_| false)
+    }
+
+    fn objects_uncounted(&self, prefix: &str) -> io::Result<Vec<Listed>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
-            action.with_prefix("blobs/");
+            action.with_prefix(prefix);
             if let Some(t) = &token {
                 action.with_continuation_token(t.as_str());
             }
             let url = action.sign(SIGNED_FOR);
-            let mut response = self.agent.get(url.as_str()).call().map_err(other)?;
+            let mut response = self.agent.get(url.as_str()).call().map_err(unanswered)?;
             if status(&mut response, "listing the bucket")? == 404 {
                 return Err(other(format!("no bucket {}", self.url())));
             }
@@ -346,15 +458,9 @@ impl Bucket {
                 .with_config()
                 .limit(64 << 20)
                 .read_to_string()
-                .map_err(other)?;
+                .map_err(unanswered)?;
             let page = rusty_s3::actions::ListObjectsV2::parse_response(&body).map_err(other)?;
             for object in page.contents {
-                let Some(sha) = object.key.rsplit('/').next() else {
-                    continue;
-                };
-                if !crate::valid(sha) || object.key != Bucket::key(sha) {
-                    continue;
-                }
                 let written = object
                     .last_modified
                     .as_deref()
@@ -363,7 +469,12 @@ impl Bucket {
                         SystemTime::UNIX_EPOCH
                             + Duration::from_secs(u64::try_from(t.as_second()).unwrap_or(0))
                     });
-                out.push((sha.to_owned(), object.size.unwrap_or(0), written));
+                out.push(Listed {
+                    key: object.key,
+                    size: object.size.unwrap_or(0),
+                    written,
+                    etag: object.etag,
+                });
             }
             match page.next_continuation_token {
                 Some(next) if !next.is_empty() => token = Some(next),

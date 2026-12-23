@@ -1,7 +1,8 @@
 //! The registry of the releases, under `/registry/releases/`: the deliverables of every
 //! published release (the files of its pipeline's artifacts, and those attached to its
 //! draft), at addresses that do not move: `/registry/releases/VERSION/ARTIFACT/PATH`,
-//! `/registry/releases/latest/…` for the newest, and `SHA256SUMS` beside them; a draft
+//! `/registry/releases/latest/…` for the newest, and beside them `SHA256SUMS` and the
+//! provenance (`provenance.intoto.jsonl`, `provenance.sigstore.json`); a draft
 //! by its version, to be checked before it is published; an unpublished release, never.
 //! A release carries the Git tag its pipeline ran for.
 //!
@@ -171,6 +172,9 @@ async fn download(server: &Shared, version: &str, file: &str, head: bool) -> Res
             release.sha256sums(),
         )
             .into_response();
+    }
+    if crate::provenance::FILES.contains(&file) {
+        return crate::provenance::of_release(&release, file);
     }
     let Some(asset) = asset else {
         return refuse(

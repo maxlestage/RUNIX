@@ -106,11 +106,9 @@ fn failed_authentications_lock_the_address_out() {
         assert_eq!(asked.status(), 401);
     }
     assert_eq!(get(&server, protocol::AGENTS, TOKEN).status(), 200);
-    for _ in 0..3 {
-        assert_eq!(
-            get(&server, protocol::AGENTS, "guessed-token").status(),
-            401
-        );
+    // The same credential again is no other guess.
+    for guess in ["one", "one", "one", "one", "two", "two", "three"] {
+        assert_eq!(get(&server, protocol::AGENTS, guess).status(), 401);
     }
     // Even the right token, now: the address waits for the end of the minute.
     let locked = get(&server, protocol::AGENTS, TOKEN);
@@ -481,8 +479,8 @@ fn the_audit_trail_says_through_what_and_about_which_project() {
 #[test]
 fn a_credential_that_fails_counts_wherever_it_is_given() {
     /// A server of its own, locked after three failures: whether three of these requests,
-    /// each refused, lock the address out.
-    fn locks(name: &'static str, ask: impl Fn(&str) -> u16) -> bool {
+    /// each refused, with a guess of its own, lock the address out.
+    fn locks(name: &'static str, ask: impl Fn(&str, &str) -> u16) -> bool {
         let limits = runix_api::Limits {
             per_second: 0,
             burst: 0,
@@ -493,8 +491,8 @@ fn a_credential_that_fails_counts_wherever_it_is_given() {
             config.webhook_secret = Some("the-webhook-secret".into());
             runix_api::router(config)
         });
-        for _ in 0..3 {
-            assert_eq!(ask(&server), 401, "{name}");
+        for guess in ["guess-1", "guess-2", "guess-3"] {
+            assert_eq!(ask(&server, guess), 401, "{name}");
         }
         get(&server, protocol::AGENTS, TOKEN).status() == 429
     }
@@ -509,42 +507,136 @@ fn a_credential_that_fails_counts_wherever_it_is_given() {
         }
         request.send("{}").unwrap().status().as_u16()
     };
-    assert!(locks("badge", |s| badge(s, "?branch=main&token=guess")));
+    assert!(locks("badge", |s, guess| badge(
+        s,
+        &format!("?branch=main&token={guess}")
+    )));
     // However it is written.
-    assert!(locks("badge-encoded", |s| badge(s, "?%74oken=guess")));
-    assert!(locks("register", |s| {
+    assert!(locks("badge-encoded", |s, guess| badge(
+        s,
+        &format!("?%74oken={guess}")
+    )));
+    assert!(locks("register", |s, guess| {
         let profile = runix_runner_agent::detect(&std::env::temp_dir());
         http()
             .post(format!("{s}{}", protocol::REGISTER))
             .send_json(serde_json::json!({
-                "token": "guess", "name": "x", "capacity": 1, "profile": profile,
+                "token": guess, "name": "x", "capacity": 1, "profile": profile,
             }))
             .unwrap()
             .status()
             .as_u16()
     }));
-    assert!(locks("gitlab", |s| hook(
+    assert!(locks("gitlab", |s, guess| hook(
         s,
-        &[("x-gitlab-event", "Push Hook"), ("x-gitlab-token", "guess")]
+        &[("x-gitlab-event", "Push Hook"), ("x-gitlab-token", guess)]
     )));
-    assert!(locks("github", |s| hook(
+    // A signature is of its body: the same one again may be of another, each counts.
+    assert!(locks("github", |s, _| hook(
         s,
         &[
             ("x-github-event", "push"),
             ("x-hub-signature-256", "sha256=00")
         ]
     )));
-    assert!(locks("bitbucket", |s| hook(
+    assert!(locks("bitbucket", |s, _| hook(
         s,
         &[
             ("x-event-key", "repo:push"),
             ("x-hub-signature", "sha256=00")
         ]
     )));
+    let form = |server: &str, path: &str, body: serde_json::Value| {
+        let url = format!("{server}{path}");
+        let answer = if path == "/login" {
+            http()
+                .post(url)
+                .send_form([("token", body["token"].as_str().unwrap())])
+        } else {
+            http().post(url).send_json(body)
+        };
+        answer.unwrap().status().as_u16()
+    };
+    assert!(locks("login", |s, guess| {
+        form(s, "/login", serde_json::json!({ "token": guess }))
+    }));
+    assert!(locks("accept", |s, guess| {
+        let code = format!("rnxi_{guess}");
+        form(
+            s,
+            protocol::ACCEPT,
+            serde_json::json!({ "code": code, "name": "x" }),
+        )
+    }));
+    // The same one again and again: a client whose credential expired, not one that
+    // guesses.
+    assert!(!locks("login-again", |s, _| {
+        form(s, "/login", serde_json::json!({ "token": "old" }))
+    }));
+    assert!(!locks("accept-again", |s, _| {
+        form(
+            s,
+            protocol::ACCEPT,
+            serde_json::json!({ "code": "rnxi_old", "name": "x" }),
+        )
+    }));
+    assert!(!locks("gitlab-again", |s, _| hook(
+        s,
+        &[("x-gitlab-event", "Push Hook"), ("x-gitlab-token", "old")]
+    )));
+    // With one that stays the same beside, a guess is a guess.
+    assert!(locks("beside", |s, guess| {
+        let r = http()
+            .get(format!("{s}/badge.svg?token={guess}"))
+            .header("Authorization", "Basic x")
+            .call();
+        r.unwrap().status().as_u16()
+    }));
     // None given: asked for one, nothing counted.
-    assert!(!locks("no-token", |s| badge(s, "?branch=main")));
-    assert!(!locks("no-signature", |s| hook(
+    assert!(!locks("no-token", |s, _| badge(s, "?branch=main")));
+    assert!(!locks("no-signature", |s, _| hook(
         s,
         &[("x-github-event", "push")]
     )));
+}
+
+/// A machine whose token was revoked asks again every few seconds, from an address it
+/// shares with others: they go on working. Who guesses is locked out all the same.
+#[test]
+fn a_dead_credential_stops_no_other_machine_of_its_address() {
+    use runix_runner::{Client, Error, protocol::Register};
+
+    let server = start(|| {
+        let limits = runix_api::Limits::default();
+        assert_eq!(limits.auth_failures, 20);
+        runix_api::router(config("dead", limits))
+    });
+    let registration = |token: &str| Register {
+        token: token.into(),
+        name: "mac".into(),
+        capacity: 1,
+        organisations: Vec::new(),
+        projects: Vec::new(),
+        profile: runix_runner_agent::detect(&std::env::temp_dir()),
+        secret: None,
+    };
+    let mut works = Client::new(&server);
+    works.register(&registration(TOKEN)).unwrap();
+    let refused = |answer: Result<_, Error>| {
+        assert!(matches!(answer, Err(Error::Refused(401, _))), "{answer:?}");
+    };
+    let dead = registration("revoked");
+    for _ in 0..30 {
+        refused(Client::new(&server).register(&dead).map(|_| ()));
+        assert_eq!(get(&server, protocol::AGENTS, "revoked").status(), 401);
+    }
+    works.heartbeat(Vec::new(), None).unwrap();
+    assert!(works.next().unwrap().is_none());
+    // The one credential it has, in the two places it gave it, counted twice: 18 others
+    // are still guesses, the next request is too many.
+    for guess in 0..18 {
+        let r = get(&server, protocol::AGENTS, &format!("guess-{guess}"));
+        assert_eq!(r.status(), 401, "{guess}");
+    }
+    assert_eq!(get(&server, protocol::AGENTS, TOKEN).status(), 429);
 }

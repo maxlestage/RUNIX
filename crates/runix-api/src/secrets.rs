@@ -389,7 +389,7 @@ pub(crate) async fn set(
             )
             .into_response();
         }
-        (Some(organisation), true) if !crate::teams::valid_organisation(organisation) => {
+        (Some(organisation), true) if !crate::organisations::valid(organisation) => {
             return refuse(
                 StatusCode::BAD_REQUEST,
                 "an organisation is named in letters, digits, `-`, `_` and `.`",

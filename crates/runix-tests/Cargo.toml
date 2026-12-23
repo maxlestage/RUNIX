@@ -4,12 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The test engine of RUNIX: test reports read (JUnit XML, from cargo-nextest, pytest, jest, xcodebuild…), kept with every run, and a memory of their results: flaky tests, slow tests, duration regressions, coverage drops, tests to run first or possibly useless, durations estimated and parallelism suggested."
+description = "The test engine of RUNIX: test reports read (JUnit XML, from cargo-nextest, pytest, jest, xcodebuild…, and the JSON of rythme test), kept with every run, and a memory of their results: flaky tests, slow tests, duration regressions, coverage drops, tests to run first or possibly useless, durations estimated and parallelism suggested."
 repository = "https://github.com/maxlestage/RUNIX"
 
 [dependencies]
 quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
 serde_json = "1"

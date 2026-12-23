@@ -189,6 +189,7 @@ fn setup_with(name: &str, expires: Option<u64>, change: impl FnOnce(&mut Value))
         forge: runix_api::Forge {
             token: Some("forge-token-for-previews".into()),
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         notify: runix_notifications::Settings::default(),
         oidc: None,

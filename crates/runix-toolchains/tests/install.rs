@@ -128,6 +128,9 @@ fn rust_python_and_java_are_installed_and_build_and_run() {
     assert_eq!(ensure(&home, "java", "21").unwrap().how, How::Kept);
 
     let e = ensure(&home, "java", "21.0.x").unwrap_err();
-    assert!(e.contains("a feature version (21), lts or latest"), "{e}");
+    assert!(
+        e.contains("a feature version (21), a whole one (21.0.5+11), lts or latest"),
+        "{e}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

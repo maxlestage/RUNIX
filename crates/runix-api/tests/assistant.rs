@@ -146,6 +146,7 @@ fn failed_pipeline(server: &str) -> u64 {
             capacity: 1,
             organisations: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let mut response = http()
@@ -214,6 +215,8 @@ fn failed_pipeline(server: &str) -> u64 {
                     cache: None,
                     usage: None,
                     toolchains: Vec::new(),
+                    images: Vec::new(),
+                    clean: false,
                 },
             )
             .unwrap();

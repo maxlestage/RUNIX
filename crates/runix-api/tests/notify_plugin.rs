@@ -116,6 +116,7 @@ fn a_plugin_of_the_server_gets_the_notifications_it_asked_for() {
         forge: runix_api::Forge {
             token: None,
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         oidc: None,
         github: None,

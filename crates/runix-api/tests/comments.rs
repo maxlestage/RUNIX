@@ -213,6 +213,7 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
         forge: runix_api::Forge {
             token: Some("forge-token-for-comments".into()),
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         notify: runix_notifications::Settings::default(),
         oidc: None,
@@ -464,6 +465,7 @@ fn the_comment_says_whether_a_release_of_the_pipeline_would_be_published() {
         forge: runix_api::Forge {
             token: Some("forge-token-for-comments".into()),
             public_url: Some("https://ci.example.org".into()),
+            builder_id: None,
         },
         notify: runix_notifications::Settings::default(),
         oidc: None,
@@ -568,7 +570,12 @@ fn the_comment_says_whether_a_release_of_the_pipeline_would_be_published() {
     .unwrap();
     std::fs::write(
         repo.join("sbom.json"),
-        sbom(&[("minimist", "1.2.6", "MIT"), ("readline", "2.0.0", "MIT")]),
+        sbom(&[
+            ("minimist", "1.2.6", "MIT"),
+            ("readline", "2.0.0", "MIT"),
+            // Without a version, nothing can be asked about it: said, not passed over.
+            ("vague", "", "MIT"),
+        ]),
     )
     .unwrap();
     git(&repo, &["add", "."]);
@@ -584,7 +591,7 @@ fn the_comment_says_whether_a_release_of_the_pipeline_would_be_published() {
     );
     assert!(
         body.contains(
-            "**Security**: SBOM `sbom/sbom.json` (CycloneDX, 2 packages); no known vulnerability (OSV)."
+            "**Security**: SBOM `sbom/sbom.json` (CycloneDX, 2 packages); no known vulnerability (OSV); 1 package not covered by OSV, whose flaws are not known."
         ),
         "{body}"
     );

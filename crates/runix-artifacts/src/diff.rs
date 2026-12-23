@@ -27,6 +27,162 @@ pub fn explain(before: &[u8], after: &[u8]) -> Option<String> {
     }
 }
 
+/// Where two files differ, and why when they show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Difference {
+    pub said: String,
+    /// Each with the usual cure.
+    pub causes: Vec<String>,
+}
+
+/// [`explain`], with the causes.
+pub fn difference(before: &[u8], after: &[u8]) -> Option<Difference> {
+    let said = explain(before, after)?;
+    let mut causes = Vec::new();
+    if let (Some(a), Some(b)) = (entries(before), entries(after)) {
+        if a.iter()
+            .any(|(name, x)| b.get(name).is_some_and(|y| x.mtime != y.mtime))
+        {
+            causes.push(
+                "the archive keeps the dates of its files: `tar --sort=name --mtime=@$SOURCE_DATE_EPOCH --owner=0 --group=0 --numeric-owner`"
+                    .to_owned(),
+            );
+        } else if a == b {
+            causes.push(
+                "the archive holds the same files otherwise written: `tar --sort=name`, and `gzip -n`, that keeps no date"
+                    .to_owned(),
+            );
+        }
+        for (name, x) in &a {
+            if let Some(y) = b.get(name).filter(|y| x.content != y.content) {
+                for cause in written(&x.content, &y.content) {
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
+                }
+            }
+        }
+    } else {
+        causes = written(before, after);
+    }
+    Some(Difference { said, causes })
+}
+
+/// The texts a file holds: its runs of printable characters, of eight or more.
+fn texts(bytes: &[u8]) -> std::collections::BTreeSet<&str> {
+    bytes
+        .split(|b| !(b' '..=b'~').contains(b))
+        .filter(|run| run.len() >= 8)
+        .filter_map(|run| std::str::from_utf8(run).ok())
+        .collect()
+}
+
+/// What only one of two files says that names where or when it was built.
+fn written(a: &[u8], b: &[u8]) -> Vec<String> {
+    let (ta, tb) = (texts(a), texts(b));
+    let own = |x: &std::collections::BTreeSet<&str>, y: &std::collections::BTreeSet<&str>| {
+        x.difference(y).map(|t| (*t).to_owned()).collect::<Vec<_>>()
+    };
+    let (only_a, only_b) = (own(&ta, &tb), own(&tb, &ta));
+    let mut causes = Vec::new();
+    let path = |texts: &[String]| texts.iter().find_map(|t| folder(t));
+    // In both: a folder that one alone names says nothing of where it was built.
+    if let (Some(x), Some(y)) = (path(&only_a), path(&only_b)) {
+        causes.push(format!(
+            "it names the folder it was built in (`{x}`, `{y}`): Rust `--remap-path-prefix`, Go `-trimpath`, C and C++ `-ffile-prefix-map=$PWD=.`"
+        ));
+    }
+    let date = |texts: &[String]| texts.iter().find_map(|t| dated(t));
+    if let (Some(x), Some(y)) = (date(&only_a), date(&only_b))
+        && x != y
+    {
+        causes.push(format!(
+            "it says when it was built (`{x}`, `{y}`): take the date of the commit, `$SOURCE_DATE_EPOCH`, or leave it out"
+        ));
+    }
+    causes
+}
+
+/// The folder of a user or of a build that a text names.
+fn folder(text: &str) -> Option<String> {
+    [
+        "/tmp/",
+        "/var/folders/",
+        "/private/",
+        "/home/",
+        "/Users/",
+        "/root/",
+        "/workspace/",
+    ]
+    .iter()
+    .filter_map(|start| text.find(start))
+    .min()
+    .map(|at| {
+        let path = text[at..]
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',' | ';'))
+            .next()
+            .unwrap_or_default();
+        path.chars().take(2 * QUOTED).collect()
+    })
+}
+
+/// A date a text says: `2026-12-22`, `Dec 22 2026`, or seconds since 1970.
+fn dated(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let digits = |at: usize, n: usize| {
+        bytes
+            .get(at..at + n)
+            .is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+    };
+    for at in 0..bytes.len() {
+        let cut = at > 0 && bytes[at - 1].is_ascii_digit();
+        // With its hour, when it has one.
+        if !cut
+            && digits(at, 4)
+            && matches!(&bytes[at..at + 2], b"19" | b"20")
+            && bytes.get(at + 4) == Some(&b'-')
+            && digits(at + 5, 2)
+            && bytes.get(at + 7) == Some(&b'-')
+            && digits(at + 8, 2)
+        {
+            let hour = matches!(bytes.get(at + 10), Some(b' ' | b'T')) && digits(at + 11, 2);
+            let end = if hour {
+                (at + 19).min(bytes.len())
+            } else {
+                at + 10
+            };
+            return Some(text[at..end].to_owned());
+        }
+        // Seconds, from 2014 to 2033.
+        if !cut
+            && digits(at, 10)
+            && bytes[at] == b'1'
+            && bytes[at + 1] >= b'4'
+            && !digits(at + 10, 1)
+        {
+            return Some(text[at..at + 10].to_owned());
+        }
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        if MONTHS.iter().any(|m| text[at..].starts_with(m)) {
+            let rest = &text[at..];
+            // `Dec 22 2026 10:01:02`, `Dec 22 10:01:02 UTC 2026`.
+            let words: Vec<&str> = rest.split(' ').filter(|w| !w.is_empty()).take(5).collect();
+            let day = words
+                .get(1)
+                .is_some_and(|w| w.len() <= 2 && w.parse::<u8>().is_ok());
+            let year = words.iter().skip(2).position(|w| {
+                w.len() >= 4 && w.starts_with("20") && w[2..4].bytes().all(|b| b.is_ascii_digit())
+            });
+            if let (true, Some(_)) = (day, year) {
+                return Some(words.join(" ").chars().take(QUOTED).collect());
+            }
+        }
+    }
+    None
+}
+
 /// UTF-8 without control characters but tabs and line breaks.
 fn text(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok().filter(|t| {
@@ -280,6 +436,55 @@ mod tests {
         let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut out, &plain).unwrap();
         out.finish().unwrap()
+    }
+
+    #[test]
+    fn what_only_one_of_two_files_says_tells_why() {
+        let causes = |a: &[u8], b: &[u8]| difference(a, b).unwrap().causes;
+        let program = |text: &str| [&[0x7f, b'E', 1, 2, 0][..], text.as_bytes(), &[0, 9]].concat();
+        for (a, b, why) in [
+            (
+                "/home/ana/app/main.c:12",
+                "/tmp/runix-1/main.c:12",
+                "(`/home/ana/app/main.c`, `/tmp/runix-1/main.c`)",
+            ),
+            (
+                "built Dec 22 2026 10:01:02",
+                "built Dec 22 2026 10:01:09",
+                "(`Dec 22 2026 10:01:02`, `Dec 22 2026 10:01:09`)",
+            ),
+            (
+                "Tue Dec 22 10:01:02 UTC 2026",
+                "Tue Dec 22 10:01:03 UTC 2026",
+                "(`Dec 22 10:01:02 UTC 2026`, `Dec 22 10:01:03 UTC 2026`)",
+            ),
+            (
+                "stamp=1766400000;",
+                "stamp=1766400007;",
+                "(`1766400000`, `1766400007`)",
+            ),
+            (
+                "at 2026-12-22T10:01:02Z",
+                "at 2026-12-22T10:01:03Z",
+                "(`2026-12-22T10:01:02`, `2026-12-22T10:01:03`)",
+            ),
+        ] {
+            let said = causes(&program(a), &program(b));
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains(why), "{said:?}");
+        }
+        // What does not show why is not guessed: the same date in both, a folder in one.
+        assert_eq!(
+            causes(
+                &program("of 2026-12-22 seed 81731"),
+                &program("of 2026-12-22 seed 99182")
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            causes(&program("/tmp/runix-1/x"), &program("nothing of it")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

@@ -12,10 +12,12 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod dast;
+pub mod formats;
 pub mod iac;
 pub mod image;
 pub mod leaks;
 pub mod licenses;
+pub mod lockfiles;
 pub mod outdated;
 pub mod scripts;
 pub mod vulns;
@@ -38,6 +40,36 @@ pub struct Component {
     pub source: Option<String>,
     /// The package URLs of what it depends on.
     pub depends_on: Vec<String>,
+    /// Its lockfile says neither a checksum nor a commit: what is downloaded under this
+    /// name and this version may change without it being seen.
+    pub unpinned: bool,
+}
+
+impl Component {
+    /// Where it comes from, when it is not the registry its name and version are those of:
+    /// a Git repository, a mirror… What is known of the package may not hold for it: it may
+    /// be patched, or worse.
+    pub fn from_elsewhere(&self) -> Option<&str> {
+        let source = self.source.as_deref()?;
+        let official = match self.ecosystem {
+            "cargo" => {
+                source.ends_with("//github.com/rust-lang/crates.io-index")
+                    || source.ends_with("//index.crates.io/")
+            }
+            "pypi" => {
+                source.starts_with("https://pypi.org/")
+                    || source.starts_with("https://files.pythonhosted.org/")
+            }
+            "npm" => [
+                "https://registry.npmjs.org/",
+                "https://registry.yarnpkg.com/",
+            ]
+            .iter()
+            .any(|registry| source.starts_with(registry)),
+            _ => return None,
+        };
+        (!official).then_some(source)
+    }
 }
 
 /// What a project is made of.
@@ -121,6 +153,7 @@ pub fn cargo_lock(text: &str) -> Result<Vec<Component>, String> {
             hash: checksum.clone().map(|c| ("SHA-256", c)),
             source: Some(source.clone()),
             depends_on: deps.iter().filter_map(|d| resolve(d)).collect(),
+            unpinned: checksum.is_none() && !source.starts_with("git+"),
         });
     }
     out.sort();
@@ -135,12 +168,17 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
             "package-lock.json: no `packages` (lockfile version 2 or later is read)".into(),
         );
     };
-    let name_of = |path: &str| -> Option<String> {
-        path.rsplit_once("node_modules/").map(|(_, n)| n.to_owned())
+    // Its own name, when it is installed under another (`"fast": "npm:lodash@4"`).
+    let name_of = |path: &str, p: &Value| -> Option<String> {
+        let (_, folder) = path.rsplit_once("node_modules/")?;
+        Some(p["name"].as_str().unwrap_or(folder).to_owned())
     };
-    let versions: BTreeMap<String, String> = packages
+    let known: BTreeMap<&str, String> = packages
         .iter()
-        .filter_map(|(path, p)| Some((path.clone(), p["version"].as_str()?.to_owned())))
+        .filter_map(|(path, p)| {
+            let purl = purl_npm(&name_of(path, p)?, p["version"].as_str()?);
+            Some((path.as_str(), purl))
+        })
         .collect();
     // Node's resolution: the closest node_modules up the tree.
     let resolve = |from: &str, dep: &str| -> Option<String> {
@@ -151,8 +189,8 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
             } else {
                 format!("{base}/node_modules/{dep}")
             };
-            if let Some(v) = versions.get(&candidate) {
-                return Some(purl_npm(dep, v));
+            if let Some(purl) = known.get(candidate.as_str()) {
+                return Some(purl.clone());
             }
             match base.rfind("/node_modules/") {
                 Some(i) => base.truncate(i),
@@ -167,23 +205,10 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
         if path.is_empty() || p["link"].as_bool() == Some(true) {
             continue;
         }
-        let (Some(name), Some(version)) = (name_of(path), p["version"].as_str()) else {
+        let (Some(name), Some(version)) = (name_of(path, p), p["version"].as_str()) else {
             continue;
         };
-        let hash = p["integrity"].as_str().and_then(|integrity| {
-            let (algorithm, digest) = integrity.split_whitespace().next()?.split_once('-')?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(digest)
-                .ok()?;
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            match algorithm {
-                "sha512" => Some(("SHA-512", hex)),
-                "sha384" => Some(("SHA-384", hex)),
-                "sha256" => Some(("SHA-256", hex)),
-                "sha1" => Some(("SHA-1", hex)),
-                _ => None,
-            }
-        });
+        let hash = p["integrity"].as_str().and_then(integrity);
         let mut depends_on: Vec<String> =
             ["dependencies", "optionalDependencies", "peerDependencies"]
                 .iter()
@@ -193,19 +218,103 @@ pub fn npm_lock(text: &str) -> Result<Vec<Component>, String> {
                 .collect();
         depends_on.sort();
         depends_on.dedup();
-        out.push(Component {
-            ecosystem: "npm",
-            purl: purl_npm(&name, version),
+        let address = p["resolved"].as_str();
+        let unpinned = hash.is_none() && !address.is_some_and(formats::at_commit);
+        out.extend(formats::npm(
             name,
-            version: version.to_owned(),
+            version.to_owned(),
             hash,
-            source: p["resolved"].as_str().map(str::to_owned),
+            address.map(str::to_owned),
             depends_on,
-        });
+            unpinned,
+        ));
     }
     out.sort();
     out.dedup_by(|a, b| a.purl == b.purl);
     Ok(out)
+}
+
+/// The algorithm and the digest, in hexadecimal, of an integrity as npm writes it
+/// (`sha512-` and base64).
+fn integrity(text: &str) -> Option<(&'static str, String)> {
+    let (algorithm, digest) = text.split_whitespace().next()?.split_once('-')?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(digest)
+        .ok()?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    match algorithm {
+        "sha512" => Some(("SHA-512", hex)),
+        "sha384" => Some(("SHA-384", hex)),
+        "sha256" => Some(("SHA-256", hex)),
+        "sha1" => Some(("SHA-1", hex)),
+        _ => None,
+    }
+}
+
+/// The package and the version an address of an npm registry is that of
+/// (`https://registry.npmjs.org/@types/node/-/node-22.10.0.tgz`).
+fn npm_address(address: &str) -> Option<(String, String)> {
+    let address = address.split(['?', '#']).next()?;
+    let (package, file) = address
+        .strip_prefix("https://")
+        .or_else(|| address.strip_prefix("http://"))?
+        .split_once("/-/")?;
+    let package = package
+        .replace("%40", "@")
+        .replace("%2f", "/")
+        .replace("%2F", "/");
+    let mut parts = package.rsplit('/');
+    let base = parts.next()?;
+    let name = match parts.next() {
+        Some(scope) if scope.starts_with('@') => format!("{scope}/{base}"),
+        _ => base.to_owned(),
+    };
+    // Some registries put the scope in the name of the file too.
+    let file = file.rsplit('/').next()?.strip_suffix(".tgz")?;
+    let version = file.strip_prefix(base)?.strip_prefix('-')?;
+    (!base.is_empty() && version.starts_with(|c: char| c.is_ascii_digit()))
+        .then(|| (name, version.to_owned()))
+}
+
+/// The packages of a lockfile, from its name and its text; `sum` is the `go.sum` beside a
+/// `go.mod`.
+pub fn parse(name: &str, text: &str, sum: Option<&str>) -> Result<Vec<Component>, String> {
+    match name {
+        "Cargo.lock" => cargo_lock(text),
+        "pnpm-lock.yaml" => formats::pnpm_lock(text),
+        "yarn.lock" => formats::yarn_lock(text),
+        "uv.lock" => formats::uv_lock(text),
+        "poetry.lock" => formats::poetry_lock(text),
+        "go.mod" => formats::go_mod(text, sum),
+        "package-lock.json" | "npm-shrinkwrap.json" => npm_lock(text),
+        _ => Err(format!("{name}: not a lockfile that is read")),
+    }
+}
+
+/// The packages of a lockfile of a project; its path is said with what is wrong in it.
+pub fn read(project: &Path, lockfile: &str) -> Result<Vec<Component>, String> {
+    let text =
+        std::fs::read_to_string(project.join(lockfile)).map_err(|e| format!("{lockfile}: {e}"))?;
+    let name = lockfile.rsplit('/').next().unwrap_or(lockfile);
+    let folder = lockfile.strip_suffix(name).unwrap_or_default();
+    let sum = (name == "go.mod")
+        .then(|| std::fs::read_to_string(project.join(folder).join("go.sum")).ok())
+        .flatten();
+    let packages = parse(name, &text, sum.as_deref());
+    packages.map_err(|e| format!("{folder}{e}"))
+}
+
+/// The packages of all the lockfiles of a project that are read, those of its sub-folders
+/// included, each once; and its lockfiles, read or not.
+pub fn everything(project: &Path) -> Result<(Vec<Component>, lockfiles::Lockfiles), String> {
+    let found = lockfiles::find(project)?;
+    let mut components = Vec::new();
+    for lockfile in &found.read {
+        components.extend(read(project, lockfile)?);
+    }
+    components.sort();
+    components.dedup_by(|a, b| a.purl == b.purl);
+    Ok((components, found))
 }
 
 /// What the lockfiles at the root of a project say.
@@ -233,17 +342,33 @@ pub fn inventory(project: &Path) -> Result<Inventory, String> {
             }
         }
     }
-    if let Ok(text) = std::fs::read_to_string(project.join("package-lock.json")) {
-        components.extend(npm_lock(&text)?);
-        lockfiles.push("package-lock.json".to_owned());
+    // npm reads its shrinkwrap first, when there is one.
+    let npm = ["npm-shrinkwrap.json", "package-lock.json"]
+        .into_iter()
+        .find(|l| project.join(l).is_file());
+    let others = [
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "uv.lock",
+        "poetry.lock",
+        "go.mod",
+    ];
+    for lockfile in npm.into_iter().chain(others) {
+        if project.join(lockfile).is_file() && lockfiles::whole(&project.join(lockfile)) {
+            components.extend(read(project, lockfile)?);
+            lockfiles.push(lockfile.to_owned());
+        }
     }
     if lockfiles.is_empty() {
         return Err(format!(
-            "{}: no lockfile (Cargo.lock, package-lock.json) to read",
-            project.display()
+            "{}: no lockfile ({}) to read",
+            project.display(),
+            lockfiles::READ.join(", ")
         ));
     }
     components.sort();
+    // The same package, from the lockfiles of two tools.
+    components.dedup_by(|a, b| a.purl == b.purl);
     Ok(Inventory {
         name,
         version,
@@ -297,6 +422,9 @@ fn uuid() -> String {
 }
 
 const TOOL: &str = "runix";
+/// The property of an SBOM that names a lockfile it was made from, and in SPDX the start
+/// of the comment that does.
+const LOCKFILE: &str = "runix:lockfile";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The inventory as a CycloneDX 1.6 BOM, in JSON.
@@ -351,6 +479,12 @@ pub fn cyclonedx(inventory: &Inventory) -> Value {
         "metadata": {
             "timestamp": iso8601(now()),
             "tools": { "components": [{ "type": "application", "name": TOOL, "version": VERSION }] },
+            // What it was made from: without a package, that says it was read all the same.
+            "properties": inventory
+                .lockfiles
+                .iter()
+                .map(|l| json!({ "name": LOCKFILE, "value": l }))
+                .collect::<Vec<_>>(),
             "component": {
                 "type": "application",
                 "bom-ref": root,
@@ -450,6 +584,12 @@ pub fn spdx(inventory: &Inventory) -> Value {
         "creationInfo": {
             "created": iso8601(now()),
             "creators": [format!("Tool: {TOOL}-{VERSION}")],
+            "comment": inventory
+                .lockfiles
+                .iter()
+                .map(|l| format!("{LOCKFILE} {l}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
         },
         "packages": packages,
         "relationships": relationships,
@@ -537,6 +677,73 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(c[0].depends_on, ["pkg:npm/undici-types@6.19.0"]);
         assert_eq!(c[0].hash, Some(("SHA-512", "000000".into())));
         assert_eq!(c[2].hash, Some(("SHA-1", "aaaaaa".into())));
+    }
+
+    #[test]
+    fn a_package_installed_under_another_name_is_what_it_is() {
+        // As npm writes `npm install fast@npm:lodash@4.17.20`; then an entry that says one
+        // package and downloads another.
+        let lock = r#"{
+          "lockfileVersion": 3,
+          "packages": {
+            "": { "dependencies": { "fast": "npm:lodash@4.17.20", "safe": "1.0.0" } },
+            "node_modules/fast": {
+              "name": "lodash", "version": "4.17.20",
+              "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"
+            },
+            "node_modules/safe": {
+              "version": "1.0.0", "dependencies": { "fast": "*" },
+              "resolved": "https://registry.npmjs.org/@evil/pack/-/pack-6.6.6-rc.1.tgz"
+            },
+            "node_modules/mirror": {
+              "version": "2.0.0",
+              "resolved": "https://npm.example.org/api/npm/all/mirror/-/mirror-2.0.0.tgz"
+            },
+            "node_modules/git": {
+              "version": "3.0.0",
+              "resolved": "git+ssh://git@github.com/acme/git.git#0123456"
+            }
+          }
+        }"#;
+        let found = npm_lock(lock).unwrap();
+        let purls: Vec<&str> = found.iter().map(|c| c.purl.as_str()).collect();
+        assert_eq!(
+            purls,
+            [
+                "pkg:npm/%40evil/pack@6.6.6-rc.1",
+                "pkg:npm/git@3.0.0",
+                "pkg:npm/lodash@4.17.20",
+                "pkg:npm/mirror@2.0.0",
+                "pkg:npm/safe@1.0.0",
+            ]
+        );
+        assert_eq!(found[4].depends_on, ["pkg:npm/lodash@4.17.20"]);
+    }
+
+    #[test]
+    fn what_comes_from_elsewhere_than_its_registry() {
+        let from = |ecosystem, source: &str| {
+            let component = Component {
+                ecosystem,
+                name: "a".into(),
+                version: "1.0.0".into(),
+                purl: String::new(),
+                hash: None,
+                source: Some(source.into()),
+                depends_on: Vec::new(),
+                unpinned: false,
+            };
+            component.from_elsewhere().is_some()
+        };
+        assert!(!from(
+            "cargo",
+            "registry+https://github.com/rust-lang/crates.io-index"
+        ));
+        assert!(!from("cargo", "sparse+https://index.crates.io/"));
+        assert!(from("cargo", "git+https://github.com/acme/a#0123456"));
+        assert!(from("cargo", "sparse+https://crates.acme.example/index/"));
+        assert!(!from("npm", "https://registry.npmjs.org/a/-/a-1.0.0.tgz"));
+        assert!(from("npm", "git+ssh://git@github.com/acme/a.git#0123456"));
     }
 
     #[test]
@@ -655,20 +862,65 @@ fn from_purl(purl: &str) -> Option<Component> {
         hash: None,
         source: None,
         depends_on: Vec::new(),
+        unpinned: false,
     })
 }
 
-/// The packages an SBOM lists (not the subject it describes), and its format
-/// (`cyclonedx` or `spdx`); `None` when the text is neither a CycloneDX nor an SPDX
-/// document in JSON.
-pub fn read_sbom(text: &str) -> Option<(&'static str, Vec<Component>)> {
+/// What an SBOM says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sbom {
+    /// `cyclonedx` or `spdx`.
+    pub format: &'static str,
+    /// The packages it lists, but the subject it describes.
+    pub packages: Vec<Component>,
+    /// Those it lists without a package URL that says their version: nothing can be asked
+    /// about them.
+    pub unidentified: Vec<String>,
+    /// It names the lockfiles it was made from.
+    pub from_lockfiles: bool,
+}
+
+impl Sbom {
+    /// It lists nothing, and does not say it read anything: a tool run where there was
+    /// nothing to read writes the same.
+    pub fn says_nothing(&self) -> bool {
+        self.packages.is_empty() && self.unidentified.is_empty() && !self.from_lockfiles
+    }
+}
+
+/// An SBOM in JSON; `None` when the text is neither a CycloneDX nor an SPDX document.
+pub fn read_sbom(text: &str) -> Option<Sbom> {
     let document: Value = serde_json::from_str(text).ok()?;
+    let mut unidentified: Vec<String> = Vec::new();
+    let mut identified = |purl: Option<&str>, listed: &Value| {
+        let found = purl.and_then(from_purl).filter(|c| !c.version.is_empty());
+        if found.is_none() {
+            let name = purl.or_else(|| listed["name"].as_str()).unwrap_or("?");
+            unidentified.push(name.to_owned());
+        }
+        found
+    };
     let mut components: Vec<Component> = if document["bomFormat"] == "CycloneDX" {
-        document["components"]
-            .as_array()
+        // A component may hold others.
+        let mut listed: Vec<&Value> = Vec::new();
+        let mut left: Vec<&Value> = vec![&document["components"]];
+        while let Some(of) = left.pop() {
+            for c in of.as_array().into_iter().flatten() {
+                listed.push(c);
+                left.push(&c["components"]);
+            }
+        }
+        listed
             .into_iter()
-            .flatten()
-            .filter_map(|c| from_purl(c["purl"].as_str()?))
+            // A file or a system is not a package, unless it says which one.
+            .filter(|c| {
+                c["purl"].is_string()
+                    || matches!(
+                        c["type"].as_str(),
+                        Some("library" | "framework" | "application")
+                    )
+            })
+            .filter_map(|c| identified(c["purl"].as_str(), c))
             .collect()
     } else if document["spdxVersion"]
         .as_str()
@@ -701,21 +953,46 @@ pub fn read_sbom(text: &str) -> Option<(&'static str, Vec<Component>)> {
                     .as_str()
                     .is_some_and(|id| described.contains(&id))
             })
-            .flat_map(|p| p["externalRefs"].as_array().cloned().unwrap_or_default())
-            .filter(|r| r["referenceType"] == "purl")
-            .filter_map(|r| from_purl(r["referenceLocator"].as_str()?))
+            .flat_map(|p| {
+                let purls: Vec<&str> = p["externalRefs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["referenceType"] == "purl")
+                    .filter_map(|r| r["referenceLocator"].as_str())
+                    .collect();
+                if purls.is_empty() {
+                    identified(None, p).into_iter().collect::<Vec<_>>()
+                } else {
+                    purls
+                        .into_iter()
+                        .filter_map(|purl| identified(Some(purl), p))
+                        .collect()
+                }
+            })
             .collect()
     } else {
         return None;
     };
     components.sort();
     components.dedup_by(|a, b| a.purl == b.purl);
-    let format = if document["bomFormat"] == "CycloneDX" {
-        "cyclonedx"
-    } else {
-        "spdx"
-    };
-    Some((format, components))
+    unidentified.sort();
+    unidentified.dedup();
+    let cyclonedx = document["bomFormat"] == "CycloneDX";
+    Some(Sbom {
+        format: if cyclonedx { "cyclonedx" } else { "spdx" },
+        packages: components,
+        unidentified,
+        from_lockfiles: if cyclonedx {
+            document["metadata"]["properties"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|p| p["name"] == LOCKFILE))
+        } else {
+            document["creationInfo"]["comment"]
+                .as_str()
+                .is_some_and(|c| c.starts_with(LOCKFILE))
+        },
+    })
 }
 
 #[cfg(test)]
@@ -739,7 +1016,9 @@ mod reading {
                 { "spdxElementId": "SPDXRef-root", "relationshipType": "DEPENDS_ON", "relatedSpdxElement": "SPDXRef-a" },
             ],
         });
-        let (format, packages) = read_sbom(&document.to_string()).unwrap();
+        let Sbom {
+            format, packages, ..
+        } = read_sbom(&document.to_string()).unwrap();
         assert_eq!(format, "spdx");
         let purls: Vec<&str> = packages.iter().map(|c| c.purl.as_str()).collect();
         assert_eq!(
@@ -768,8 +1047,10 @@ mod reading {
             (cyclonedx(&inventory), "cyclonedx"),
             (spdx(&inventory), "spdx"),
         ] {
-            let (read, components) = read_sbom(&document.to_string()).unwrap();
-            assert_eq!(read, format);
+            let sbom = read_sbom(&document.to_string()).unwrap();
+            assert_eq!(sbom.format, format);
+            assert!(!sbom.from_lockfiles && sbom.unidentified.is_empty());
+            let components = sbom.packages;
             let names: Vec<(&str, &str)> = components
                 .iter()
                 .map(|c| (c.name.as_str(), c.version.as_str()))
@@ -795,6 +1076,30 @@ mod reading {
         };
         assert!(sbom_licenses(&cyclonedx(&bare).to_string()).is_empty());
         assert!(spdx(&bare)["packages"][1].get("licenseDeclared").is_none());
+        // Without a package, one made from a lockfile says so; another says nothing.
+        for lockfiles in [vec!["Cargo.lock".to_owned()], Vec::new()] {
+            let empty = Inventory {
+                components: Vec::new(),
+                lockfiles,
+                ..bare.clone()
+            };
+            for document in [cyclonedx(&empty), spdx(&empty)] {
+                let sbom = read_sbom(&document.to_string()).unwrap();
+                assert!(sbom.packages.is_empty() && sbom.unidentified.is_empty());
+                assert_eq!(sbom.says_nothing(), empty.lockfiles.is_empty());
+            }
+        }
+        // What it lists without saying what it is exactly is told apart, never dropped.
+        let vague = json!({ "bomFormat": "CycloneDX", "components": [
+            { "type": "library", "name": "left", "components": [
+                { "type": "library", "name": "in", "purl": "pkg:npm/in@1.0.0" }] },
+            { "type": "library", "name": "right", "purl": "pkg:npm/right" },
+            { "type": "file", "name": "LICENSE" },
+        ]});
+        let sbom = read_sbom(&vague.to_string()).unwrap();
+        assert_eq!(sbom.unidentified, ["left", "pkg:npm/right"]);
+        assert_eq!(sbom.packages[0].purl, "pkg:npm/in@1.0.0");
+        assert!(!sbom.says_nothing());
         assert!(read_sbom("{\"name\": \"not an sbom\"}").is_none());
         assert!(read_sbom("not json").is_none());
     }

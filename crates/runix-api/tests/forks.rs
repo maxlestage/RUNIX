@@ -157,7 +157,7 @@ fn repositories(name: &str) -> (PathBuf, String, PathBuf, String) {
     std::fs::write(
         base.join(".runix/pipeline.yml"),
         format!(
-            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    secret:\n      runner: {os}\n      secrets: [DEPLOY_TOKEN]\n      steps:\n        - run: test -n \"$DEPLOY_TOKEN\" && echo has-token\n    plain:\n      runner: {os}\n      cache:\n        directories: [deps]\n      steps:\n        - run: mkdir -p deps && echo plain\n    boxed:\n      runner: linux\n      container: alpine:3\n      steps:\n        - run: echo boxed\n"
+            "pipeline:\n  name: app\n  trigger:\n    pull_request: true\n  jobs:\n    secret:\n      runner: {os}\n      secrets: [DEPLOY_TOKEN]\n      steps:\n        - run: test -n \"$DEPLOY_TOKEN\" && echo has-token\n    plain:\n      runner: {os}\n      cache:\n        directories: [deps]\n      steps:\n        - run: mkdir -p deps && echo plain\n    boxed:\n      runner: linux\n      container: alpine:3\n      steps:\n        - run: echo boxed\n    twice:\n      runner: {os}\n      reproducible: true\n      steps:\n        - run: echo twice > out\n        - artifact: {{ upload: out, name: out }}\n"
         ),
     )
     .unwrap();
@@ -328,6 +328,20 @@ fn a_fork_never_gets_a_secret_and_runs_only_where_isolated() {
         "{plain}"
     );
     assert!(!plain.contains("sent to the server"), "{plain}");
+    // Its cost is not doubled at will: only the repository's own job was built again.
+    let twice = |id: u64| -> PipelineView {
+        let started = Instant::now();
+        loop {
+            let v = view(&server, id);
+            if v.jobs[3].state == JobState::Done(Status::Passed) {
+                return v;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{v:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    assert!(twice(1).jobs[3].rebuilt.is_some());
+    assert!(twice(id).jobs[3].rebuilt.is_none());
     stop.store(true, Ordering::Relaxed);
     agent.join().unwrap().unwrap();
 

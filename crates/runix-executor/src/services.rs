@@ -116,7 +116,7 @@ impl Services {
         most: &Most,
         output: &Output,
     ) -> Result<(), String> {
-        docker::pull(&service.image, output)?;
+        docker::pull(&service.image, None, output)?;
         let name = format!("{prefix}-{}", service.name);
         let mut run = docker();
         run.args(["run", "--detach", "--name", &name])

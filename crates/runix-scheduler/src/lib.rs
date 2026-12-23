@@ -3,10 +3,15 @@
 //! pool, Docker for a container), the least loaded of them. When no machine fits, the
 //! scheduler says why, machine by machine.
 //!
+//! A machine has room for a job while it runs fewer jobs than its capacity, and while
+//! the CPUs, the memory, the disk and the GPUs the job asks for are not held by those it
+//! runs ([`Taken`]). An idle machine always has room.
+//!
 //! It learns from the jobs that passed: between free machines, a job that keeps a cache
 //! goes first to a machine that holds it (its result may be reused there), then to the
 //! one where it passed the fastest (the median of its last runs there, [`History`]); a
-//! job no machine has run yet goes to the least loaded.
+//! job no machine has run yet goes to the least loaded. A machine under strain, as its
+//! agent measured it ([`Measured`]), comes after those that are not.
 //!
 //! It predicts, too: among the jobs ready to run, those that failed the most in their
 //! last runs are handed out first, so that a failure is known sooner. Nothing is
@@ -17,7 +22,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime};
 
-use runix_runner_agent::Profile;
+use runix_runner_agent::{Most, Profile};
 use runix_workflow::PlannedJob;
 
 /// The runs of a job remembered per machine: its median is taken over these.
@@ -112,6 +117,17 @@ impl History {
         } else {
             (runs[middle - 1] + runs[middle]) / 2
         })
+    }
+
+    /// How long the job takes, whichever machine runs it: the median of its last runs
+    /// on each, when there are three at least to tell from.
+    pub fn usual(&self, key: &JobKey) -> Option<Duration> {
+        let mut runs: Vec<Duration> = self.runs.get(key)?.values().flatten().copied().collect();
+        if runs.len() < 3 {
+            return None;
+        }
+        runs.sort();
+        Some(runs[runs.len() / 2])
     }
 
     /// Whether any machine ran the job.
@@ -253,6 +269,94 @@ impl Need {
     }
 }
 
+/// What jobs hold of a machine while they run there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Taken {
+    pub cpus: u64,
+    /// Bytes.
+    pub memory: u64,
+    /// Bytes.
+    pub disk: u64,
+    pub gpus: u64,
+}
+
+impl Taken {
+    /// What a job holds of a machine whose owner gives each job `most`: what it asks
+    /// for, or else that limit; and that limit for each of its services, which have it
+    /// too. A job that asks for nothing, where there is no limit, holds nothing.
+    pub fn by(job: &PlannedJob, most: &Most) -> Taken {
+        let need = Need::of(job);
+        let services = job.services.len() as u64;
+        let cpus = most.cpus.map_or(0, u64::from);
+        let memory = most.memory.unwrap_or(0);
+        Taken {
+            cpus: need
+                .cpu
+                .map_or(cpus, u64::from)
+                .saturating_add(cpus.saturating_mul(services)),
+            memory: need
+                .memory
+                .unwrap_or(memory)
+                .saturating_add(memory.saturating_mul(services)),
+            disk: need.disk.or(most.disk).unwrap_or(0),
+            gpus: need.gpu.map_or(0, u64::from),
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == Taken::default()
+    }
+
+    /// What is held of a machine that has `cpus`, `memory` and `gpus`, when something is:
+    /// `4 of 8 CPUs, 8 GB of 16 GB reserved`.
+    pub fn of_machine(&self, cpus: usize, memory: u64, gpus: u32) -> Option<String> {
+        let mut held = Vec::new();
+        for (what, taken, total) in [
+            ("CPU", self.cpus, cpus as u64),
+            ("GPU", self.gpus, u64::from(gpus)),
+        ] {
+            if taken > 0 {
+                let s = if total == 1 { "" } else { "s" };
+                held.push(format!("{taken} of {total} {what}{s}"));
+            }
+        }
+        if self.memory > 0 {
+            let of = match memory {
+                0 => " of memory".to_owned(),
+                total => format!(" of {}", size(total)),
+            };
+            held.insert(
+                usize::from(self.cpus > 0),
+                format!("{}{of}", size(self.memory)),
+            );
+        }
+        if self.disk > 0 {
+            held.push(format!("{} of disk", size(self.disk)));
+        }
+        (!held.is_empty()).then(|| format!("{} reserved", held.join(", ")))
+    }
+}
+
+impl std::iter::Sum for Taken {
+    fn sum<I: Iterator<Item = Taken>>(jobs: I) -> Taken {
+        jobs.fold(Taken::default(), |a, b| Taken {
+            cpus: a.cpus.saturating_add(b.cpus),
+            memory: a.memory.saturating_add(b.memory),
+            disk: a.disk.saturating_add(b.disk),
+            gpus: a.gpus.saturating_add(b.gpus),
+        })
+    }
+}
+
+/// What a machine uses now, as its agent measured it a moment ago.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Measured {
+    /// Its load average over one minute; none on Windows.
+    pub load: Option<f64>,
+    /// The memory new work can still have, in bytes; none when it was not measured.
+    pub memory: Option<u64>,
+}
+
 /// What a machine misses to join a pool.
 fn pool_requirement(pool: &str) -> &'static str {
     match pool {
@@ -260,8 +364,13 @@ fn pool_requirement(pool: &str) -> &'static str {
         "linux-heavy" => "a Linux machine with Docker",
         "mac-native" => "a Mac with Xcode",
         "mac-ios" => "a Mac with Xcode and iOS simulators",
-        "mac-release" => "a Mac with Xcode and a signing configuration",
-        _ => "a machine registered in it",
+        "mac-release" => {
+            "a Mac with Xcode and a signing configuration, which no agent looks for yet: none joins it"
+        }
+        "mac-tvos" => "a Mac with Xcode and tvOS simulators",
+        "mac-watchos" => "a Mac with Xcode and watchOS simulators",
+        "mac-visionos" => "a Mac with Xcode and visionOS simulators",
+        _ => "a machine of the runner group of that name",
     }
 }
 
@@ -418,7 +527,7 @@ pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
 
 /// A machine known to the scheduler, and how busy it is. Its profile is borrowed: a
 /// placement among a thousand machines copies none of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Slot<'a> {
     pub profile: &'a Profile,
     pub online: bool,
@@ -426,6 +535,115 @@ pub struct Slot<'a> {
     pub running: usize,
     /// Jobs it may run at the same time.
     pub capacity: usize,
+    /// What the jobs running on it hold.
+    pub taken: Taken,
+    /// What it measured of itself; none when it says nothing, or no longer does.
+    pub measured: Option<Measured>,
+}
+
+/// Why a machine that can run a job has no room for it now.
+enum Full {
+    /// It runs as many jobs as it may.
+    Jobs,
+    /// It may run one more, but not one that asks for so much: why.
+    Short(String),
+}
+
+impl Slot<'_> {
+    /// Whether a job this machine can run ([`fits`]) has room there now. A machine that
+    /// runs nothing always has: what it has in all was looked at already.
+    fn room(&self, need: &Need) -> Result<(), Full> {
+        if self.running >= self.capacity {
+            return Err(Full::Jobs);
+        }
+        if self.running == 0 {
+            return Ok(());
+        }
+        let m = &self.profile.machine;
+        let short = |what: String| Err(Full::Short(format!("{}: {what}", m.name)));
+        for (what, asked, total, taken) in [
+            ("CPU", need.cpu, m.cpus as u64, self.taken.cpus),
+            ("GPU", need.gpu, u64::from(m.gpus), self.taken.gpus),
+        ] {
+            let free = total.saturating_sub(taken);
+            if let Some(asked) = asked.map(u64::from)
+                && asked > free
+            {
+                return short(format!(
+                    "{free} of {total} {what}{} free, the job asks for {asked}",
+                    if total == 1 { "" } else { "s" }
+                ));
+            }
+        }
+        // 0: the machine did not say how much it has.
+        if let Some(asked) = need.memory
+            && m.memory > 0
+        {
+            let free = m.memory.saturating_sub(self.taken.memory);
+            if asked > free {
+                return short(format!(
+                    "{} of {} of memory free, the job asks for {}",
+                    size(free),
+                    size(m.memory),
+                    size(asked)
+                ));
+            }
+        }
+        // What the running jobs wrote already is counted twice, as written and as held:
+        // the job may wait a little longer, the disk is never promised twice.
+        if let Some(asked) = need.disk
+            && m.disk_free > 0
+        {
+            let free = m.disk_free.saturating_sub(self.taken.disk);
+            if asked > free {
+                return short(format!(
+                    "{} of disk free beside its running jobs, the job asks for {}",
+                    size(free),
+                    size(asked)
+                ));
+            }
+        }
+        // Whatever uses it, jobs or not, it is not there.
+        match self.lacks_memory(need) {
+            Some(why) => short(why),
+            None => Ok(()),
+        }
+    }
+
+    /// The memory a job asks for is not available on the machine, as it measured it.
+    fn lacks_memory(&self, need: &Need) -> Option<String> {
+        let (asked, available) = (need.memory?, self.measured?.memory?);
+        (asked > available).then(|| {
+            format!(
+                "{} of memory available now, the job asks for {}",
+                size(available),
+                size(asked)
+            )
+        })
+    }
+
+    /// Why the machine is under strain for this job, if it is: its load is at least
+    /// twice its CPUs (well above them, since the load stays high for a minute after a
+    /// job), or it has less memory available than the job asks for.
+    pub fn strained(&self, need: &Need) -> Option<String> {
+        let cpus = self.profile.machine.cpus;
+        if let Some(load) = self.measured.and_then(|m| m.load)
+            && cpus > 0
+            && load.round() >= (2 * cpus) as f64
+        {
+            return Some(format!("is at {}", self.load(load)));
+        }
+        self.lacks_memory(need).map(|why| format!("has {why}"))
+    }
+
+    /// `load 0.4 on 8 CPUs`.
+    fn load(&self, load: f64) -> String {
+        let cpus = self.profile.machine.cpus;
+        format!(
+            "load {load:.1} on {cpus} CPU{}",
+            if cpus == 1 { "" } else { "s" }
+        )
+    }
 }
 
 /// Where a job goes.
@@ -435,6 +653,9 @@ pub enum Placement {
     On(usize),
     /// Compatible machines exist, but none is free now: the job waits in the queue.
     Wait(String),
+    /// Compatible machines may run one more job, but none has free what this one asks
+    /// for, or is given to it now: it waits, and why, machine by machine.
+    NoRoom(String),
     /// No machine can run it, and why, machine by machine.
     Nowhere(Vec<String>),
 }
@@ -457,9 +678,9 @@ pub fn place_timed(need: &Need, slots: &[Slot], took: &[Option<Duration>]) -> Pl
 }
 
 /// Places a job that ran before, with what is known of it on each slot. Among the
-/// compatible machines that have room: those that hold its cache first; then the one
-/// where it passed the fastest, machines it never passed on after them; then the least
-/// loaded. With nothing known, [`place`].
+/// compatible machines that have room: those under strain last ([`Slot::strained`]);
+/// those that hold its cache first; then the one where it passed the fastest, machines it
+/// never passed on after them; then the least loaded. With nothing known, [`place`].
 pub fn place_known(need: &Need, slots: &[Slot], known: &Known) -> Placement {
     let mut reasons = Vec::new();
     let mut compatible = Vec::new();
@@ -479,39 +700,108 @@ pub fn place_known(need: &Need, slots: &[Slot], known: &Known) -> Placement {
         }
         return Placement::Nowhere(reasons);
     }
-    // Its cache first; the fastest it passed next; then the lowest load (running /
-    // capacity), then the first registered.
+    let mut free = Vec::new();
+    let mut full = Vec::new();
+    let mut short = Vec::new();
+    for &i in &compatible {
+        match slots[i].room(need) {
+            Ok(()) => free.push((i, slots[i].strained(need).is_some())),
+            Err(Full::Jobs) => full.push(i),
+            Err(Full::Short(why)) => short.push(why),
+        }
+    }
+    // Not under strain first, which orders and refuses nothing: when all are, or none
+    // says, the rest decides. Its cache next; the fastest it passed; then the lowest load
+    // (running / capacity), then the first registered.
     let time = |i: usize| known.took(i);
-    let free = compatible
-        .iter()
-        .copied()
-        .filter(|&i| slots[i].running < slots[i].capacity)
-        .min_by(|&a, &b| {
-            let load = |i: usize| slots[i].running as f64 / slots[i].capacity.max(1) as f64;
-            let by_time = match (time(a), time(b)) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            };
-            known
-                .warm(b)
-                .cmp(&known.warm(a))
-                .then(by_time)
-                .then(load(a).total_cmp(&load(b)))
-                .then(a.cmp(&b))
-        });
-    match free {
-        Some(i) => Placement::On(i),
-        None => Placement::Wait(format!(
+    let best = free.into_iter().min_by(|&(a, tired_a), &(b, tired_b)| {
+        let load = |i: usize| slots[i].running as f64 / slots[i].capacity.max(1) as f64;
+        let by_time = match (time(a), time(b)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        tired_a
+            .cmp(&tired_b)
+            .then(known.warm(b).cmp(&known.warm(a)))
+            .then(by_time)
+            .then(load(a).total_cmp(&load(b)))
+            .then(a.cmp(&b))
+    });
+    if let Some((i, _)) = best {
+        return Placement::On(i);
+    }
+    if short.is_empty() {
+        return Placement::Wait(format!(
             "{} compatible, all busy",
             if compatible.len() == 1 {
                 "1 machine".to_owned()
             } else {
                 format!("{} machines", compatible.len())
             }
-        )),
+        ));
     }
+    short.extend(
+        full.into_iter()
+            .map(|i| format!("{}: busy", slots[i].profile.machine.name)),
+    );
+    Placement::NoRoom(short.join("; "))
+}
+
+/// The machine to leave empty itself for a job that no machine has room for: of those
+/// that can run it, the one that runs the fewest jobs, then the first. Given no other
+/// job, it runs fewer and fewer: it stays the one, until it has room.
+pub fn to_empty(need: &Need, slots: &[Slot]) -> Option<usize> {
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.online && fits(need, s.profile).is_ok())
+        .min_by_key(|(_, s)| s.running)
+        .map(|(i, _)| i)
+}
+
+/// Why the job goes to machine `on` rather than to the one it would go to if no machine
+/// said how loaded it is, when that decided. `names` are those of the slots.
+pub fn moved(
+    need: &Need,
+    slots: &[Slot],
+    known: &Known,
+    names: &[&str],
+    on: usize,
+) -> Option<String> {
+    if slots.iter().all(|s| s.measured.is_none()) {
+        return None;
+    }
+    let blind: Vec<Slot> = slots
+        .iter()
+        .map(|s| Slot {
+            measured: None,
+            ..s.clone()
+        })
+        .collect();
+    let Placement::On(other) = place_known(need, &blind, known) else {
+        return None;
+    };
+    if other == on {
+        return None;
+    }
+    let strain = slots[other].strained(need)?;
+    let load = slots[on]
+        .measured
+        .and_then(|m| m.load)
+        .map_or(String::new(), |l| format!(": {}", slots[on].load(l)));
+    let why = if known.warm(other) {
+        "holds its cache".to_owned()
+    } else if let Some(took) = known.took(other) {
+        format!("passed it in {}", readable(took))
+    } else {
+        "runs fewer jobs".to_owned()
+    };
+    Some(format!(
+        "placed on {}, the least loaded{load} ({} {why}, but {strain})",
+        names[on], names[other]
+    ))
 }
 
 #[cfg(test)]
@@ -555,6 +845,8 @@ mod tests {
             online: true,
             running: 0,
             capacity: 2,
+            taken: Taken::default(),
+            measured: None,
         };
         vec![
             slot(machine("linux-01", "linux", "x86_64", &["docker", "git"])),
@@ -620,10 +912,10 @@ mod tests {
         assert_eq!(reasons.len(), 4, "{reasons:#?}");
         assert!(reasons.contains(&"linux-01: needs macos, this machine runs linux".to_owned()));
         assert!(reasons.contains(
-            &"mac-01: not in pool mac-release (it needs a Mac with Xcode and a signing configuration)"
+            &"mac-01: not in pool mac-release (it needs a Mac with Xcode and a signing configuration, which no agent looks for yet: none joins it)"
                 .to_owned()
         ));
-        assert!(reasons.contains(&"mac-02: not in pool mac-release (it needs a Mac with Xcode and a signing configuration)".to_owned()));
+        assert!(reasons.contains(&"mac-02: not in pool mac-release (it needs a Mac with Xcode and a signing configuration, which no agent looks for yet: none joins it)".to_owned()));
         let Placement::Nowhere(reasons) = place(&need(Some("windows"), None, None, false), &[])
         else {
             panic!();
@@ -872,6 +1164,8 @@ mod tests {
             online: true,
             running: 0,
             capacity: 2,
+            taken: Taken::default(),
+            measured: None,
         });
         let mut n = need(Some("linux"), None, None, false);
         n.labels = vec!["gpu".to_owned()];
@@ -911,6 +1205,8 @@ mod tests {
             online: true,
             running: 0,
             capacity: 2,
+            taken: Taken::default(),
+            measured: None,
         };
         let fleet: Vec<Slot> = fleet.into_iter().chain([big]).collect();
         let mut n = need(Some("linux"), None, None, false);
@@ -991,6 +1287,8 @@ mod tests {
             online: true,
             running: 0,
             capacity: 2,
+            taken: Taken::default(),
+            measured: None,
         };
         let fleet: Vec<Slot> = fleet.into_iter().chain([gpu]).collect();
         let mut n = need(Some("linux"), None, None, false);
@@ -1006,5 +1304,247 @@ mod tests {
             Err("linux-gpu: 2 GPUs, the job asks for 4".to_owned())
         );
         assert!(matches!(place(&n, &fleet), Placement::Nowhere(_)));
+    }
+
+    /// A machine of 4 CPUs, 8 GB, 100 GB of disk and `gpus`, four jobs at once, where jobs
+    /// run and hold `taken`.
+    fn holding(gpus: u32, running: usize, taken: Taken) -> Slot<'static> {
+        let mut profile = machine("box", "linux", "x86_64", &["git"]);
+        profile.machine.gpus = gpus;
+        Slot {
+            profile: Box::leak(Box::new(profile)),
+            online: true,
+            running,
+            capacity: 4,
+            taken,
+            measured: None,
+        }
+    }
+
+    #[test]
+    fn a_job_waits_for_what_the_running_jobs_hold() {
+        let gb = 1u64 << 30;
+        let taken = Taken {
+            cpus: 2,
+            memory: 6 * gb,
+            disk: 70 * gb,
+            gpus: 1,
+        };
+        let asks = |f: &dyn Fn(&mut Need)| {
+            let mut n = need(Some("linux"), None, None, false);
+            f(&mut n);
+            n
+        };
+        for (n, why) in [
+            (
+                asks(&|n| n.cpu = Some(3)),
+                "box: 2 of 4 CPUs free, the job asks for 3",
+            ),
+            (
+                asks(&|n| n.memory = Some(3 * gb)),
+                "box: 2 GB of 8 GB of memory free, the job asks for 3 GB",
+            ),
+            (
+                asks(&|n| n.disk = Some(40 * gb)),
+                "box: 30 GB of disk free beside its running jobs, the job asks for 40 GB",
+            ),
+            (
+                asks(&|n| n.gpu = Some(2)),
+                "box: 1 of 2 GPUs free, the job asks for 2",
+            ),
+        ] {
+            let slot = holding(2, 1, taken);
+            assert_eq!(
+                place(&n, std::slice::from_ref(&slot)),
+                Placement::NoRoom(why.into())
+            );
+            // Idle, it always has room, whatever is said to be held.
+            assert_eq!(place(&n, &[holding(2, 0, taken)]), Placement::On(0));
+        }
+        // What is left is given to the last byte; a job that asks for nothing only needs
+        // a place; and with no place left, that is why it waits.
+        let slot = holding(2, 3, taken);
+        let all = asks(&|n| {
+            n.cpu = Some(2);
+            n.memory = Some(2 * gb);
+            n.disk = Some(30 * gb);
+            n.gpu = Some(1);
+        });
+        assert_eq!(place(&all, std::slice::from_ref(&slot)), Placement::On(0));
+        let full = holding(2, 4, taken);
+        assert_eq!(
+            place(&all, std::slice::from_ref(&full)),
+            Placement::Wait("1 machine compatible, all busy".into())
+        );
+        let much = asks(&|n| n.cpu = Some(4));
+        assert_eq!(
+            place(&asks(&|_| {}), std::slice::from_ref(&slot)),
+            Placement::On(0)
+        );
+        assert_eq!(
+            place(&much, &[slot, full]),
+            Placement::NoRoom("box: 2 of 4 CPUs free, the job asks for 4; box: busy".into())
+        );
+        // A machine that did not say how much memory it has holds none back.
+        let mut unknown = holding(0, 1, taken);
+        let mut profile = unknown.profile.clone();
+        profile.machine.memory = 0;
+        profile.machine.disk_free = 0;
+        unknown.profile = Box::leak(Box::new(profile));
+        let n = asks(&|n| {
+            n.memory = Some(64 * gb);
+            n.disk = Some(640 * gb);
+        });
+        assert_eq!(place(&n, &[unknown]), Placement::On(0));
+    }
+
+    #[test]
+    fn a_job_holds_what_it_asks_or_what_its_machine_gives() {
+        let workflow = runix_workflow::parse(
+            "jobs:\n  asks:\n    runner: linux\n    resources: { cpu: 2, memory: 1GB, disk: 5GB, gpu: 1 }\n    steps: [{ run: make }]\n  silent:\n    runner: linux\n    steps: [{ run: make }]\n  served:\n    runner: linux\n    services:\n      db: { image: 'postgres:17' }\n      cache: { image: 'redis:7' }\n    steps: [{ run: make }]\n",
+        )
+        .unwrap();
+        let jobs = runix_workflow::plan(&workflow, &Default::default()).jobs;
+        let gb = 1u64 << 30;
+        let free = Most::default();
+        let asks = Taken {
+            cpus: 2,
+            memory: gb,
+            disk: 5 * gb,
+            gpus: 1,
+        };
+        assert_eq!(Taken::by(&jobs[0], &free), asks);
+        assert!(Taken::by(&jobs[1], &free).is_none());
+        assert_eq!(
+            asks.of_machine(8, 16 * gb, 2).unwrap(),
+            "2 of 8 CPUs, 1 GB of 16 GB, 1 of 2 GPUs, 5 GB of disk reserved"
+        );
+        assert_eq!(Taken::default().of_machine(8, 16 * gb, 2), None);
+        assert!(Taken::by(&jobs[2], &free).is_none());
+        let most = Most {
+            cpus: Some(3),
+            memory: Some(2 * gb),
+            disk: None,
+        };
+        assert_eq!(Taken::by(&jobs[0], &most), asks);
+        let limit = Taken {
+            cpus: 3,
+            memory: 2 * gb,
+            disk: 0,
+            gpus: 0,
+        };
+        assert_eq!(Taken::by(&jobs[1], &most), limit);
+        // Each of its services has that limit too.
+        assert_eq!(
+            Taken::by(&jobs[2], &most),
+            [limit, limit, limit].into_iter().sum()
+        );
+    }
+
+    #[test]
+    fn a_machine_under_strain_comes_last_and_is_never_refused_idle() {
+        let load = |load: f64| {
+            Some(Measured {
+                load: Some(load),
+                memory: Some(4 << 30),
+            })
+        };
+        let mut a = holding(0, 0, Taken::default());
+        let mut b = holding(0, 1, Taken::default());
+        let known = Known {
+            warm: vec![true, false],
+            took: Vec::new(),
+        };
+        let names = ["mac-a", "mac-b"];
+        let n = need(Some("linux"), None, None, false);
+        let both = |a: &Slot<'static>, b: &Slot<'static>| [a.clone(), b.clone()];
+        // Nothing measured, or below twice its CPUs (4): where its cache is, as ever.
+        a.measured = load(7.4);
+        for slots in [both(&a, &b), {
+            let mut old = both(&a, &b);
+            old[0].measured = None;
+            old
+        }] {
+            assert_eq!(place_known(&n, &slots, &known), Placement::On(0));
+            assert_eq!(moved(&n, &slots, &known, &names, 0), None);
+        }
+        // Under strain: the other, even one that runs a job and says nothing of itself.
+        a.measured = load(30.1);
+        let slots = both(&a, &b);
+        assert_eq!(place_known(&n, &slots, &known), Placement::On(1));
+        assert_eq!(
+            moved(&n, &slots, &known, &names, 1).unwrap(),
+            "placed on mac-b, the least loaded (mac-a holds its cache, but is at load 30.1 on 4 CPUs)"
+        );
+        b.measured = load(0.4);
+        assert_eq!(
+            moved(&n, &both(&a, &b), &known, &names, 1).unwrap(),
+            "placed on mac-b, the least loaded: load 0.4 on 4 CPUs (mac-a holds its cache, but is at load 30.1 on 4 CPUs)"
+        );
+        // Both under strain: the order as without measures; alone, it has the job.
+        b.measured = load(99.0);
+        assert_eq!(place_known(&n, &both(&a, &b), &known), Placement::On(0));
+        assert_eq!(place(&n, std::slice::from_ref(&a)), Placement::On(0));
+
+        // Less memory available than the job asks: last while idle, and no room beside
+        // another job.
+        let mut n = n;
+        n.memory = Some(6 << 30);
+        a.measured = load(0.1);
+        b.measured = None;
+        let slots = both(&a, &b);
+        assert_eq!(place_known(&n, &slots, &known), Placement::On(1));
+        assert_eq!(
+            moved(&n, &slots, &known, &names, 1).unwrap(),
+            "placed on mac-b, the least loaded (mac-a holds its cache, but has 4 GB of memory available now, the job asks for 6 GB)"
+        );
+        assert_eq!(place(&n, std::slice::from_ref(&a)), Placement::On(0));
+        a.running = 1;
+        assert_eq!(
+            place(&n, &[a]),
+            Placement::NoRoom("box: 4 GB of memory available now, the job asks for 6 GB".into())
+        );
+    }
+
+    #[test]
+    fn the_machine_left_to_empty_itself_is_the_one_that_runs_the_fewest_jobs() {
+        let mut n = need(Some("linux"), None, None, false);
+        n.cpu = Some(4);
+        let slots = |running: [usize; 3]| running.map(|r| holding(0, r, Taken::default()));
+        assert_eq!(to_empty(&n, &slots([3, 1, 2])), Some(1));
+        assert_eq!(to_empty(&n, &slots([2, 1, 1])), Some(1));
+        let mut gone = slots([3, 1, 2]);
+        gone[1].online = false;
+        assert_eq!(to_empty(&n, &gone), Some(2));
+        n.cpu = Some(5);
+        assert_eq!(to_empty(&n, &slots([3, 1, 2])), None);
+    }
+
+    /// Two Macs with Xcode, one Intel and one with an Apple chip: a job of the pool that
+    /// names an architecture goes to that one, and says why not to the other.
+    #[test]
+    fn the_macs_of_a_pool_are_told_apart_by_their_architecture() {
+        let macs = [
+            holding_mac("mac-intel", "x86_64"),
+            holding_mac("mac-apple", "arm64"),
+        ];
+        for (i, arch) in ["x86_64", "arm64"].into_iter().enumerate() {
+            let n = need(Some("macos"), Some(arch), Some("mac-native"), false);
+            assert_eq!(place(&n, &macs), Placement::On(i));
+        }
+        let n = need(Some("macos"), Some("arm64"), Some("mac-native"), false);
+        assert_eq!(
+            place(&n, &macs[..1]),
+            Placement::Nowhere(vec![
+                "mac-intel: needs arm64, this machine is x86_64".into()
+            ])
+        );
+    }
+
+    fn holding_mac(name: &str, arch: &str) -> Slot<'static> {
+        Slot {
+            profile: Box::leak(Box::new(machine(name, "macos", arch, &["xcode"]))),
+            ..holding(0, 0, Taken::default())
+        }
     }
 }

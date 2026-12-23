@@ -3,9 +3,10 @@
 //! checked twice: when it arrives (its content must have the SHA-256 announced) and
 //! every time it is read (a file damaged on disk is refused, never served).
 //!
-//! With a [`Bucket`] (S3-compatible object storage), every file is also kept there:
-//! the local folder is then a cache, refilled from the bucket (and checked) when a file
-//! is missing or damaged, so the nodes of a cluster need not share it.
+//! With a [`Bucket`] (S3-compatible object storage), every file is also kept there, and
+//! in its replicas when it has some ([`Copies`]): the local folder is then a cache,
+//! refilled from one of them (and checked) when a file is missing or damaged, so the
+//! nodes of a cluster need not share it.
 //!
 //! An artifact is a name and a list of files, each with its path inside the artifact,
 //! its SHA-256 and its size; the bytes are in the store.
@@ -19,11 +20,13 @@ use sha2::{Digest, Sha256};
 
 mod bucket;
 pub mod bundle;
+mod copies;
 pub mod diff;
 mod hashes;
 mod mirror;
 pub mod transfer;
 pub use bucket::{Bucket, Usage};
+pub use copies::{Copies, Examined, FOLDER, Lost, Object, Pace, PlaceView, Recorded, Verdict};
 pub use hashes::{Hash, digests};
 pub use mirror::Mirror;
 
@@ -38,6 +41,10 @@ pub struct StoredFile {
     /// policy of the server asks for: computed by the server from the bytes it holds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub hashes: std::collections::BTreeMap<String, String>,
+    /// Whether it is a program that runs (its `x` mode), as its agent says; not known on
+    /// Windows, nor for a file kept by an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
 }
 
 /// An artifact kept by the server.
@@ -146,13 +153,14 @@ impl From<io::Error> for PutError {
     }
 }
 
-/// Files kept by their SHA-256, in a folder, and in a bucket when there is one.
+/// Files kept by their SHA-256, in a folder, and in a bucket and its replicas when there
+/// are some.
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
     /// The largest file accepted.
     pub max_size: u64,
-    bucket: Option<Bucket>,
+    copies: Copies,
 }
 
 /// A file being received: hashed as it is written, kept only if its SHA-256 is right.
@@ -182,7 +190,7 @@ impl Incoming {
         let store = self.store.clone();
         let sha256 = self.announced.clone();
         let size = self.settle()?;
-        store.mirror(&sha256, &store.path(&sha256))?;
+        store.mirror(&sha256)?;
         Ok(size)
     }
 
@@ -218,39 +226,42 @@ impl Store {
         Store {
             root: root.into(),
             max_size: 4 << 30,
-            bucket: None,
+            copies: Copies::default(),
         }
     }
 
-    /// The same store, with a copy of every file in a bucket.
-    pub fn with_bucket(mut self, bucket: Bucket) -> Store {
-        self.bucket = Some(bucket);
+    /// The same store, with a copy of every file in a bucket, and in its replicas.
+    pub fn with_bucket(mut self, bucket: impl Into<Copies>) -> Store {
+        self.copies = bucket.into();
         self
     }
 
-    /// The bucket where the files are also kept, if any.
-    pub fn bucket(&self) -> Option<&Bucket> {
-        self.bucket.as_ref()
+    /// The places where the files are also kept, if any.
+    pub fn copies(&self) -> &Copies {
+        &self.copies
     }
 
-    /// The bucket has a copy of a file just kept in the folder (it is sent, unless the
-    /// bucket already has it). When it cannot be sent, the file is removed from the
-    /// folder too: it is then missing, and sent again.
-    fn mirror(&self, sha256: &str, path: &Path) -> io::Result<()> {
-        let Some(bucket) = &self.bucket else {
-            return Ok(());
-        };
-        let size = fs::metadata(path)?.len();
-        let sent = match bucket.size(sha256) {
-            Ok(Some(s)) if s == size => Ok(()),
-            Ok(_) => bucket.put(sha256, path),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = sent {
-            let _ = fs::remove_file(path);
-            return Err(io::Error::other(format!("bucket {}: {e}", bucket.url())));
+    /// The file of that SHA-256 (a valid one), wherever its copies are.
+    pub fn object(&self, sha256: &str, size: Option<u64>) -> Object {
+        Object {
+            key: Bucket::key(sha256),
+            path: self.path(sha256),
+            incoming: self.root.join("incoming"),
+            digest: Recorded::Sha256(sha256.to_owned()),
+            size,
         }
-        Ok(())
+    }
+
+    /// The bucket (or a replica, while it does not answer) has a copy of a file just kept
+    /// in the folder: it is sent, unless the bucket already has it. When it cannot be
+    /// sent, the file is removed from the folder too: it is then missing, and sent again.
+    fn mirror(&self, sha256: &str) -> io::Result<()> {
+        let object = self.object(sha256, None);
+        // No copy was sound: none of those the places say they have is trusted.
+        let anew = self.copies.is_lost(&object.key);
+        self.copies.send(&object, anew).inspect_err(|_| {
+            let _ = fs::remove_file(&object.path);
+        })
     }
 
     /// The folder has a file of that SHA-256.
@@ -258,61 +269,28 @@ impl Store {
         valid(sha256) && self.path(sha256).is_file()
     }
 
-    /// Fetches a file from the bucket into the folder, checked on the way.
-    fn fetch(&self, sha256: &str) -> io::Result<()> {
-        let Some(bucket) = &self.bucket else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
-        };
-        let Some(mut content) = bucket.get(sha256)? else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
-        };
-        let mut incoming = self.receive(sha256).map_err(|e| match e {
-            PutError::Io(e) => e,
-            e => io::Error::other(e.to_string()),
-        })?;
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let n = content.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            incoming
-                .write(&buffer[..n])
-                .map_err(|e| io::Error::other(e.to_string()))?;
-        }
-        incoming.settle().map_err(|e| match e {
-            PutError::Mismatch { actual, .. } => io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("damaged in the bucket: its content has the SHA-256 {actual}"),
-            ),
-            PutError::Io(e) => e,
-            e => io::Error::other(e.to_string()),
-        })?;
-        Ok(())
-    }
-
     /// Where a file of that SHA-256 is kept: `blobs/ab/abcdef…`.
     fn path(&self, sha256: &str) -> PathBuf {
         self.root.join("blobs").join(&sha256[..2]).join(sha256)
     }
 
-    /// The store has a file of that SHA-256.
+    /// The store has a file of that SHA-256, sound or not.
     pub fn has(&self, sha256: &str) -> bool {
-        self.cached(sha256)
-            || (valid(sha256)
-                && self
-                    .bucket
-                    .as_ref()
-                    .is_some_and(|b| matches!(b.size(sha256), Ok(Some(_)))))
+        valid(sha256) && (self.cached(sha256) || self.copies.has(&Bucket::key(sha256)))
     }
 
-    /// Of these SHA-256, the ones the store does not have. The ones it has are marked
+    /// No copy of that file was sound the last time it was read.
+    fn is_lost(&self, sha256: &str) -> bool {
+        self.copies.is_lost(&Bucket::key(sha256))
+    }
+
+    /// Of these SHA-256, the ones the store does not have, or has no sound copy of. The ones it has are marked
     /// as just used: about to be referenced again, they are not collected.
     pub fn missing<'a>(&self, wanted: impl IntoIterator<Item = &'a String>) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
         let mut away: Vec<&String> = Vec::new();
         for sha in wanted {
-            if self.cached(sha) {
+            if self.cached(sha) && !self.is_lost(sha) {
                 let _ = File::options()
                     .append(true)
                     .open(self.path(sha))
@@ -321,7 +299,7 @@ impl Store {
                 away.push(sha);
             }
         }
-        if self.bucket.is_none() || away.is_empty() {
+        if self.copies.is_empty() || away.is_empty() {
             return away.into_iter().cloned().collect();
         }
         // The bucket is asked of each, several at once: the pieces of a cache are many.
@@ -331,7 +309,9 @@ impl Store {
                 .chunks(each)
                 .map(|some| {
                     scope.spawn(move || {
-                        let missing = some.iter().filter(|sha| !self.has(sha));
+                        let missing = some
+                            .iter()
+                            .filter(|sha| self.is_lost(sha) || !self.has(sha));
                         missing.map(|sha| (*sha).clone()).collect::<Vec<_>>()
                     })
                 })
@@ -349,21 +329,21 @@ impl Store {
         })
     }
 
-    /// Every kept file, in the folder or in the bucket: its SHA-256, its size, and when
-    /// it was last received or used.
+    /// Every kept file, in the folder, in the bucket or in a replica of it that answers:
+    /// its SHA-256, its size, and when it was last received or used.
     pub fn blobs(&self) -> io::Result<Vec<(String, u64, std::time::SystemTime)>> {
         let mut out = self.cached_blobs()?;
-        if let Some(bucket) = &self.bucket {
-            // Sorted by their SHA-256, as `cached_blobs` gives them.
-            let cached = out.len();
-            for (sha, size, written) in bucket.list()? {
-                match out[..cached].binary_search_by(|(s, _, _)| s.cmp(&sha)) {
-                    Ok(known) => out[known].2 = out[known].2.max(written),
-                    Err(_) => out.push((sha, size, written)),
-                }
+        let mut away = self.copies.blobs()?;
+        for (sha256, _, used) in &mut out {
+            if let Some((_, written)) = away.remove(sha256) {
+                *used = (*used).max(written);
             }
-            out.sort();
         }
+        out.extend(
+            away.into_iter()
+                .map(|(sha, (size, written))| (sha, size, written)),
+        );
+        out.sort();
         Ok(out)
     }
 
@@ -412,26 +392,21 @@ impl Store {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a SHA-256"));
         }
         let local = fs::remove_file(self.path(sha256));
-        match &self.bucket {
-            Some(bucket) => {
-                bucket.delete(sha256)?;
-                match local {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                    _ => Ok(()),
-                }
-            }
-            None => local,
+        self.copies.remove(&Bucket::key(sha256))?;
+        match local {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.copies.is_empty() => Ok(()),
+            local => local,
         }
     }
 
-    /// The size of a kept file.
+    /// The size of a kept file; none when no copy of it is sound.
     pub fn size(&self, sha256: &str) -> Option<u64> {
-        if !valid(sha256) {
+        if !valid(sha256) || self.is_lost(sha256) {
             return None;
         }
         match fs::metadata(self.path(sha256)) {
             Ok(m) => Some(m.len()),
-            Err(_) => self.bucket.as_ref()?.size(sha256).ok().flatten(),
+            Err(_) => self.copies.size(&Bucket::key(sha256)),
         }
     }
 
@@ -469,8 +444,8 @@ impl Store {
     }
 
     /// Keeps a file already written elsewhere (on the same disk), whatever its
-    /// SHA-256: it is moved into the store, or removed if the store already has it. Its
-    /// SHA-256 and its size.
+    /// SHA-256: it is moved into the store, in the place of the one the store has already,
+    /// if any. Its SHA-256 and its size.
     pub fn adopt(&self, file: &Path) -> Result<(String, u64), PutError> {
         let size = fs::metadata(file)?.len();
         if size > self.max_size {
@@ -479,15 +454,11 @@ impl Store {
         }
         let sha256 = sha256_of(file)?;
         let target = self.path(&sha256);
-        if self.cached(&sha256) {
-            fs::remove_file(file)?;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(file, &target)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
         }
-        self.mirror(&sha256, &target)?;
+        fs::rename(file, &target)?;
+        self.mirror(&sha256)?;
         Ok((sha256, size))
     }
 
@@ -495,28 +466,14 @@ impl Store {
     /// disk is an error, never served.
     ///
     /// With a bucket, a file missing from the folder, or damaged there, is fetched again
-    /// from the bucket (and checked).
+    /// from the bucket, or from a replica of it (and checked). `InvalidData` when a copy
+    /// is damaged and none is sound, `NotFound` when there is no copy, and another error
+    /// when a place that may have it does not answer.
     pub fn checked(&self, sha256: &str) -> io::Result<PathBuf> {
         if !valid(sha256) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
         }
-        if !self.cached(sha256) {
-            self.fetch(sha256)?;
-        }
-        let path = self.path(sha256);
-        let mut actual = sha256_of(&path)?;
-        if actual != sha256 && self.bucket.is_some() {
-            fs::remove_file(&path)?;
-            self.fetch(sha256)?;
-            actual = sha256_of(&path)?;
-        }
-        if actual != sha256 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("damaged: its content now has the SHA-256 {actual}"),
-            ));
-        }
-        Ok(path)
+        self.copies.checked(&self.object(sha256, None))
     }
 }
 

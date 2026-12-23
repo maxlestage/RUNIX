@@ -11,7 +11,7 @@ route of the API table is asked of a real server.
 |---|---|
 | [Workflows](workflow.md) | The `.runix/pipeline.yml` format: jobs, dependencies, conditions, matrices, machines, containers, resources, retries, cache, secrets, artifacts, test reports, plugins, monorepo packages |
 | [Command line](cli.md) | Every `runix` command, with examples |
-| [API](api.md) | Every route of the server, who may call it |
+| [API](api.md) | Every route of the server, who may call it, what is promised not to change, and the client for Rust programs |
 | [Operations](operations.md) | Running a server: database, files, upgrades, agents, cluster, observability, Cargo, npm, Python, RubyGems, Maven, generic, release and container registries, limits and audit, recovery, RUNIX LAB |
 
 ## Quick start, on one computer
@@ -35,8 +35,8 @@ runix pipeline run
 (`Cargo.toml`), Node.js (`package.json`, with npm, pnpm or yarn after its lockfile, and
 its `lint`, `test` and `build` scripts), Go (`go.mod`), Python (`pyproject.toml`,
 `requirements.txt`, `setup.py`: in a virtual environment, with pytest when the project
-names it, else unittest), Java (`pom.xml`, `build.gradle`), or steps to fill in when
-nothing says. The version of its language the project pins (`rust-toolchain.toml`,
+names it, else unittest), Java (`pom.xml`, `build.gradle`), Rythme (`rythme.toml`), or
+steps to fill in when nothing says. The version of its language the project pins (`rust-toolchain.toml`,
 `.nvmrc` or `.node-version`, the `go` line of `go.mod`, `.python-version`, the release
 of a `pom.xml`) becomes the `toolchains:` of its jobs; nothing pinned, the tools of the
 machine. `--template` chooses another kind, as `runix init` says when it finds several.

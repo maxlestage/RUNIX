@@ -33,7 +33,7 @@ fn now() -> u64 {
 }
 
 /// Where a file is kept, under `data/registry` (and in the bucket).
-fn file_path(package: &str, version: &str, file: &str) -> String {
+pub(crate) fn file_path(package: &str, version: &str, file: &str) -> String {
     format!("generic/{package}/{version}/{file}")
 }
 
@@ -282,15 +282,16 @@ async fn upload(
             format!("the file is {sha256}, not the {claimed} it was sent with"),
         );
     }
-    let mut inner = server.inner.lock().await;
+    let _alone = server.publishing.lock().await;
     // Another upload of the same file may have finished meanwhile.
-    if exists(&inner.generic) {
+    if exists(&server.inner.lock().await.generic) {
         let _ = tokio::fs::remove_file(&part).await;
         return taken(&package, &version, &file);
     }
     let files = server.registry_files.clone();
     let (relative, received) = (kept.clone(), part.clone());
-    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received))
+    let digest = sha256.clone();
+    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received, &digest))
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))
         .and_then(|r| r);
@@ -301,6 +302,7 @@ async fn upload(
             format!("the file cannot be kept: {e}"),
         );
     }
+    let mut inner = server.inner.lock().await;
     let stored = Stored {
         package,
         version,

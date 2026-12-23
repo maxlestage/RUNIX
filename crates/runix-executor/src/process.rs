@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+use crate::ending::Ending;
 use crate::{Output, Stream};
 
 /// How a command ended.
@@ -347,8 +348,27 @@ pub fn run(
     };
     cmd.current_dir(workdir);
     given(&mut cmd, env, sandbox);
+    if output.plain {
+        plain_modes(&mut cmd);
+    }
     follow(cmd, deadline, output, sandbox, None, true)
 }
+
+/// What it creates has the usual modes, whatever those of the agent.
+#[cfg(unix)]
+fn plain_modes(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: umask is async-signal-safe and only changes the process to be.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn plain_modes(_: &mut Command) {}
 
 /// Gives a command the variables of its job, under the names its sandbox asks for.
 fn given(cmd: &mut Command, env: &[(String, String)], sandbox: Option<&runix_sandbox::Sandbox>) {
@@ -473,6 +493,39 @@ pub fn run_quietly(
     (end, written.trim().to_owned())
 }
 
+/// Runs a command and reads what it says, stopped at the deadline with what it started:
+/// how it ended, its output and its errors, the first `most` bytes of each.
+pub fn run_read(mut cmd: Command, deadline: Instant, most: u64) -> (End, Vec<u8>, String) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return (End::Error(e.to_string()), Vec::new(), String::new()),
+    };
+    fn read(from: Option<impl Read + Send + 'static>, most: u64) -> Receiver<Vec<u8>> {
+        let (to, all) = sync_channel(1);
+        if let Some(from) = from {
+            std::thread::spawn(move || {
+                let mut said = Vec::new();
+                let _ = from.take(most).read_to_end(&mut said);
+                let _ = to.send(said);
+            });
+        }
+        all
+    }
+    let said = read(child.stdout.take(), most);
+    let errors = read(child.stderr.take(), most);
+    let (end, _) = wait(&mut child, Some(deadline), &|| false);
+    // What a program it left behind still holds open is not waited for.
+    let all = |of: Receiver<Vec<u8>>| of.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    let said = all(said);
+    let errors = String::from_utf8_lossy(&all(errors)).trim().to_owned();
+    (end, said, errors)
+}
+
 /// [`run_command`], its process group followed by the sandbox of the job; what it
 /// consumed counted in the usage of the job when it is `measured` (a step on this
 /// machine, not a command that drives a container).
@@ -562,12 +615,16 @@ fn follow(
 /// waited for.
 type Consumed = Option<(u64, u64)>;
 
+/// How often a job is looked at while its command runs, for whether it is cancelled.
+pub const LOOK: Duration = Duration::from_millis(20);
+
 /// Waits for the command, stopped at the deadline or when the job is cancelled.
 fn wait(
     child: &mut std::process::Child,
     deadline: Option<Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> (End, Consumed) {
+    let mut ending = Ending::of(child);
     loop {
         match reap(child, false) {
             Ok(Some((code, consumed))) => {
@@ -592,7 +649,8 @@ fn wait(
             let consumed = reap(child, true).ok().flatten().and_then(|(_, c)| c);
             return (End::Cancelled, consumed);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        ending.wait(left.map_or(LOOK, |left| left.min(LOOK)));
     }
 }
 
@@ -660,6 +718,28 @@ fn reap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Its end seen at the next look, no command that still ran at the first would take less
+    /// than the time between them.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_over_when_it_ends_not_at_the_next_look() {
+        let fastest = (0..200)
+            .filter_map(|_| {
+                let mut child = Command::new("sleep").arg("0.002").spawn().unwrap();
+                let still = AtomicBool::new(false);
+                let began = Instant::now();
+                let (end, consumed) = wait(&mut child, None, &|| {
+                    still.store(true, Ordering::Relaxed);
+                    false
+                });
+                assert!(matches!(end, End::Exited(0)));
+                assert!(consumed.is_some_and(|(_, memory)| memory > 0));
+                still.load(Ordering::Relaxed).then(|| began.elapsed())
+            })
+            .min();
+        assert!(fastest.is_some_and(|f| f < LOOK * 3 / 4), "{fastest:?}");
+    }
 
     #[test]
     fn a_line_without_an_end_is_cut_and_the_others_are_whole() {

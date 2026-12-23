@@ -1,9 +1,10 @@
 //! Pipeline simulation: a workflow played on the server as it is now, before it runs.
 //! The plan the server would make of it (its jobs, their stages, what its conditions
 //! skip), where each job would go among the machines registered (with the scheduler of
-//! the server), how long it usually takes there and how it went lately (from what the
-//! server remembers of its runs), the secrets it would not be given, and how long the
-//! whole would take. Nothing is queued, nothing runs, nothing is kept.
+//! the server, and without those paused, reserved to others or not compliant), how long it
+//! usually takes there and how it went lately (from what the server remembers of its
+//! runs), the secrets it would not be given, and how long the whole would take. Nothing is
+//! queued, nothing runs, nothing is kept.
 
 use axum::Json;
 use axum::extract::State;
@@ -13,11 +14,7 @@ use runix_runner::protocol::{SimulatedJob, Simulation, Submit};
 use runix_scheduler::{JobKey, Need, Placement, Slot};
 use runix_workflow::{Context, Execution, Skip};
 
-use crate::{Shared, is_simulated, refuse};
-
-fn millis(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
+use crate::{Agent, Shared, among, is_simulated, millis, refuse, room, with_reserved};
 
 /// `POST /api/v1/pipelines/simulate`.
 pub(crate) async fn simulate(
@@ -44,29 +41,26 @@ pub(crate) async fn simulate(
     let mut inner = server.inner.lock().await;
     // The machines as they are now: those gone quiet are offline.
     inner.sweep(server.config.offline_after);
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     let sidelined: Vec<bool> = (0..inner.agents.len())
         .map(|i| inner.sidelined(i))
         .collect();
     let inner = &*inner;
-    let slots = |simulated: bool| -> Vec<(usize, Slot)> {
-        inner
+    let taken = room::taken(&inner.agents, &inner.pipelines);
+    let running = crate::running_by_organisation(&inner.pipelines);
+    let claims = room::claims(inner, &sidelined, &taken, &running);
+    let claims = room::ahead(&claims, plan.priority);
+    // The machines that may run its jobs, and why the others may not.
+    let project = runix_auth::project_of(&request.source.repository);
+    let slots = |simulated: bool| -> (Vec<Slot>, Vec<&Agent>, Vec<String>) {
+        let (slots, agents): (Vec<Slot>, Vec<&Agent>) = inner
             .agents
             .iter()
             .enumerate()
             .filter(|(_, a)| is_simulated(a) == simulated)
-            .map(|(i, a)| {
-                (
-                    i,
-                    Slot {
-                        profile: &a.profile,
-                        online: a.online && !a.stopped && !sidelined[i],
-                        running: a.running.len(),
-                        capacity: a.capacity,
-                    },
-                )
-            })
-            .collect()
+            .map(|(i, a)| (a.slot(sidelined[i], taken[i]), a))
+            .unzip();
+        among(&slots, &agents, &project)
     };
     let (real, simulated) = (slots(false), slots(true));
 
@@ -93,34 +87,25 @@ pub(crate) async fn simulate(
             None => "runs".into(),
         };
         let runs = planned.skip.is_none();
-        let pool = if sim { &simulated } else { &real };
+        let (slots, agents, others) = if sim { &simulated } else { &real };
         let need = Need::of(planned);
-        let compatible: Vec<&(usize, Slot)> = pool
-            .iter()
-            .filter(|(_, s)| runix_scheduler::fits(&need, s.profile).is_ok())
+        let compatible: Vec<usize> = (0..slots.len())
+            .filter(|&i| runix_scheduler::fits(&need, slots[i].profile).is_ok())
             .collect();
-        let machines: Vec<String> = compatible
-            .iter()
-            .map(|(i, _)| inner.agents[*i].name.clone())
-            .collect();
-        let online = compatible.iter().filter(|(_, s)| s.online).count();
-        let names: Vec<&str> = pool
-            .iter()
-            .map(|(i, _)| inner.agents[*i].name.as_str())
-            .collect();
-        let only: Vec<Slot> = pool
-            .iter()
-            .map(|(_, s)| Slot {
-                profile: s.profile,
-                online: s.online,
-                running: s.running,
-                capacity: s.capacity,
-            })
-            .collect();
+        let machines: Vec<String> = compatible.iter().map(|&i| agents[i].name.clone()).collect();
+        let online = compatible.iter().filter(|&&i| slots[i].online).count();
+        let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
         let known = inner.history.known(&key, &names);
-        let (placement, on) = match runix_scheduler::place_known(&need, &only, &known) {
+        let (placement, on) = match room::place(&need, slots, agents, &known, claims) {
             Placement::On(slot) => (Some(names[slot].to_owned()), Some(names[slot])),
-            Placement::Wait(why) => (Some(format!("waits: {why}")), None),
+            Placement::Wait(why) | Placement::NoRoom(why) => (Some(format!("waits: {why}")), None),
+            Placement::Nowhere(why) if sim && !others.is_empty() => (
+                Some(format!(
+                    "waits: {}",
+                    with_reserved(why, slots, others.clone()).join("; ")
+                )),
+                None,
+            ),
             Placement::Nowhere(_) if sim => (
                 Some(
                     "no simulated machine of this kind: marked simulated without being played"
@@ -133,7 +118,7 @@ pub(crate) async fn simulate(
                     problems.push(format!(
                         "{}: no machine of the server can run it ({})",
                         planned.id,
-                        why.join("; ")
+                        with_reserved(why, slots, others.clone()).join("; ")
                     ));
                 }
                 (None, None)

@@ -95,9 +95,9 @@ does not change the outcome. On a server, the agent that runs one stops it.
 
 | Key | What it does |
 |---|---|
-| `runner` | Where it runs: an operating system or a label (`linux`, `macos`, `windows`), or `{ os, arch, labels }`: `labels` are tags its machine must have, all of them (`labels: [gpu, eu-west]`, `${{ matrix.NAME }}` filled in), those its owner gave it with `runix agent run --tags`; a machine without them is never given the job, and says why (`gpu-less: no tag gpu (it has none)`) |
-| `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one |
-| `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards |
+| `runner` | Where it runs: an operating system (`linux`, `macos`, `windows`), a tag its machine must have (`gpu`: any other word, so that a mistyped one waits and says so, and never runs elsewhere), or `{ os, arch, labels }`: `labels` are tags its machine must have, all of them (`labels: [gpu, eu-west]`, `${{ matrix.NAME }}` filled in), those its owner gave it with `runix agent run --tags`; a machine without them is never given the job, and says why (`gpu-less: no tag gpu (it has none)`). `arch` is `x86_64` (or `amd64`, `x64`) or `arm64` (or `aarch64`), and `linux-arm64`, `linux-amd64`, `macos-arm64`, `macos-x86_64` name both at once; without it, either (see [Architectures and pools](#architectures-and-pools)) |
+| `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one; `pool` and `architecture`: see [Architectures and pools](#architectures-and-pools) |
+| `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one |
 | `shell` | The shell its steps run in: `sh` (by default), `bash`, `pwsh`, `powershell` or `cmd` (below) |
 | `depends_on` (or `needs`) | The jobs that must pass first; the jobs form a DAG, run in stages |
 | `if` | A condition on `branch`, `tag` and `event`, with `==`, `!=`, `&&`, `\|\|`, `!` and parentheses |
@@ -105,10 +105,10 @@ does not change the outcome. On a server, the agent that runs one stops it.
 | `matrix` | One job per combination of the values of its axes; `${{ matrix.NAME }}` in the steps; `exclude`, `include` and `allow_failures`: the combinations removed, added and allowed to fail (below) |
 | `allow_failure` | `true`: its failure does not fail the pipeline, nor stop the jobs that depend on it; it is shown as allowed to fail |
 | `steps` | What it does, in order (below) |
-| `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
+| `resources` | `cpu`, `gpu` (GPUs: the NVIDIA ones its agent finds with `nvidia-smi`, on a Mac those with Metal; a container is given them with `docker run --gpus`), `memory`, `disk`, `timeout`, `network` (`none`, `restricted`, `full`), and with `restricted` its `hosts` (`allow`, `deny`: see below); the job is only given to a machine with at least as many CPUs and GPUs, as much memory and as much disk free (as its agent last measured it), the others saying why (`linux-01: 4 CPUs, the job asks for 8`, `no GPU, the job asks for 1`, `8 GB of memory, the job asks for 16 GB`, `20 GB of disk free, the job asks for 100 GB`), and only while its running jobs leave that much free (`linux-01: 2 of 8 CPUs free, the job asks for 4`): what a job asks for is held until it ends (see [operations](operations.md#agents)); in a container, Docker enforces CPUs, memory without extra swap, processes and the network, and `disk` is what the container writes (its writable layer, and the volumes its image declares where the agent can read them, the log saying when it cannot; measured every second; not what its services write), beyond which the running step is stopped, and the container killed when the step cannot be stopped otherwise; on the machine itself (Linux), the sandbox does: a cgroup of its own (v1 or v2) for memory without swap, CPUs and 1024 processes at most, a network namespace with only a loopback for `none`, and what the job leaves running is stopped; on a Mac, a Seatbelt profile (`sandbox-exec`) leaves `none` only the loopback, a watcher of the process groups of the job (every 100 ms) stops them beyond their memory or 1024 processes, and pauses them (`SIGSTOP`, then `SIGCONT`) when they use more time of CPU than their CPUs allow, and what the job leaves running is stopped by process group (as on Linux where no cgroup can be made); on Windows, a Job Object of its own: memory beyond its limit is refused (all its processes together), a process beyond 1024 is not created, its CPUs are a hard cap, what it leaves running is stopped (even if the agent dies), and for `none` an AppContainer of its own without any capability: no network, not even the loopback of the machine, and of the files only those Windows gives every application (the system, the programs) and those of the job (its workspace, the temporary folder of its AppContainer in `TEMP` and `TMP`, the scripts of its steps), each step started in it by the program of the agent run again, at the root of a drive letter of its own that names its workspace for the time of the step (`RUNIX_WORKSPACE` gives it: PowerShell reads back the folders above where it starts, which it may not list); on all of them, `disk` is the size of the workspace of the job, measured every second, beyond which what it runs is stopped; the log says what holds, what does not, and a command killed for lack of memory or disk |
 | `retry` | `{ max, on: [runner_lost, timeout, failure] }`: runs a failed job again, for those reasons only |
 | `timeout` | A duration: `90s`, `30m`, `2h`, `1d`, counted from its first step; the clone of its source may take as long again, and no longer. A step ends with its command: a program it leaves running (`npm start &`) goes on for the next steps, and what it writes is shown for 5 s more (with `resources` or `--isolate`, it is stopped with the step or the job) |
-| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `{ directories: [...], key: [...] }`: folders of its workspace kept from one run to the next on its machine (below) |
+| `cache` | `true`, or `{ inputs: [...] }`: its earlier result is reused when its steps and inputs are unchanged; on a server, the job goes first to the agent that holds its cache, and its result is shared with the other agents of the same system and architecture. `cargo`, or `[cargo, npm]`: what these tools download, and build, is kept from one run to the next. `{ tools: [...], directories: [...], key: [...], inputs: [...] }`: the same tools, other folders of its workspace, and the files their key is made of (below) |
 | `secrets` | The secrets it is given as environment variables, by name; their values are masked in its log |
 | `env` | Variables given to its steps, over those of the workflow (see [Variables](#variables)) |
 | `packages` | The packages of the monorepo it builds or tests: it runs only when a change touches one of them, or what they depend on |
@@ -147,6 +147,49 @@ pipeline:
         - checkout
         - run: ./publish.sh
 ```
+
+### Architectures and pools
+
+```yaml
+jobs:
+  build:
+    runner: { os: linux, arch: "${{ matrix.arch }}" }
+    matrix:
+      arch: [x86_64, arm64]
+    container: rust:1
+    steps:
+      - checkout
+      - run: cargo build --release
+      - artifact: { upload: target/release/app, name: "app-${{ matrix.arch }}" }
+```
+
+A job that names an architecture runs on a machine of that one, and nowhere else; the
+others say why (`linux-01: needs arm64, this machine is x86_64`). `runner: linux-arm64` is
+`{ os: linux, arch: arm64 }`; what follows the system may be something else (`macos-15`,
+`ubuntu-24.04`), which names no architecture.
+
+A job that names none may go to a machine of either, whichever is free: the day an ARM64
+machine joins servers that were all x86_64, `runner: linux` builds on it too, and what it
+makes is for ARM64. Name the `arch` of what is built.
+
+A container has the architecture of its machine. When the job names one, its image is
+pulled and run for that one (`docker pull --platform=linux/arm64`), even where the same tag
+is already there for another; an image that does not exist for it cannot be pulled, and the
+job fails saying so. When it names none, Docker decides: an image that is there is used as
+it is, by emulation if Docker has it. The images of its `services` are always left to
+Docker.
+
+`machine: { os, pool, architecture }` asks for a pool. A machine joins them by itself, from
+what its agent finds on it: `linux-general` (every Linux), `linux-heavy` (with Docker),
+`mac-native` (Xcode), `mac-ios`, `mac-tvos`, `mac-watchos`, `mac-visionos` (Xcode and the
+simulators of that system). They are the same for both architectures: `architecture` tells
+an Intel Mac of `mac-native` from one with an Apple chip. No machine joins `mac-release`
+yet: it needs a signing configuration, which no agent looks for.
+
+Any other name is that of a runner group, the machines put together on the server
+(`runix agent set mac-mini --group macs`): `pool: macs` asks for one of them, and the job
+waits, saying so, when no machine is in it. See [machines set from the
+server](operations.md#machines-set-from-the-server).
 
 ### Matrix
 
@@ -196,14 +239,16 @@ its log says which key file changed since; the new key is kept once the job pass
 `key:`, an archive is kept once for each key: name the files that say all there is in the
 folders. Without it, the folders are kept again after each run that changed them (build
 output). The three newest archives of a job stay. A path is relative to the workspace,
-without `..`; a job in a `container:` cannot keep folders. Its steps still run: with
-`directories` alone, its result is not reused (add `inputs` for that).
+without `..`. Its steps still run: with `directories` or `tools` alone, its result is not
+reused (add `inputs` for that).
 
 Only what changed is kept: an archive is cut in pieces by its content, around 1 MB each,
 and a piece is kept once on a machine for all the jobs and branches of a repository,
 compressed unless that gains nothing. A change makes the pieces around it new, and no
 other, even when all that follows moves. A piece damaged on the disk is told before
-anything is restored, and fetched again from the server.
+anything is restored, and fetched again from the server. One the server lost, or holds
+damaged with no sound copy in its bucket, makes it forget the archive: the job does its
+work without it, and sends what it kept again.
 
 What Cargo, Make or Gradle built is not built again for having moved, nor for a new
 checkout:
@@ -261,6 +306,111 @@ The log of each run says what happened: `none kept yet for this job`, `restored 
 Cargo.lock)`, `kept (key 9c01…, 41.2 MB, 1.3 MB of it new)`; and on a server `fetched and
 decrypted, 1.3 MB of it: the rest was here`.
 
+A job in a `container:` keeps its folders too. Its workspace is in the container, not on
+the machine: the folders are put in it before the first step and read from it after the
+last one, once what the steps left running is stopped, and nothing of them is written
+elsewhere on the machine than in the archives. They belong to the user of the image, with
+their dates, their rights and their links. The image is part of the key, and an archive
+is only given to a job in the same image: what was built in one may not run in another.
+With `resources: { disk: ... }`, the folders put back count, as they are written in the
+container.
+
+### Ready-made caches
+
+`cache: cargo` keeps what Cargo downloads and builds, with nothing else to write; a list
+names several tools. A tool that is not known is refused when the workflow is read, with
+the list of those that are.
+
+```yaml
+jobs:
+  api:
+    runner: linux
+    cache: cargo
+    steps:
+      - checkout
+      - run: cargo test --locked
+  site:
+    runner: linux
+    container: node:22
+    cache:
+      tools: [pnpm]
+      directories: [.next/cache]
+    steps:
+      - checkout
+      - run: corepack enable && pnpm install --frozen-lockfile && pnpm build
+  script:
+    runner: linux
+    toolchains: { rythme: latest }
+    cache: rythme
+    steps:
+      - checkout
+      - run: rythme install
+      - run: rythme test --format json > tests.json
+      - tests: tests.json
+```
+
+| Tool | What is kept | Its key | Variables |
+|------|--------------|---------|-----------|
+| `cargo` | the registry and the Git dependencies, and `target` next to each `Cargo.lock` (or next to a `Cargo.toml` that is under none) | `Cargo.lock` | `CARGO_HOME`, `CARGO_INSTALL_ROOT` |
+| `npm` | its cache | `package-lock.json`, `npm-shrinkwrap.json` | `npm_config_cache` |
+| `pnpm` | its store and its cache; the pnpm that Corepack downloads | `pnpm-lock.yaml` | `npm_config_store_dir`, `npm_config_cache_dir`, the same two as `pnpm_config_…` (pnpm 11 and later), `COREPACK_HOME` |
+| `yarn` | its cache (for Yarn 2 and 3, `.yarn/cache` next to each `yarn.lock`, unless the repository holds it); the Yarn that Corepack downloads | `yarn.lock` | `YARN_CACHE_FOLDER` (Yarn 1) or `YARN_GLOBAL_FOLDER` (later ones), `COREPACK_HOME` |
+| `python` | the caches of pip, uv (and of the Pythons it downloads) and Poetry | `requirements*.txt`, `requirements/*.txt`, `uv.lock`, `poetry.lock` | `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_CACHE_DIR`, `POETRY_CACHE_DIR` |
+| `maven` | the local repository, and the Maven that `mvnw` downloads | `pom.xml`, `.mvn/extensions.xml`, `maven-wrapper.properties` | `MAVEN_OPTS` (`-Dmaven.repo.local=…`), `MAVEN_USER_HOME` |
+| `gradle` | its caches, the Gradle that `gradlew` downloads, and the JDKs it downloads for a toolchain | `*.gradle`, `*.gradle.kts`, `gradle.lockfile`, `gradle/*.versions.toml`, `gradle-wrapper.properties` | `GRADLE_USER_HOME`, `GRADLE_OPTS` (`-Dorg.gradle.daemon=false`) |
+| `swift` | the `.build` of SwiftPM next to each `Package.resolved` of a package, or `Package.swift` that is under none (not what Xcode keeps for a project of its own): the dependencies it cloned, and what it built | `Package.resolved` | none |
+| `rythme` | the packages `rythme install` downloads (from the registry or from Git) | `rythme.lock` | `RYTHME_HOME` |
+
+- **Key.** It is made of all these files in the project, those of its sub-folders too (a
+  monorepo), but not those under `vendor` or `node_modules`; the files under `key:` are
+  added to them. They are read, as those of `key:`, in the commit the job runs for,
+  before its first step: a lockfile that a step writes does not count. The lockfiles of
+  npm, pnpm, Yarn and Rythme say all there is in what is kept: it is kept once for each
+  key, and again only when a job downloaded more files than were put back. What the other tools
+  keep changes without them (`target`, a plugin of Maven) and is kept again after each
+  run that changed it, only the pieces that changed being added.
+- **Where.** The downloads are in `.runix-cache`, at the root of the workspace, which
+  neither `git status` nor `cargo package` sees. The variables hold absolute paths, given
+  when the job starts: a step may change folder. A step that needs an empty folder (`git
+  clone … .`) finds this one: use `checkout`, or clone in a sub-folder. An artifact of the
+  whole workspace (`upload: .`) leaves it out.
+- **Variables of the workflow.** One that the workflow sets in `env:` is not changed: the
+  folder it names is kept instead when it is in the workspace, and the log says so when it
+  is not (``CARGO_HOME is `/root/.cargo`, not a folder of the workspace: not kept``).
+  `MAVEN_OPTS` is kept, and `-Dmaven.repo.local` added to it unless it has one.
+  `CARGO_TARGET_DIR` and `SWIFTPM_BUILD_DIR` say where the build output is.
+- **Settings.** The files of the project (`.cargo/config.toml`, `.npmrc`, `.mvn`,
+  `pip.conf`…) are read as ever; when one of them names a folder too, the tool decides
+  between it and the variable. The settings of the user of the machine that the variables
+  would hide (`config.toml` and `credentials.toml` of Cargo, `gradle.properties` and the
+  init scripts of Gradle, `credentials.toml` of Rythme) are linked where the tool now looks for them, except for a job
+  kept apart (`runix agent run --isolate`); they are never kept. `cargo install` still
+  installs where it did.
+- **Build output.** `target` and `.build` are looked for where the tool puts them unless
+  told otherwise. A project that builds elsewhere by its own files (`target-dir` in
+  `.cargo/config.toml`) has nothing there: the log ends with `not there: target`, and the
+  folder is kept once `CARGO_TARGET_DIR` or `directories` names it.
+- **Maven.** What `mvn install` puts in the local repository is not kept, nor what else
+  was there of the same artifacts, and the log names it: a module installed by another
+  commit would be used in place of the one of this commit, and hide that it no longer
+  builds. A job for one module alone builds those it needs too, as on a new machine
+  (`mvn -pl app -am compile`).
+- **Swift.** SwiftPM refuses what it built in another place. When the workspace is not
+  where the folders were kept (another machine with another temporary folder), its
+  dependencies alone are put back, and the project is built again, without a download.
+- **Gradle.** It is asked to leave no daemon running once its command ends: one would go
+  on writing in the workspace as it is read, then removed. A job with many Gradle commands
+  gets it back with `GRADLE_OPTS: -Dorg.gradle.daemon=true`, and its last step ends it
+  with `gradle --stop`.
+- **pnpm.** npm 11 and later warn that they do not know the variables of pnpm; they still
+  run.
+- `target` holds what each version of the dependencies made, and grows with them: Cargo
+  removes nothing there. `runix cache delete` forgets what a server holds of it.
+
+The log names what is kept and its key: `cache cargo: CARGO_HOME in .runix-cache/cargo,
+target; key: Cargo.lock`. `runix pipeline inspect` prints the same line before anything
+runs.
+
 ### Variables
 
 `env:` gives variables to the steps: at the top of the file (or under `pipeline:`) for
@@ -295,8 +445,8 @@ them, with the names of its secrets (never their values).
 
 `toolchains:` names the version of each language its steps use, as Travis CI's
 `node_js:`, `go:`, `rust:`, `python:` or `jdk:` do: `node` (Node.js), `go`, `rust`,
-`python` (CPython) and `java`. Before its first step, the machine that runs the job
-resolves each version from the official index of the language, downloads it for its
+`python` (CPython), `java` and `rythme`. Before its first step, the machine that runs the
+job resolves each version from the official index of the language, downloads it for its
 system and processor (Linux or macOS, x86-64 or ARM64), and checks its SHA-256 against
 the one its source publishes: a mismatch fails the job and installs nothing.
 
@@ -307,6 +457,18 @@ the one its source publishes: a mismatch fails the job and installs nothing.
 | `rust` | `stable`, `beta`, `nightly`, `"1.84"` (the latest 1.84.x), `1.84.1` | static.rust-lang.org: its installer, run into the cache (`rustc`, `cargo`, the standard library) |
 | `python` | `"3.13"` (the latest 3.13.x), `latest`, `3.13.1` | python-build-standalone (the builds `uv` uses; python.org has none for Linux) |
 | `java` | `21` (the latest Java 21), `lts`, `latest` | Eclipse Temurin (api.adoptium.net); `JAVA_HOME` is set for the steps |
+| `rythme` | `latest`, `4.0.0`; `4` or `"4.0"` under a condition (below) | the site of its releases (`pub-557c67d3ac8344c8a14acaf22f106562.r2.dev`) |
+
+Rythme publishes no index of its versions, and its `latest` does not say which one it is:
+
+- `latest` is kept under the version its program says once its SHA-256 is checked, and
+  only when the folder of that version (`releases/v4.0.0`) does not publish another
+  program. It is downloaded again only when it changed. When it changes while it is
+  downloaded, it is read again, whole;
+- `4` or `"4.0"` is `latest` when it matches, else the newest one kept on the machine that
+  does, which the log says; else the job fails and says to name a whole version. Name one
+  (`4.0.0`) for the same version on every machine;
+- a version that is not published fails the job, and says so.
 
 The downloads honour `SSL_CERT_FILE`, as curl does: behind a proxy that inspects TLS,
 the agent trusts the authorities of that bundle. It is kept in the cache of the machine
@@ -334,6 +496,95 @@ jobs:
 
 Quote a version that ends in 0 (`"1.20"`): YAML reads 1.20 as the number 1.2. A
 container brings its own tools: a job with `container:` cannot also declare toolchains.
+
+### Lock
+
+`node: "22"` or `container: rust:1` is not the same thing from one day to the next.
+`runix lock` writes `.runix/lock.toml`, to commit beside the workflow: for each toolchain
+its exact version and the SHA-256 of its archive on Linux and macOS, x86-64 and ARM64; for
+each image of a `container:` or of a service, its digest.
+
+```toml
+version = 1
+
+[[toolchain]]
+language = "node"
+wanted = "22"
+version = "22.12.0"
+[toolchain.sha256]
+linux-x86_64 = "…"
+macos-arm64 = "…"
+
+[[image]]
+name = "postgres:17"
+digest = "sha256:…"
+```
+
+When this file is in the commit, each job gets what it says, on every machine: an archive
+with another SHA-256 is not installed, an image is pulled by its digest even when its tag
+has moved, and the log says `locked`. A toolchain or an image the workflow asks for and the
+file does not hold fails the job before its first step, with the command to run. Without
+the file, nothing changes: the versions are those of the day.
+
+The file holds no address: RUNIX computes it from the version, on the official site of the
+language. It is a promise about toolchains and images, not about what the steps download by
+themselves (`apt-get install`, `curl`): the lockfiles of the languages are for that.
+
+`runix lock` leaves what is locked already as it is; `runix lock --update` moves to the
+versions of the day, and `runix lock --check`, in a job, fails when the file is not that of
+the workflow. The cached result of a job is not reused when the toolchain or the image it
+is locked to changes.
+
+### Built twice
+
+Does this source give this file? `reproducible: true` on a job answers it: once the job has
+passed, the server queues it again, alone, at the same commit, on another agent when one can
+run it, and compares the files of the two byte for byte.
+
+```yaml
+jobs:
+  build:
+    runner: linux
+    reproducible: true
+    steps:
+      - checkout
+      - run: gcc -g -ffile-prefix-map=$PWD=. main.c -o app
+      - artifact: { upload: app, name: app }
+```
+
+RUNIX removes the differences it would cause itself. Both builds start from nothing (the
+`cache:` of the job is ignored), with `SOURCE_DATE_EPOCH` and `RUNIX_COMMIT_DATE` at the date
+of the commit, `TZ=UTC`, `LC_ALL=C`, umask 022, and the files of the checkout dated as the
+commit with the modes Git knows. A variable of the workflow keeps its value.
+
+The rest is up to the tools of the project, and RUNIX changes none of their options. When the
+files differ, the page of the second build and `runix pipeline replay` say where, and why when
+the files show it, with the usual cure:
+
+- they name the folder they were built in, which changes with the temporary folder of the
+  agent (never in a container, where it is `/workspace`): `--remap-path-prefix` for Rust,
+  `-trimpath` for Go, `-ffile-prefix-map` for C and C++;
+- they say when they were built: take `$SOURCE_DATE_EPOCH`;
+- an archive keeps the dates or the order of its files: `tar --sort=name
+  --mtime=@$SOURCE_DATE_EPOCH --owner=0 --group=0 --numeric-owner`, `gzip -n`.
+
+A file that is a program in one and not in the other differs too.
+
+What to know:
+
+- The pipeline does not wait for the second build, which goes after the other jobs (priority
+  `low`) and within the quota. With one agent only, it runs there, and that is said.
+- One build asks for one other, no more: not a replay, a debug run, nor the pipeline of a
+  fork. No release is made from it.
+- It doubles the work of the job and gives up its cache: keep it for the job that makes what
+  is released. A step that publishes would publish twice.
+- `runix validate` refuses it on a job with `secrets:`, `manual:` or a `federate` step.
+- An agent of an earlier version does not know this key, and the verdict is then `not
+  comparable`, never `identical`. An earlier `runix` refuses the workflow.
+- Both builds are told by one server, on machines of one owner: they show that the source
+  gives these files, not that two parties who do not know each other agree.
+
+Every job of an agent also has `RUNIX_COMMIT`, the commit it runs at.
 
 ### Shell
 
@@ -518,7 +769,7 @@ on Windows.
 | `checkout` | The built-in action: the source of the pipeline, at its commit |
 | `run: COMMAND` | A shell command (with optional `name:` and `with:` parameters, given as `RUNIX_WITH_*` variables); a failure stops the job with its exit code. `when:` says after which steps it runs: `success` (while every step before it passed: by default), `failure` (only once one failed, as Travis CI's `after_failure`) or `always` (`after_script`); see below |
 | `artifact: { upload: PATH, name: NAME, expire_in: 7d }` | Keeps files of the job; on a server, they are sent to it (by SHA-256, each file once) and can be downloaded until they expire: after `expire_in` (`d`, `h`, `m`, `s`), or the retention of the server. `when:` as for `run`: with `failure` or `always`, kept from a job that failed too (its diagnostics); see below |
-| `tests: PATH` | A JUnit XML report (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
+| `tests: PATH` | A JUnit XML report, or that of `rythme test --format json` (or a folder of them), read even when a step before it failed: the tests, the failed ones, the slowest, the flaky ones and how each evolved over the commits (and, with `coverage:`, whether the coverage dropped since the run before, and where), which tests to run first and which may be useless, how long the tests would take on the next run, and how many shards they would split into with a real gain. With `artifact: NAME` beside it, the reports are kept too, as an artifact of that name, whether the job passes or fails |
 | `coverage: PATH` | A coverage report, LCOV (cargo-llvm-cov, grcov, Istanbul/Jest, c8) or Cobertura XML (coverage.py, cargo-llvm-cov, Istanbul), read even when a step before it failed: the lines that ran, file by file; several reports of a job add up |
 | `plugin: NAME` | A plugin (below), `NAME` or `NAME@1.2` for the versions it takes, with its inputs under `with:` |
 | `federate: { peer: NAME }` | A pipeline run by another RUNIX, a peer (below), at the same commit: the step waits for it and passes when it passes; with `artifacts: [NAME]`, its artifacts come into the workspace |

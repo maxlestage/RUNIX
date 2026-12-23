@@ -55,7 +55,7 @@ fn base(headers: &HeaderMap) -> String {
 }
 
 /// Where the file of a crate is kept, under `data/registry` (and in the bucket).
-fn file(name: &str, version: &str) -> String {
+pub(crate) fn file(name: &str, version: &str) -> String {
     format!("cargo/{}/{version}.crate", name.to_ascii_lowercase())
 }
 
@@ -133,7 +133,8 @@ pub(crate) async fn publish(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let published = {
-        let mut inner = server.inner.lock().await;
+        let _alone = server.publishing.lock().await;
+        let inner = server.inner.lock().await;
         let canonical = cargo::canonical(&entry.name);
         if let Some(other) = inner
             .crates
@@ -161,6 +162,7 @@ pub(crate) async fn publish(
                 ),
             );
         }
+        drop(inner);
         let kept = file(&entry.name, &entry.vers);
         let files = server.registry_files.clone();
         let (name, bytes) = (kept.clone(), crate_file.to_vec());
@@ -174,6 +176,7 @@ pub(crate) async fn publish(
                 format!("the crate file cannot be kept: {e}"),
             );
         }
+        let mut inner = server.inner.lock().await;
         let published = Published {
             seq: inner.crates.iter().map(|p| p.seq).max().unwrap_or(0) + 1,
             entry,

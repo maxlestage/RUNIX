@@ -337,6 +337,17 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                 say(format!("`{name}` is both a variable and a secret"));
             }
         }
+        if matches!(&job.cache, Some(model::Cache::Tools(tools)) if tools.is_empty()) {
+            say("cache: the list names no tool".into());
+        }
+        for tool in job.cache.iter().flat_map(model::Cache::tools) {
+            if !model::CACHED_TOOLS.contains(&tool.as_str()) {
+                say(format!(
+                    "cache: no tool `{tool}`: those known are {}",
+                    model::CACHED_TOOLS.join(", ")
+                ));
+            }
+        }
         if let Some(model::Cache::Spec(spec)) = &job.cache {
             for pattern in spec.inputs.iter().flatten() {
                 if let Err(e) = trigger::glob(pattern) {
@@ -371,11 +382,8 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     ));
                 }
             }
-            if spec.directories.is_empty() && !spec.key.is_empty() {
+            if spec.directories.is_empty() && spec.tools.is_empty() && !spec.key.is_empty() {
                 say("cache: key: names the content of `directories`, which are missing".into());
-            }
-            if !spec.directories.is_empty() && job.container.is_some() {
-                say("cache: directories: kept on the machine, not in a container".into());
             }
         }
         if id.is_empty()
@@ -543,6 +551,22 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     Ok(0) => say(format!("timeout: `{text}` is no time at all")),
                     Ok(_) => {}
                 }
+            }
+        }
+        // Its second build is made by the server alone, of the same source: what it could
+        // not have twice is refused.
+        if job.reproducible {
+            if !job.secrets.is_empty() {
+                say("reproducible: a job with secrets is not built again: build in this job, and use the secrets in one that needs it".into());
+            }
+            if job.manual {
+                say("reproducible: a manual job waits for someone, its second build would too: build in this job, approve in one that needs it".into());
+            }
+            if job.steps.iter().any(|s| matches!(s, Step::Federate(_))) {
+                say(
+                    "reproducible: a `federate` step runs elsewhere, it is not built again here"
+                        .into(),
+                );
             }
         }
         for (index, step) in job.steps.iter().enumerate() {

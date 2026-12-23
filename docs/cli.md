@@ -95,6 +95,7 @@ runix sbom --format spdx --output sbom.spdx.json
 runix sbom --licenses --output sbom.cdx.json
 runix vulns
 runix vulns --fail-on high --json
+runix vulns --except GHSA-xvch-5gv4-984h=2027-01-31
 runix vulns --image alpine:3.19.0
 runix vulns --image app.tar --fail-on high
 runix vulns --sbom bom.cdx.json --fail-on high
@@ -107,6 +108,9 @@ runix risky
 runix risky --fail-on medium --json
 runix leaks
 runix leaks --history --json
+runix lock
+runix lock --update
+runix lock --check
 runix dast http://127.0.0.1:8080/
 runix dast https://pr-12.preview.example.org/ --max-pages 200 --fail-on medium --ignore version-disclosed --json
 runix iac
@@ -124,18 +128,37 @@ folders of `RUNIX_PLUGIN_PATH`), each with its version, its folder and its input
 those whose manifest is wrong (exit code 1). `runix plugin check DIR` checks the
 manifest of a plugin (see [workflows](workflow.md#plugins)).
 
-`runix sbom` writes the software bill of materials of the project, from its lockfiles
-(`Cargo.lock`, `package-lock.json`): every third-party package, its exact version,
+`runix sbom` writes the software bill of materials of the project, from the lockfiles at
+its root (`Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`,
+`yarn.lock`, `uv.lock`, `poetry.lock`, `go.mod`), which it names, as it
+names on the error output those it does not hold (in sub-folders, or of tools it does not
+read): every third-party package, its exact version,
 package URL, checksum and dependencies, as CycloneDX 1.6 (by default) or SPDX 2.3, in
 JSON. With `--licenses`, the licence of each package too, looked up as `runix licenses`
 does: its SPDX expression in CycloneDX (`licenses: [{expression}]`, or the
 licence by its name when what the package writes is not an expression), its
 `licenseDeclared` in SPDX (`NOASSERTION` for a package whose licence is not found).
 `runix vulns` asks OSV (osv.dev, which gathers the RustSec, GitHub, npm and
-other advisories) about those packages: each known vulnerability once (under all its
+other advisories) about the packages of all the lockfiles of the project, those of its
+sub-folders included: each known vulnerability once (under all its
 ids), its severity (from its CVSS v3 vector, or its advisory) and the versions that fix
 it; exit code 1 when one is at least as serious as `--fail-on` (`critical` by
-default, or `high`, `medium`, `low`, `never`). With `--sbom FILE`, it reads the packages
+default, or `high`, `medium`, `low`, `never`). A package known to be malicious (a `MAL-`
+id, of the OpenSSF) is said first and fails at every level but `never`; a vulnerability
+nobody rated fails at `low`; a crate said to be unmaintained is a notice, and fails at
+none. What it cannot answer about is never passed over: a lockfile it does not read
+(`bun.lock`, `pdm.lock`, `Gemfile.lock`, `composer.lock`…) is
+named and fails too, unless `--allow-unread` is given, and the packages OSV does not cover
+(of a kind it does not know, or without a version) are counted and named. An npm package
+installed under another name is asked about by its own, and by the address it is
+downloaded from. The packages whose lockfile holds no checksum, nor the commit they are
+at, are counted and named too: what is downloaded under their name may change unseen.
+The lockfiles read are those of Cargo, npm (version 2 and later), pnpm (8 and later), yarn
+(1, and 2 to 4), uv, Poetry (1 and 2) and Go: a `go.mod` of before Go 1.17, which names
+only a part of its modules, counts as one that is not read. A version of a format that is
+not known is an error that gives its number. RUNIX does not check that what is installed
+is what the lockfile says: their tools do, asked for what is locked (`cargo --locked`,
+`npm ci`, `pnpm install --frozen-lockfile`). With `--sbom FILE`, it reads the packages
 of an SBOM in JSON, whatever wrote it (CycloneDX, or SPDX without the subject the
 document describes), by their package URLs, so of any ecosystem OSV knows (npm, crates,
 PyPI, Maven, Go…). With `--image`, it reads the packages
@@ -219,7 +242,8 @@ least as serious as `--fail-on` (`high` by default).
 `pipeline run` exits with 0 when the pipeline passed (or is hybrid: real jobs passed,
 simulated ones simulated), 1 when it failed, 3 when a job waits for an approval.
 `pipeline inspect --here` says, job by job, whether this machine can run it and why
-not.
+not. `pipeline inspect` also prints what each job with a `cache:` keeps from one run to
+the next, and the lockfiles its key is made of.
 
 ## A server and its agents
 
@@ -230,6 +254,7 @@ runix server --oidc-issuer https://accounts.google.com --oidc-client-id runix-we
 runix agent run --server http://ci.example.org:7878 --capacity 2
 runix agent run --server http://10.0.0.1:7878,http://10.0.0.2:7878 --name mac-mini
 runix agent install --server https://ci.example.org --capacity 2 --start
+runix agent install --server https://ci.example.org --name mac-mini --start
 runix runner register --server https://ci.example.org --name mac-mini --capacity 2 --work /var/lib/runix-agent
 runix runner run --server https://ci.example.org --name mac-mini --capacity 2 --work /var/lib/runix-agent
 runix runner list --server https://ci.example.org
@@ -247,6 +272,14 @@ runix agent show mac-mini --server http://ci.example.org:7878
 runix agent pause mac-mini --server http://ci.example.org:7878
 runix agent logs mac-mini --server http://ci.example.org:7878 --timestamps
 runix agent resume mac-mini --server http://ci.example.org:7878
+runix agent set mac-mini --tags gpu --organisations acme --capacity 1 --server http://ci.example.org:7878
+runix agent set mac-mini --reset tags --server http://ci.example.org:7878
+runix agent group set macs --organisations acme --server http://ci.example.org:7878
+runix agent set mac-mini --group macs --server http://ci.example.org:7878
+runix agent group list --server http://ci.example.org:7878
+runix agent group pause macs --server http://ci.example.org:7878
+runix agent group resume macs --server http://ci.example.org:7878
+runix agent group delete macs --server http://ci.example.org:7878
 runix agent revoke agent-3 --server http://ci.example.org:7878
 runix agent stop
 runix agent start
@@ -254,6 +287,9 @@ runix agent uninstall
 runix kubernetes manifests --image runix:0.1.0 --agents 2 | kubectl apply -f -
 runix simulator run --server http://127.0.0.1:7878 --profile mac-pro --failure-rate 0.1 --seed 7
 runix status --server http://127.0.0.1:7878
+runix alerts --server http://127.0.0.1:7878
+runix advise --server http://127.0.0.1:7878
+runix advise --server http://127.0.0.1:7878 --project acme/app --branch main --json
 runix efficiency --server http://127.0.0.1:7878 --since 7d
 runix efficiency --server http://127.0.0.1:7878 --since 2026-11-01 --rate linux=0.008 --rate macos=0.08
 runix cache --server http://127.0.0.1:7878 --since 7d
@@ -307,10 +343,13 @@ runix policy set --min-tests 0 --min-coverage 70 --server http://127.0.0.1:7878
 runix policy set --approve-forks off --server http://127.0.0.1:7878
 runix policy set --runner-capabilities docker --min-agent-version off --server http://127.0.0.1:7878
 runix policy set --offline-jobs none --server http://127.0.0.1:7878
+runix policy except GHSA-xvch-5gv4-984h --until 2027-01-31 --reason "not reachable" --server http://127.0.0.1:7878
+runix policy except GHSA-xvch-5gv4-984h --remove --server http://127.0.0.1:7878
 runix org quota acme 6 --server http://127.0.0.1:7878
 runix org quota acme --none --server http://127.0.0.1:7878
 runix server --public-url https://ci.example.org
 runix server --log-format json --log-level info,runix::http=warn
+runix server --log-file /var/log/runix/server.log --log-rotate 100MB --log-keep 9
 runix server logs --server http://ci.example.org:7878 --level warning
 runix server --notify notify.yml
 runix server --peers /etc/runix/peers.yml
@@ -328,6 +367,7 @@ runix server uninstall
 runix server upgrade --database postgres://runix@db/runix --data /var/lib/runix --backup /backups/runix-before-upgrade
 runix artifacts collect --server http://127.0.0.1:7878
 runix artifacts check --server http://127.0.0.1:7878
+runix artifacts check --repair --server http://127.0.0.1:7878
 runix artifacts list --project acme/app --branch main --name dist --per-page 5 --server http://127.0.0.1:7878
 runix artifacts verify --pipeline 12 --job build --artifact dist --key server.pub dist/app --server http://127.0.0.1:7878
 runix artifacts download --pipeline 12 --job build --server http://127.0.0.1:7878
@@ -342,8 +382,15 @@ credential are kept in `agent.json` in its working folder (`--work`), readable b
 owner only, without the token. `runix agent run` with that folder then needs no token,
 and every restart is the same agent: paused or not, its history, never a new one. An
 agent that ran with a token keeps its identity the same way. When its name, capacity,
-organisations, tags or machine change, it registers again if it has the token (else it says
-so and stays as it was); revoked, it stops and does not come back. It renews its secret
+organisations, tags, certificate or machine change (an update of the system or of a tool
+is enough), it registers again if it has the token, and is still the same agent, as it is
+now; without the token it says so and stays as it was, until `runix agent register` with a
+token, in the same folder and while it is stopped, updates it. Revoked, it stops and does not come back, whatever changes on its
+machine: to make that machine a new agent on purpose, remove its `agent.json`. The server
+cannot tell a machine whose `agent.json` is gone from another one: to keep it out, revoke
+its token too (`runix token revoke`). One agent runs on a folder at a time (it holds
+`agent.lock` there): another one is refused, and needs a folder of its own (`--work`);
+`agent.json` is of one machine, not to be copied to another. It renews its secret
 between two jobs as often as the server says (`runix server --renew-agent-credentials`,
 24h by default, or `never`), and keeps the new one in `agent.json` before it uses it; the
 one before is refused once the new one is used (the log of the agent says each renewal).
@@ -351,11 +398,18 @@ Over a server that serves HTTPS with a private authority (`runix server --tls-ce
 --tls-key`), `RUNIX_TLS_CA` names that authority for the agent and the command; with
 `--agent-ca`, an agent also presents its certificate, `RUNIX_TLS_CERT` and
 `RUNIX_TLS_KEY` (mutual TLS), or is refused.
+`runix agent set` changes from the server the tags, the organisations and projects a
+machine is reserved to (`none` for none), its runner group and its capacity, without a
+shell on it, and `--reset tags` (or `organisations`, `projects`, `group`, `capacity`) gives
+one back to what the machine registered. `runix agent group` makes, lists, pauses, resumes
+and removes the groups. See [machines set from the
+server](operations.md#machines-set-from-the-server).
 `runix runner run --ephemeral` (with the token) is an agent for one job: it registers,
 takes one job, runs it in a folder of its own, reports it, removes that folder and leaves
 the server, which no longer lists it and refuses its secret from then on; no identity is
 kept. A fresh machine for each job, as from a pool of throwaway VMs or containers, runs
-it and stops.
+it and stops. See also [your own Mac](operations.md#your-own-mac) and [an agent behind a
+firewall](operations.md#behind-a-firewall).
 
 `runix artifacts list` lists the artifacts the jobs kept, the newest pipeline first: the
 pipeline, the job, the artifact, its files and size, the project, the branch, the
@@ -393,7 +447,13 @@ With `--bucket https://HOST[:PORT]/BUCKET` (and its keys in `RUNIX_BUCKET_ACCESS
 and `RUNIX_BUCKET_SECRET_KEY`; `--bucket-region`, `us-east-1` by default), the artifacts
 are also kept in a bucket of an S3-compatible object store, and `--data` is their cache:
 see [Object storage](operations.md#object-storage). The server does not start when the
-bucket does not answer.
+bucket does not answer. `--bucket-replica URL` (repeatable; its keys in
+`RUNIX_BUCKET_REPLICA_1_ACCESS_KEY` and `RUNIX_BUCKET_REPLICA_1_SECRET_KEY`, its region in
+`--bucket-replica-region`) keeps every file in another bucket too: files are received and
+read while one of them does not answer, and it is sent what it missed once it does.
+`--store-check-every` (`30d`; `0` for never) reads every copy again in the background, at
+`--store-check-rate` (`10MB` a second), and `runix artifacts check --repair` does it now:
+both put back a copy damaged or missing from a sound one.
 
 With `--github-client-id`, people sign in with GitHub too (OAuth2): the client ID of an
 OAuth App whose callback is `PUBLIC_URL/login/github/callback`, its secret in
@@ -442,6 +502,25 @@ how long each was online (the server keeps the periods, over a restart too) and 
 much of its capacity online its jobs used; then the deliveries: the releases made
 (and published), the deployments (the failed ones) and the rollbacks of each day.
 
+`runix advise` says what would make the pipelines faster, read from the last 100 runs of
+each workflow, what saves the most first (`/advice` in the web interface):
+
+- a job that takes longer than it did, with the commit and the pipeline it began with: a
+  quarter and five seconds more, at the median, from five runs before and three since;
+- a job that waits for another in its `depends_on` for nothing: the other passed at each
+  of its runs (twenty at least), neither of them keeps an artifact, has a secret or waits
+  for a person, and the pipeline would end a tenth and five seconds sooner. RUNIX does
+  not know what a script does: a job may deploy what the other one checks;
+- the cells of a matrix that never failed alone, over twenty runs of which five failed;
+- the dependencies a job downloads at each run, a fifth of its time at least, with the
+  `cache:` that keeps them;
+- the jobs that wait half a minute or more for a machine, by runner.
+
+Too few runs to tell: nothing is said. The jobs of a simulator, and those taken from the
+cache, are not counted. A pipeline that runs says how long it still has to go (`left_ms`,
+in the list and on its page), from what its jobs usually take, as if they found a machine
+at once; not before each of them passed three times.
+
 `runix analytics` reads the pipelines, the releases and the journals of the
 environments of the server and reports, over the period: the pipelines that ended
 (passed, hybrid ones included; failed; cancelled), the share that passed, and how long
@@ -480,9 +559,10 @@ it says what keeps it from being reused: the file that changes the most, steps t
 not the same from one run to the next, machines that never ran it. Each job keeps the
 decision of its cache in the database: the report survives a restart.
 
-`runix cache list` shows the folders jobs keep (`cache: { directories }`) that the server
-holds, by repository, branch and job: their key, size, the machine that kept them and
-when a job last used them (`--repository`, `--branch`, `--job` narrow it; `--json`).
+`runix cache list` shows the folders jobs keep (`cache: cargo`, or `directories`) that
+the server holds, by repository, branch and job: their key, size, the machine that kept
+them and when a job last used them (`--repository`, `--branch`, `--job` narrow it;
+`--json`).
 `runix cache delete --repository URL` forgets those of a repository, of a branch with
 `--branch`, of a job with `--job`, as `travis cache --delete`: the next run of their jobs
 starts without them. It needs the `run` permission; a token limited to projects sees and
@@ -496,6 +576,8 @@ runix pipeline submit ci/pipeline.yml --server http://127.0.0.1:7878 --branch ma
 runix pipeline simulate --server http://127.0.0.1:7878
 runix pipeline simulate ci/pipeline.yml --server http://127.0.0.1:7878 --branch main --event push --json
 runix pipeline replay 12 --server http://127.0.0.1:7878 --wait
+runix pipeline replay 12 --job build --elsewhere --server http://127.0.0.1:7878 --wait
+runix pipeline replay 12 --job build --on builder-2 --server http://127.0.0.1:7878 --wait
 runix pipeline pause 12 --server http://127.0.0.1:7878
 runix pipeline resume 12 --server http://127.0.0.1:7878
 runix pipeline approve 12 --server http://127.0.0.1:7878
@@ -558,6 +640,20 @@ repository and branch (those of the workflow of the last push the webhook receiv
 their expressions, the next minute one comes due (UTC), and what the last one started
 (its pipeline, or why none) ([`GET /api/v1/schedules`](api.md)).
 
+`runix lock` writes `.runix/lock.toml`, the exact version and the SHA-256 of each toolchain
+of the workflow and the digest of each image, which its jobs then get on every machine
+([Lock](workflow.md#lock)). What is locked already stays; `--update` moves everything to the
+versions of the day, `--update node` or `--update postgres:17` only that one. The digest of
+an image is asked of its registry by Docker, with its sign-ins. `--check` writes nothing:
+exit code 1 when something of the workflow is not locked, or is locked for nothing:
+
+```
+$ runix lock
+✓ node 22 → 22.12.0 · linux-arm64, linux-x86_64, macos-arm64, macos-x86_64
+✓ postgres:17 → sha256:…
+✓ wrote .runix/lock.toml: commit it
+```
+
 `pipeline simulate` plays the pipeline on the server as it is now, and runs nothing:
 the plan the server would make of it (its stages, what its conditions skip, the jobs
 that wait for an approval), the machine each job would go to among those registered
@@ -571,7 +667,15 @@ Machines offline and jobs never run on the server are said.
 compares it with the original, job by job: the result, every artifact by its SHA-256,
 the tools of the machine. The toolchains of its jobs are installed at the versions the
 original was given (`node: "22"` that got 22.12.0 is replayed with 22.12.0, whatever is
-newest by then); another version is said. The manual jobs approved in the original run
+newest by then); another version is said. The machine of each is named, and whether it is
+the same one. A job that kept no file is never called reproducible: the same result says
+nothing of what it built (`no file to compare`). One answered from the cache, or whose
+files differ on another architecture, is `not comparable`; the replay itself takes nothing
+from a cache. `--job` runs one job alone (its name, or its full id for a job of a matrix),
+`--on` on that agent, `--elsewhere` on another agent than the first time when one can run
+it. `reproducible: true` asks for this by itself (see [workflows](workflow.md#built-twice)). With `--wait`, the exit code is
+0 when at least one job kept files and none differs, 1 when one differs, and 5 when no
+file could be compared. The manual jobs approved in the original run
 again when the token may `approve`; otherwise they wait for an approval. An artifact that differs says where, read
 from the files the server keeps (each up to 16 MB): a text, its first line that differs
 and how many do; an archive (tar, tar.gz, zip), the entries changed, new or gone, those
@@ -668,8 +772,12 @@ runix release create --server http://127.0.0.1:7878 --pipeline 12 --version 1.2.
 runix release publish 1.2.0 --server http://127.0.0.1:7878
 runix release unpublish 1.2.0 --server http://127.0.0.1:7878
 runix release list --server http://127.0.0.1:7878
+runix release list --package pkg:npm/chalk@5.6.1 --server http://127.0.0.1:7878
 runix release show 1.2.0 --server http://127.0.0.1:7878
 runix release key --server http://127.0.0.1:7878
+runix release key --pem --server http://127.0.0.1:7878 > runix.pem
+runix artifacts provenance --pipeline 12 --output app.sigstore.json --server http://127.0.0.1:7878
+runix verify dist/app --provenance app.sigstore.json --key runix.pem --source https://github.com/acme/app
 runix release verify 1.2.0 --key runix-release.pub dist/app --server http://127.0.0.1:7878
 runix release lineage 1.2.0 --server http://127.0.0.1:7878
 runix release lineage --file ./app --server http://127.0.0.1:7878
@@ -739,7 +847,18 @@ A release is signed when it is published (Ed25519): the server signs its version
 repository, commit, pipeline, date of publication and the checksum of every file.
 `runix release key` prints the public key; keep it, and `runix release verify` checks
 a release against it, and that the files given are files of the release, byte for
-byte (exit code 1 otherwise).
+byte (exit code 1 otherwise). The server must answer the version asked for, and a release
+withdrawn since is refused; the repository is said, for you to check. A `signing.key` that
+is there but cannot be read stops the signing: a server never makes another key in its
+place. Once it is changed, what the former one signed still holds; `runix release key
+--all` lists them, and `--distrust` is for one that was stolen
+([provenance.md](provenance.md#when-the-key-changes-or-is-stolen)).
+
+`runix verify` checks files against their [provenance](provenance.md), without a server or
+a network: signed by this key, built from this repository, and for this tag, at this commit
+or by this server when asked, by the workflow of the commit (exit code 5 when something is
+refused). `runix artifacts provenance` gets it from a pipeline; it is also beside the files
+of a release, and cosign checks it too.
 
 `runix release lineage` traces a release link by link: its commit, its pipeline, each
 job (its result, the machine and tools that ran it, its tests), each artifact (its

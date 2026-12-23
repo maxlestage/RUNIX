@@ -13,6 +13,7 @@
 //! ([`CAPABILITIES`]), none to gain. And two jobs never reach each other: their
 //! containers are on a network where none speaks to another ([`NETWORK`]).
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use runix_workflow::model::{Network, Resources};
 use runix_workflow::units::parse_size;
 
+use crate::ending::Ending;
 use crate::process::{self, End};
 use crate::{Output, Stream};
 
@@ -209,6 +211,7 @@ fn answer(mut command: Command, over: &dyn Fn() -> bool) -> Result<std::process:
     };
     let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
     let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let mut ending = Ending::of(&child);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -217,7 +220,7 @@ fn answer(mut command: Command, over: &dyn Fn() -> bool) -> Result<std::process:
                 let _ = child.wait();
                 return Err("it did not end in time".into());
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => ending.wait(process::LOOK),
             Err(e) => return Err(e.to_string()),
         }
     };
@@ -237,6 +240,34 @@ pub(crate) fn docker() -> Command {
     let mut command = Command::new("docker");
     command.stdin(Stdio::null());
     command
+}
+
+/// What a command that only looks says, if it succeeds within `limit`: a Docker that
+/// hangs is one that does not answer. What it says is short: it never fills a pipe.
+fn looked(mut command: Command, limit: Duration) -> Option<String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut said = String::new();
+                child.stdout.as_mut()?.read_to_string(&mut said).ok()?;
+                return status.success().then_some(said);
+            }
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// The first line of what a failed command wrote.
@@ -322,22 +353,37 @@ pub fn limits(resources: Option<&Resources>) -> (Vec<String>, Vec<String>) {
     (args, notes)
 }
 
-/// Pulls the image, unless it is here already.
-pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
+/// The word of Docker for an architecture a job names: `amd64` for `x86_64`.
+fn architecture(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
+/// Pulls the image, unless it is here already; for `arch` when the job names one: a tag
+/// is here for one architecture at a time, perhaps another one, pulled by hand.
+pub(crate) fn pull(image: &str, arch: Option<&str>, output: &Output) -> Result<(), String> {
     // Never an option of the docker command (`--privileged`).
     if !image.starts_with(|c: char| c.is_ascii_alphanumeric()) {
         return Err(format!("`{image}` is not an image name"));
     }
-    let present = docker()
-        .args(["image", "inspect", "--format", "{{.Id}}", image])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let arch = arch.map(architecture);
+    let mut inspect = docker();
+    inspect.args(["image", "inspect", "--format", "{{.Architecture}}", image]);
+    let present = looked(inspect, Duration::from_secs(60))
+        .is_some_and(|said| arch.is_none_or(|a| said.trim() == a));
     if !present {
-        output.line(Stream::Runix, &format!("$ docker pull {image}"));
+        let platform = arch.map(|a| format!("--platform=linux/{a}"));
+        output.line(
+            Stream::Runix,
+            &match &platform {
+                Some(platform) => format!("$ docker pull {platform} {image}"),
+                None => format!("$ docker pull {image}"),
+            },
+        );
         let mut pull = docker();
-        pull.args(["pull", "--quiet", image]);
+        pull.args(["pull", "--quiet"]).args(platform).arg(image);
         match process::run_command(pull, None, output) {
             End::Exited(0) => {}
             End::Exited(code) => return Err(format!("cannot pull {image} (exit code {code})")),
@@ -347,7 +393,52 @@ pub(crate) fn pull(image: &str, output: &Output) -> Result<(), String> {
             End::Error(e) => return Err(format!("cannot pull {image}: {e}")),
         }
     }
+    let used = used(image);
+    if let Ok(mut images) = output.images.lock()
+        && !images.contains(&used)
+    {
+        images.push(used);
+    }
     Ok(())
+}
+
+/// What an image that is here is: its digest, as Docker keeps it from the registry it
+/// came from; none for one built here.
+fn used(image: &str) -> crate::UsedImage {
+    if let Some((name, digest)) = image.split_once('@') {
+        return crate::UsedImage {
+            name: name.to_owned(),
+            digest: Some(digest.to_owned()),
+            locked: true,
+        };
+    }
+    let mut inspect = docker();
+    inspect.args([
+        "image",
+        "inspect",
+        "--format",
+        "{{join .RepoDigests \"\\n\"}}",
+        image,
+    ]);
+    let said = looked(inspect, Duration::from_secs(60)).unwrap_or_default();
+    // `rust:1` is `rust@sha256:…`; an image named twice has a digest for each name.
+    let bare = match image.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => name,
+        _ => image,
+    };
+    let digests: Vec<(&str, &str)> = said
+        .lines()
+        .filter_map(|l| l.trim().split_once('@'))
+        .collect();
+    crate::UsedImage {
+        name: image.to_owned(),
+        digest: digests
+            .iter()
+            .find(|(name, _)| *name == bare || name.ends_with(&format!("/{bare}")))
+            .or(digests.first())
+            .map(|(_, digest)| (*digest).to_owned()),
+        locked: false,
+    }
 }
 
 /// A running container, removed when dropped.
@@ -661,16 +752,19 @@ impl Drop for DiskWatch {
 }
 
 impl Container {
-    /// Pulls the image if needed, then starts a container that waits for the steps.
+    /// Pulls the image if needed, then starts a container that waits for the steps; of
+    /// the architecture `arch`, when the job names one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         image: &str,
+        arch: Option<&str>,
         name: &str,
         resources: Option<&Resources>,
         internal: &[String],
         deadline: Option<Instant>,
         output: &Output,
     ) -> Result<Container, String> {
-        pull(image, output)?;
+        pull(image, arch, output)?;
         let (args, notes) = limits(resources);
         for note in notes {
             output.line(Stream::Runix, &format!("note: {note}"));
@@ -703,6 +797,7 @@ impl Container {
             .args(held(PIDS_LIMIT))
             .args(crate::leftovers::labels())
             .args(["--workdir", WORKSPACE])
+            .args(arch.map(|a| format!("--platform=linux/{}", architecture(a))))
             .args(&args)
             .args(["--entrypoint", "sh", image, "-c"])
             .arg(WAIT_FOR_STEPS);
@@ -884,6 +979,71 @@ impl Container {
         Ok(())
     }
 
+    /// What a command of RUNIX itself writes, run in the workspace as the user of the
+    /// image.
+    pub(crate) fn ask(&self, script: &str) -> Result<String, String> {
+        let out = docker()
+            .args(["exec", "--workdir", WORKSPACE, &self.name, "sh", "-c"])
+            .arg(script)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(reason(&out))
+        }
+    }
+
+    /// Puts in the workspace what `make` writes, a tar archive, given to the user of the
+    /// image. Nothing of it is written on this machine.
+    pub(crate) fn put(
+        &self,
+        make: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+        deadline: Option<Instant>,
+        output: &Output,
+    ) -> Result<(), String> {
+        let mut cp = docker();
+        cp.args(["cp", "-", &format!("{}:{WORKSPACE}", self.name)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cp.spawn().map_err(|e| e.to_string())?;
+        let made = match child.stdin.take() {
+            Some(mut to) => make(&mut to),
+            None => Err("nothing to write to".into()),
+        };
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        both(made, &out)?;
+        give_workspace(&self.name, self.user.as_deref(), deadline, output);
+        Ok(())
+    }
+
+    /// Gives `take` `relative` (a path of the workspace, `.` for all of it) as a tar
+    /// archive, as it is read: nothing of it is written on this machine.
+    pub(crate) fn get<T>(
+        &self,
+        relative: &str,
+        take: impl FnOnce(&mut dyn Read) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut cp = docker();
+        cp.args(["cp", &format!("{}:{WORKSPACE}/{relative}", self.name), "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cp.spawn().map_err(|e| e.to_string())?;
+        let taken = match child.stdout.take() {
+            Some(mut from) => take(&mut from),
+            None => Err("nothing to read from".into()),
+        };
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        both(taken, &out)
+    }
+
+    /// Stops what the steps left running in it (a daemon of Gradle…), that would write
+    /// in the folders as they are read.
+    pub(crate) fn quiet(&self) {
+        kill_inside(&self.name);
+    }
+
     /// Copies `relative` (a path of the workspace) to `target`.
     pub(crate) fn copy_out(&self, relative: &str, target: &Path) -> Result<(), String> {
         let output = docker()
@@ -897,6 +1057,19 @@ impl Container {
         } else {
             Err(reason(&output))
         }
+    }
+}
+
+/// How a copy ended, this side of its pipe and that of Docker: when both failed, the one
+/// that failed first says why, the other says that its pipe was closed.
+fn both<T>(here: Result<T, String>, there: &std::process::Output) -> Result<T, String> {
+    if there.status.success() {
+        return here;
+    }
+    let why = reason(there);
+    match here {
+        Err(e) if why.contains("pipe") || why.contains("EOF") => Err(e),
+        _ => Err(why),
     }
 }
 

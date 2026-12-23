@@ -576,6 +576,9 @@ mod tests {
             ended_at: Some(times[2]),
             usage: None,
             toolchains: Vec::new(),
+            images: Vec::new(),
+            clean: false,
+            rebuilt: None,
         }
     }
 
@@ -591,10 +594,12 @@ mod tests {
             outcome: Some(outcome),
             jobs,
             replay_of: None,
+            rebuild: None,
             pull_request: None,
             fork: false,
             paused: false,
             held: false,
+            left_ms: None,
             priority: Default::default(),
         }
     }

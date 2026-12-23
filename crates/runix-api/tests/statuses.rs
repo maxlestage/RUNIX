@@ -125,6 +125,7 @@ fn a_pipeline_reports_its_state_on_its_commit() {
         forge: runix_api::Forge {
             token: Some(FORGE_TOKEN.into()),
             public_url: Some("https://ci.example.org/".into()),
+            builder_id: None,
         },
         notify: runix_notifications::Settings::default(),
         oidc: None,

@@ -31,6 +31,12 @@ jobs:
         run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
       - name: twine, for the tests of the Python package index
         run: pipx install twine
+      - name: cosign, which checks the provenance RUNIX signs
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/cosign" https://github.com/sigstore/cosign/releases/download/v3.0.6/cosign-linux-amd64
+          echo "c956e5dfcac53d52bcf058360d579472f0c1d2d9b69f55209e256fe7783f4c74  $RUNNER_TEMP/cosign" | sha256sum -c
+          sudo install -m 755 "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
       - name: sshd, and a manager of systemd for the user (deployments to servers and to services)
         run: |
           sudo apt-get install -y -q openssh-server
@@ -46,7 +52,11 @@ jobs:
         env:
           RUNIX_REQUIRE_SSH: "1"
           RUNIX_REQUIRE_SYSTEMD: "1"
-        run: cargo test --workspace
+          RUNIX_REQUIRE_ARCH: x86_64
+          RUNIX_TEST_OSV: "1"
+          RUNIX_REQUIRE_VERIFIERS: "1"
+        # All of them, whatever fails first: a run says all that is wrong.
+        run: cargo test --workspace --no-fail-fast
       # The runner is not root: there, the network of a job cannot be cut by a namespace
       # of its own, and these tests say so and stop. Run again as root, they must run.
       - name: Isolation as root (namespaces, allow-lists, system calls, the network of a fork)
@@ -68,6 +78,8 @@ jobs:
           done < "$RUNNER_TEMP/isolation-tests"
       - name: RUNIX checks its own pipeline
         run: cargo run -p runix-cli -- validate .runix/pipeline.yml
+      - name: RUNIX checks its own packages (known vulnerabilities, malicious packages)
+        run: cargo run -p runix-cli -- vulns --fail-on critical
       - name: Browser bundle and static export
         run: |
           set -euo pipefail
@@ -82,6 +94,79 @@ jobs:
           BASE_PATH=/RUNIX cargo run -- export dist
           test -f dist/index.html && test -f dist/fr/index.html && test -f dist/pkg/runix_site_bg.wasm
 
+  # Only what depends on the architecture: the rest is that of the job above.
+  linux-arm64:
+    name: Linux ARM64
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Agent tests on a real ARM64 machine
+        run: test "$(uname -m)" = aarch64 && cargo test -p runix-runner-agent -- --nocapture
+      - name: runix agent status
+        run: cargo run -p runix-cli -- agent status
+      - name: Isolation as root (namespaces, allow-lists, system calls)
+        run: |
+          set -euo pipefail
+          cargo test -p runix-sandbox -p runix-executor \
+            --test sandbox --test docker --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test) | "\(.target.name) \(.executable)"' \
+            > "$RUNNER_TEMP/isolation-tests"
+          test -s "$RUNNER_TEMP/isolation-tests"
+          while read -r name binary; do
+            case "$name" in
+              docker) filter=restricted ;;
+              *) filter= ;;
+            esac
+            echo "::group::$name $filter"
+            sudo env "PATH=$PATH" HOME=/root RUNIX_REQUIRE_ISOLATION=1 "$binary" $filter --nocapture --test-threads=2
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/isolation-tests"
+      - name: A server gives the agent the jobs of its architecture, on the machine and in a container
+        env:
+          RUNIX_REQUIRE_ARCH: arm64
+        run: cargo test -p runix-cli --test arch -- --nocapture
+      - name: The image of RUNIX runs there
+        run: |
+          mkdir image && cp Dockerfile target/debug/runix image/
+          docker build --build-arg BINARY=prebuilt --tag runix:arm64 image
+          test "$(docker image inspect --format '{{.Architecture}}' runix:arm64)" = arm64
+          docker run --rm runix:arm64 agent status
+
+  # The only thing it has that mac-agent has not: its architecture.
+  mac-intel:
+    name: Mac agent (Intel)
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Agent tests on a real Intel Mac
+        run: test "$(uname -m)" = x86_64 && cargo test -p runix-runner-agent -- --nocapture
+      # Built, then run: a compiler that never ends is not an agent that never answers.
+      - name: The command is built
+        timeout-minutes: 30
+        run: cargo build -p runix-cli
+      - name: runix agent status
+        timeout-minutes: 5
+        run: |
+          target/debug/runix agent status & status=$!
+          for _ in $(seq 60); do kill -0 $status 2>/dev/null || break; sleep 2; done
+          if kill -0 $status 2>/dev/null; then
+            ps -axo pid,ppid,etime,command | grep -v '\[' | tail -40
+            sample $status 2 -mayDie || true
+            kill $status
+          fi
+          wait $status
+      - name: A server gives the agent the jobs of its architecture
+        timeout-minutes: 30
+        env:
+          RUNIX_REQUIRE_ARCH: x86_64
+        run: cargo test -p runix-cli --test arch -- --nocapture
+
   mac-agent:
     name: Mac agent (macOS, Xcode)
     runs-on: macos-latest
@@ -95,6 +180,12 @@ jobs:
         run: cargo run -p runix-cli -- agent status
       - name: The sandbox of a job on a Mac (no network, what it leaves running)
         run: cargo test -p runix-sandbox -p runix-executor --test sandbox -- --nocapture
+      - name: A server gives the agent the jobs of its architecture
+        env:
+          RUNIX_REQUIRE_ARCH: arm64
+        run: cargo test -p runix-cli --test arch -- --nocapture
+      - name: The toolchains of a lock written elsewhere, installed on a Mac
+        run: cargo test -p runix-toolchains --test lock -- --nocapture
       - name: The agent installed as a LaunchAgent
         run: cargo test -p runix-cli --bin runix service && cargo test -p runix-cli --test install
       - name: A server hands real jobs to the agent of a Mac
@@ -223,7 +314,7 @@ jobs:
 
   merge:
     name: Merge into master
-    needs: [test, mac-agent, windows-agent, kubernetes, image]
+    needs: [test, linux-arm64, mac-agent, mac-intel, windows-agent, kubernetes, image]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')

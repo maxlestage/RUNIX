@@ -5,6 +5,9 @@
 //! ```yaml
 //! stuck_after: 10m           # a job no online machine can run, for that long
 //! slow_after: 1h             # a job that runs for that long
+//! slower_than_usual: 3       # or for that many times what it usually takes
+//! alerts:                    # what raises an alert: see [`alerts`]
+//!   ignore: [lab-faults]
 //! channels:
 //!   - kind: slack            # webhook, slack, discord, teams, matrix
 //!     url: https://hooks.slack.com/services/…
@@ -30,13 +33,19 @@
 //! Events: `failed`, `passed`, `cancelled` (a pipeline that ended), `approval` (a job
 //! waits for one), `deployment` (a deployment succeeded or failed), `security` (a
 //! credential found in a log or an artifact), `stuck` (a job no online machine can run,
-//! for `stuck_after`), `slow` (a job that runs for `slow_after`), `runner` (an agent
+//! for `stuck_after`), `slow` (a job that runs for `slow_after`, or much longer than it
+//! usually does), `runner` (an agent
 //! went offline, not heard from for the server's `--offline-after`, or came back
 //! online), `quota` (a pipeline whose jobs wait for the quota of its organisation: as
 //! many of its jobs run at once as it may), `incident` (an incident of an environment
-//! opened by a failed deployment, acknowledged or resolved). A channel with
-//! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets them in its own format,
-//! one after the other, in the order they happened.
+//! opened by a failed deployment, acknowledged or resolved), `alert` (something wrong
+//! with the server or its machines, by the rules of the alerts: raised, or over). A channel with
+//! `digest:` gets, once a day or a week, a summary of the period instead. Each channel gets
+//! them in its own format, in the order they happened, whatever the others do; what it
+//! does not take because it is down is sent again, for an hour.
+//!
+//! A channel of kind `webhook` may send a document of its own (`body:`), with its headers
+//! (`headers:`), signed (`secret:`), as Standard Webhooks has it.
 //!
 //! A channel of kind `plugin` runs a plugin (see `runix-plugin`) of the machine of the
 //! server, found in the folders of `RUNIX_PLUGIN_PATH` when the server starts: its
@@ -45,8 +54,12 @@
 //! `RUNIX_PIPELINE`, `RUNIX_BRANCH` and `RUNIX_ENVIRONMENT`, its inputs as
 //! `RUNIX_INPUT_*`, and has 30 seconds.
 
-use std::sync::Mutex;
-use std::sync::mpsc::{Sender, channel};
+pub mod alerts;
+mod deliver;
+mod hook;
+
+pub use deliver::{Counts, Notifier};
+
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -56,7 +69,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     /// `failed`, `passed`, `cancelled`, `approval`, `deployment`, `security`, `stuck`,
-    /// `slow`, `runner`, `quota` or `incident`.
+    /// `slow`, `runner`, `quota`, `incident` or `alert`.
     pub event: &'static str,
     pub title: String,
     pub text: String,
@@ -68,7 +81,7 @@ pub struct Notification {
 }
 
 /// The events a channel gets when it does not say.
-pub const DEFAULT_EVENTS: [&str; 8] = [
+pub const DEFAULT_EVENTS: [&str; 9] = [
     "failed",
     "approval",
     "deployment",
@@ -77,9 +90,10 @@ pub const DEFAULT_EVENTS: [&str; 8] = [
     "slow",
     "runner",
     "incident",
+    "alert",
 ];
 /// Every event there is.
-pub const EVENTS: [&str; 11] = [
+pub const EVENTS: [&str; 12] = [
     "failed",
     "passed",
     "cancelled",
@@ -91,6 +105,7 @@ pub const EVENTS: [&str; 11] = [
     "runner",
     "quota",
     "incident",
+    "alert",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -106,6 +121,20 @@ pub enum Kind {
     Email,
     /// A plugin of the machine of the server, run with the notification.
     Plugin,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Webhook => "webhook",
+            Kind::Slack => "slack",
+            Kind::Discord => "discord",
+            Kind::Teams => "teams",
+            Kind::Matrix => "matrix",
+            Kind::Email => "email",
+            Kind::Plugin => "plugin",
+        }
+    }
 }
 
 /// A value of an input of a plugin: text, a whole number or a boolean.
@@ -173,6 +202,16 @@ pub struct Channel {
     /// Plugin: its inputs.
     #[serde(default)]
     pub with: indexmap::IndexMap<String, Input>,
+    /// Webhook: what it sends instead of the document of RUNIX; `{{title}}` and the
+    /// like in its texts are what the notification says.
+    #[serde(default)]
+    pub body: Option<Value>,
+    /// Webhook: headers it adds.
+    #[serde(default)]
+    pub headers: indexmap::IndexMap<String, String>,
+    /// Webhook: what signs it (`whsec_…`).
+    #[serde(default)]
+    pub secret: Option<String>,
     /// Plugin: found by [`resolve`].
     #[serde(skip)]
     pub found: Option<Found>,
@@ -190,13 +229,20 @@ impl Channel {
 }
 
 /// What `--notify` gives a server.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub channels: Vec<Channel>,
     /// After how long a job no online machine can run is `stuck`.
     pub stuck_after: Duration,
     /// After how long a running job is `slow`.
     pub slow_after: Duration,
+    /// A running job is `slow` too once it runs for that many times what it usually
+    /// takes; 0: whatever it takes.
+    pub slower_than_usual: u32,
+    /// But not before it ran for that much longer than usual.
+    pub slower_by: Duration,
+    /// What raises an alert.
+    pub alerts: alerts::Alerts,
     /// The period of every digest, instead of a day or a week (for tests).
     pub digest_period: Option<Duration>,
 }
@@ -207,6 +253,9 @@ impl Default for Settings {
             channels: Vec::new(),
             stuck_after: Duration::from_secs(600),
             slow_after: Duration::from_secs(3600),
+            slower_than_usual: 3,
+            slower_by: Duration::from_secs(60),
+            alerts: alerts::Alerts::default(),
             digest_period: None,
         }
     }
@@ -239,6 +288,10 @@ struct File {
     #[serde(default)]
     slow_after: Option<String>,
     #[serde(default)]
+    slower_than_usual: Option<u32>,
+    #[serde(default)]
+    alerts: Option<alerts::Written>,
+    #[serde(default)]
     channels: Vec<Channel>,
 }
 
@@ -257,6 +310,15 @@ pub fn settings(text: &str) -> Result<Settings, String> {
     let slow_after = match &file.slow_after {
         Some(text) => duration(text).map_err(|e| format!("slow_after: {e}"))?,
         None => Settings::default().slow_after,
+    };
+    let slower_than_usual = match file.slower_than_usual {
+        Some(1) => return Err("slower_than_usual: 2 times or more, or 0 for never".into()),
+        Some(times) => times,
+        None => Settings::default().slower_than_usual,
+    };
+    let alerts = match file.alerts {
+        Some(written) => written.checked().map_err(|e| format!("alerts: {e}"))?,
+        None => alerts::Alerts::default(),
     };
     for (n, c) in file.channels.iter().enumerate() {
         let at = format!("channel {}", n + 1);
@@ -288,6 +350,20 @@ pub fn settings(text: &str) -> Result<Settings, String> {
                 "{at}: plugin and with are for a channel of kind plugin"
             ));
         }
+        if c.kind != Kind::Webhook
+            && (c.body.is_some() || !c.headers.is_empty() || c.secret.is_some())
+        {
+            return Err(format!(
+                "{at}: body, headers and secret are for a channel of kind webhook"
+            ));
+        }
+        if let Some(body) = &c.body {
+            hook::check(body).map_err(|e| format!("{at}: body: {e}"))?;
+        }
+        hook::check_headers(&c.headers).map_err(|e| format!("{at}: headers: {e}"))?;
+        if let Some(secret) = &c.secret {
+            hook::key(secret).map_err(|e| format!("{at}: {e}"))?;
+        }
         if let Some(bad) = c.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
             return Err(format!(
                 "{at}: unknown event `{bad}` (events: {})",
@@ -308,7 +384,9 @@ pub fn settings(text: &str) -> Result<Settings, String> {
         channels: file.channels,
         stuck_after,
         slow_after,
-        digest_period: None,
+        slower_than_usual,
+        alerts,
+        ..Settings::default()
     })
 }
 
@@ -460,17 +538,21 @@ fn email(channel: &Channel, n: &Notification) -> Result<lettre::Message, String>
         .map_err(|e| e.to_string())
 }
 
-fn send_email(channel: &Channel, n: &Notification) -> Result<(), String> {
+fn send_email(channel: &Channel, n: &Notification) -> Result<(), deliver::Failure> {
     use lettre::Transport;
-    let message = email(channel, n)?;
+    let message = email(channel, n).map_err(deliver::Failure::last)?;
     let transport = lettre::SmtpTransport::from_url(&channel.url)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| deliver::Failure::last(e.to_string()))?
         .timeout(Some(Duration::from_secs(15)))
         .build();
     transport
         .send(&message)
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| deliver::Failure {
+            said: e.to_string(),
+            again: !e.is_permanent(),
+            after: None,
+        })
 }
 
 impl Channel {
@@ -512,10 +594,10 @@ impl Channel {
         match self.kind {
             Kind::Webhook | Kind::Plugin => (
                 self.url.clone(),
-                json!({
-                    "event": n.event, "title": n.title, "text": n.text, "link": n.link,
-                    "pipeline": n.pipeline, "branch": n.branch, "environment": n.environment,
-                }),
+                match &self.body {
+                    Some(body) => hook::filled(body, n),
+                    None => hook::document(n),
+                },
             ),
             Kind::Slack => {
                 let mut text = format!("*{}*\n{}", n.title, n.text);
@@ -579,102 +661,6 @@ impl Channel {
     }
 }
 
-/// Sends the notifications, one after the other, in a thread of its own.
-pub struct Notifier {
-    channels: Vec<Channel>,
-    queue: Mutex<Option<Sender<(Channel, Notification)>>>,
-}
-
-impl Notifier {
-    pub fn new(channels: Vec<Channel>) -> Notifier {
-        Notifier {
-            channels,
-            queue: Mutex::new(None),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.channels.is_empty()
-    }
-
-    pub fn channels(&self) -> &[Channel] {
-        &self.channels
-    }
-
-    /// To every channel that wants it.
-    pub fn send(&self, n: &Notification) {
-        let wanted: Vec<&Channel> = self.channels.iter().filter(|c| c.wants(n)).collect();
-        self.enqueue(&wanted, n);
-    }
-
-    /// To one channel (a digest).
-    pub fn send_to(&self, index: usize, n: &Notification) {
-        if let Some(c) = self.channels.get(index) {
-            self.enqueue(&[c], n);
-        }
-    }
-
-    fn enqueue(&self, wanted: &[&Channel], n: &Notification) {
-        if wanted.is_empty() {
-            return;
-        }
-        let Ok(mut queue) = self.queue.lock() else {
-            return;
-        };
-        let tx = queue.get_or_insert_with(|| {
-            let (tx, rx) = channel::<(Channel, Notification)>();
-            std::thread::spawn(move || {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(15)))
-                    .http_status_as_error(false)
-                    .build()
-                    .into();
-                for (txn, (channel, n)) in rx.into_iter().enumerate() {
-                    if channel.kind == Kind::Email {
-                        if let Err(e) = send_email(&channel, &n) {
-                            eprintln!("notification by email not sent: {e}");
-                        }
-                        continue;
-                    }
-                    if channel.kind == Kind::Plugin {
-                        if let Err(e) = run_plugin(&channel, &n) {
-                            eprintln!("notification by plugin not sent: {e}");
-                        }
-                        continue;
-                    }
-                    let stamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_nanos() as u64)
-                        .wrapping_add(txn as u64);
-                    let (url, body) = channel.request(&n, stamp);
-                    let request = if channel.kind == Kind::Matrix {
-                        agent
-                            .put(&url)
-                            .header(
-                                "Authorization",
-                                format!("Bearer {}", channel.token.clone().unwrap_or_default()),
-                            )
-                            .send_json(&body)
-                    } else {
-                        agent.post(&url).send_json(&body)
-                    };
-                    match request {
-                        Ok(r) if r.status().is_success() => {}
-                        Ok(r) => {
-                            eprintln!("notification to {:?} refused: {}", channel.kind, r.status())
-                        }
-                        Err(e) => eprintln!("notification to {:?} not sent: {e}", channel.kind),
-                    }
-                }
-            });
-            tx
-        });
-        for c in wanted {
-            let _ = tx.send(((*c).clone(), n.clone()));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +704,14 @@ mod tests {
             Duration::from_secs(600)
         );
         assert!(settings("stuck_after: soon\n").is_err());
+        assert_eq!(settings("{}").unwrap().slower_than_usual, 3);
+        assert_eq!(
+            settings("slower_than_usual: 0\n")
+                .unwrap()
+                .slower_than_usual,
+            0
+        );
+        assert!(settings("slower_than_usual: 1\n").is_err());
         let s = settings(
             "slow_after: 30m\nchannels:\n  - kind: slack\n    url: https://x\n    digest: weekly\n",
         )
@@ -809,6 +803,9 @@ mod tests {
             digest: None,
             plugin: None,
             with: Default::default(),
+            body: None,
+            headers: Default::default(),
+            secret: None,
             found: None,
         };
         let (_, slack) = channel(Kind::Slack).request(&n, 1);
@@ -837,5 +834,17 @@ mod tests {
         let (_, hook) = channel(Kind::Webhook).request(&n, 1);
         assert_eq!(hook["event"], "failed");
         assert_eq!(hook["branch"], "main");
+        let own = "channels:\n  - kind: webhook\n    url: https://x\n    body: { summary: \"{{title}}\" }\n    headers: { X-Team: infra }\n    secret: whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n";
+        let (_, hook) = parse(own).unwrap()[0].request(&n, 1);
+        assert_eq!(hook, json!({ "summary": "app #3 failed" }));
+        for (from, to, why) in [
+            ("webhook", "slack", "are for a channel of kind webhook"),
+            ("{{title}}", "{{name}}", "`{{name}}` is not one of event,"),
+            ("X-Team", "Host", "`Host` is set by RUNIX"),
+            ("whsec_M", "M", "openssl rand -base64 32"),
+        ] {
+            let e = parse(&own.replace(from, to)).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
     }
 }

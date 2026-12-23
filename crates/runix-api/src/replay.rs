@@ -5,7 +5,8 @@
 //! of its jobs are installed at the versions the original was given, not at what
 //! `lts` or `22` means by then. An artifact that differs says where, from the files the
 //! server keeps: its first line that differs, the entries of an archive that changed
-//! (or only their date), or its first byte that differs.
+//! (or only their date), or its first byte that differs. A job that kept no file is not
+//! called reproducible: nothing of what it built was compared.
 
 use std::collections::BTreeMap;
 
@@ -13,8 +14,11 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use runix_artifacts::diff::Difference;
 use runix_executor::Status;
-use runix_runner::protocol::{Comparison, JobComparison, JobState, JobView, Submitted, Verdict};
+use runix_runner::protocol::{
+    Comparison, JobComparison, JobState, JobView, Rebuild, Replaying, Submitted, Verdict,
+};
 
 use crate::{Job, Pipeline, Shared, refuse, settle, view};
 
@@ -35,13 +39,15 @@ pub(crate) fn describe(status: &Status) -> String {
     }
 }
 
-fn files(job: &JobView) -> BTreeMap<String, String> {
+/// The files it kept: the SHA-256 of each, and whether it is a program.
+fn files(job: &JobView) -> BTreeMap<String, (String, Option<bool>)> {
     job.artifacts
         .iter()
         .flat_map(|a| {
-            a.files
-                .iter()
-                .map(move |f| (format!("{}/{}", a.name, f.path), f.sha256.clone()))
+            a.files.iter().map(move |f| {
+                let name = format!("{}/{}", a.name, f.path);
+                (name, (f.sha256.clone(), f.executable))
+            })
         })
         .collect()
 }
@@ -56,14 +62,14 @@ pub(crate) fn explained(
     store: &runix_artifacts::Store,
     before: &str,
     after: &str,
-) -> Option<String> {
+) -> Option<Difference> {
     let read = |sha: &str| -> Option<Vec<u8>> {
         if store.size(sha)? > runix_artifacts::diff::LIMIT {
             return None;
         }
         std::fs::read(store.checked(sha).ok()?).ok()
     };
-    runix_artifacts::diff::explain(&read(before)?, &read(after)?)
+    runix_artifacts::diff::difference(&read(before)?, &read(after)?)
 }
 
 /// One job of a replay against the same job of the original; `explain` says where two
@@ -71,20 +77,35 @@ pub(crate) fn explained(
 pub(crate) fn compare_job(
     original: &JobView,
     replay: &JobView,
-    explain: &dyn Fn(&str, &str) -> Option<String>,
+    explain: &dyn Fn(&str, &str) -> Option<Difference>,
 ) -> JobComparison {
+    let machines: Vec<String> = [&original.agent, &replay.agent]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let machines = if machines.len() == 2 {
+        machines
+    } else {
+        Vec::new()
+    };
     let (JobState::Done(before), JobState::Done(after)) = (&original.state, &replay.state) else {
         return JobComparison {
             id: replay.id.clone(),
             verdict: Verdict::Pending,
             differences: Vec::new(),
+            causes: Vec::new(),
+            machines,
         };
     };
     let mut differences = Vec::new();
-    let mut same = true;
+    // Answered from the cache, it passed as when it ran, but gives no file.
+    let reused = |status: &Status| matches!(status, Status::Reused(_));
+    let cached = reused(before) || reused(after);
     // The same kind of result (a failure at another step is another result).
-    if before != after {
-        same = false;
+    let passed = |status: &Status| matches!(status, Status::Passed | Status::Reused(_));
+    let same_result = before == after || passed(before) && passed(after);
+    if !same_result {
         differences.push(format!(
             "result: {} → {}",
             describe(before),
@@ -92,15 +113,46 @@ pub(crate) fn compare_job(
         ));
     }
     let (a, b) = (files(original), files(replay));
-    for (path, sha) in &a {
+    let mut causes: Vec<String> = Vec::new();
+    let compared = !a.is_empty() || !b.is_empty();
+    let mut same = true;
+    if cached && compared {
+        differences.push(format!(
+            "result: {} → {}: a job answered from the cache gives no file to compare",
+            describe(before),
+            describe(after)
+        ));
+    }
+    for (path, sha) in a.iter().filter(|_| !cached) {
+        let (sha, runs) = sha;
         match b.get(path) {
-            Some(other) if other != sha => {
+            Some((other, _)) if other != sha => {
                 same = false;
+                let why = explain(sha, other);
                 differences.push(format!(
                     "artifact {path}: sha256 {} → {}{}",
                     short(sha),
                     short(other),
-                    explain(sha, other).map_or(String::new(), |why| format!(" · {why}"))
+                    why.as_ref()
+                        .map_or(String::new(), |why| format!(" · {}", why.said))
+                ));
+                for cause in why.into_iter().flat_map(|w| w.causes) {
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
+                }
+            }
+            // A program that no longer runs is not the same program.
+            Some((_, other)) if runs.is_some() && other.is_some() && runs != other => {
+                same = false;
+                let say = |runs: &Option<bool>| match runs {
+                    Some(true) => "a program",
+                    _ => "not a program",
+                };
+                differences.push(format!(
+                    "artifact {path}: the same bytes, {} → {} (its x mode)",
+                    say(runs),
+                    say(other)
                 ));
             }
             None => {
@@ -110,7 +162,7 @@ pub(crate) fn compare_job(
             _ => {}
         }
     }
-    for path in b.keys().filter(|p| !a.contains_key(*p)) {
+    for path in b.keys().filter(|p| !cached && !a.contains_key(*p)) {
         same = false;
         differences.push(format!("artifact {path}: new in the replay"));
     }
@@ -151,14 +203,29 @@ pub(crate) fn compare_job(
             ));
         }
     }
+    // `Ubuntu 24.04 x86_64`: a program built for another architecture has other bytes.
+    let architecture = |tools: &BTreeMap<String, String>| {
+        let system = tools.get("system")?;
+        system.rsplit(' ').next().map(str::to_owned)
+    };
+    let elsewhere = matches!((architecture(&ta), architecture(&tb)), (Some(x), Some(y)) if x != y);
+    let verdict = if !same_result {
+        Verdict::Different
+    } else if !compared {
+        Verdict::NothingToCompare
+    } else if cached || !same && elsewhere {
+        Verdict::NotComparable
+    } else if same {
+        Verdict::Identical
+    } else {
+        Verdict::Different
+    };
     JobComparison {
         id: replay.id.clone(),
-        verdict: if same {
-            Verdict::Identical
-        } else {
-            Verdict::Different
-        },
+        verdict,
         differences,
+        causes,
+        machines,
     }
 }
 
@@ -168,17 +235,72 @@ pub(crate) fn comparison(
     replay: &Pipeline,
     store: &runix_artifacts::Store,
 ) -> Comparison {
+    // Two files differ the same way each time a page is shown: read once.
+    type Known = std::collections::HashMap<(String, String), Option<Difference>>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    compare(original, replay, &|a, b| {
+        let pair = (a.to_owned(), b.to_owned());
+        let known = |f: &mut dyn FnMut(&mut Known) -> Option<Option<Difference>>| {
+            let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+            f(known.get_or_insert_default())
+        };
+        if let Some(found) = known(&mut |k| k.get(&pair).cloned()) {
+            return found;
+        }
+        let found = explained(store, a, b);
+        // A file that could not be read may be there next time.
+        if found.is_some() {
+            known(&mut |k| {
+                if k.len() >= 512 {
+                    k.clear();
+                }
+                k.insert(pair.clone(), found.clone());
+                None
+            });
+        }
+        found
+    })
+}
+
+/// [`comparison`], with another way to say where two files differ, and why.
+pub(crate) fn compare(
+    original: &Pipeline,
+    replay: &Pipeline,
+    explain: &dyn Fn(&str, &str) -> Option<Difference>,
+) -> Comparison {
     let (a, b) = (view(original), view(replay));
+    // One job of it alone, or all of them in their order.
+    let first = replay.rebuild.as_ref().and_then(|r| r.job).unwrap_or(0);
     let jobs: Vec<JobComparison> = a
         .jobs
         .iter()
+        .zip(&original.plan.jobs)
+        .skip(first)
         .zip(&b.jobs)
-        .map(|(x, y)| compare_job(x, y, &|a, b| explained(store, a, b)))
+        .map(|((x, planned), y)| {
+            let mut job = compare_job(x, y, explain);
+            if planned.reproducible
+                && matches!(job.verdict, Verdict::Identical | Verdict::Different)
+                && !(x.clean && y.clean)
+            {
+                job.verdict = Verdict::NotComparable;
+                job.differences.push(
+                    "not both built from nothing: an agent does not know `reproducible:`, update it"
+                        .into(),
+                );
+            }
+            job
+        })
         .collect();
-    let reproducible = if jobs.iter().any(|j| j.verdict == Verdict::Pending) {
+    let any = |verdict: Verdict| jobs.iter().any(|j| j.verdict == verdict);
+    let reproducible = if any(Verdict::Pending) {
+        None
+    } else if any(Verdict::Different) {
+        Some(false)
+    } else if any(Verdict::NotComparable) {
         None
     } else {
-        Some(jobs.iter().all(|j| j.verdict == Verdict::Identical))
+        any(Verdict::Identical).then_some(true)
     };
     Comparison {
         pipeline: replay.id,
@@ -196,45 +318,57 @@ pub(crate) fn pinned(original: &Pipeline) -> runix_workflow::Plan {
     for (planned, job) in plan.jobs.iter_mut().zip(&original.jobs) {
         for used in &job.toolchains {
             if let Some(version) = planned.toolchains.get_mut(&used.language) {
-                *version = used.version.clone();
+                // One its commit locks is given again by the lock, as it is asked for.
+                if !used.locked {
+                    *version = match &used.build {
+                        Some(build) => format!("{}+{build}", used.version),
+                        None => used.version.clone(),
+                    };
+                }
             }
         }
     }
     plan
 }
 
-/// A new pipeline replaying `id`, for `who`; its id. Its manual jobs keep the approvals
-/// they had when `who` may approve; otherwise they wait again: a replay is no way to run
-/// what one may not approve.
-pub(crate) async fn start(
-    server: &crate::Server,
-    id: u64,
-    who: &runix_auth::Identity,
-) -> Option<(u64, usize)> {
-    let approve_forks = server.rules().approve_forks;
-    let mut inner = server.inner.lock().await;
-    let original = inner.pipelines.iter().find(|p| p.id == id)?;
-    let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
-    let mut pipeline = Pipeline {
-        id: new,
-        source: original.source.clone(),
+/// `original` run again as `asked`: its id is to be given, and it is to be settled.
+/// Without its approvals.
+pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
+    let mut plan = pinned(original);
+    // Built again, not taken from what an earlier run left.
+    for job in &mut plan.jobs {
+        job.cache = None;
+        job.folders = None;
+    }
+    if let Some(job) = asked.job {
+        let mut alone = plan.jobs.swap_remove(job);
+        alone.needs.clear();
+        alone.stage = 0;
+        plan.jobs = vec![alone];
+        plan.stages = vec![vec![0]];
+        plan.fast_finish = false;
+    }
+    let mut source = original.source.clone();
+    // The commit a branch was at then, when the server saw it.
+    if let Some(commit) = original.proven.as_ref().and_then(|p| p.commit()) {
+        source.revision = commit.to_owned();
+    }
+    Pipeline {
+        id: 0,
+        source,
         branch: original.branch.clone(),
         tag: original.tag.clone(),
-        plan: pinned(original),
-        approve: if who.role.can(runix_auth::Permission::Approve) {
-            original.approve.clone()
-        } else {
-            Vec::new()
-        },
-        jobs: original.plan.jobs.iter().map(|_| Job::queued()).collect(),
-        replay_of: Some(id),
+        jobs: plan.jobs.iter().map(|_| Job::queued()).collect(),
+        plan,
+        approve: Vec::new(),
+        replay_of: Some(original.id),
+        rebuild: (asked != Rebuild::default()).then_some(asked),
         stored: false,
         done: false,
         created: std::time::SystemTime::now(),
         traced: false,
-        // The code of a fork, run again: it waits for an approval again.
-        paused: original.fork && approve_forks,
-        held: original.fork && approve_forks,
+        paused: false,
+        held: false,
         pull_request: original.pull_request,
         base: None,
         changes: None,
@@ -242,35 +376,124 @@ pub(crate) async fn start(
         status_url: None,
         comments_url: None,
         workflow: None,
+        // Of the same workflow, at the same commit.
+        proven: original.proven.clone(),
+        attested: None,
+        sealed: false,
+        proven_saved: false,
+    }
+}
+
+/// A new pipeline replaying `id` as `asked`, for `who`; its id. Its manual jobs keep the
+/// approvals they had when `who` may approve; otherwise they wait again: a replay is no way
+/// to run what one may not approve.
+pub(crate) async fn start(
+    server: &crate::Server,
+    id: u64,
+    asked: &Replaying,
+    who: &runix_auth::Identity,
+) -> Result<(u64, usize), crate::Refusal> {
+    let approve_forks = server.rules().approve_forks;
+    let mut inner = server.inner.lock().await;
+    let original = inner
+        .pipelines
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such pipeline"))?;
+    let wrong = |why: String| Err(refuse(StatusCode::BAD_REQUEST, why));
+    if let Some(name) = &asked.on
+        && !inner.agents.iter().any(|a| a.name == *name)
+    {
+        return wrong(format!("no agent is named `{name}`"));
+    }
+    if asked.on.is_some() && asked.elsewhere {
+        return wrong("on one agent, or elsewhere: not both".into());
+    }
+    let job = match &asked.job {
+        None => None,
+        Some(name) => {
+            let jobs = original.plan.jobs.iter().enumerate();
+            let whole = jobs.clone().find(|(_, j)| j.id == *name).map(|(i, _)| i);
+            let named: Vec<usize> = jobs
+                .filter(|(_, j)| j.job == *name)
+                .map(|(i, _)| i)
+                .collect();
+            match (whole, named.as_slice()) {
+                (Some(i), _) | (None, &[i]) => Some(i),
+                (None, []) => return wrong(format!("pipeline #{id} has no job `{name}`")),
+                (None, _) => {
+                    return wrong(format!(
+                        "`{name}` is {} jobs of a matrix: name one, as `{}`",
+                        named.len(),
+                        original.plan.jobs[named[0]].id
+                    ));
+                }
+            }
+        }
     };
+    let away_from = if asked.elsewhere {
+        let jobs = original.jobs.iter().map(|j| j.agent.clone()).enumerate();
+        jobs.filter(|(i, _)| job.is_none_or(|j| j == *i))
+            .map(|(_, a)| a)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut pipeline = again(
+        original,
+        Rebuild {
+            job,
+            on: asked.on.clone(),
+            away_from,
+            automatic: false,
+        },
+    );
+    if who.role.can(runix_auth::Permission::Approve) {
+        pipeline.approve = original.approve.clone();
+    }
+    // The code of a fork, run again: it waits for an approval again.
+    pipeline.paused = original.fork && approve_forks;
+    pipeline.held = pipeline.paused;
     settle(&mut pipeline);
+    let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
+    pipeline.id = new;
     let count = pipeline.jobs.len();
     inner.pipelines.push(pipeline);
     inner.explain();
     server.persist(&mut inner).await;
-    Some((new, count))
+    Ok((new, count))
 }
 
-/// `POST /api/v1/pipelines/{id}/replay`.
+/// `POST /api/v1/pipelines/{id}/replay`, with a [`Replaying`] or nothing.
 pub(crate) async fn replay(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<u64>,
+    body: axum::body::Bytes,
 ) -> Response {
     let who = match crate::access::caller(&server, &headers) {
         Ok(who) => who,
         Err(refusal) => return refusal.into_response(),
     };
-    match start(&server, id, &who).await {
-        Some((pipeline, jobs)) => {
+    let asked = if body.is_empty() {
+        Replaying::default()
+    } else {
+        // `null` is nothing too: what the `runix` before this word sends.
+        match serde_json::from_slice::<Option<Replaying>>(&body) {
+            Ok(asked) => asked.unwrap_or_default(),
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
+    };
+    match start(&server, id, &asked, &who).await {
+        Ok((pipeline, jobs)) => {
             (StatusCode::CREATED, Json(Submitted { pipeline, jobs })).into_response()
         }
-        None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
+        Err(refusal) => refusal.into_response(),
     }
 }
 
 /// `GET /api/v1/pipelines/{id}/compare`.
-pub(crate) async fn compare(
+pub(crate) async fn compared(
     State(server): State<Shared>,
     headers: HeaderMap,
     Path(id): Path<u64>,
@@ -297,7 +520,7 @@ mod tests {
     use runix_runner::protocol::{StoredArtifact, StoredFile, Tool};
 
     /// Files the server does not hold: no detail.
-    fn none(_: &str, _: &str) -> Option<String> {
+    fn none(_: &str, _: &str) -> Option<Difference> {
         None
     }
 
@@ -315,6 +538,7 @@ mod tests {
                     .iter()
                     .map(|(p, s)| StoredFile {
                         hashes: Default::default(),
+                        executable: None,
                         path: p.to_string(),
                         sha256: s.repeat(64 / s.len()),
                         size: 1,
@@ -341,6 +565,9 @@ mod tests {
             ended_at: None,
             cache: None,
             toolchains: Vec::new(),
+            images: Vec::new(),
+            clean: false,
+            rebuilt: None,
             usage: None,
         }
     }
@@ -385,12 +612,82 @@ mod tests {
     }
 
     #[test]
+    fn a_job_that_kept_no_file_is_not_called_reproducible() {
+        let mut ran = job(JobState::Done(Status::Passed), &[("app", "a")], &[]);
+        let mut bare = ran.clone();
+        bare.artifacts.clear();
+        let c = compare_job(&bare, &bare, &none);
+        assert_eq!(c.verdict, Verdict::NothingToCompare);
+        assert!(c.machines.is_empty() && c.on().is_none());
+        // Failed the same way, it kept nothing either; failed otherwise, it differs.
+        let failed = |step| {
+            let code = Some(1);
+            let mut j = bare.clone();
+            j.state = JobState::Done(Status::Failed { step, code });
+            j
+        };
+        let c = compare_job(&failed(1), &failed(1), &none);
+        assert_eq!(c.verdict, Verdict::NothingToCompare);
+        assert_eq!(
+            compare_job(&failed(1), &failed(2), &none).verdict,
+            Verdict::Different
+        );
+        // Answered from the cache: as good as passed, and without a file.
+        let mut reused = bare.clone();
+        reused.state = JobState::Done(Status::Reused(7));
+        assert_eq!(
+            compare_job(&bare, &reused, &none).verdict,
+            Verdict::NothingToCompare
+        );
+        let c = compare_job(&ran, &reused, &none);
+        assert_eq!(c.verdict, Verdict::NotComparable);
+        assert_eq!(
+            c.differences,
+            [
+                "result: passed → reused from #7: a job answered from the cache gives no file to compare"
+            ]
+        );
+        // The machines are said once both are known.
+        ran.agent = Some("a".into());
+        let mut other = ran.clone();
+        assert_eq!(
+            compare_job(&ran, &other, &none).on().unwrap(),
+            "on a, the same machine"
+        );
+        other.agent = Some("b".into());
+        assert_eq!(
+            compare_job(&ran, &other, &none).on().unwrap(),
+            "on a, then on b"
+        );
+    }
+
+    #[test]
+    fn other_bytes_on_another_architecture_are_not_a_difference() {
+        let on = |machine: &str, bytes: &str| {
+            let passed = JobState::Done(Status::Passed);
+            job(passed, &[("app", bytes)], &[("system", machine)])
+        };
+        let (intel, arm) = ("Ubuntu 24.04 x86_64", "Ubuntu 24.04 aarch64");
+        let verdict = |a, b| compare_job(&a, &b, &none).verdict;
+        assert_eq!(
+            verdict(on(intel, "a"), on(arm, "b")),
+            Verdict::NotComparable
+        );
+        assert_eq!(verdict(on(intel, "a"), on(arm, "a")), Verdict::Identical);
+        assert_eq!(
+            verdict(on(intel, "a"), on("Ubuntu 26.04 x86_64", "b")),
+            Verdict::Different
+        );
+    }
+
+    #[test]
     fn another_version_of_a_toolchain_is_said() {
         let passed = JobState::Done(Status::Passed);
         let node = |version: &str| runix_executor::UsedToolchain {
             language: "node".into(),
             wanted: "22".into(),
             version: version.into(),
+            ..Default::default()
         };
         let mut a = job(passed.clone(), &[("app", "a")], &[]);
         let mut b = a.clone();

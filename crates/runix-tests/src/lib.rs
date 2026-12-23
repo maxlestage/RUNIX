@@ -3,7 +3,7 @@
 //! A job declares its test reports (`- tests: target/nextest/ci/junit.xml`); they are
 //! read after its steps, whatever wrote them, as long as it speaks JUnit XML (the
 //! common language of cargo-nextest, pytest, jest, go-junit-report, xcodebuild through
-//! xcbeautify…). Every test is then kept with the run: its suite, its name, its result,
+//! xcbeautify…), or the JSON of `rythme test` ([`rythme`]). Every test is then kept with the run: its suite, its name, its result,
 //! its duration and, when it failed, why.
 //!
 //! From that memory, across runs:
@@ -25,6 +25,7 @@
 //!   at their usual durations, how long each would take, and which tests go in which.
 
 pub mod coverage;
+pub mod rythme;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -81,6 +82,15 @@ fn seconds(text: Option<String>) -> Duration {
         .filter(|s| s.is_finite() && *s >= 0.0)
         .map(Duration::from_secs_f64)
         .unwrap_or_default()
+}
+
+/// The tests of a report, JUnit XML or the JSON of `rythme test`.
+pub fn parse(text: &str) -> Result<Vec<TestCase>, String> {
+    if text.trim_start().starts_with('{') {
+        rythme::parse(text)
+    } else {
+        parse_junit(text)
+    }
 }
 
 /// The tests of a JUnit XML report.

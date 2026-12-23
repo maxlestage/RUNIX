@@ -44,7 +44,7 @@ fn now() -> u64 {
 }
 
 /// Where a file is kept, under `data/registry` (and in the bucket).
-fn file_path(path: &str) -> String {
+pub(crate) fn file_path(path: &str) -> String {
     format!("maven/{path}")
 }
 
@@ -113,6 +113,11 @@ pub(crate) async fn any(
 
 async fn fetch(server: &Shared, path: &str, kind: &Kind, head: bool) -> Response {
     let found = |inner: &crate::Inner, p: &str| inner.maven.get(p).cloned();
+    // Its metadata may be replaced: not while it is read.
+    let _unchanged = match kind {
+        Kind::Metadata if !head => Some(server.publishing.lock().await),
+        _ => None,
+    };
     let inner = server.inner.lock().await;
     if let Kind::Checksum { of, algorithm } = kind {
         return match found(&inner, of) {
@@ -232,8 +237,9 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
             return error(status, why);
         }
     };
-    let mut inner = server.inner.lock().await;
-    if let (Kind::File { .. }, Some(known)) = (kind, inner.maven.get(path)) {
+    let _alone = server.publishing.lock().await;
+    let known = server.inner.lock().await.maven.get(path).cloned();
+    if let (Kind::File { .. }, Some(known)) = (kind, known) {
         let _ = tokio::fs::remove_file(&part).await;
         // A deploy retried sends the same bytes: taken, nothing changes.
         return if known.checksums.sha256 == checksums.sha256 {
@@ -247,7 +253,8 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
     }
     let files = server.registry_files.clone();
     let (relative, received) = (kept.clone(), part.clone());
-    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received))
+    let sha256 = checksums.sha256.clone();
+    let placed = tokio::task::spawn_blocking(move || files.place(&relative, &received, &sha256))
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))
         .and_then(|r| r);
@@ -258,6 +265,7 @@ async fn put(server: &Shared, by: &str, path: &str, kind: &Kind, body: Body) -> 
             format!("the file cannot be kept: {e}"),
         );
     }
+    let mut inner = server.inner.lock().await;
     let stored = Stored {
         path: path.to_owned(),
         size,

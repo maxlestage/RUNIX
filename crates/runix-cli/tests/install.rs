@@ -50,6 +50,176 @@ fn runix(home: &Path, token: Option<&str>, args: &[&str]) -> (bool, String) {
     )
 }
 
+/// A real `runix server` that keeps its state in `data` (and in PostgreSQL when
+/// `database` says so): its address.
+fn server(data: &Path, database: Option<&str>) -> (Child, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+    command
+        .args(["server", "--listen", "127.0.0.1:0", "--data"])
+        .arg(data)
+        .env("NO_COLOR", "1")
+        .env("RUNIX_TOKEN", TOKEN)
+        .env_remove("RUNIX_DATABASE_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(url) = database {
+        command.env("RUNIX_DATABASE_URL", url);
+    }
+    let mut server = Child(command.spawn().unwrap());
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    let mut first = String::new();
+    output.read_line(&mut first).unwrap();
+    // The server keeps writing: read on, elsewhere.
+    std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    (server, address)
+}
+
+/// A machine: its home, its temporary folder, what it says of itself.
+struct Machine {
+    home: PathBuf,
+    server: String,
+}
+
+impl Machine {
+    fn new(name: &str, server: &str) -> Machine {
+        let home = folder(name);
+        std::fs::create_dir_all(home.join("tmp")).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        Machine {
+            home,
+            server: server.to_owned(),
+        }
+    }
+
+    /// The PATH of its shell: its own tools first.
+    fn path(&self) -> String {
+        format!(
+            "{}:{}",
+            self.home.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    /// `runix ARGS --server …` in its shell.
+    fn command(&self, token: Option<&str>, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runix"));
+        command
+            .args(args)
+            .args(["--server", &self.server])
+            .current_dir(&self.home)
+            .env("HOME", &self.home)
+            .env("TMPDIR", self.home.join("tmp"))
+            .env("PATH", self.path())
+            .env("NO_COLOR", "1")
+            .env_remove("RUNIX_TOKEN")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME");
+        if let Some(token) = token {
+            command.env("RUNIX_TOKEN", token);
+        }
+        command
+    }
+
+    /// Whether it passed, and what it said.
+    fn runix(&self, token: Option<&str>, args: &[&str]) -> (bool, String) {
+        let out = self.command(token, args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    }
+
+    /// The same, which passes.
+    fn passes(&self, token: Option<&str>, args: &[&str]) -> String {
+        let (ok, said) = self.runix(token, args);
+        assert!(ok, "{args:?}: {said}");
+        said
+    }
+
+    /// The command of its service, run as the service runs it: with the environment of its
+    /// file, and nothing else but the home of its user.
+    fn service(&self) -> Command {
+        let (args, env) = service(&self.home, "agent");
+        let mut command = Command::new(&args[0]);
+        command
+            .args(&args[1..])
+            .env_clear()
+            .envs(env)
+            .env("HOME", &self.home)
+            .current_dir("/")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// A tool of its own, first on its PATH, that says it is of this version.
+    fn tool(&self, name: &str, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.home.join("bin").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// What the server answers for its owner.
+fn asked(address: &str, path: &str, token: &str) -> (u16, serde_json::Value) {
+    let mut answer = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .get(format!("{address}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .unwrap();
+    let body = answer.body_mut().read_to_string().unwrap();
+    (
+        answer.status().as_u16(),
+        serde_json::from_str(&body).unwrap_or(serde_json::Value::String(body)),
+    )
+}
+
+/// The agents of the server once `ready` of them, within a minute.
+fn agents(address: &str, ready: impl Fn(&[serde_json::Value]) -> bool) -> Vec<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, listed) = asked(address, "/api/v1/agents", TOKEN);
+        let listed = listed.as_array().cloned().unwrap_or_default();
+        if ready(&listed) {
+            return listed;
+        }
+        assert!(Instant::now() < deadline, "never: {listed:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A repository of its own in `dir`, with this workflow.
+fn repository(dir: &Path, workflow: &str) -> PathBuf {
+    let app = dir.join("app");
+    let _ = std::fs::remove_dir_all(&app);
+    std::fs::create_dir_all(app.join(".runix")).unwrap();
+    std::fs::write(app.join(".runix/pipeline.yml"), workflow).unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "pipeline"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "user.name=RUNIX", "-c", "user.email=runix@localhost"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    app
+}
+
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -294,7 +464,10 @@ fn an_installed_agent_registers_with_its_server() {
 
     // Uninstalled: nothing left of it.
     let (ok, said) = runix(&home, None, &["agent", "uninstall"]);
-    assert!(ok, "{said}");
+    assert!(
+        ok && said.contains("its working folder is kept, with its identity"),
+        "{said}"
+    );
     let left: Vec<PathBuf> = [
         home.join(".config/systemd/user/runix-agent.service"),
         home.join(".config/runix/agent.env"),
@@ -308,6 +481,458 @@ fn an_installed_agent_registers_with_its_server() {
     assert!(ok && said.contains("no agent is installed here"), "{said}");
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A machine registered once is installed without any token: none is written for its
+/// service, whose folder lasts, and it is the agent it was, with its name and as many jobs
+/// at once.
+#[test]
+fn a_registered_machine_is_installed_without_a_token() {
+    let data = folder("kept-data");
+    let (_server, address) = server(&data, None);
+    let machine = Machine::new("kept-home", &address);
+
+    // Not registered, no token: said.
+    let (ok, said) = machine.runix(None, &["agent", "install"]);
+    assert!(!ok && said.contains("RUNIX_TOKEN"), "{said}");
+
+    let said = machine.passes(
+        Some(TOKEN),
+        &["agent", "register", "--name", "box", "--capacity", "2"],
+    );
+    let before = machine.home.join("tmp/runix-agent");
+    assert!(before.join("agent.json").exists(), "{said}");
+    // The very command it says: as many jobs at once as it registered with.
+    let line = said
+        .lines()
+        .find_map(|l| l.trim().strip_suffix(" needs no token now"))
+        .unwrap_or_else(|| panic!("{said}"));
+    let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+    assert_eq!(words[..2], ["agent", "run"], "{line}");
+    let mut agent = Command::new(env!("CARGO_BIN_EXE_runix"));
+    let agent = Child(
+        agent
+            .args(&words)
+            .env("HOME", &machine.home)
+            .env("PATH", machine.path())
+            .env_remove("RUNIX_TOKEN")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // Each waits for the other: they pass only when both run at once.
+    let meeting = machine.home.join("meeting");
+    std::fs::create_dir_all(&meeting).unwrap();
+    let meets = |me: &str, other: &str| {
+        format!(
+            "  {me}:\n    runner: {}\n    timeout: 2m\n    steps:\n      - run: touch '{at}/{me}'; until [ -e '{at}/{other}' ]; do sleep 0.1; done\n",
+            std::env::consts::OS,
+            at = meeting.display()
+        )
+    };
+    let app = repository(
+        &machine.home,
+        &format!("jobs:\n{}{}", meets("one", "two"), meets("two", "one")),
+    );
+    let out = machine
+        .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    // Another agent on its folder: refused, told what to do; the first goes on.
+    let (ok, said) = machine.runix(None, &["agent", "run", "--work", before.to_str().unwrap()]);
+    assert!(
+        !ok && said.contains("another agent runs in") && said.contains("--work"),
+        "{said}"
+    );
+    let (ok, said) = machine.runix(None, &["agent", "install"]);
+    assert!(!ok && said.contains("another agent runs in"), "{said}");
+    assert!(before.join("agent.json").exists());
+    drop(agent);
+
+    let said = machine.passes(None, &["agent", "install"]);
+    assert!(said.contains("as agent-1: no token is kept"), "{said}");
+    let work = if cfg!(target_os = "macos") {
+        machine.home.join(".runix/agent")
+    } else {
+        machine.home.join(".local/state/runix/agent")
+    };
+    assert_eq!(mode(&work), 0o700);
+    assert!(work.join("agent.json").exists());
+    assert_eq!(mode(&work.join("agent.json")), 0o600);
+    // Moved: not two folders with one secret.
+    assert!(!before.join("agent.json").exists());
+    let (args, env) = service(&machine.home, "agent");
+    assert_eq!(
+        args[1..],
+        [
+            "agent",
+            "run",
+            "--server",
+            &address,
+            "--capacity",
+            "2",
+            "--name",
+            "box",
+            "--work",
+            work.to_str().unwrap()
+        ]
+    );
+    assert!(!env.iter().any(|(k, _)| k == "RUNIX_TOKEN"), "{env:?}");
+    let _agent = Child(machine.service().spawn().unwrap());
+    let app = repository(
+        &machine.home,
+        &format!(
+            "jobs:\n  hello:\n    runner: {}\n    steps:\n      - run: echo hello from the service\n",
+            std::env::consts::OS
+        ),
+    );
+    let out = machine
+        .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let listed = agents(&address, |all| all.iter().all(|a| a["online"] == true));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["id"], "agent-1");
+    assert_eq!(listed[0]["name"], "box");
+
+    // Told more of itself, without what registers it: its server does not learn it, and it
+    // is said, as it would take the jobs of anyone. The same as it has: nothing to say.
+    let said = machine.passes(
+        None,
+        &[
+            "agent",
+            "install",
+            "--projects",
+            "acme/app",
+            "--capacity",
+            "4",
+        ],
+    );
+    assert!(
+        said.contains("--projects, --capacity: its server knows of it what it registered with"),
+        "{said}"
+    );
+    let said = machine.passes(
+        None,
+        &["agent", "install", "--name", "box", "--capacity", "2"],
+    );
+    assert!(!said.contains("its server knows of it"), "{said}");
+    // One that runs already takes what is installed now once it starts again, not before.
+    assert!(
+        cfg!(target_os = "macos") || said.contains("systemctl --user restart runix-agent.service"),
+        "{said}"
+    );
+    // Registered by a version that kept neither its name nor its capacity: said, not
+    // guessed in silence.
+    let file = work.join("agent.json");
+    let whole = std::fs::read_to_string(&file).unwrap();
+    let mut older: serde_json::Value = serde_json::from_str(&whole).unwrap();
+    for key in ["name", "capacity"] {
+        older.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    std::fs::write(&file, older.to_string()).unwrap();
+    let said = machine.passes(None, &["agent", "install"]);
+    assert!(
+        said.contains("--name, --capacity: not kept by the runix that registered it")
+            && said.contains("runix agent list says of agent-1"),
+        "{said}"
+    );
+    let said = machine.passes(
+        None,
+        &["agent", "install", "--name", "box", "--capacity", "2"],
+    );
+    assert!(!said.contains("not kept by"), "{said}");
+    std::fs::write(&file, whole).unwrap();
+    // A folder of the state of its user said from nowhere is not taken for one.
+    let out = machine
+        .command(None, &["agent", "install"])
+        .env("XDG_STATE_HOME", "state")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(machine.service().get_args().any(|a| a == work.as_os_str()));
+
+    // Installed with a folder said from here: written as it is found from anywhere.
+    machine.passes(
+        Some(TOKEN),
+        &["agent", "install", "--work", "elsewhere", "--name", "other"],
+    );
+    let (args, _) = service(&machine.home, "agent");
+    let at = args.iter().position(|a| a == "--work").unwrap() + 1;
+    assert!(Path::new(&args[at]).is_absolute(), "{args:?}");
+    assert!(args[at].ends_with("/elsewhere"), "{args:?}");
+    drop(_agent);
+    let _ = std::fs::remove_dir_all(&machine.home);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// A machine enrolled with the code of an invitation: the code registers it, once, and
+/// neither it nor any token is kept with its service.
+#[test]
+fn a_machine_is_enrolled_with_a_code_that_serves_once() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let data = folder("code-data");
+    let (_server, address) = server(&data, Some(&postgres.url));
+    let machine = Machine::new("code-home", &address);
+    let made = machine
+        .command(
+            Some(TOKEN),
+            &["invite", "create", "--role", "runner", "--expires", "1h"],
+        )
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let code = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+    assert!(code.starts_with("rnxi_"), "{code}");
+    for path in ["/api/v1/pipelines", "/api/v1/agents"] {
+        assert_eq!(asked(&address, path, &code).0, 401, "{path}");
+    }
+
+    let said = machine.passes(
+        Some(&code),
+        &["agent", "install", "--name", "mac-mini", "--capacity", "2"],
+    );
+    assert!(
+        said.contains("mac-mini registered with") && said.contains("no token is kept"),
+        "{said}"
+    );
+    let (args, env) = service(&machine.home, "agent");
+    assert!(!env.iter().any(|(k, _)| k == "RUNIX_TOKEN"), "{env:?}");
+    // Nowhere in its home, nor in what its service is given.
+    let kept = Command::new("grep")
+        .args(["-r", "-l", "rnxi_"])
+        .arg(&machine.home)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&kept.stdout), "", "{args:?}");
+
+    // The command of its service, with what its files say alone.
+    let running = Child(machine.service().spawn().unwrap());
+    let app = repository(
+        &machine.home,
+        &format!(
+            "jobs:\n  hello:\n    runner: {}\n    steps:\n      - run: echo enrolled\n",
+            std::env::consts::OS
+        ),
+    );
+    let out = machine
+        .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let listed = agents(&address, |all| all.iter().all(|a| a["online"] == true));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(
+        (&listed[0]["id"], &listed[0]["name"], &listed[0]["capacity"]),
+        (
+            &serde_json::json!("agent-1"),
+            &serde_json::json!("mac-mini"),
+            &serde_json::json!(2)
+        )
+    );
+    drop(running);
+
+    // The same code on another machine: refused, and nothing is installed there.
+    let other = Machine::new("code-other", &address);
+    let (ok, said) = other.runix(Some(&code), &["agent", "install"]);
+    assert!(
+        !ok && said.contains("a code registers one machine, once"),
+        "{said}"
+    );
+    assert!(!other.home.join(".config/systemd").exists());
+    // On the one it registered: it is that agent still, installed again.
+    let said = machine.passes(Some(&code), &["agent", "install"]);
+    assert!(
+        said.contains("registered already as agent-1") && said.contains("no token is kept"),
+        "{said}"
+    );
+    assert!(machine.service().get_args().any(|a| a == "mac-mini"));
+    // An agent run by hand with it is the agent it registered, too.
+    let work = service(&machine.home, "agent").0;
+    let work = &work[work.iter().position(|a| a == "--work").unwrap() + 1];
+    let running = Child(
+        machine
+            .command(Some(&code), &["agent", "run", "--work", work])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let out = machine
+        .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    drop(running);
+    assert_eq!(agents(&address, |_| true).len(), 1);
+    let list = machine.passes(Some(TOKEN), &["invite", "list"]);
+    assert!(list.contains("taken by agent-1"), "{list}");
+    for made in [&machine.home, &other.home, &data] {
+        let _ = std::fs::remove_dir_all(made);
+    }
+}
+
+/// Whatever changes on a machine whose service holds a token, it is one agent for good:
+/// paused, it stays paused; revoked, it stays out. Kept over a restart of the server, and
+/// in the audit trail.
+#[test]
+fn a_machine_that_changes_stays_the_agent_it_was_paused_or_revoked() {
+    let postgres = match runix_db::scratch::Postgres::start() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("skipped: no PostgreSQL in Docker here ({e})");
+            return;
+        }
+    };
+    let data = folder("same-data");
+    let (first, address) = server(&data, Some(&postgres.url));
+    let mut machine = Machine::new("same-home", &address);
+    let created = machine.passes(
+        Some(TOKEN),
+        &[
+            "token",
+            "create",
+            "build-machines",
+            "--role",
+            "runner-admin",
+        ],
+    );
+    let token = created
+        .split_whitespace()
+        .find(|w| w.starts_with("rnx_"))
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    machine.tool("node", "v20.0.0");
+    machine.passes(
+        Some(&token),
+        &["agent", "install", "--name", "mac-mini", "--capacity", "1"],
+    );
+    let running = Child(machine.service().spawn().unwrap());
+    let online = |all: &[serde_json::Value]| all.iter().any(|a| a["online"] == true);
+    agents(&address, online);
+    machine.passes(Some(TOKEN), &["agent", "pause", "mac-mini"]);
+    drop(running);
+
+    // Another version of a tool: registered again, the same agent, still paused.
+    machine.tool("node", "v22.1.0");
+    let kept = || {
+        let work = service(&machine.home, "agent").0;
+        let at = work.iter().position(|a| a == "--work").unwrap() + 1;
+        std::fs::read_to_string(Path::new(&work[at]).join("agent.json")).unwrap()
+    };
+    let was = kept();
+    let running = Child(machine.service().spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while kept() == was {
+        assert!(Instant::now() < deadline, "it never registered again");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let list = machine.passes(Some(TOKEN), &["agent", "list"]);
+    assert_eq!(list.lines().count(), 1, "{list}");
+    assert!(
+        list.starts_with("agent-1 mac-mini ·") && list.contains("online, paused"),
+        "{list}"
+    );
+    drop(running);
+    drop(first);
+
+    // The server started again, on another port: the service told of it, and renamed.
+    let (_second, address) = server(&data, Some(&postgres.url));
+    machine.server = address.clone();
+    let list = machine.passes(Some(TOKEN), &["agent", "list"]);
+    assert_eq!(list.lines().count(), 1, "{list}");
+    assert!(
+        list.starts_with("agent-1 mac-mini ·") && list.contains("paused"),
+        "{list}"
+    );
+
+    // Its identity is of the server at its address: told where it is now, as after a move.
+    let (args, _) = service(&machine.home, "agent");
+    let work = args[args.iter().position(|a| a == "--work").unwrap() + 1].clone();
+    let file = Path::new(&work).join("agent.json");
+    let mut identity: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    identity["server"] = address.clone().into();
+    std::fs::write(&file, identity.to_string()).unwrap();
+    machine.passes(Some(&token), &["agent", "install", "--name", "studio"]);
+    let running = Child(machine.service().spawn().unwrap());
+    let listed = agents(&address, |all| all.iter().any(|a| a["name"] == "studio"));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["id"], "agent-1");
+    assert_eq!(listed[0]["paused"], true);
+    drop(running);
+
+    // Revoked: whatever changes, its token does not let it back in.
+    machine.passes(Some(TOKEN), &["agent", "revoke", "studio", "--yes"]);
+    machine.tool("node", "v24.0.0");
+    let mut command = machine.service();
+    let out = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        said.contains("the agent studio is revoked: remove agent.json") && said.contains(&work),
+        "{said}"
+    );
+    assert_eq!(agents(&address, |_| true).len(), 0);
+
+    let (code, trail) = asked(&address, "/api/v1/audit?limit=200", TOKEN);
+    assert_eq!(code, 200, "{trail}");
+    let done: Vec<String> = trail
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                e["action"].as_str().unwrap_or_default(),
+                e["object"].as_str().unwrap_or("-"),
+                e["actor"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .split(':')
+                    .next()
+                    .unwrap()
+            )
+        })
+        .filter(|e| e.starts_with("agent."))
+        .collect();
+    for wanted in [
+        "agent.register agent agent-1 mac-mini token",
+        "agent.pause agent mac-mini token",
+        "agent.register agent agent-1 studio token",
+        "agent.revoke agent studio token",
+    ] {
+        assert!(done.iter().any(|e| e == wanted), "{wanted}: {done:#?}");
+    }
+    assert!(
+        trail
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| { e["action"] == "agent.register" && e["actor"] == "token:build-machines" }),
+        "{trail}"
+    );
+    let _ = std::fs::remove_dir_all(&machine.home);
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 #[test]
@@ -626,8 +1251,10 @@ fn an_installed_agent_is_started_and_stopped_by_its_manager() {
         command
             .args(args)
             .env("HOME", &home)
+            .env("TMPDIR", &home)
             .env("PATH", &path)
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("RUNIX_TOKEN")
             .env("NO_COLOR", "1");
         if let Some(t) = token {
@@ -692,4 +1319,454 @@ fn an_installed_agent_is_started_and_stopped_by_its_manager() {
     let (ok, said) = runix(None, &["agent", "uninstall"]);
     assert!(ok, "{said}");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// On a real Mac, with the real launchd: installed and started, the agent is online as
+/// what this Mac is, runs a job (held awake meanwhile), stops, starts again as the same
+/// agent, and leaves nothing once uninstalled.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_runs_its_agent_as_a_service_of_launchd() {
+    let run = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        )
+    };
+    let service = format!("gui/{}/org.runix.agent", run("id", &["-u"]).1);
+    let loaded = || run("launchctl", &["print", &service]).0;
+    if loaded() {
+        eprintln!("skipped: this Mac has an agent installed already, left alone");
+        return;
+    }
+    let data = folder("launchd-data");
+    let (_server, address) = server(&data, None);
+    let machine = Machine::new("launchd-home", &address);
+    // There in the home of any user of a Mac.
+    std::fs::create_dir_all(machine.home.join("Library/Logs")).unwrap();
+    let without_server = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_runix"))
+            .args(args)
+            .env("HOME", &machine.home)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    /// Not left on this Mac, whatever fails.
+    struct Installed(String);
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let _ = Command::new("launchctl")
+                .args(["bootout", &self.0])
+                .output();
+        }
+    }
+    let _installed = Installed(service.clone());
+
+    machine.passes(
+        Some(TOKEN),
+        &["agent", "install", "--name", "my-mac", "--start"],
+    );
+    let online = |all: &[serde_json::Value]| all.iter().any(|a| a["online"] == true);
+    let listed = agents(&address, online);
+    let architecture = run("uname", &["-m"]).1;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["name"], "my-mac");
+    assert_eq!(listed[0]["platform"], "macos");
+    assert_eq!(listed[0]["architecture"], architecture.as_str());
+
+    let app = repository(
+        &machine.home,
+        // Held awake once it has the job: at once, but not before its first step for sure.
+        "jobs:\n  hello:\n    runner: macos\n    timeout: 2m\n    steps:\n      - run: uname -s\n      - run: until ps -axo args= | grep '[c]affeinate -i -w'; do sleep 0.2; done\n",
+    );
+    let submit = || {
+        let out = machine
+            .command(Some(TOKEN), &["pipeline", "submit", "--wait"])
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    submit();
+    let log = machine.passes(Some(TOKEN), &["pipeline", "logs", "1"]);
+    assert!(log.contains("Darwin"), "{log}");
+
+    let until = |what: &str, wanted: bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while loaded() != wanted {
+            assert!(Instant::now() < deadline, "never {what}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    without_server(&["agent", "stop"]);
+    until("stopped", false);
+    without_server(&["agent", "start"]);
+    until("started", true);
+    submit();
+    let listed = agents(&address, online);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["id"], "agent-1");
+
+    without_server(&["agent", "uninstall"]);
+    until("uninstalled", false);
+    let left: Vec<_> = std::fs::read_dir(machine.home.join("Library/LaunchAgents"))
+        .unwrap()
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&machine.home);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// The name of the server behind a firewall: it resolves nowhere, only its proxy knows it.
+const BEHIND: &str = "ci.runix.invalid";
+
+/// The proxy of a firewall, on this machine: it speaks CONNECT and SOCKS 5, reaches `to`
+/// under the name [`BEHIND`] and nothing else, and says what it was asked for.
+fn firewall(to: &str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (to, said) = (to.to_owned(), asked.clone());
+    let one = move |mut near: TcpStream| -> std::io::Result<()> {
+        let mut first = [0; 1];
+        near.read_exact(&mut first)?;
+        let (target, accepted): (String, &[u8]) = if first == [5] {
+            // SOCKS 5: how to sign in (nobody asked to), then a host by its name.
+            let mut byte = [0; 1];
+            near.read_exact(&mut byte)?;
+            near.read_exact(&mut vec![0; byte[0] as usize])?;
+            near.write_all(&[5, 0])?;
+            let mut request = [0; 5];
+            near.read_exact(&mut request)?;
+            // By an address, it was resolved before the proxy: never here.
+            assert_eq!(request[..4], [5, 1, 0, 3], "not a host by its name");
+            let mut name = vec![0; request[4] as usize + 2];
+            near.read_exact(&mut name)?;
+            let at = name.split_off(request[4] as usize);
+            let port = u16::from_be_bytes([at[0], at[1]]);
+            (
+                format!("socks {}:{port}", String::from_utf8_lossy(&name)),
+                &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            )
+        } else {
+            let mut head = first.to_vec();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0; 1];
+                near.read_exact(&mut byte)?;
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let mut words = head.split_whitespace();
+            (
+                format!(
+                    "{} {}",
+                    words.next().unwrap_or_default(),
+                    words.next().unwrap_or_default()
+                ),
+                b"HTTP/1.1 200 Connected\r\n\r\n",
+            )
+        };
+        said.lock().unwrap().push(target.clone());
+        let wanted = format!("{BEHIND}:443");
+        if !["CONNECT", "socks"]
+            .iter()
+            .any(|how| target == format!("{how} {wanted}"))
+        {
+            return Ok(());
+        }
+        let far = TcpStream::connect(&to)?;
+        near.write_all(accepted)?;
+        for (mut from, mut into) in [
+            (near.try_clone()?, far.try_clone()?),
+            (far.try_clone()?, near.try_clone()?),
+        ] {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut into);
+                let _ = into.shutdown(Shutdown::Write);
+            });
+        }
+        Ok(())
+    };
+    let one = Arc::new(one);
+    std::thread::spawn(move || {
+        for near in listener.incoming().flatten() {
+            let one = one.clone();
+            std::thread::spawn(move || one(near));
+        }
+    });
+    (port, asked)
+}
+
+/// An authority, and the certificates it signs, as files of `dir`: for the server, and for
+/// an agent.
+fn certificates(dir: &Path) {
+    let write = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
+    let authority = rcgen::KeyPair::generate().unwrap();
+    let mut root = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    root.distinguished_name
+        .push(rcgen::DnType::CommonName, "RUNIX firewall authority");
+    write("ca.pem", root.self_signed(&authority).unwrap().pem());
+    let issuer = rcgen::Issuer::from_params(&root, &authority);
+    for (file, names, usage) in [
+        (
+            "server",
+            vec!["127.0.0.1".to_owned(), BEHIND.to_owned()],
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        ),
+        (
+            "agent",
+            Vec::new(),
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ),
+    ] {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, file);
+        params.extended_key_usages = vec![usage];
+        let signed = params.signed_by(&key, &issuer).unwrap();
+        write(&format!("{file}.pem"), signed.pem());
+        write(&format!("{file}.key"), key.serialize_pem());
+    }
+}
+
+/// The TCP ports the process `pid` listens on.
+#[cfg(target_os = "linux")]
+fn listening(pid: u32) -> Vec<String> {
+    let open = format!("/proc/{pid}/fd");
+    // An agent closes itself to the other programs of its user: only root reads what it
+    // has open.
+    let open: Vec<String> = match std::fs::read_dir(&open) {
+        Ok(all) => all
+            .flatten()
+            .filter_map(|fd| {
+                std::fs::read_link(fd.path())
+                    .ok()?
+                    .to_str()
+                    .map(str::to_owned)
+            })
+            .collect(),
+        Err(e) => {
+            let out = Command::new("sudo")
+                .args(["-n", "find", &open, "-type", "l", "-printf", "%l\\n"])
+                .output()
+                .unwrap_or_else(|sudo| panic!("{open}: {e}; sudo: {sudo}"));
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{open}: {e}; {said}");
+            let links = String::from_utf8_lossy(&out.stdout);
+            links.lines().map(str::to_owned).collect()
+        }
+    };
+    assert!(!open.is_empty(), "nothing open in {pid}");
+    let mine: Vec<&str> = open
+        .iter()
+        .filter_map(|to| to.strip_prefix("socket:[")?.strip_suffix(']'))
+        .collect();
+    // It is in the network of this test.
+    ["/proc/self/net/tcp", "/proc/self/net/tcp6"]
+        .iter()
+        .flat_map(|table| {
+            std::fs::read_to_string(table)
+                .unwrap_or_default()
+                .lines()
+                .skip(1)
+                .map(|l| l.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+                // In LISTEN, and its own.
+                .filter(|l| l.len() > 9 && l[3] == "0A" && mine.contains(&&*l[9]))
+                .map(|l| l[1].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Behind a firewall that lets machines out by a proxy only, to a server that asks for
+/// the certificates of its agents: installed from a shell that knows the way, the service
+/// knows it too, by nothing but its own files, and nothing listens on the machine.
+#[test]
+fn an_agent_behind_a_firewall_reaches_its_server_by_the_proxy_alone() {
+    // As the command finds it from there (the temporary folder of a Mac is a link).
+    let data = folder("firewall-data").canonicalize().unwrap();
+    certificates(&data);
+    let mut server = Command::new(env!("CARGO_BIN_EXE_runix"));
+    let mut server = Child(
+        server
+            .args(["server", "--listen", "127.0.0.1:0"])
+            .args(["--tls-cert", "server.pem", "--tls-key", "server.key"])
+            .args(["--agent-ca", "ca.pem", "--data", "kept"])
+            .current_dir(&data)
+            .env("NO_COLOR", "1")
+            .env("RUNIX_TOKEN", TOKEN)
+            .env_remove("RUNIX_DATABASE_URL")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    let mut first = String::new();
+    output.read_line(&mut first).unwrap();
+    std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+    let address = first
+        .split_whitespace()
+        .find(|w| w.starts_with("https://"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    let (port, asked) = firewall(address.trim_start_matches("https://"));
+
+    let ways = [
+        ("HTTPS_PROXY", format!("http://127.0.0.1:{port}"), "CONNECT"),
+        ("ALL_PROXY", format!("socks5h://127.0.0.1:{port}"), "socks"),
+    ];
+    for (i, (variable, proxy, how)) in ways.into_iter().enumerate() {
+        let mut machine = Machine::new(&format!("firewall-{i}"), &format!("https://{BEHIND}"));
+        // Not the proxies nor the authorities of who runs the tests.
+        let ours = |command: &mut Command| {
+            for name in [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "all_proxy",
+                "no_proxy",
+            ]
+            .iter()
+            .chain(runix_sandbox::AUTHORITIES)
+            {
+                command.env_remove(name);
+            }
+            command.current_dir(&data).env("RUNIX_TLS_CA", "ca.pem");
+        };
+        // A code: it registers as it is installed, by the proxy already.
+        let mut invite = Command::new(env!("CARGO_BIN_EXE_runix"));
+        ours(&mut invite);
+        let made = invite
+            .args(["invite", "create", "--role", "runner", "--server", &address])
+            .env("HOME", &machine.home)
+            .env("RUNIX_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let code = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+        let name = format!("inside-{i}");
+        let mut install = machine.command(Some(&code), &["agent", "install", "--name", &name]);
+        ours(&mut install);
+        let out = install
+            .env(variable, &proxy)
+            .env("RUNIX_TLS_CERT", "agent.pem")
+            .env("RUNIX_TLS_KEY", "agent.key")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        // Its names, never what they hold: the address of a proxy may have a password.
+        assert!(
+            said.contains(&format!(
+                "{variable}, RUNIX_TLS_CA, RUNIX_TLS_CERT, RUNIX_TLS_KEY in "
+            )) && !said.contains(&proxy),
+            "{said}"
+        );
+        let (_, env) = service(&machine.home, "agent");
+        for (kept, value) in [
+            (variable, proxy.clone()),
+            ("RUNIX_TLS_CA", data.join("ca.pem").display().to_string()),
+            (
+                "RUNIX_TLS_KEY",
+                data.join("agent.key").display().to_string(),
+            ),
+        ] {
+            assert!(
+                env.iter().any(|(k, v)| k == kept && *v == value),
+                "{kept}={value}: {env:?}"
+            );
+        }
+
+        let running = Child(machine.service().spawn().unwrap());
+        let app = repository(
+            &machine.home,
+            &format!(
+                "jobs:\n  build:\n    runner: {}\n    steps:\n      - run: echo made by {name} > made.txt\n      - artifact: {{ upload: made.txt, name: made }}\n",
+                std::env::consts::OS
+            ),
+        );
+        // From outside of the firewall.
+        machine.server = address.clone();
+        let outside = |args: &[&str], dir: &Path| {
+            let mut command = machine.command(Some(TOKEN), args);
+            ours(&mut command);
+            let out = command
+                .env("RUNIX_TLS_CA", data.join("ca.pem"))
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        outside(&["pipeline", "submit", "--wait"], &app);
+        #[cfg(target_os = "linux")]
+        {
+            // The server does, which shows that it would be seen.
+            assert_eq!(listening(server.0.id()).len(), 1);
+            assert_eq!(listening(running.0.id()), Vec::<String>::new());
+        }
+        let pipeline = (i + 1).to_string();
+        let got = machine.home.join("got");
+        std::fs::create_dir_all(&got).unwrap();
+        outside(
+            &[
+                "artifacts",
+                "download",
+                "--pipeline",
+                &pipeline,
+                "--job",
+                "build",
+            ],
+            &got,
+        );
+        let made = std::fs::read_dir(got.join("made")).unwrap().next();
+        let made = std::fs::read_to_string(made.unwrap().unwrap().path()).unwrap();
+        assert_eq!(made, format!("made by {name}\n"));
+        drop(running);
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        assert!(!asked.is_empty());
+        assert!(
+            asked.iter().all(|a| *a == format!("{how} {BEHIND}:443")),
+            "{asked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&machine.home);
+    }
+
+    // A wrong file is said as it is installed, not in the log of its service.
+    let machine = Machine::new("firewall-wrong", &format!("https://{BEHIND}"));
+    let out = machine
+        .command(Some(TOKEN), &["agent", "install"])
+        .env("RUNIX_TLS_CA", "nowhere.pem")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && said.contains("RUNIX_TLS_CA nowhere.pem"),
+        "{said}"
+    );
+    // Without TLS, elsewhere than on this machine: installed, and told what it means.
+    let machine = Machine::new("firewall-clear", "http://ci.runix.invalid:7878");
+    let said = machine.passes(Some(TOKEN), &["agent", "install"]);
+    assert!(
+        said.contains("http://ci.runix.invalid:7878: not encrypted"),
+        "{said}"
+    );
+    for name in ["firewall-wrong", "firewall-clear", "firewall-data"] {
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("runix-install-{name}-{}", std::process::id())),
+        );
+    }
 }

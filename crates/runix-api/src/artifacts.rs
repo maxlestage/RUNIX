@@ -13,6 +13,7 @@ use runix_artifacts::{PutError, StoredArtifact};
 use runix_executor::Stream;
 use runix_runner::protocol::{Line, StoredFile};
 
+use crate::keys::Judged;
 use crate::{Shared, refuse};
 
 /// `POST /api/v1/agents/blobs/missing`: of the SHA-256 given, those not kept yet.
@@ -298,19 +299,15 @@ pub(crate) fn unsigned(
     let Some(signature) = &artifact.signature else {
         return Some(format!("artifact {} of {job} is not signed", artifact.name));
     };
-    let key = match &server.signing {
-        Ok(key) => key.public(),
-        Err(e) => return Some(format!("its signature cannot be checked: {e}")),
-    };
     let statement = artifact.statement(&source.repository, &source.revision, pipeline, job);
-    runix_secrets::verify(&key, &statement, signature)
-        .err()
-        .map(|e| {
-            format!(
-                "the signature of artifact {} of {job} does not hold ({e})",
-                artifact.name
-            )
-        })
+    match server.trust.judge(&statement, signature, None) {
+        Judged::Holds => None,
+        Judged::Unchecked(e) => Some(format!("its signature cannot be checked: {e}")),
+        Judged::Broken(e) | Judged::Unknown(e) => Some(format!(
+            "the signature of artifact {} of {job} does not hold ({e})",
+            artifact.name
+        )),
+    }
 }
 
 /// A file of an artifact of a job, checked, as a download.
@@ -583,6 +580,7 @@ pub(crate) async fn archive(
                         file.sha256.clone(),
                         file.size,
                         file.hashes.clone(),
+                        file.executable == Some(true),
                     ));
                 }
             }
@@ -602,13 +600,14 @@ pub(crate) async fn archive(
         listed
             .into_iter()
             .map(
-                |(name, sha256, size, hashes)| match store.checked(&sha256) {
+                |(name, sha256, size, hashes, executable)| match store.checked(&sha256) {
                     Ok(local) => Ok(runix_artifacts::bundle::Member {
                         name,
                         local,
                         sha256,
                         size,
                         hashes,
+                        executable,
                     }),
                     Err(e) => Err(format!("{name}: {e}")),
                 },

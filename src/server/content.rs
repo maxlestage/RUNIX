@@ -1716,9 +1716,9 @@ pub const GROUPS: [Group; 6] = [
                         "Notarización, con la configuración de Apple necesaria",
                     ),
                     L(
-                        "Pools mac-native, mac-ios, mac-release",
-                        "Pools mac-native, mac-ios, mac-release",
-                        "Pools mac-native, mac-ios, mac-release",
+                        "Pools mac-native, mac-ios",
+                        "Pools mac-native, mac-ios",
+                        "Pools mac-native, mac-ios",
                     ),
                     L(
                         "Immediate stop and quarantine",

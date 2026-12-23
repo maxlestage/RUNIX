@@ -144,6 +144,7 @@ fn signing_in_then_following_a_pipeline_down_to_its_log() {
             capacity: 1,
             organisations: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let submitted = browser()
@@ -235,6 +236,7 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     // Its machine: 4 GB, 1 GB of it still free.
@@ -282,6 +284,8 @@ fn the_home_page_gives_an_overview_of_pipelines_machines_and_alerts() {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
     };
     // One passes, one fails, one waits for a Mac no one has.
     submit("linux");
@@ -348,6 +352,7 @@ fn the_pipeline_page_draws_its_jobs_as_a_graph() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let workflow = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n  lint:\n    runner: linux\n    allow_failure: true\n    steps:\n      - run: lint\n  test:\n    runner: linux\n    needs: [build]\n    steps:\n      - run: make test\n  a-deployment-with-a-very-long-name:\n    runner: linux\n    needs: [test, lint]\n    steps:\n      - run: deploy\n";
@@ -432,6 +437,7 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -483,6 +489,8 @@ fn the_log_of_a_job_is_searched_filtered_paged_coloured_and_downloaded() {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();
@@ -645,6 +653,7 @@ fn a_failed_job_runs_again_from_its_page() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -675,6 +684,8 @@ fn a_failed_job_runs_again_from_its_page() {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
     };
     let first = agent.next().unwrap().unwrap();
     // While it runs, nothing to run again.
@@ -733,6 +744,7 @@ fn the_page_of_a_job_shows_its_history() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let submit = |workflow: &str, branch: &str| {
@@ -784,6 +796,8 @@ fn the_page_of_a_job_shows_its_history() {
                     cache: None,
                     usage: None,
                     toolchains: Vec::new(),
+                    images: Vec::new(),
+                    clean: false,
                 },
             )
             .unwrap();
@@ -907,6 +921,7 @@ fn the_page_of_a_job_shows_what_it_consumed() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -948,6 +963,8 @@ fn the_page_of_a_job_shows_what_it_consumed() {
                     disk: Some(3 << 20),
                 }),
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();
@@ -998,6 +1015,7 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1061,6 +1079,8 @@ fn the_page_of_a_job_that_failed_diagnoses_it() {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();
@@ -1118,6 +1138,7 @@ fn each_line_of_a_log_says_when_it_was_written() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1215,6 +1236,7 @@ fn the_lines_of_a_log_have_a_level_to_show_or_keep() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1347,6 +1369,7 @@ fn a_structured_log_is_read_and_given_as_structured_data() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1486,6 +1509,7 @@ fn an_agent_has_a_page_with_its_log() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     agent
@@ -1515,6 +1539,30 @@ fn an_agent_has_a_page_with_its_log() {
         "{html}"
     );
     assert!(html.contains("error: cannot reach &lt;the cache&gt;</span>"));
+    // Paused from there, then resumed; what it says follows.
+    let post = |path: &str| {
+        browser()
+            .post(format!("{server}{path}"))
+            .header("Cookie", &session)
+            .send_empty()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    for (action, label, said) in [
+        ("pause", "Resume", "paused: it takes no new job"),
+        ("resume", "Pause", "resumed: it takes jobs again"),
+    ] {
+        assert_eq!(post(&format!("/agents/agent-1/{action}")), 303);
+        let (_, html, _) = get(&format!("{server}/agents/agent-1"), Some(&session));
+        assert!(
+            html.contains(&format!("<button>{label}</button>")),
+            "{html}"
+        );
+        assert!(html.contains(said), "{html}");
+        assert_eq!(html.contains(">paused</span>"), action == "pause", "{html}");
+    }
+    assert_eq!(post("/agents/nobody/pause"), 404);
     // By its name too; an agent it does not know.
     assert_eq!(get(&format!("{server}/agents/box"), Some(&session)).0, 200);
     assert_eq!(
@@ -1583,6 +1631,7 @@ fn the_log_of_a_pipeline_is_the_lines_of_its_jobs_as_they_were_written() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -1723,6 +1772,7 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let submit = |runner: &str| {
@@ -1762,6 +1812,8 @@ fn the_analytics_draw_the_pipelines_day_by_day() {
             disk: Some(2 * 1024 * 1024),
         }),
         toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
     };
     // One passes, its result reused; one fails, run because its steps changed; one waits
     // for a Mac no one has.
@@ -2090,6 +2142,7 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile(),
+            secret: None,
         })
         .unwrap();
     let response = browser()
@@ -2127,6 +2180,8 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             },
         )
         .unwrap();
@@ -2197,4 +2252,182 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
     let (code, none, _) = get(&format!("{server}/notifications"), Some(&other));
     assert_eq!(code, 200);
     assert!(none.contains("Nothing noticed yet"), "{none}");
+}
+
+#[test]
+fn an_admin_manages_an_organisation_on_its_page_and_nobody_else() {
+    let server = start("organisations");
+    let api = |method: &str, path: &str, token: &str, body: Option<serde_json::Value>| {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {token}"));
+        let mut answer = match body {
+            Some(body) => browser().run(
+                request
+                    .header("Content-Type", "application/json")
+                    .body(body.to_string())
+                    .unwrap(),
+            ),
+            None => browser().run(request.body(String::new()).unwrap()),
+        }
+        .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let token = |body: serde_json::Value| -> String {
+        let (code, made) = api("POST", protocol::TOKENS, TOKEN, Some(body));
+        assert_eq!(code, 201, "{made}");
+        let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+        made["token"].as_str().unwrap().to_owned()
+    };
+    let session = |token: &str| -> String {
+        let (code, cookie) = sign_in(&server, token);
+        assert_eq!(code, 303);
+        cookie.unwrap().split(';').next().unwrap().to_owned()
+    };
+    let post = |path: &str, session: &str, form: &[(&str, &str)]| {
+        let mut answer = browser()
+            .post(format!("{server}{path}"))
+            .header("Cookie", session)
+            .send_form(form.iter().copied())
+            .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let submitted = Submit {
+        workflow: "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n".into(),
+        source: Source {
+            repository: "https://example.org/acme/app.git".into(),
+            revision: "abc123".into(),
+        },
+        branch: None,
+        tag: None,
+        event: None,
+        approve: Vec::new(),
+    };
+    let body = serde_json::to_value(&submitted).unwrap();
+    assert_eq!(api("POST", protocol::PIPELINES, TOKEN, Some(body)).0, 200);
+
+    let owner = session(TOKEN);
+    let (_, home, _) = get(&format!("{server}/"), Some(&owner));
+    assert!(home.contains("href=\"/organisations\""));
+    let (code, html, _) = get(&format!("{server}/organisations"), Some(&owner));
+    assert_eq!(code, 200);
+    assert!(
+        html.contains("href=\"/organisations/acme\"") && html.contains("0 jobs running"),
+        "{html}"
+    );
+
+    // Its quota, changed, then none.
+    let page = || get(&format!("{server}/organisations/acme"), Some(&owner)).1;
+    assert_eq!(
+        post("/organisations/acme/quota", &owner, &[("jobs", "3")]).0,
+        303
+    );
+    assert!(page().contains("0 of 3 jobs running"), "{}", page());
+    let (code, html) = post("/organisations/acme/quota", &owner, &[("jobs", "0")]);
+    assert!(
+        code == 400 && html.contains("at least one job at once"),
+        "{html}"
+    );
+    assert_eq!(
+        post("/organisations/acme/quota", &owner, &[("jobs", "")]).0,
+        303
+    );
+    assert!(page().contains("0 jobs running"));
+
+    // Someone invited, to its projects only; the code works, and is never shown again.
+    let invite = |projects: &str| {
+        let form = [("role", "developer"), ("projects", projects)];
+        post("/organisations/acme/invite", &owner, &form)
+    };
+    for wrong in ["", "other/app", "acme/app, other/app"] {
+        let (code, html) = invite(wrong);
+        assert!(
+            code == 400 && html.contains("the projects of acme only"),
+            "{html}"
+        );
+    }
+    let (code, html) = invite("acme/app");
+    assert_eq!(code, 201, "{html}");
+    let at = html.find("rnxi_").unwrap();
+    let invited: String = html[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    assert!(!page().contains("rnxi_"));
+    let taken = serde_json::json!({ "code": invited, "name": "alice" });
+    let (code, made) = api("POST", protocol::ACCEPT, TOKEN, Some(taken));
+    assert_eq!(code, 201, "{made}");
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    let alice = made["token"].as_str().unwrap().to_owned();
+    assert!(page().contains("/organisations/acme/members/alice/revoke"));
+    assert!(!page().contains("/members/server/revoke"));
+
+    // Whoever reads sees what runs, not who is there, and changes nothing.
+    let viewer = session(&token(
+        serde_json::json!({ "name": "eve", "role": "viewer" }),
+    ));
+    let (code, html, _) = get(&format!("{server}/organisations/acme"), Some(&viewer));
+    assert!(
+        code == 200 && !html.contains("alice") && !html.contains("<select"),
+        "{html}"
+    );
+    for (path, form) in [
+        ("/organisations/acme/quota", &[("jobs", "1")][..]),
+        (
+            "/organisations/acme/invite",
+            &[("role", "viewer"), ("projects", "acme/*")],
+        ),
+        ("/organisations/acme/members/alice/revoke", &[]),
+    ] {
+        assert_eq!(post(path, &viewer, form).0, 403, "{path}");
+    }
+    // Limited to one project, she does not see the whole; and one that is not there.
+    let limited = session(&alice);
+    let (code, html, _) = get(&format!("{server}/organisations"), Some(&limited));
+    assert!(
+        code == 200 && !html.contains("/organisations/acme"),
+        "{html}"
+    );
+    assert_eq!(
+        get(&format!("{server}/organisations/acme"), Some(&limited)).0,
+        404
+    );
+    assert_eq!(
+        get(&format!("{server}/organisations/nobody"), Some(&owner)).0,
+        404
+    );
+    // An admin does not revoke an owner, nor invite as more than they may give.
+    token(serde_json::json!({ "name": "boss", "role": "owner" }));
+    let admin = session(&token(
+        serde_json::json!({ "name": "root", "role": "admin" }),
+    ));
+    let revoke = |who: &str, session: &str| {
+        post(
+            &format!("/organisations/acme/members/{who}/revoke"),
+            session,
+            &[],
+        )
+        .0
+    };
+    assert_eq!(revoke("boss", &admin), 403);
+    assert_eq!(revoke("root", &admin), 404);
+    let form = [("role", "admin"), ("projects", "acme/*")];
+    assert_eq!(post("/organisations/acme/invite", &admin, &form).0, 403);
+
+    // Revoked: refused at once.
+    assert_eq!(revoke("alice", &owner), 303);
+    assert!(!page().contains("alice"));
+    assert_eq!(api("GET", protocol::PIPELINES, &alice, None).0, 401);
+    let (_, trail) = api("GET", protocol::AUDIT, TOKEN, None);
+    for done in ["organisation.quota", "invitation.create", "token.revoke"] {
+        assert!(trail.contains(done), "{trail}");
+    }
+    assert!(trail.contains("token alice") && !trail.contains("rnxi_"));
 }

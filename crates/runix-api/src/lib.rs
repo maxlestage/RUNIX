@@ -15,6 +15,8 @@
 //! for now; finer-grained state comes with the scale.
 
 mod access;
+mod advice;
+mod alerts;
 mod artifacts;
 mod assistant;
 pub mod backups;
@@ -26,16 +28,19 @@ mod control;
 mod cron;
 mod debug;
 mod deliverables;
+mod dependencies;
 mod deploys;
 mod diagnose;
 mod events;
 mod external;
 mod forge;
 mod generic;
+mod groups;
 mod guard;
 mod hooks;
 mod idempotency;
 mod invitations;
+mod keys;
 mod lab;
 mod levels;
 mod maven;
@@ -49,15 +54,20 @@ mod github;
 pub use github::GitHubLogin;
 mod folders;
 mod openapi;
+mod organisations;
 mod pages;
 mod policies;
 pub use policies::parse_version;
 mod projects;
+mod provenance;
 mod pypi;
+mod rebuild;
+mod recheck;
 mod registry;
 mod releases;
 mod replay;
 mod retention;
+mod room;
 mod rubygems;
 mod runners;
 mod teams;
@@ -70,11 +80,14 @@ mod telemetry;
 mod tests;
 pub mod tls;
 mod ui;
+mod upkeep;
+mod waits;
 
 pub use cluster::{Node, node};
 pub use forge::Forge;
 pub use guard::{Addresses, Limits};
 pub use retention::Retention;
+pub use room::MAKE_ROOM_AFTER;
 pub use system::{SYSTEM_LOG, SystemLog};
 
 use std::sync::Arc;
@@ -86,7 +99,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use runix_db::{AgentRow, Db, JobRow, PipelineRow};
+use runix_db::{AgentRow, Db, GroupRow, JobRow, PipelineRow};
 use runix_executor::{JobResult, Status, Stream};
 use runix_runner::protocol::{
     self, AgentView, Assignment, Finish, Heartbeat, JobState, JobView, Line, PipelineView,
@@ -129,9 +142,10 @@ pub struct Config {
     pub oidc: Option<Oidc>,
     /// Signing in to the web interface with GitHub (OAuth2).
     pub github: Option<GitHubLogin>,
-    /// A bucket of an S3-compatible object store where the artifacts and the packages are also kept:
-    /// the `data` folder is then their cache, refilled from the bucket.
-    pub bucket: Option<runix_artifacts::Bucket>,
+    /// A bucket of an S3-compatible object store where the artifacts and the packages are
+    /// also kept, and its replicas: the `data` folder is then their cache, refilled from
+    /// one of them.
+    pub bucket: Option<runix_artifacts::Copies>,
 }
 
 /// The security policies of the releases.
@@ -144,6 +158,8 @@ pub struct Policy {
     pub block_vulnerabilities: Option<runix_security::vulns::Severity>,
     /// The OSV API.
     pub osv: String,
+    /// How often the releases in service are checked again, under that policy.
+    pub recheck_every: Duration,
     /// Nor with a credential of a known service in its files.
     pub block_leaks: bool,
     /// Nor with a package of its SBOM whose licence this refuses (`allow`: only those;
@@ -197,6 +213,9 @@ pub struct Policy {
     /// How often each agent renews its secret (`--renew-agent-credentials`), between
     /// two jobs; none: it keeps the one of its registration.
     pub renew_agent_credentials: Option<Duration>,
+    /// How long a job waits for the CPUs, the memory, the disk or the GPUs it asks for
+    /// before a machine is left to empty itself for it ([`MAKE_ROOM_AFTER`]).
+    pub make_room_after: Duration,
     /// The backups the server makes of itself (`--backup-dir`), with a database.
     pub backups: Option<backups::Backups>,
 }
@@ -248,14 +267,18 @@ fn quota_of<'a>(quotas: &'a [Quota], organisation: &str) -> Option<&'a Quota> {
         .or_else(|| quotas.iter().find(|q| q.organisation == "*"))
 }
 
-/// The jobs running now, by organisation.
+/// The real jobs running now, by organisation: a simulated one uses no machine, and no
+/// quota.
 fn running_by_organisation(pipelines: &[Pipeline]) -> std::collections::HashMap<String, usize> {
     let mut running = std::collections::HashMap::new();
     for p in pipelines {
         let n = p
             .jobs
             .iter()
-            .filter(|j| j.state == JobState::Running)
+            .zip(&p.plan.jobs)
+            .filter(|(j, planned)| {
+                j.state == JobState::Running && planned.execution == Execution::Real
+            })
             .count();
         if n > 0 {
             *running
@@ -293,6 +316,7 @@ impl Default for Policy {
             require_sbom: false,
             block_vulnerabilities: None,
             osv: "https://api.osv.dev".into(),
+            recheck_every: Duration::from_secs(86_400),
             block_leaks: false,
             licenses: runix_security::licenses::Policy::default(),
             min_tests: None,
@@ -312,6 +336,7 @@ impl Default for Policy {
             quotas: Vec::new(),
             artifact_hashes: Vec::new(),
             renew_agent_credentials: Some(RENEW_AGENT_CREDENTIALS),
+            make_room_after: MAKE_ROOM_AFTER,
             backups: None,
         }
     }
@@ -348,6 +373,13 @@ struct Agent {
     /// The projects it is reserved to (`acme/api`), or groups of them (`acme/mobile/*`):
     /// it takes their jobs too.
     projects: Vec<String>,
+    /// What its machine registered of what follows from the server (its tags, its pools,
+    /// its capacity, its reservations): what is written, never what it takes in the end.
+    offered: groups::Offered,
+    /// What the server changed of them.
+    settings: protocol::AgentSettings,
+    /// The runner group it is in.
+    group: Option<Arc<GroupRow>>,
     /// Its order of registration.
     seq: u64,
     /// It takes no new job; it finishes those it runs.
@@ -357,15 +389,28 @@ struct Agent {
     noncompliant: Option<String>,
     /// What its machine used at its last heartbeat.
     machine: Option<protocol::MachineLoad>,
+    /// Until when that measure counts for where the jobs go.
+    measured_until: Option<Instant>,
     /// Its own log: what it said (sent with its heartbeats) and what the server noted
     /// about it, the last [`AGENT_LOG`] lines.
     log: std::collections::VecDeque<Line>,
+    /// How far its clock was from that of the server at its last two heartbeats, in
+    /// milliseconds: ahead when positive ([`Agent::clock`]).
+    clock: [i64; 2],
     /// Since when it is online (milliseconds since 1970), while it is.
     online_since: Option<u64>,
     /// The periods it was online that ended, [from, to) in milliseconds since 1970, of
     /// the last [`PRESENCE_DAYS`] days.
     presence: Vec<(u64, u64)>,
 }
+
+/// A real machine with less room than that on the disk its jobs work on takes no new one:
+/// the checkout alone would fill it.
+const DISK_FULL: u64 = 500 << 20;
+
+/// From how many milliseconds between its clock and that of the server an agent is said to
+/// have a wrong one.
+const CLOCK_WRONG: u64 = 30_000;
 
 /// How many days of the periods an agent was online a server keeps.
 const PRESENCE_DAYS: u64 = 400;
@@ -382,6 +427,14 @@ struct Revoked {
     previous: Option<[u8; 32]>,
     /// It left by itself (an ephemeral agent, once it ran its job).
     left: bool,
+}
+
+/// Why an agent takes no job of a project.
+enum Refused {
+    /// It is reserved to others. Whoever reads why a job waits may not know them: neither
+    /// the machine nor whose it is is named.
+    Others,
+    Why(String),
 }
 
 impl Agent {
@@ -410,35 +463,24 @@ impl Agent {
     }
 
     /// Why it may not take the jobs of `project` (`acme/api`), if it may not: it is
-    /// paused, or reserved to other organisations or projects.
-    fn refusal(&self, project: &str) -> Option<String> {
-        let organisation = project.split('/').next().unwrap_or_default();
-        if let Some(why) = &self.noncompliant {
-            Some(format!("{}: not compliant ({why})", self.name))
+    /// reserved to other organisations or projects, does not comply, or is paused.
+    fn refusal(&self, project: &str) -> Option<Refused> {
+        // First: nothing else is said of a machine of others.
+        if !self.accepts(project) {
+            Some(Refused::Others)
+        } else if let Some(why) = &self.noncompliant {
+            Some(Refused::Why(format!(
+                "{}: not compliant ({why})",
+                self.name
+            )))
+        } else if let Some(why) = self.disk_full() {
+            Some(Refused::Why(format!("{}: {why}", self.name)))
         } else if self.paused {
-            Some(format!("{}: paused", self.name))
-        } else if self.reserved()
-            && !self.organisations.iter().any(|o| o == organisation)
-            && (self.projects.is_empty() || !runix_auth::covers(&self.projects, project))
-        {
-            Some(format!(
-                "{}: reserved to {}",
-                self.name,
-                self.organisations
-                    .iter()
-                    .chain(&self.projects)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
+            Some(Refused::Why(format!("{}: paused", self.name)))
         } else {
-            None
+            self.paused_group()
+                .map(|group| Refused::Why(format!("{}: its group {group} is paused", self.name)))
         }
-    }
-
-    /// It is reserved to some organisations or projects.
-    fn reserved(&self) -> bool {
-        !self.organisations.is_empty() || !self.projects.is_empty()
     }
 
     /// It may take the jobs of `project`.
@@ -448,12 +490,72 @@ impl Agent {
 
     /// Some jobs are not for it.
     fn restricted(&self) -> bool {
-        self.paused || self.noncompliant.is_some() || self.reserved()
+        self.on_pause()
+            || self.noncompliant.is_some()
+            || self.reserved()
+            || self.disk_full().is_some()
+    }
+
+    /// As it was just written, running nothing known yet; as its machine registered it,
+    /// until it is [set up](Agent::set_up). Online, seen now, when it was as it was
+    /// written (one that does not come back is lost after the usual delay): the period
+    /// going on is written `[since, since]`, one that ended never is.
+    fn kept(mut row: AgentRow) -> Agent {
+        let online_since = match row.presence.last() {
+            Some(&(since, to)) if since == to => {
+                row.presence.pop();
+                Some(since)
+            }
+            // It was offline, and a server that starts again brings no machine back.
+            Some(_) => None,
+            // Written by a server that did not say.
+            None => Some(epoch_millis(SystemTime::now())),
+        };
+        // Its name on this server, not that of its host: what the scheduler says of it.
+        row.profile.machine.name.clone_from(&row.name);
+        Agent {
+            offered: groups::Offered::of(
+                &row.profile,
+                row.capacity,
+                &row.organisations,
+                &row.projects,
+            ),
+            settings: row.settings,
+            group: None,
+            id: row.id,
+            name: row.name,
+            secret: row.secret,
+            previous: row.previous,
+            renewed_at: row.renewed_at,
+            certificate: row.certificate,
+            profile: row.profile,
+            capacity: row.capacity,
+            running: Vec::new(),
+            unseen: Default::default(),
+            last_seen: Instant::now(),
+            stopped: false,
+            online: online_since.is_some(),
+            stored: true,
+            organisations: row.organisations,
+            projects: row.projects,
+            seq: row.seq,
+            paused: row.paused,
+            noncompliant: None,
+            machine: None,
+            measured_until: None,
+            log: std::collections::VecDeque::new(),
+            clock: [0; 2],
+            online_since,
+            presence: row.presence,
+        }
     }
 
     fn row(&self) -> AgentRow {
+        let mut profile = self.profile.clone();
+        profile.tags.clone_from(&self.offered.tags);
+        profile.pools.clone_from(&self.offered.pools);
         AgentRow {
-            projects: self.projects.clone(),
+            projects: self.offered.projects.clone(),
             id: self.id.clone(),
             seq: self.seq,
             name: self.name.clone(),
@@ -461,14 +563,62 @@ impl Agent {
             previous: self.previous,
             renewed_at: self.renewed_at,
             certificate: self.certificate,
-            profile: self.profile.clone(),
-            capacity: self.capacity,
-            organisations: self.organisations.clone(),
+            profile,
+            capacity: self.offered.capacity,
+            organisations: self.offered.organisations.clone(),
+            settings: self.settings.clone(),
             paused: self.paused,
             revoked_at: None,
             left: false,
-            presence: self.presence.clone(),
+            presence: self.presence_kept(),
         }
+    }
+
+    /// The periods it was online as they are written: the one going on ends as it begins.
+    fn presence_kept(&self) -> Vec<(u64, u64)> {
+        let mut periods = self.presence.clone();
+        periods.extend(self.online_since.map(|since| (since, since)));
+        periods
+    }
+
+    /// It is heard from again, or runs a job: online from now on.
+    fn comes_back(&mut self) {
+        self.online = true;
+        if self.online_since.is_none() {
+            self.online_since = Some(epoch_millis(SystemTime::now()));
+            self.stored = false;
+        }
+    }
+
+    /// How many seconds ago it was last heard from: one offline since before this server
+    /// started, since its last period online ended.
+    pub(crate) fn last_heard(&self) -> u64 {
+        match self.presence.last() {
+            Some(&(_, to)) if !self.online => {
+                epoch_millis(SystemTime::now()).saturating_sub(to) / 1000
+            }
+            _ => self.last_seen.elapsed().as_secs(),
+        }
+    }
+
+    /// How far its clock is from that of the server, in seconds (negative: behind), when
+    /// it is too far: at its last two heartbeats, since one may have come late.
+    pub(crate) fn clock(&self) -> Option<i64> {
+        let [before, last] = self.clock;
+        let wrong = |ms: i64| ms.unsigned_abs() > CLOCK_WRONG;
+        (wrong(before) && wrong(last) && (before < 0) == (last < 0)).then_some(last / 1000)
+    }
+
+    /// The disk its jobs work on has almost no room left: why it takes no new one.
+    pub(crate) fn disk_full(&self) -> Option<String> {
+        let load = self.machine.as_ref()?;
+        (load.disk_total > 0 && load.disk_available < DISK_FULL && !is_simulated(self)).then(|| {
+            format!(
+                "its disk is nearly full ({} free of {})",
+                runix_scheduler::size(load.disk_available),
+                runix_scheduler::size(load.disk_total)
+            )
+        })
     }
 
     /// The periods it was online, the one going on to `now` included.
@@ -483,7 +633,8 @@ impl Agent {
     /// It went offline at `at`: the period it was online ends (kept, and written).
     fn gone(&mut self, at: u64) {
         if let Some(since) = self.online_since.take() {
-            self.presence.push((since, at.max(since)));
+            // Never as short as nothing, which is how the one going on is written.
+            self.presence.push((since, at.max(since + 1)));
             let oldest = at.saturating_sub(PRESENCE_DAYS * 86_400_000);
             self.presence.retain(|&(_, to)| to >= oldest);
             self.stored = false;
@@ -516,6 +667,10 @@ struct Job {
     usage: Option<runix_executor::Usage>,
     /// The toolchains it was given, at the versions installed for it.
     toolchains: Vec<runix_executor::UsedToolchain>,
+    /// The images it ran.
+    images: Vec<runix_executor::UsedImage>,
+    /// Its agent built it from nothing.
+    clean: bool,
     /// As it was last written to the database.
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
@@ -526,10 +681,16 @@ struct Job {
     packed_upto: usize,
     /// Since when it waits in the queue (to measure the wait).
     queued_at: Option<std::time::Instant>,
+    /// Since when it waits for room: machines that can run it have a place for a job,
+    /// and none has free what this one asks for, or all are left to empty themselves.
+    no_room_since: Option<std::time::Instant>,
     /// Lines received from the agent of the current attempt.
     received: u64,
     /// Its agent said it runs it (this attempt): it has it, whatever it printed.
     taken: bool,
+    /// Handed to an agent whose requests wait (this attempt), which may be gone since:
+    /// such an agent says that it has a job before it starts it.
+    confirms: bool,
     /// Lines typed in its shell (a job run to be debugged) its agent has not taken yet,
     /// and whether nothing more will be.
     typed: Vec<String>,
@@ -550,6 +711,19 @@ impl Job {
         }
     }
 
+    /// Notes since when it waits for room. Every place taken for a while, the quota of its
+    /// organisation reached, or a machine that has room and did not ask yet, changes
+    /// nothing of that wait.
+    fn waits_for_room(&mut self, placement: &Placement) {
+        match placement {
+            Placement::NoRoom(_) => {
+                self.no_room_since.get_or_insert_with(Instant::now);
+            }
+            Placement::Nowhere(_) => self.no_room_since = None,
+            Placement::On(_) | Placement::Wait(_) => {}
+        }
+    }
+
     fn row(&self) -> JobRow {
         JobRow {
             state: self.state.clone(),
@@ -564,6 +738,8 @@ impl Job {
             cache: self.cache.clone(),
             usage: self.usage,
             toolchains: self.toolchains.clone(),
+            images: self.images.clone(),
+            clean: self.clean,
             received: self.received,
             queued_at: self.queued.map(epoch_millis),
             started_at: self.started.map(epoch_millis),
@@ -576,6 +752,11 @@ impl Job {
 fn epoch_millis(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A length of time in milliseconds.
+fn millis(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A time kept in milliseconds since 1970.
@@ -591,8 +772,9 @@ struct Pipeline {
     branch: Option<String>,
     /// The Git tag it runs for, if any: its releases carry it.
     tag: Option<String>,
-    /// The pipeline it replays.
+    /// The pipeline it replays, and how, when it is not the whole of it.
     replay_of: Option<u64>,
+    rebuild: Option<protocol::Rebuild>,
     plan: Plan,
     approve: Vec<String>,
     jobs: Vec<Job>,
@@ -626,6 +808,15 @@ struct Pipeline {
     /// The SHA-256 of the text of its workflow; none when no workflow of its
     /// repository made it (a replay, a debug run, a deployment).
     workflow: Option<String>,
+    /// Where it comes from, as far as the server saw; none for a debug run, a deployment,
+    /// or a pipeline made before the server signed any provenance.
+    proven: Option<provenance::Proven>,
+    /// Its provenance, signed when it passed.
+    attested: Option<runix_provenance::Signed>,
+    /// Its end was looked at: its provenance is signed, or it has none.
+    sealed: bool,
+    /// The two above are in the database as they are.
+    proven_saved: bool,
 }
 
 /// Where the code of a new pipeline comes from.
@@ -647,6 +838,8 @@ pub(crate) struct Origin {
     pub(crate) comments_url: Option<String>,
     /// The SHA-256 of the text of its workflow.
     pub(crate) workflow: Option<String>,
+    /// What the server saw of it by itself, for the provenance of what it builds.
+    pub(crate) proven: Option<provenance::Proven>,
     /// The branch whose kept folders its jobs restore when theirs has none: the branch a
     /// pull request targets, or the default branch of the repository.
     pub(crate) fallback: Option<String>,
@@ -655,6 +848,19 @@ pub(crate) struct Origin {
 }
 
 impl Pipeline {
+    /// One of the jobs of another built again alone: it stands for none of its branch.
+    fn alone(&self) -> bool {
+        self.rebuild.as_ref().is_some_and(|r| r.job.is_some())
+    }
+
+    fn proven_row(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self.proven.as_ref()?).ok()
+    }
+
+    fn attested_row(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self.attested.as_ref()?).ok()
+    }
+
     fn row(&self) -> PipelineRow {
         PipelineRow {
             id: self.id,
@@ -662,6 +868,7 @@ impl Pipeline {
             branch: self.branch.clone(),
             tag: self.tag.clone(),
             replay_of: self.replay_of,
+            rebuild: self.rebuild.clone(),
             plan: self.plan.clone(),
             approve: self.approve.clone(),
             paused: self.paused,
@@ -671,6 +878,8 @@ impl Pipeline {
             status_url: self.status_url.clone(),
             comments_url: self.comments_url.clone(),
             workflow: self.workflow.clone(),
+            proven: self.proven_row(),
+            attested: self.attested_row(),
         }
     }
 }
@@ -686,6 +895,10 @@ struct Lease {
 #[derive(Default)]
 struct Inner {
     agents: Vec<Agent>,
+    /// The runner groups, by name.
+    groups: Vec<Arc<GroupRow>>,
+    /// [`Policy::make_room_after`].
+    make_room_after: Duration,
     /// The leases of the dynamic secrets given to the running jobs.
     leases: Vec<Lease>,
     /// The agents revoked.
@@ -707,6 +920,10 @@ struct Inner {
     /// Environments, deployments or incidents changed since they were written to the
     /// database.
     deploys_changed: bool,
+    /// The alerts raised, the oldest first (the last [`alerts::KEPT`]).
+    alerts: std::collections::VecDeque<protocol::AlertView>,
+    /// Those not written to the database yet, by number.
+    alerts_changed: std::collections::BTreeSet<u64>,
     /// Previews deployed, destroyed or failed since their pull requests were told.
     preview_news: Vec<u64>,
     /// The faults of RUNIX LAB in force.
@@ -735,10 +952,17 @@ struct Inner {
     /// The jobs that get no network, whatever their workflow says: patterns of their ids
     /// (`test*`), as the policies of the server are now.
     offline_jobs: Vec<String>,
+    /// The vulnerabilities refused, as the policies say.
+    refusing: policies::Refusing,
+    /// The keys a release is signed with when it may be deployed.
+    trust: keys::Trust,
     /// The last write to the database failed: it is away.
     unwritten: bool,
     /// When this state was last free to be asked ([`pulse`]).
     pulse: Option<Instant>,
+    /// An agent came back, or a job was given back: said to the agents that wait at the
+    /// next write.
+    news: bool,
 }
 
 /// An entry of the shared cache: repository, job, system (`linux`), architecture.
@@ -772,15 +996,25 @@ struct Server {
     external: Option<external::Vault>,
     /// The key the releases are signed with, or why there is none.
     signing: Result<runix_secrets::SigningKey, String>,
+    trust: keys::Trust,
+    /// The repositories read for the pipelines submitted, a few at once.
+    reading: tokio::sync::Semaphore,
     config: Config,
     inner: Mutex<Inner>,
     db: Option<Db>,
     store: runix_artifacts::Store,
     /// Held while the store is reconciled (`artifacts check`).
     checking: Arc<Mutex<()>>,
+    /// What is known of the upkeep of the files kept.
+    upkeep: std::sync::Mutex<upkeep::Known>,
+    layers: upkeep::Layers,
     /// The files of the registries (`data/registry`), in the bucket too when there is
     /// one.
     registry_files: runix_artifacts::Mirror,
+    /// Held while a package is published, and while a file that may be replaced is read
+    /// or repaired: a bucket that hangs makes the registries wait, never the state of the
+    /// server. Taken before `inner`.
+    publishing: Mutex<()>,
     /// The schedules of `trigger: cron:`, by repository and branch.
     schedules: std::sync::Mutex<cron::Schedules>,
     /// The folders jobs keep, shared between the machines.
@@ -818,6 +1052,8 @@ struct Server {
     backups: std::sync::Mutex<backups::Known>,
     /// Set once this node no longer leads (see [`cluster`]).
     retired: Arc<std::sync::atomic::AtomicBool>,
+    /// The agents that wait for a job.
+    waits: Arc<waits::Waits>,
 }
 
 type Shared = Arc<Server>;
@@ -849,38 +1085,47 @@ pub(crate) async fn read_registry_file(
         .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
-/// The artifact store of a server: its `data` folder, and its bucket if it has one.
-fn store(config: &Config) -> runix_artifacts::Store {
-    let store = runix_artifacts::Store::new(config.data.join("artifacts"));
-    match &config.bucket {
-        Some(bucket) => store.with_bucket(bucket.clone()),
-        None => store,
-    }
+/// The files of a server: its artifact store and those of its registries, in its `data`
+/// folder, and in its bucket and the replicas of it if it has some. What is known of
+/// their copies is known once.
+fn files(config: &Config) -> (runix_artifacts::Store, runix_artifacts::Mirror) {
+    let copies = config.bucket.clone().unwrap_or_default();
+    let registry = config.data.join("registry");
+    (
+        runix_artifacts::Store::new(config.data.join("artifacts")).with_bucket(copies.clone()),
+        runix_artifacts::Mirror::new(registry, "registry", Some(copies)),
+    )
 }
 
 /// The routes of the API, with the state in memory only.
 pub fn router(config: Config) -> Router {
+    let (signing, trust) = keys::open(&config.data);
     let inner = Inner {
         quotas: config.policy.quotas.clone(),
+        make_room_after: config.policy.make_room_after,
         offline_jobs: config.policy.offline_jobs.clone(),
+        refusing: policies::Rules::of(&config.policy).refusing(),
+        trust: trust.clone(),
         ..Inner::default()
     };
+    let (store, registry_files) = files(&config);
     routes(Server {
-        store: store(&config),
         checking: Arc::default(),
-        registry_files: runix_artifacts::Mirror::new(
-            config.data.join("registry"),
-            "registry",
-            config.bucket.clone(),
-        ),
+        upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
+        layers: Default::default(),
+        registry_files,
+        publishing: Mutex::default(),
         vault: runix_secrets::Vault::open(&config.data.join("secrets.key")),
         external: external::Vault::from_env(),
         schedules: Default::default(),
         folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
             config.data.join("folders.json"),
-            store(&config),
+            store.clone(),
         ))),
-        signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        store,
+        signing,
+        trust,
+        reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: Default::default(),
         notices: Default::default(),
@@ -899,6 +1144,7 @@ pub fn router(config: Config) -> Router {
         idempotent: Default::default(),
         backups: Default::default(),
         retired: Default::default(),
+        waits: Default::default(),
         config,
     })
 }
@@ -916,11 +1162,15 @@ async fn open_with(
     guard: Arc<std::sync::Mutex<guard::Guard>>,
     retired: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Router, runix_db::Error> {
+    let (signing, trust) = keys::open(&config.data);
     let mut inner = Inner {
         quotas: config.policy.quotas.clone(),
+        make_room_after: config.policy.make_room_after,
+        trust: trust.clone(),
         ..Inner::default()
     };
-    let now = Instant::now();
+    // Before the agents, which are set up with them.
+    inner.groups = db.groups().await?.into_iter().map(Arc::new).collect();
     for row in db.agents().await? {
         inner.registered = inner.registered.max(row.seq);
         if row.revoked_at.is_some() {
@@ -932,36 +1182,10 @@ async fn open_with(
             });
             continue;
         }
-        inner.agents.push(Agent {
-            id: row.id,
-            name: row.name,
-            secret: row.secret,
-            previous: row.previous,
-            renewed_at: row.renewed_at,
-            certificate: row.certificate,
-            profile: row.profile,
-            capacity: row.capacity,
-            running: Vec::new(),
-            unseen: Default::default(),
-            // Seen now: an agent that does not come back is lost after the usual delay.
-            last_seen: now,
-            stopped: false,
-            online: true,
-            stored: true,
-            organisations: row.organisations,
-            projects: row.projects,
-            seq: row.seq,
-            paused: row.paused,
-            noncompliant: None,
-            machine: None,
-            log: std::collections::VecDeque::new(),
-            // Online from now, as it is taken to be.
-            online_since: Some(epoch_millis(SystemTime::now())),
-            presence: row.presence,
-        });
-        if let Some(agent) = inner.agents.last_mut() {
-            agent.note("known from the database by a server that started again");
-        }
+        let mut agent = Agent::kept(row);
+        agent.set_up(&inner.groups);
+        agent.note("known from the database by a server that started again");
+        inner.agents.push(agent);
     }
     inner.secrets = db.secrets().await?;
     inner.releases = db.releases().await?;
@@ -1025,6 +1249,7 @@ async fn open_with(
     inner.environments = db.environments().await?;
     inner.deployments = db.deployments().await?;
     inner.incidents = db.incidents().await?;
+    inner.alerts = db.alerts().await?.into();
     let named = access::loaded(db.tokens().await?);
     let teams = db.teams().await?;
     let projects = db.projects().await?;
@@ -1034,9 +1259,10 @@ async fn open_with(
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
     inner.offline_jobs = rules.offline_jobs.clone();
+    inner.refusing = rules.refusing();
     // The quotas changed while it ran win over those it starts with.
     for (organisation, jobs) in db.quotas().await? {
-        with_quota(
+        organisations::with_quota(
             &mut inner.quotas,
             &organisation,
             jobs.map(|j| usize::try_from(j).unwrap_or(usize::MAX)),
@@ -1097,6 +1323,8 @@ async fn open_with(
                     pipeline: id,
                     job: index,
                 });
+                // Were it lost, its job would never be given back otherwise.
+                agent.comes_back();
             }
             jobs.push(Job {
                 state: row.state.clone(),
@@ -1116,9 +1344,13 @@ async fn open_with(
                 cache: row.cache.clone(),
                 usage: row.usage,
                 toolchains: row.toolchains.clone(),
+                images: row.images.clone(),
+                clean: row.clean,
                 queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
+                no_room_since: None,
                 received: row.received,
                 taken: false,
+                confirms: false,
                 queued: row.queued_at.map(from_millis),
                 started: row.started_at.map(from_millis),
                 ended: row.ended_at.map(from_millis),
@@ -1134,6 +1366,7 @@ async fn open_with(
             branch: stored.pipeline.branch,
             tag: stored.pipeline.tag,
             replay_of: stored.pipeline.replay_of,
+            rebuild: stored.pipeline.rebuild,
             plan: stored.pipeline.plan,
             approve: stored.pipeline.approve,
             paused: stored.pipeline.paused,
@@ -1145,6 +1378,19 @@ async fn open_with(
             status_url: stored.pipeline.status_url,
             comments_url: stored.pipeline.comments_url,
             workflow: stored.pipeline.workflow,
+            // One that ended without a provenance has none: nothing is signed afterwards.
+            sealed: jobs.iter().all(|j| matches!(j.state, JobState::Done(_)))
+                && (stored.pipeline.attested.is_some() || stored.pipeline.proven.is_none()),
+            proven_saved: true,
+            proven: stored
+                .pipeline
+                .proven
+                .and_then(|v| serde_json::from_value::<provenance::Proven>(v).ok())
+                .map(provenance::Proven::after_restart),
+            attested: stored
+                .pipeline
+                .attested
+                .and_then(|v| serde_json::from_value(v).ok()),
             done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
             created: SystemTime::now(),
             traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
@@ -1159,22 +1405,24 @@ async fn open_with(
     for pipeline in inner.pipelines.iter_mut().filter(|p| !p.done) {
         settle(pipeline);
     }
+    let (store, registry_files) = files(&config);
     Ok(routes(Server {
-        store: store(&config),
         checking: Arc::default(),
-        registry_files: runix_artifacts::Mirror::new(
-            config.data.join("registry"),
-            "registry",
-            config.bucket.clone(),
-        ),
+        upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
+        layers: Default::default(),
+        registry_files,
+        publishing: Mutex::default(),
         vault,
         external: external::Vault::from_env(),
         schedules: std::sync::Mutex::new(schedules),
         folders: Arc::new(std::sync::Mutex::new(folders::Kept::open(
             config.data.join("folders.json"),
-            store(&config),
+            store.clone(),
         ))),
-        signing: runix_secrets::SigningKey::open(&config.data.join("signing.key")),
+        store,
+        signing,
+        trust,
+        reading: tokio::sync::Semaphore::new(provenance::AT_ONCE),
         notifier: runix_notifications::Notifier::new(config.notify.channels.clone()),
         notified: std::sync::Mutex::new(notified),
         notices: Default::default(),
@@ -1194,6 +1442,7 @@ async fn open_with(
         idempotent: Arc::new(std::sync::Mutex::new(idempotent)),
         backups: Default::default(),
         retired,
+        waits: Default::default(),
     }))
 }
 
@@ -1210,7 +1459,17 @@ fn pulse(server: std::sync::Weak<Server>) {
             let Some(server) = there(&server) else {
                 break;
             };
-            server.inner.lock().await.pulse(true);
+            {
+                let mut inner = server.inner.lock().await;
+                inner.pulse(true);
+                // A machine that went silent is found though nobody asks for anything:
+                // its jobs are given back, and those to be told of it are.
+                if inner.silent(server.config.offline_after) {
+                    inner.sweep(server.config.offline_after);
+                    inner.explain();
+                    server.persist(&mut inner).await;
+                }
+            }
             drop(server);
             tokio::time::sleep(PULSE).await;
         }
@@ -1225,11 +1484,15 @@ pub(crate) fn there(server: &std::sync::Weak<Server>) -> Option<Shared> {
 fn routes(server: Server) -> Router {
     let server = Arc::new(server);
     retention::schedule(Arc::downgrade(&server));
+    recheck::schedule(Arc::downgrade(&server));
+    upkeep::schedule(&server);
     backups::schedule(Arc::downgrade(&server));
     notify::schedule(Arc::downgrade(&server));
+    alerts::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));
     pulse(Arc::downgrade(&server));
+    waits::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::RENEW, post(renew))
@@ -1263,8 +1526,17 @@ fn routes(server: Server) -> Router {
         .route(protocol::AGENTS, get(agents))
         .route(
             "/api/v1/agents/{agent}",
-            get(runners::show).delete(runners::revoke),
+            get(runners::show)
+                .put(groups::set_agent)
+                .delete(runners::revoke),
         )
+        .route(protocol::RUNNER_GROUPS, get(groups::list))
+        .route(
+            "/api/v1/runner-groups/{name}",
+            axum::routing::put(groups::set).delete(groups::remove),
+        )
+        .route("/api/v1/runner-groups/{name}/pause", post(groups::pause))
+        .route("/api/v1/runner-groups/{name}/resume", post(groups::resume))
         .route("/api/v1/agents/{agent}/pause", post(runners::pause))
         .route("/api/v1/agents/{agent}/log", get(runners::log))
         .route("/api/v1/system/log", get(system::log))
@@ -1295,7 +1567,10 @@ fn routes(server: Server) -> Router {
             "/api/v1/pipelines/{pipeline}/jobs/{job}/retry",
             post(control::retry),
         )
-        .route("/api/v1/pipelines/{pipeline}/compare", get(replay::compare))
+        .route(
+            "/api/v1/pipelines/{pipeline}/compare",
+            get(replay::compared),
+        )
         .route("/api/v1/pipelines/{pipeline}/jobs/{job}/log", get(log))
         .route("/api/v1/pipelines/{pipeline}/log", get(pipeline_log))
         .route(
@@ -1365,10 +1640,17 @@ fn routes(server: Server) -> Router {
         )
         .route(
             protocol::RELEASES,
-            get(releases::list).post(releases::create),
+            get(recheck::list).post(releases::create),
         )
         .route("/api/v1/releases/{version}", get(releases::get))
         .route(protocol::SIGNING_KEY, get(releases::signing_key))
+        .route(protocol::SIGNING_KEY_PEM, get(provenance::public_key))
+        .route(protocol::SIGNING_KEYS, get(keys::list))
+        .route("/api/v1/signing-keys/{key}", axum::routing::put(keys::set))
+        .route(
+            "/api/v1/pipelines/{pipeline}/provenance",
+            get(provenance::get),
+        )
         .route("/api/v1/releases/{version}/SHA256SUMS", get(releases::sums))
         .route("/api/v1/releases/{version}/lineage", get(releases::lineage))
         .route(
@@ -1402,6 +1684,16 @@ fn routes(server: Server) -> Router {
         .route("/pipelines/{pipeline}/replay", post(ui::replay))
         .route("/tests", get(ui::tests))
         .route("/analytics", get(ui::analytics))
+        .route(protocol::ADVICE, get(advice::list))
+        .route("/advice", get(advice::page))
+        .route("/organisations", get(organisations::page))
+        .route("/organisations/{name}", get(organisations::one))
+        .route("/organisations/{name}/quota", post(organisations::quota))
+        .route("/organisations/{name}/invite", post(organisations::invite))
+        .route(
+            "/organisations/{name}/members/{token}/revoke",
+            post(organisations::revoke),
+        )
         .route("/environments", get(ui::environments))
         .route("/deployments/{id}/{action}", post(ui::deployment_decide))
         .route("/releases", get(ui::releases))
@@ -1410,6 +1702,8 @@ fn routes(server: Server) -> Router {
         .route("/releases/{version}/{action}", post(ui::release_change))
         .route("/pipelines/{pipeline}/jobs/{job}", get(ui::job))
         .route("/agents/{agent}", get(ui::agent))
+        .route("/agents/{agent}/pause", post(ui::agent_pause))
+        .route("/agents/{agent}/resume", post(ui::agent_resume))
         .route("/system", get(ui::system))
         .route("/notifications", get(ui::notifications))
         .route(protocol::NOTIFICATIONS, get(notifications))
@@ -1429,7 +1723,10 @@ fn routes(server: Server) -> Router {
         )
         .route("/metrics", get(observe::metrics))
         .route("/api/v1/health", get(observe::health))
-        .route("/api/v1/alerts", get(observe::alerts))
+        .route(protocol::ALERTS, get(alerts::list))
+        .route("/api/v1/alerts/{id}/acknowledge", post(alerts::acknowledge))
+        .route("/alerts", get(ui::alerts))
+        .route("/alerts/{id}/acknowledge", post(ui::alert_acknowledge))
         .route(protocol::AUDIT, get(guard::trail))
         .route(protocol::WHOAMI, get(access::whoami))
         .route(protocol::TOKENS, get(access::list).post(access::create))
@@ -1444,15 +1741,15 @@ fn routes(server: Server) -> Router {
             "/api/v1/projects/{*name}",
             axum::routing::delete(projects::remove),
         )
-        .route(protocol::ORGANISATIONS, get(organisations))
+        .route(protocol::ORGANISATIONS, get(organisations::list))
         .route(protocol::POLICIES, get(policies::list).put(policies::set))
         .route(
             "/api/v1/organisations/{name}/quota",
-            axum::routing::put(set_quota),
+            axum::routing::put(organisations::set_quota),
         )
         .route(
             "/api/v1/organisations/{name}/members",
-            get(teams::organisation_members),
+            get(organisations::members),
         )
         .route(
             "/api/v1/teams/{name}",
@@ -1562,7 +1859,8 @@ fn routes(server: Server) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(protocol::COLLECT, post(retention::collect_now))
-        .route(protocol::ARTIFACTS_CHECK, get(retention::check))
+        .route(protocol::ARTIFACTS_CHECK, get(upkeep::check))
+        .route(protocol::ARTIFACTS_REPAIR, post(upkeep::repair))
         // Innermost: a key gives an answer again only to who may ask.
         .route_layer(axum::middleware::from_fn_with_state(
             server.clone(),
@@ -1603,6 +1901,7 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::R
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
+        waits::stop();
     })
     .await
 }
@@ -1843,7 +2142,18 @@ impl Server {
     }
 
     async fn persist(&self, inner: &mut Inner) {
+        inner.news = true;
+        self.persist_quietly(inner).await;
+    }
+
+    /// [`Server::persist`], after what puts no job in the queue and frees no place: the
+    /// agents that wait are not looked at for it, unless something else did since.
+    async fn persist_quietly(&self, inner: &mut Inner) {
         self.trace(inner);
+        provenance::attest(self, inner);
+        if std::mem::take(&mut inner.news) {
+            self.waits.look();
+        }
         notify::notify(self, inner);
         let Some(db) = &self.db else { return };
         let failed = self.write(db, inner).await;
@@ -1899,6 +2209,7 @@ impl Server {
                 match db.add_pipeline(&pipeline.row(), &rows).await {
                     Ok(()) => {
                         pipeline.stored = true;
+                        pipeline.proven_saved = true;
                         for (job, row) in pipeline.jobs.iter_mut().zip(rows) {
                             job.saved = Some(row);
                         }
@@ -1933,6 +2244,20 @@ impl Server {
                     }
                 })
                 .collect();
+            if !pipeline.proven_saved {
+                match db
+                    .save_provenance(
+                        pipeline.id,
+                        pipeline.proven_row().as_ref(),
+                        pipeline.attested_row().as_ref(),
+                    )
+                    .await
+                {
+                    Ok(()) => pipeline.proven_saved = true,
+                    Err(e) if runix_db::away(&e) => return Some(e),
+                    Err(e) => failed = Some(e),
+                }
+            }
             let mut written = Vec::new();
             if !changes.is_empty() {
                 match db.save_jobs(pipeline.id, &changes).await {
@@ -1998,19 +2323,65 @@ impl Server {
             }
             inner.deploys_changed = !ok;
         }
+        if !inner.alerts_changed.is_empty() && !failed.as_ref().is_some_and(runix_db::away) {
+            let forgotten = inner
+                .alerts
+                .back()
+                .and_then(|a| a.id)
+                .map_or(0, |last| last.saturating_sub(alerts::KEPT));
+            for a in &inner.alerts {
+                let Some(id) = a.id.filter(|id| inner.alerts_changed.contains(id)) else {
+                    continue;
+                };
+                match db.save_alert(id, a, forgotten).await {
+                    Ok(()) => {
+                        inner.alerts_changed.remove(&id);
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
         failed
     }
 }
 
 impl Inner {
+    /// The agent of that secret (its SHA-256), the one it renewed included.
+    fn holding(&self, secret: &[u8; 32]) -> Option<usize> {
+        self.agents
+            .iter()
+            .position(|a| same(&a.secret, secret) || a.previous.is_some_and(|p| same(&p, secret)))
+    }
+
+    /// The agent revoked that had that secret.
+    fn revoked_with(&self, secret: &[u8; 32]) -> Option<&Revoked> {
+        self.revoked
+            .iter()
+            .find(|r| same(&r.secret, secret) || r.previous.is_some_and(|p| same(&p, secret)))
+    }
+
+    /// The agent is heard from now.
+    fn heard_from(&mut self, i: usize) {
+        // A machine cut off by a fault of the lab: nothing it says is heard.
+        if self.unheard(i) {
+            return;
+        }
+        let agent = &mut self.agents[i];
+        agent.last_seen = Instant::now();
+        self.news |= !agent.online;
+        if !agent.online {
+            agent.note("back online");
+        }
+        agent.comes_back();
+    }
+
     /// The agent that sent the request; it is seen now.
     fn agent(&mut self, headers: &HeaderMap) -> Result<usize, Refusal> {
         let secret = bearer(headers).map(|s| hash(&s));
-        let found = secret.and_then(|s| {
-            self.agents
-                .iter()
-                .position(|a| same(&a.secret, &s) || a.previous.is_some_and(|p| same(&p, &s)))
-        });
+        let found = secret.and_then(|s| self.holding(&s));
         match found {
             // Bound to a certificate: it comes with that one, or not at all (its secret
             // alone, taken, is not enough).
@@ -2021,8 +2392,9 @@ impl Inner {
                 Err(refuse(
                     StatusCode::FORBIDDEN,
                     format!(
-                        "the agent {} is bound to the certificate it registered with: this request comes with another, or none",
-                        self.agents[i].name
+                        "the agent {} {}: this request comes with another, or none",
+                        self.agents[i].name,
+                        protocol::BOUND
                     ),
                 ))
             }
@@ -2035,24 +2407,11 @@ impl Inner {
                     self.agents[i].previous = None;
                     self.agents[i].stored = false;
                 }
-                // A machine cut off by a fault of the lab: nothing it says is heard.
-                if !self.unheard(i) {
-                    self.agents[i].last_seen = Instant::now();
-                    self.agents[i].stopped = false;
-                    if !self.agents[i].online {
-                        self.agents[i].note("back online");
-                        self.agents[i].online_since = Some(epoch_millis(SystemTime::now()));
-                    }
-                    self.agents[i].online = true;
-                }
+                self.heard_from(i);
                 Ok(i)
             }
             // Revoked: told so, and it stops (it does not register again).
-            None => match secret.and_then(|s| {
-                self.revoked
-                    .iter()
-                    .find(|r| same(&r.secret, &s) || r.previous.is_some_and(|p| same(&p, &s)))
-            }) {
+            None => match secret.and_then(|s| self.revoked_with(&s)) {
                 Some(r) if r.left => Err(refuse(
                     StatusCode::FORBIDDEN,
                     format!(
@@ -2094,6 +2453,14 @@ impl Inner {
         }
     }
 
+    /// Whether an agent taken to be online was not heard from for that long.
+    fn silent(&self, offline_after: Duration) -> bool {
+        let now = Instant::now();
+        self.agents
+            .iter()
+            .any(|a| a.online && now.duration_since(a.last_seen) > offline_after)
+    }
+
     fn sweep(&mut self, offline_after: Duration) {
         self.pulse(false);
         let now = Instant::now();
@@ -2101,6 +2468,7 @@ impl Inner {
         for agent in &mut self.agents {
             if agent.online && now.duration_since(agent.last_seen) > offline_after {
                 agent.online = false;
+                self.news = true;
                 // Online until it was last heard from.
                 let silent = u64::try_from(now.duration_since(agent.last_seen).as_millis())
                     .unwrap_or(u64::MAX);
@@ -2121,6 +2489,19 @@ impl Inner {
             }
         }
         for (task, name) in lost {
+            let confirms = self
+                .pipeline(task.pipeline)
+                .is_some_and(|p| p.jobs[task.job].confirms);
+            if confirms
+                && self.never_started(
+                    task,
+                    format!(
+                        "agent {name} was gone before it started it: the job goes back to the queue"
+                    ),
+                )
+            {
+                continue;
+            }
             self.give_back(task, &format!("agent {name} stopped answering"));
         }
         // The reasons jobs wait are said where they are read (explain): not here, at
@@ -2185,40 +2566,19 @@ impl Inner {
         if orphans.is_empty() {
             return;
         }
+        self.news = true;
+        let agent = &mut self.agents[me];
         let name = agent.name.clone();
         agent.note(format!(
             "{} job(s) it no longer runs (it restarted, or lost them): given back",
             orphans.len()
         ));
         for task in orphans {
-            // Neither a line nor a word of this attempt was ever received: the answer that gave it was
-            // lost on the way (a server killed as it answered). Not the fault of the job,
-            // which goes back to the queue whatever its retry; not for ever, were it to
-            // end its agent each time before a word.
-            if let Some(pipeline) = self.pipeline(task.pipeline) {
-                let most = pipeline.plan.jobs[task.job]
-                    .retry
-                    .as_ref()
-                    .map_or(0, |r| r.max);
-                let job = &mut pipeline.jobs[task.job];
-                if job.state == JobState::Running
-                    && job.received == 0
-                    && !job.taken
-                    && job.attempts <= most + UNHEARD_OF
-                {
-                    job.state = JobState::Queued;
-                    job.agent = None;
-                    job.agent_id = None;
-                    job.queued_at = Some(Instant::now());
-                    job.queued = Some(SystemTime::now());
-                    job.started = None;
-                    job.log.push(Line::now(
-                        Stream::Runix,
-                        format!("agent {name} never started it: the job goes back to the queue"),
-                    ));
-                    settle(pipeline);
-                    continue;
-                }
+            if self.never_started(
+                task,
+                format!("agent {name} never started it: the job goes back to the queue"),
+            ) {
+                continue;
             }
             self.give_back(
                 task,
@@ -2237,30 +2597,23 @@ impl Inner {
     /// explained alone). A need is placed once: the jobs alike share its answer.
     fn explain_from(&mut self, first: usize) {
         let sidelined: Vec<bool> = (0..self.agents.len()).map(|i| self.sidelined(i)).collect();
+        let running = running_by_organisation(&self.pipelines);
+        let taken = room::taken(&self.agents, &self.pipelines);
+        let claims = room::claims(self, &sidelined, &taken, &running);
         let slots = |simulated: bool| -> (Vec<Slot>, Vec<&Agent>) {
             self.agents
                 .iter()
-                .zip(&sidelined)
-                .filter(|(a, _)| is_simulated(a) == simulated)
-                .map(|(a, out)| {
-                    (
-                        Slot {
-                            profile: &a.profile,
-                            online: a.online && !a.stopped && !out,
-                            running: a.running.len(),
-                            capacity: a.capacity,
-                        },
-                        a,
-                    )
-                })
+                .enumerate()
+                .filter(|(_, a)| is_simulated(a) == simulated)
+                .map(|(i, a)| (a.slot(sidelined[i], taken[i]), a))
                 .unzip()
         };
         let (real, simulated) = (slots(false), slots(true));
         // With a machine reserved to some organisations or projects, a need is placed
         // once for each project.
         let reserved = self.agents.iter().any(Agent::restricted);
-        let mut placed: Vec<(bool, Need, String, (Placement, bool))> = Vec::new();
-        let running = running_by_organisation(&self.pipelines);
+        type Placed = (bool, Need, String, usize, (Placement, bool));
+        let mut placed: Vec<Placed> = Vec::new();
         for pipeline in self.pipelines.iter_mut().skip(first) {
             if pipeline.done {
                 continue;
@@ -2279,6 +2632,7 @@ impl Inner {
                 for i in 0..pipeline.jobs.len() {
                     if ready(pipeline, i) {
                         pipeline.jobs[i].waiting = Some(why.into());
+                        pipeline.jobs[i].no_room_since = None;
                     }
                 }
                 continue;
@@ -2301,20 +2655,49 @@ impl Inner {
                         continue;
                     }
                     let need = Need::of(planned);
-                    let (placement, held) = match placed.iter().find(|(sim, n, o, _)| {
-                        *sim == simulation && *n == need && *o == organisation
+                    let task = Task {
+                        pipeline: pipeline.id,
+                        job: i,
+                    };
+                    let before = room::before(&claims, task, pipeline.plan.priority);
+                    let machines = if simulation { &simulated } else { &real };
+                    let picked = rebuild::chosen(pipeline, i, &need, &machines.0, &machines.1);
+                    if let Some((slots, agents, why)) = picked {
+                        let (placement, _) =
+                            place_for(&need, &slots, &agents, &organisation, before);
+                        pipeline.jobs[i].waits_for_room(&placement);
+                        pipeline.jobs[i].waiting = match placement {
+                            Placement::On(_) => None,
+                            Placement::Wait(reason) | Placement::NoRoom(reason) => {
+                                Some(format!("{why}; {reason}"))
+                            }
+                            Placement::Nowhere(reasons) => {
+                                Some(format!("{why}; {}", reasons.join("; ")))
+                            }
+                        };
+                        continue;
+                    }
+                    let (placement, held) = match placed.iter().find(|(sim, n, o, b, _)| {
+                        *sim == simulation && *n == need && *o == organisation && *b == before.len()
                     }) {
-                        Some((_, _, _, p)) => p.clone(),
+                        Some((_, _, _, _, p)) => p.clone(),
                         None => {
-                            let (slots, agents) = if simulation { &simulated } else { &real };
-                            let p = place_for(&need, slots, agents, &organisation);
-                            placed.push((simulation, need, organisation.clone(), p.clone()));
+                            let (slots, agents) = machines;
+                            let p = place_for(&need, slots, agents, &organisation, before);
+                            placed.push((
+                                simulation,
+                                need,
+                                organisation.clone(),
+                                before.len(),
+                                p.clone(),
+                            ));
                             p
                         }
                     };
+                    pipeline.jobs[i].waits_for_room(&placement);
                     pipeline.jobs[i].waiting = match placement {
                         Placement::On(_) => None,
-                        Placement::Wait(reason) => Some(reason),
+                        Placement::Wait(reason) | Placement::NoRoom(reason) => Some(reason),
                         // No simulated machine of this kind: the job is marked simulated
                         // without being played, as it always was (not when one is
                         // reserved to other organisations).
@@ -2337,20 +2720,22 @@ impl Inner {
 }
 
 /// [`runix_scheduler::place`] among the machines that may run the jobs of
-/// `organisation` (the slots of `agents`, one each): those paused, or reserved to other
-/// organisations, are left out, and named among the reasons a job cannot be placed;
-/// whether one was.
+/// `organisation` (the slots of `agents`, one each) and are not claimed by a job that goes
+/// `before`: those paused, or reserved to other organisations, are left out, and said
+/// among the reasons a job cannot be placed; whether one was.
 fn place_for(
     need: &Need,
     slots: &[Slot],
     agents: &[&Agent],
     organisation: &str,
+    before: &[room::Claim],
 ) -> (Placement, bool) {
+    let known = runix_scheduler::Known::default();
     if agents.iter().all(|a| a.serves(organisation)) {
-        return (runix_scheduler::place(need, slots), false);
+        return (room::place(need, slots, agents, &known, before), false);
     }
-    let (kept, others) = among(slots, agents, organisation);
-    match runix_scheduler::place(need, &kept) {
+    let (kept, serving, others) = among(slots, agents, organisation);
+    match room::place(need, &kept, &serving, &known, before) {
         Placement::Nowhere(reasons) => (
             Placement::Nowhere(with_reserved(reasons, &kept, others)),
             true,
@@ -2359,22 +2744,33 @@ fn place_for(
     }
 }
 
-/// The slots of the machines that may run the jobs of `organisation`, and why the others
-/// may not.
-fn among<'a>(
+/// The slots of the machines that may run the jobs of `organisation`, their agents, and
+/// why the others may not.
+fn among<'a, 'b>(
     slots: &[Slot<'a>],
-    agents: &[&Agent],
+    agents: &[&'b Agent],
     organisation: &str,
-) -> (Vec<Slot<'a>>, Vec<String>) {
+) -> (Vec<Slot<'a>>, Vec<&'b Agent>, Vec<String>) {
     let mut kept = Vec::new();
+    let mut serving = Vec::new();
     let mut others = Vec::new();
-    for (slot, agent) in slots.iter().zip(agents) {
+    let mut of_others = 0;
+    for (slot, &agent) in slots.iter().zip(agents) {
         match agent.refusal(organisation) {
-            None => kept.push(slot.clone()),
-            Some(why) => others.push(why),
+            None => {
+                kept.push(slot.clone());
+                serving.push(agent);
+            }
+            Some(Refused::Why(why)) => others.push(why),
+            Some(Refused::Others) => of_others += 1,
         }
     }
-    (kept, others)
+    match of_others {
+        0 => {}
+        1 => others.push("1 machine is reserved to others".into()),
+        n => others.push(format!("{n} machines are reserved to others")),
+    }
+    (kept, serving, others)
 }
 
 /// The reasons a job is placed nowhere, with the machines reserved to other organisations.
@@ -2557,66 +2953,55 @@ fn secret() -> Result<String, Refusal> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// An agent registers, or registers again. The audit trail says with which token, and
+/// which agent it is.
 async fn register(
     State(server): State<Shared>,
     headers: HeaderMap,
     Json(request): Json<Register>,
 ) -> Response {
+    let who = guard::holder(&server, &request.token);
+    let tried = guard::Tried(hash(&request.token));
+    let mut response = registered(&server, &headers, request).await;
+    response.extensions_mut().insert(guard::Actor(who));
+    response.extensions_mut().insert(tried);
+    response
+}
+
+async fn registered(server: &Shared, headers: &HeaderMap, request: Register) -> Response {
     // Bound to the certificate it registers with, when it presents one.
-    let certificate = tls::certificate(&headers);
-    let who = match server.identity(&request.token) {
-        None => {
-            return refuse(StatusCode::UNAUTHORIZED, "invalid registration token").into_response();
-        }
-        Some(who) if !access::may_register(who.role) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "the token `{}` ({}) may not register agents: it needs the `runners` permission",
-                    who.name, who.role
-                ),
-            )
-            .into_response();
-        }
-        Some(who) => who,
+    let certificate = tls::certificate(headers);
+    // A token, or the code of an invitation: once, for one machine.
+    let code = request.token.starts_with(runix_auth::INVITATION_PREFIX);
+    let known = if code {
+        invitations::machine(server, &request.token)
+    } else {
+        server
+            .identity(&request.token)
+            .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "invalid registration token"))
     };
-    let mut organisations = Vec::new();
-    for o in &request.organisations {
-        let o = o.trim().to_ascii_lowercase();
-        if o == "*" || Quota::parse(&format!("{o}=1")).is_err() {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "`{o}` is not an organisation: the owner of projects, as acme for acme/api"
-                ),
-            )
-            .into_response();
-        }
-        if !organisations.contains(&o) {
-            organisations.push(o);
-        }
+    let who = match known {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let registrant = access::registrant(&who, code);
+    if !who.role.registers() {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{registrant} ({}) may not register agents: it needs the role `runner`, or the `runners` permission",
+                who.role
+            ),
+        )
+        .into_response();
     }
-    organisations.sort();
-    // The projects it is reserved to: paths of repositories, `acme/api`, or groups of
-    // them, `acme/mobile/*`; each once.
-    let mut projects = Vec::new();
-    for p in &request.projects {
-        let p = runix_auth::project_of(p);
-        if !runix_auth::valid_project(&p) {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "`{p}` is not a project: the path of a repository, as acme/api, or of a group of them, as acme/mobile/*"
-                ),
-            )
-            .into_response();
-        }
-        if !projects.contains(&p) {
-            projects.push(p);
-        }
-    }
-    projects.sort();
-    if let Err(refusal) = access::may_reserve(&who, &organisations, &projects) {
+    let reserved = access::organisations(&request.organisations)
+        .and_then(|o| Ok((o, access::projects(&request.projects)?)));
+    let (organisations, projects) = match reserved {
+        Ok(reserved) => reserved,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if let Err(refusal) = access::may_reserve(&who, &registrant, &organisations, &projects) {
         return refusal.into_response();
     }
     // Its tags, as its owner gave them: each once.
@@ -2630,51 +3015,139 @@ async fn register(
         Err(refusal) => return refusal.into_response(),
     };
     let mut inner = server.inner.lock().await;
-    inner.registered += 1;
-    let seq = inner.registered;
-    let id = format!("agent-{seq}");
-    inner.agents.push(Agent {
+    // Another node may lead: the number this one would give may be that of an agent there.
+    if server.retired() {
+        return away();
+    }
+    // The secret of the agent it is already: that one is updated, whatever changed on its
+    // machine, and stays as it was, paused or not. Revoked, it stays revoked.
+    let used = request.secret.as_deref().map(hash);
+    if let Some(revoked) = used.as_ref().and_then(|s| inner.revoked_with(s)) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the agent {} is revoked: remove agent.json from its working folder to register this machine as a new one",
+                revoked.name
+            ),
+        )
+        .into_response();
+    }
+    let again = used.as_ref().and_then(|s| inner.holding(s));
+    // Online from now on, whatever becomes of this server.
+    let now = epoch_millis(SystemTime::now());
+    let (id, seq, paused, presence, settings) = match again.map(|i| &inner.agents[i]) {
+        Some(a) => (
+            a.id.clone(),
+            a.seq,
+            a.paused,
+            match a.online_since {
+                Some(_) => a.presence_kept(),
+                None => [a.presence_kept(), vec![(now, now)]].concat(),
+            },
+            a.settings.clone(),
+        ),
+        None => {
+            let seq = inner.registered + 1;
+            let settings = Default::default();
+            (
+                format!("agent-{seq}"),
+                seq,
+                false,
+                vec![(now, now)],
+                settings,
+            )
+        }
+    };
+    request.profile.machine.name.clone_from(&request.name);
+    let row = AgentRow {
         id: id.clone(),
+        seq,
         name: request.name,
         secret: hash(&secret),
-        previous: None,
-        renewed_at: None,
+        // Still accepted until it uses the new one: this answer may be lost on its way.
+        previous: again.and(used),
+        renewed_at: again.map(|_| epoch_millis(SystemTime::now()) / 1000),
         certificate,
         profile: request.profile,
         capacity: request.capacity.max(1),
-        running: Vec::new(),
-        unseen: Default::default(),
-        last_seen: Instant::now(),
-        stopped: false,
-        online: true,
-        stored: false,
         organisations,
         projects,
-        seq,
-        paused: false,
-        noncompliant: None,
-        machine: None,
-        log: std::collections::VecDeque::new(),
-        online_since: Some(epoch_millis(SystemTime::now())),
-        presence: Vec::new(),
-    });
-    if let Some(agent) = inner.agents.last_mut() {
-        let m = &agent.profile.machine;
-        let note = format!(
-            "registered as {id}: {} {} · {} CPUs · {} at once",
-            m.platform, m.architecture, m.cpus, agent.capacity
+        paused,
+        revoked_at: None,
+        left: false,
+        presence,
+        settings,
+    };
+    // Its code is taken last, once nothing else can refuse it.
+    let taken = if code {
+        match invitations::take(server, &request.token, &id) {
+            Ok(taken) => Some(taken),
+            Err(refusal) => return refusal.into_response(),
+        }
+    } else {
+        None
+    };
+    // Kept before it is told so: a machine that holds no token would be lost with it.
+    let kept = match (&server.db, &taken) {
+        (None, _) => Ok(()),
+        (Some(db), None) => db.save_agent(&row).await,
+        (Some(db), Some((invitation, hash))) => db.enrol(&row, invitation, hash).await,
+    };
+    if let Err(e) = kept {
+        if let Some((invitation, _)) = &taken {
+            invitations::give_back(server, &invitation.id);
+        }
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the database did not keep this registration, nothing changed: {e}"),
+        )
+        .into_response();
+    }
+    let name = row.name.clone();
+    let m = &row.profile.machine;
+    let what = format!(
+        "{} {} · {} CPUs · {} at once",
+        m.platform, m.architecture, m.cpus, row.capacity
+    );
+    if let Some(i) = again {
+        inner.heard_from(i);
+        let inner = &mut *inner;
+        let agent = &mut inner.agents[i];
+        // Started again: it takes jobs, whatever it said before.
+        inner.news |= std::mem::take(&mut agent.stopped);
+        agent.name = row.name;
+        agent.secret = row.secret;
+        agent.previous = row.previous;
+        agent.renewed_at = row.renewed_at;
+        agent.certificate = row.certificate;
+        agent.offered = groups::Offered::of(
+            &row.profile,
+            row.capacity,
+            &row.organisations,
+            &row.projects,
         );
-        agent.note(note);
+        agent.profile = row.profile;
+        // What the server changed of it stays.
+        agent.set_up(&inner.groups);
+        agent.note(format!("registered again, still {id}: {what}"));
+        // The machine that asked for a job before may be gone, its connection left open.
+        server.waits.end(seq);
+    } else {
+        inner.registered = seq;
+        let mut agent = Agent::kept(row);
+        agent.note(format!("registered as {id}: {what}"));
+        inner.agents.push(agent);
     }
     inner.comply(&server.rules());
     server.persist(&mut inner).await;
-    Json(Registered {
+    let object = guard::Object(format!("agent {id} {name}"));
+    let answer = Json(Registered {
         agent: id,
         secret,
         offline_after: server.config.offline_after.as_secs().max(1),
         renew_every: renew_every(&server.config.policy),
-    })
-    .into_response()
+    });
+    (axum::Extension(object), answer).into_response()
 }
 
 /// How many heartbeats in a row may leave out a job given to an agent before it is an
@@ -2723,24 +3196,63 @@ async fn renew(State(server): State<Shared>, headers: HeaderMap) -> Response {
 async fn heartbeat(
     State(server): State<Shared>,
     headers: HeaderMap,
-    Json(beat): Json<Heartbeat>,
+    Json(mut beat): Json<Heartbeat>,
 ) -> Response {
+    // Before it waits for its turn.
+    let received = protocol::now_millis();
     let mut inner = server.inner.lock().await;
     match inner.agent(&headers) {
         Ok(me) => {
+            if let Some(at) = beat.at {
+                let off = i64::try_from(at).unwrap_or(i64::MAX)
+                    - i64::try_from(received).unwrap_or(i64::MAX);
+                let agent = &mut inner.agents[me];
+                let said = agent.clock();
+                agent.clock = [agent.clock[1], off];
+                match (said, agent.clock()) {
+                    (None, Some(clock)) => agent.note(format!(
+                        "its clock is {} that of the server: the dates of its log are set right",
+                        protocol::clock_said(clock)
+                    )),
+                    (Some(_), None) => agent.note("its clock is right again"),
+                    _ => {}
+                }
+                // Dated by the clock of the server, among what the server notes.
+                if off.unsigned_abs() > CLOCK_WRONG {
+                    for line in &mut beat.log {
+                        line.at = line.at.map(|at| at.saturating_add_signed(-off));
+                    }
+                }
+            }
             if let Some(load) = beat.machine {
                 // The disk it has free now is what a job that asks for disk is held to.
-                if load.disk_available > 0 {
+                if load.disk_total > 0 {
                     inner.agents[me].profile.machine.disk_free = load.disk_available;
                 }
                 inner.agents[me].machine = Some(load);
+                inner.agents[me].measured_until =
+                    Some(Instant::now() + server.config.offline_after);
+            }
+            if let Some(tools) = beat.tools
+                && inner.agents[me].runs_now(tools)
+            {
+                let inner = &mut *inner;
+                inner.agents[me].set_up(&inner.groups);
+                inner.comply(&server.rules());
+                inner.news = true;
             }
             // What it said since: dated when received if it did not date it.
             inner.agents[me].heard(beat.log.into_iter().map(|line| Line {
                 at: line.at.or_else(|| Some(protocol::now_millis())),
                 ..line
             }));
+            // It takes no job any more: the request it left waiting is answered, and the
+            // jobs that would have gone to it go to the others.
+            inner.news |= inner.agents[me].stopped != beat.stopping;
             inner.agents[me].stopped = beat.stopping;
+            if beat.stopping {
+                server.waits.end(inner.agents[me].seq);
+            }
             for task in &beat.running {
                 if inner.agents[me].running.contains(task)
                     && let Some(p) = inner.pipeline(task.pipeline)
@@ -2750,7 +3262,7 @@ async fn heartbeat(
             }
             // The jobs given to it that it no longer runs: orphans, given back.
             inner.orphans(me, &beat.running);
-            server.persist(&mut inner).await;
+            server.persist_quietly(&mut inner).await;
             // The jobs it runs that were cancelled since: it stops them.
             let cancel: Vec<Task> = inner.agents[me]
                 .running
@@ -2782,23 +3294,80 @@ async fn heartbeat(
 async fn next(
     State(server): State<Shared>,
     headers: HeaderMap,
-    _body: axum::body::Bytes,
+    body: axum::body::Bytes,
 ) -> Response {
+    // An agent of before says nothing there: it is answered at once.
+    let asked: protocol::Ask = serde_json::from_slice(&body).unwrap_or_default();
+    let wait = waits::longest(asked.wait, server.config.offline_after);
+    if !wait.is_zero() {
+        waits::schedule(Arc::downgrade(&server));
+    }
+    let began = tokio::time::Instant::now();
+    let mut ask = None;
+    let mut response = loop {
+        // Without the lock of the server from here on, until it is woken.
+        if let Some(response) = hand_out(&server, &headers, &mut ask, !wait.is_zero()).await {
+            break response;
+        }
+        let Some(ask) = ask.as_ref().filter(|_| began.elapsed() < wait) else {
+            break StatusCode::NO_CONTENT.into_response();
+        };
+        ask.wait(began + wait).await;
+    };
+    // What it waited is not what it took ([`observe::measure`]).
+    if !wait.is_zero() {
+        let waited = observe::Waited(began.elapsed());
+        response.extensions_mut().insert(waited);
+    }
+    response
+}
+
+/// The answer to an agent that asks for a job (`ask`, once it is known who asks): one
+/// ready for it, or a refusal; none when there is none for now.
+async fn hand_out(
+    server: &Shared,
+    headers: &HeaderMap,
+    ask: &mut Option<waits::Ask>,
+    waits: bool,
+) -> Option<Response> {
     let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
-    inner.sweep(server.config.offline_after);
-    server.persist(inner).await;
-    let me = match inner.agent(&headers) {
-        Ok(i) => i,
-        Err(refusal) => return refusal.into_response(),
+    let me = match ask {
+        None => {
+            inner.sweep(server.config.offline_after);
+            server.persist_quietly(inner).await;
+            let me = match inner.agent(headers) {
+                Ok(i) => i,
+                Err(refusal) => return Some(refusal.into_response()),
+            };
+            inner.comply(&server.rules());
+            // It asks for a job: it does not stop, whatever it said before.
+            inner.news |= std::mem::take(&mut inner.agents[me].stopped);
+            *ask = Some(server.waits.ask(inner.agents[me].seq, waits));
+            me
+        }
+        // Known by its request, not heard from again for it: it may be gone.
+        Some(ask) => match inner.agents.iter().position(|a| a.seq == ask.agent) {
+            Some(me) if !ask.over() && !server.retired() => {
+                ask.for_nothing();
+                me
+            }
+            Some(_) => return Some(StatusCode::NO_CONTENT.into_response()),
+            // Revoked meanwhile: told so.
+            None => {
+                return Some(match inner.agent(headers) {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(refusal) => refusal.into_response(),
+                });
+            }
+        },
     };
-    inner.comply(&server.rules());
     if inner.agents[me].running.len() >= inner.agents[me].capacity
         || inner.sidelined(me)
         || inner.agents[me].paused
         || inner.agents[me].noncompliant.is_some()
     {
-        return StatusCode::NO_CONTENT.into_response();
+        return None;
     }
     let faults = inner.faults().to_vec();
     // The agent that asks comes first: between machines equally loaded, it gets the job.
@@ -2809,17 +3378,15 @@ async fn next(
     order.extend(
         (0..inner.agents.len()).filter(|&i| i != me && is_simulated(&inner.agents[i]) == mine),
     );
+    let sidelined: Vec<bool> = (0..inner.agents.len())
+        .map(|i| inner.sidelined(i))
+        .collect();
+    let running = running_by_organisation(&inner.pipelines);
+    let taken = room::taken(&inner.agents, &inner.pipelines);
+    let claims = room::claims(inner, &sidelined, &taken, &running);
     let slots: Vec<Slot> = order
         .iter()
-        .map(|&i| {
-            let a = &inner.agents[i];
-            Slot {
-                profile: &a.profile,
-                online: a.online && !a.stopped,
-                running: a.running.len(),
-                capacity: a.capacity,
-            }
-        })
+        .map(|&i| inner.agents[i].slot(sidelined[i], taken[i]))
         .collect();
     let names: Vec<&str> = order
         .iter()
@@ -2829,14 +3396,13 @@ async fn next(
     let reserved = agents.iter().any(|a| a.restricted());
     // A need already placed in this request is placed once, with the same knowledge (for
     // each project, with a machine reserved to some organisations or projects).
-    let mut placed: Vec<(Need, runix_scheduler::Known, String, Placement)> = Vec::new();
+    let mut placed: Vec<(Need, runix_scheduler::Known, String, usize, Placement)> = Vec::new();
     // A pipeline whose every job is done, or paused, has nothing to hand out. The
     // pipelines of a higher priority first; between equals, the oldest first.
     let mut by_priority: Vec<usize> = (0..inner.pipelines.len())
         .filter(|&p| !inner.pipelines[p].done && !inner.pipelines[p].paused)
         .collect();
     by_priority.sort_by_key(|&p| std::cmp::Reverse(inner.pipelines[p].plan.priority));
-    let running = running_by_organisation(&inner.pipelines);
     for p in by_priority {
         // A machine reserved to some organisations or projects runs their jobs only;
         // the others are placed among the machines that may run them.
@@ -2849,18 +3415,13 @@ async fn next(
             continue;
         }
         let kept = reserved.then(|| {
-            let (kept, others) = among(&slots, &agents, &organisation);
-            let names: Vec<&str> = order
-                .iter()
-                .zip(&agents)
-                .filter(|(_, a)| a.serves(&organisation))
-                .map(|(&i, _)| inner.agents[i].name.as_str())
-                .collect();
-            (kept, names, others)
+            let (kept, serving, others) = among(&slots, &agents, &organisation);
+            let names: Vec<&str> = serving.iter().map(|a| a.name.as_str()).collect();
+            (kept, serving, names, others)
         });
-        let (slots, names, others): (&[Slot], &[&str], &[String]) = match &kept {
-            Some((s, n, o)) => (s, n, o),
-            None => (&slots, &names, &[]),
+        let (slots, agents, names, others): (&[Slot], &[&Agent], &[&str], &[String]) = match &kept {
+            Some((s, a, n, o)) => (s, a, n, o),
+            None => (&slots, &agents, &names, &[]),
         };
         let pipeline = &mut inner.pipelines[p];
         // Its ready jobs, those that failed the most in their last runs first.
@@ -2892,24 +3453,55 @@ async fn next(
             if runix_scheduler::fits(&need, slots[0].profile).is_err() {
                 continue;
             }
+            // A replay asked for some of them only.
+            let picked = rebuild::chosen(pipeline, i, &need, slots, agents);
+            let (slots, agents): (&[Slot], &[&Agent]) = match &picked {
+                Some((s, a, _)) if a.first().is_some_and(|a| a.seq == agents[0].seq) => (s, a),
+                Some(_) => continue,
+                None => (slots, agents),
+            };
+            let of_them: Vec<&str>;
+            let names = if picked.is_some() {
+                of_them = agents.iter().map(|a| a.name.as_str()).collect();
+                &of_them
+            } else {
+                names
+            };
             // Where its cache is, and how long it took on each machine, if it ran before.
             let known = inner.history.known(&job_key(pipeline, i), names);
-            let placement = match placed
-                .iter()
-                .find(|(n, k, o, _)| *n == need && *k == known && *o == organisation)
-            {
-                Some((_, _, _, p)) => p.clone(),
+            let task = Task {
+                pipeline: pipeline.id,
+                job: i,
+            };
+            let before = room::before(&claims, task, pipeline.plan.priority);
+            let placement = match placed.iter().find(|(n, k, o, b, _)| {
+                picked.is_none()
+                    && *n == need
+                    && *k == known
+                    && *o == organisation
+                    && *b == before.len()
+            }) {
+                Some((_, _, _, _, p)) => p.clone(),
                 None => {
-                    let p = match runix_scheduler::place_known(&need, slots, &known) {
+                    let p = match room::place(&need, slots, agents, &known, before) {
                         Placement::Nowhere(reasons) if !others.is_empty() => {
                             Placement::Nowhere(with_reserved(reasons, slots, others.to_vec()))
                         }
                         p => p,
                     };
-                    placed.push((need, known.clone(), organisation.clone(), p.clone()));
+                    if picked.is_none() {
+                        placed.push((
+                            need.clone(),
+                            known.clone(),
+                            organisation.clone(),
+                            before.len(),
+                            p.clone(),
+                        ));
+                    }
                     p
                 }
             };
+            pipeline.jobs[i].waits_for_room(&placement);
             match placement {
                 Placement::On(0) => {
                     // The code of a fork is never given a secret.
@@ -2962,11 +3554,9 @@ async fn next(
                         .flatten()
                         .filter(|e| seconds_now().saturating_sub(e.at) <= SHARED_KEPT.as_secs())
                         .cloned();
+                    // What was measured decided against another machine: said in its log.
+                    let moved = runix_scheduler::moved(&need, slots, &known, names, 0);
                     let agent = &mut inner.agents[me];
-                    let task = Task {
-                        pipeline: pipeline.id,
-                        job: i,
-                    };
                     let job = &mut pipeline.jobs[i];
                     job.state = JobState::Running;
                     job.agent = Some(agent.name.clone());
@@ -2974,6 +3564,7 @@ async fn next(
                     job.attempts += 1;
                     job.received = 0;
                     job.taken = false;
+                    job.confirms = waits;
                     job.started = Some(SystemTime::now());
                     if let Ok(mut m) = server.metrics.lock() {
                         m.placements += 1;
@@ -2994,9 +3585,11 @@ async fn next(
                                 record.failed, record.runs
                             )));
                     }
-                    // Placed by its cache, or by what it took before: said in its log.
+                    // Placed by the load of the machines, by its cache, or by what it took
+                    // before: said in its log.
                     let timed = known.took.iter().flatten().count();
                     let why = match (known.warm(0), known.took(0)) {
+                        _ if moved.is_some() => moved,
                         (true, _) => Some(format!(
                             "placed on {}, which holds its cache: its result may be reused",
                             agent.name
@@ -3064,6 +3657,7 @@ async fn next(
                             .and(server.vault.as_ref().ok())
                             .map(|vault| vault.folders_key(&pipeline.source.repository)),
                     };
+                    let no_room_since = job.no_room_since.take();
                     let started = format!(
                         "job {} of pipeline {} (attempt {})",
                         planned.id, pipeline.id, job.attempts
@@ -3081,7 +3675,8 @@ async fn next(
                         job.attempts -= 1;
                         job.started = None;
                         job.queued_at = Some(Instant::now());
-                        return away();
+                        job.no_room_since = no_room_since;
+                        return Some(away());
                     }
                     // The dynamic secrets: issued by Vault for it, without holding the
                     // server meanwhile.
@@ -3089,9 +3684,9 @@ async fn next(
                         assignment
                     } else {
                         drop(guard);
-                        match issue(&server, assignment, issued).await {
+                        match issue(server, assignment, issued).await {
                             Some(assignment) => assignment,
-                            None => return StatusCode::NO_CONTENT.into_response(),
+                            None => return Some(StatusCode::NO_CONTENT.into_response()),
                         }
                     };
                     let mut response = Json(assignment).into_response();
@@ -3099,18 +3694,20 @@ async fn next(
                         agent,
                         actions: vec![("job.start", started)],
                     });
-                    return response;
+                    return Some(response);
                 }
                 Placement::On(_) => pipeline.jobs[i].waiting = None,
-                Placement::Wait(reason) => pipeline.jobs[i].waiting = Some(reason),
+                Placement::Wait(reason) | Placement::NoRoom(reason) => {
+                    pipeline.jobs[i].waiting = Some(reason);
+                }
                 Placement::Nowhere(reasons) => {
                     pipeline.jobs[i].waiting = Some(reasons.join("; "));
                 }
             }
         }
     }
-    server.persist(inner).await;
-    StatusCode::NO_CONTENT.into_response()
+    server.persist_quietly(inner).await;
+    None
 }
 
 /// The dynamic secrets of a job just handed out, issued by Vault and added to what it
@@ -3298,7 +3895,7 @@ async fn lines(
             }
         }
     }
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     received(&server, &inner, task)
 }
 
@@ -3403,6 +4000,32 @@ async fn finish(
                 }
             }
         };
+        // A line break in a name would add a line to the checksums and the signatures,
+        // which hold one a file: no file of that job is kept.
+        let unfit = artifacts
+            .iter()
+            .flat_map(|a| std::iter::once(&a.name).chain(a.files.iter().map(|f| &f.path)))
+            .find(|name| name.chars().any(char::is_control))
+            .cloned();
+        let (status, artifacts) = match unfit {
+            Some(name) => {
+                p.jobs[job].log.push(Line::now(
+                    Stream::Runix,
+                    format!(
+                        "no artifact kept: the name {name:?} holds a control character, which its checksums cannot carry; rename the file"
+                    ),
+                ));
+                let status = match status {
+                    Status::Passed | Status::Reused(_) => Status::Failed {
+                        step: 0,
+                        code: None,
+                    },
+                    other => other,
+                };
+                (status, Vec::new())
+            }
+            None => (status, artifacts),
+        };
         // A job that failed or ran out of time keeps what tells why: only the
         // artifacts its plan keeps after a failure (`when: failure` or `always`),
         // whatever the agent sends.
@@ -3488,6 +4111,8 @@ async fn finish(
             p.jobs[job].cache = result.cache.clone();
             p.jobs[job].usage = result.usage;
             p.jobs[job].toolchains = result.toolchains.clone();
+            p.jobs[job].images = result.images.clone();
+            p.jobs[job].clean = result.clean;
         }
         // What a job that passed took, on this machine: where it goes next time.
         let took = (status == Status::Passed)
@@ -3545,7 +4170,12 @@ async fn finish(
             ),
         );
         let key = job_key(p, job);
+        let passed = p.jobs[job].state == JobState::Done(Status::Passed);
         settle(p);
+        if passed {
+            rebuild::queue(&mut inner, pipeline, job);
+        }
+        rebuild::ended(&mut inner, pipeline);
         if let Some(passed) = outcome {
             inner.history.record_outcome(key.clone(), passed);
             if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
@@ -3667,22 +4297,28 @@ async fn submit(
         tag: request.tag,
         event: request.event,
     };
+    // The commit it is now, for all of its jobs: a branch may move while they run.
+    let mut source = request.source;
+    let asked = provenance::Asked {
+        branch: context.branch.as_deref(),
+        tag: context.tag.as_deref(),
+        event: context.event.as_deref(),
+    };
+    let (proven, comparing) =
+        provenance::resolve(&server, &mut source, asked, &request.workflow).await;
     let origin = Origin {
         workflow: Some(runix_artifacts::sha256_of_bytes(
             request.workflow.as_bytes(),
         )),
+        proven: Some(proven),
         ..Origin::default()
     };
     let (id, count) = server
-        .create_narrowed(
-            &workflow,
-            request.source,
-            &context,
-            request.approve,
-            None,
-            origin,
-        )
+        .create_narrowed(&workflow, source, &context, request.approve, None, origin)
         .await;
+    if let Some(comparing) = comparing {
+        comparing.go(&server, id);
+    }
     let answer = Submitted {
         pipeline: id,
         jobs: count,
@@ -3783,6 +4419,7 @@ impl Inner {
             branch: context.branch.clone(),
             tag: context.tag.clone(),
             replay_of: None,
+            rebuild: None,
             plan,
             approve,
             jobs,
@@ -3802,6 +4439,10 @@ impl Inner {
             status_url: origin.status_url.clone(),
             comments_url: origin.comments_url.clone(),
             workflow: origin.workflow.clone(),
+            proven: origin.proven.clone(),
+            attested: None,
+            sealed: false,
+            proven_saved: false,
         };
         for planned in &mut pipeline.plan.jobs {
             if let Some(folders) = &mut planned.folders {
@@ -3905,6 +4546,8 @@ fn view(p: &Pipeline) -> PipelineView {
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             }),
             _ => None,
         })
@@ -3915,6 +4558,7 @@ fn view(p: &Pipeline) -> PipelineView {
         priority: p.plan.priority,
         paused: p.paused,
         held: p.held,
+        left_ms: None,
         source: p.source.clone(),
         branch: p.branch.clone(),
         outcome: done.map(|jobs| runix_executor::outcome_of(&p.plan, &jobs)),
@@ -3952,149 +4596,16 @@ fn view(p: &Pipeline) -> PipelineView {
                 cache: job.cache.clone(),
                 usage: job.usage,
                 toolchains: job.toolchains.clone(),
+                images: job.images.clone(),
+                clean: job.clean,
+                rebuilt: None,
             })
             .collect(),
         replay_of: p.replay_of,
+        rebuild: p.rebuild.clone(),
         pull_request: p.pull_request,
         fork: p.fork,
     }
-}
-
-/// `GET /api/v1/organisations`: the owners of the projects of the pipelines, their
-/// projects, their jobs running now and those waiting for their quota.
-async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = access::caller(&server, &headers) {
-        return refusal.into_response();
-    }
-    let mut inner = server.inner.lock().await;
-    inner.sweep(server.config.offline_after);
-    inner.explain();
-    let mut all: std::collections::BTreeMap<String, protocol::OrganisationView> =
-        std::collections::BTreeMap::new();
-    // Those with a quota, even without a pipeline yet.
-    for q in inner.quotas.iter().filter(|q| q.organisation != "*") {
-        all.entry(q.organisation.clone())
-            .or_insert_with(|| protocol::OrganisationView {
-                name: q.organisation.clone(),
-                projects: Vec::new(),
-                pipelines: 0,
-                running: 0,
-                held: 0,
-                quota: None,
-            });
-    }
-    // Those of the projects made, even without a pipeline yet.
-    for project in projects::all(&server) {
-        let name = runix_auth::organisation_of(&project.repository);
-        let view = all
-            .entry(name.clone())
-            .or_insert_with(|| protocol::OrganisationView {
-                name,
-                projects: Vec::new(),
-                pipelines: 0,
-                running: 0,
-                held: 0,
-                quota: None,
-            });
-        if !view.projects.contains(&project.name) {
-            view.projects.push(project.name);
-        }
-    }
-    for p in &inner.pipelines {
-        let name = runix_auth::organisation_of(&p.source.repository);
-        let view = all
-            .entry(name.clone())
-            .or_insert_with(|| protocol::OrganisationView {
-                name,
-                projects: Vec::new(),
-                pipelines: 0,
-                running: 0,
-                held: 0,
-                quota: None,
-            });
-        let project = runix_auth::project_of(&p.source.repository);
-        if !view.projects.contains(&project) {
-            view.projects.push(project);
-        }
-        view.pipelines += 1;
-        view.running += p
-            .jobs
-            .iter()
-            .filter(|j| j.state == JobState::Running)
-            .count();
-        view.held += p
-            .jobs
-            .iter()
-            .filter(|j| {
-                j.waiting
-                    .as_deref()
-                    .is_some_and(|w| w.starts_with("the quota of the organisation"))
-            })
-            .count();
-    }
-    let views: Vec<protocol::OrganisationView> = all
-        .into_values()
-        .map(|mut v| {
-            v.projects.sort();
-            v.quota = quota_of(&inner.quotas, &v.name).map(|q| q.jobs);
-            v
-        })
-        .collect();
-    Json(views).into_response()
-}
-
-/// The quotas once `organisation` has `jobs` at once, or none.
-fn with_quota(quotas: &mut Vec<Quota>, organisation: &str, jobs: Option<usize>) {
-    quotas.retain(|q| q.organisation != organisation);
-    if let Some(jobs) = jobs {
-        quotas.push(Quota {
-            organisation: organisation.to_owned(),
-            jobs,
-        });
-    }
-    quotas.sort_by(|a, b| a.organisation.cmp(&b.organisation));
-}
-
-/// `PUT /api/v1/organisations/{name}/quota`: the most of its jobs that run at once (`*`
-/// for every organisation without one of its own), changed while the server runs and
-/// kept over a restart; `{"jobs": null}` removes it. The jobs waiting for it are placed
-/// at once if it rises.
-async fn set_quota(
-    State(server): State<Shared>,
-    Path(name): Path<String>,
-    Json(set): Json<protocol::SetQuota>,
-) -> Response {
-    let text = format!("{name}={}", set.jobs.unwrap_or(1));
-    let organisation = match Quota::parse(&text) {
-        Ok(q) => q.organisation,
-        Err(e) => return refuse(StatusCode::BAD_REQUEST, e).into_response(),
-    };
-    if set.jobs == Some(0) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "at least one job at once: no number for no quota",
-        )
-        .into_response();
-    }
-    if let Some(db) = &server.db
-        && let Err(e) = db
-            .save_quota(
-                &organisation,
-                set.jobs.map(|j| u32::try_from(j).unwrap_or(u32::MAX)),
-            )
-            .await
-    {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
-    let mut inner = server.inner.lock().await;
-    with_quota(&mut inner.quotas, &organisation, set.jobs);
-    inner.explain();
-    server.persist(&mut inner).await;
-    Json(protocol::QuotaView {
-        jobs: quota_of(&inner.quotas, &organisation).map(|q| q.jobs),
-        organisation,
-    })
-    .into_response()
 }
 
 /// Which events: `?event=failed`.
@@ -4130,7 +4641,7 @@ async fn notifications(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     drop(inner);
     Json(notify::noticed(&server, &who, asked.event.as_deref())).into_response()
 }
@@ -4150,13 +4661,16 @@ async fn pipelines(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
+    server.persist_quietly(&mut inner).await;
     // A token limited to some projects sees their pipelines only; then the filters.
     let kept: Vec<PipelineView> = inner
         .pipelines
         .iter()
         .filter(|p| who.covers(&p.source.repository))
-        .map(view)
+        .map(|p| PipelineView {
+            left_ms: advice::left(&inner, p),
+            ..view(p)
+        })
         .filter(|v| {
             listed.keeps(
                 &v.source.repository,
@@ -4243,7 +4757,8 @@ async fn newest(
 ) -> Result<protocol::ArtifactEntry, Refusal> {
     let inner = server.inner.lock().await;
     for p in inner.pipelines.iter().rev() {
-        if !who.covers(&p.source.repository)
+        if p.alone()
+            || !who.covers(&p.source.repository)
             || newest.project.as_deref().is_some_and(|project| {
                 runix_auth::project_of(&p.source.repository) != project.trim_matches('/')
             })
@@ -4363,9 +4878,9 @@ async fn pipeline(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
-    match inner.pipeline(id) {
-        Some(p) => Json(view(p)).into_response(),
+    server.persist_quietly(&mut inner).await;
+    match inner.pipelines.iter().find(|p| p.id == id) {
+        Some(p) => Json(rebuild::view(&inner, p)).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no such pipeline").into_response(),
     }
 }
@@ -4710,27 +5225,39 @@ pub(crate) fn instant(ms: u64) -> String {
 }
 
 async fn agents(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(refusal) = server.user(&headers) {
-        return refusal.into_response();
-    }
+    let who = match access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
-    let now = Instant::now();
+    server.persist_quietly(&mut inner).await;
+    let taken = room::taken(&inner.agents, &inner.pipelines);
     Json(
         inner
             .agents
             .iter()
-            .map(|a| agent_view(a, now))
+            .zip(taken)
+            .filter(|(a, _)| a.managed_by(&who))
+            .map(|(a, taken)| agent_view(a, taken))
             .collect::<Vec<_>>(),
     )
     .into_response()
 }
 
-/// An agent, as the API shows it.
-pub(crate) fn agent_view(a: &Agent, now: Instant) -> AgentView {
+/// An agent, as the API shows it; `taken`: what the jobs it runs hold of its machine.
+pub(crate) fn agent_view(a: &Agent, taken: runix_scheduler::Taken) -> AgentView {
     AgentView {
+        cpus: a.profile.machine.cpus,
+        memory: a.profile.machine.memory,
+        gpus: a.profile.machine.gpus,
+        reserved: protocol::Reserved {
+            cpus: taken.cpus,
+            memory: taken.memory,
+            disk: taken.disk,
+            gpus: taken.gpus,
+        },
         projects: a.projects.clone(),
         id: a.id.clone(),
         name: a.name.clone(),
@@ -4741,7 +5268,9 @@ pub(crate) fn agent_view(a: &Agent, now: Instant) -> AgentView {
         capacity: a.capacity,
         running: a.running.len(),
         online: a.online,
-        last_seen: now.duration_since(a.last_seen).as_secs(),
+        last_seen: a.last_heard(),
+        clock: a.clock(),
+        capabilities: a.profile.capabilities.clone(),
         organisations: a.organisations.clone(),
         paused: a.paused,
         noncompliant: a.noncompliant.clone(),
@@ -4752,5 +5281,7 @@ pub(crate) fn agent_view(a: &Agent, now: Instant) -> AgentView {
             .certificate
             .map(|c| c.iter().map(|b| format!("{b:02x}")).collect()),
         tags: a.profile.tags.clone(),
+        group: a.group.as_ref().map(|g| g.name.clone()),
+        group_paused: a.paused_group().is_some(),
     }
 }

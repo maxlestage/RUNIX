@@ -151,7 +151,8 @@ impl Lab {
             OWNER,
             protocol::PIPELINES,
             &serde_json::to_value(Submit {
-                workflow: workflow.to_owned(),
+                workflow: workflow
+                    .replace("runner: here", &format!("runner: {}", std::env::consts::OS)),
                 source: self.source.clone(),
                 branch: Some("main".into()),
                 tag: None,
@@ -271,7 +272,7 @@ fn a_failed_job_is_debugged_in_a_shell_with_its_secrets_by_a_maintainer_only() {
     );
     assert!(code < 300, "{body}");
     let failed = lab.submit(
-        "jobs:\n  build:\n    runner: local\n    secrets: [DEPLOY_TOKEN]\n    steps:\n      - checkout\n      - run: cat input.txt > out.txt\n      - run: test -f missing.txt\n",
+        "jobs:\n  build:\n    runner: here\n    secrets: [DEPLOY_TOKEN]\n    steps:\n      - checkout\n      - run: cat input.txt > out.txt\n      - run: test -f missing.txt\n",
     );
     assert!(matches!(lab.ended(failed), Status::Failed { step: 3, .. }));
 
@@ -357,7 +358,7 @@ fn a_failed_job_is_debugged_in_a_shell_with_its_secrets_by_a_maintainer_only() {
 #[test]
 fn a_shell_ends_at_the_end_of_its_input_or_of_its_time() {
     let lab = Lab::start("time");
-    let job = lab.submit("jobs:\n  build:\n    runner: local\n    steps:\n      - run: 'false'\n");
+    let job = lab.submit("jobs:\n  build:\n    runner: here\n    steps:\n      - run: 'false'\n");
     lab.ended(job);
 
     // Nothing more to read: it ends, with the status of its last command.

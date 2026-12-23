@@ -6,17 +6,23 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use runix_auth::Identity;
 use runix_executor::Stream;
 use runix_runner::protocol::{AGENT_HISTORY, AgentDetail, AgentJob, AgentTotals, JobState, Line};
 
 use crate::{Inner, Refusal, Revoked, Shared, refuse, settle};
 
-/// The agent named by its id, or by its name when no other has it.
-fn find(inner: &Inner, agent: &str) -> Result<usize, Refusal> {
-    if let Some(i) = inner.agents.iter().position(|a| a.id == agent) {
+/// The agent named by its id, or by its name when no other has it, among those `who`
+/// manages: one reserved to others is not there.
+pub(crate) fn find(inner: &Inner, who: &Identity, agent: &str) -> Result<usize, Refusal> {
+    let managed: Vec<usize> = (0..inner.agents.len())
+        .filter(|&i| inner.agents[i].managed_by(who))
+        .collect();
+    if let Some(&i) = managed.iter().find(|&&i| inner.agents[i].id == agent) {
         return Ok(i);
     }
-    let named: Vec<usize> = (0..inner.agents.len())
+    let named: Vec<usize> = managed
+        .into_iter()
         .filter(|&i| inner.agents[i].name == agent)
         .collect();
     match named[..] {
@@ -43,18 +49,35 @@ fn seconds_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-async fn set_paused(server: Shared, agent: String, paused: bool) -> Response {
-    let mut inner = server.inner.lock().await;
-    let i = match find(&inner, &agent) {
-        Ok(i) => i,
-        Err(r) => return r.into_response(),
+async fn set_paused(server: Shared, headers: HeaderMap, agent: String, paused: bool) -> Response {
+    let turned = async {
+        let who = crate::access::caller(&server, &headers)?;
+        let mut inner = server.inner.lock().await;
+        let i = turn(&server, &mut inner, &who, &agent, paused).await?;
+        let taken = crate::room::taken_by(&inner.agents[i], &inner.pipelines);
+        Ok::<_, Refusal>(crate::agent_view(&inner.agents[i], taken))
     };
+    match turned.await {
+        Ok(view) => Json(view).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// Pauses or resumes an agent `who` manages: where it is.
+pub(crate) async fn turn(
+    server: &Shared,
+    inner: &mut Inner,
+    who: &Identity,
+    agent: &str,
+    paused: bool,
+) -> Result<usize, Refusal> {
+    let i = find(inner, who, agent)?;
     if let Some(db) = &server.db {
         let mut row = inner.agents[i].row();
         row.paused = paused;
-        if let Err(e) = db.save_agent(&row).await {
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-        }
+        db.save_agent(&row)
+            .await
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
     if inner.agents[i].paused != paused {
         inner.agents[i].note(if paused {
@@ -66,13 +89,17 @@ async fn set_paused(server: Shared, agent: String, paused: bool) -> Response {
     inner.agents[i].paused = paused;
     // The jobs waiting say so at once.
     inner.explain();
-    let view = crate::agent_view(&inner.agents[i], std::time::Instant::now());
-    Json(view).into_response()
+    server.waits.look();
+    Ok(i)
 }
 
 /// `POST /api/v1/agents/{agent}/pause`: it takes no new job; it finishes those it runs.
-pub(crate) async fn pause(State(server): State<Shared>, Path(agent): Path<String>) -> Response {
-    set_paused(server, agent, true).await
+pub(crate) async fn pause(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    set_paused(server, headers, agent, true).await
 }
 
 /// `GET /api/v1/agents/{agent}/log`: the log of an agent, what it said and what the
@@ -80,15 +107,20 @@ pub(crate) async fn pause(State(server): State<Shared>, Path(agent): Path<String
 /// `?format=jsonl`).
 pub(crate) async fn log(
     State(server): State<Shared>,
+    headers: HeaderMap,
     Path(agent): Path<String>,
     Query(asked): Query<crate::LogText>,
 ) -> Response {
+    let who = match crate::access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
     let how = match asked.rendering() {
         Ok(how) => how,
         Err(e) => return refuse(StatusCode::BAD_REQUEST, e).into_response(),
     };
     let inner = server.inner.lock().await;
-    let i = match find(&inner, &agent) {
+    let i = match find(&inner, &who, &agent) {
         Ok(i) => i,
         Err(r) => return r.into_response(),
     };
@@ -114,8 +146,8 @@ pub(crate) async fn show(
     let mut inner = server.inner.lock().await;
     inner.sweep(server.config.offline_after);
     inner.explain();
-    server.persist(&mut inner).await;
-    let i = match find(&inner, &agent) {
+    server.persist_quietly(&mut inner).await;
+    let i = match find(&inner, &who, &agent) {
         Ok(i) => i,
         Err(r) => return r.into_response(),
     };
@@ -166,7 +198,7 @@ pub(crate) async fn show(
     jobs.sort_by_key(|x| std::cmp::Reverse((x.started_at, x.pipeline, x.job)));
     jobs.truncate(AGENT_HISTORY);
     Json(AgentDetail {
-        agent: crate::agent_view(a, std::time::Instant::now()),
+        agent: crate::agent_view(a, crate::room::taken_by(a, &inner.pipelines)),
         totals,
         jobs,
     })
@@ -174,16 +206,28 @@ pub(crate) async fn show(
 }
 
 /// `POST /api/v1/agents/{agent}/resume`: it takes jobs again.
-pub(crate) async fn resume(State(server): State<Shared>, Path(agent): Path<String>) -> Response {
-    set_paused(server, agent, false).await
+pub(crate) async fn resume(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    set_paused(server, headers, agent, false).await
 }
 
 /// `DELETE /api/v1/agents/{agent}`: revoked. Its secret is refused from then on (it is
 /// told so, and stops); the jobs it ran go back to the queue.
-pub(crate) async fn revoke(State(server): State<Shared>, Path(agent): Path<String>) -> Response {
+pub(crate) async fn revoke(
+    State(server): State<Shared>,
+    headers: HeaderMap,
+    Path(agent): Path<String>,
+) -> Response {
+    let who = match crate::access::caller(&server, &headers) {
+        Ok(who) => who,
+        Err(refusal) => return refusal.into_response(),
+    };
     let mut guard = server.inner.lock().await;
     let inner = &mut *guard;
-    let i = match find(inner, &agent) {
+    let i = match find(inner, &who, &agent) {
         Ok(i) => i,
         Err(r) => return r.into_response(),
     };
@@ -195,7 +239,8 @@ pub(crate) async fn revoke(State(server): State<Shared>, Path(agent): Path<Strin
         }
     }
     let gone = inner.agents.remove(i);
-    let view = crate::agent_view(&gone, std::time::Instant::now());
+    let taken = crate::room::taken_by(&gone, &inner.pipelines);
+    let view = crate::agent_view(&gone, taken);
     for task in &gone.running {
         let Some(pipeline) = inner.pipeline(task.pipeline) else {
             continue;
@@ -226,6 +271,7 @@ pub(crate) async fn revoke(State(server): State<Shared>, Path(agent): Path<Strin
         previous: gone.previous,
         left: false,
     });
+    server.waits.end(gone.seq);
     inner.explain();
     server.persist(inner).await;
     Json(view).into_response()
@@ -264,6 +310,7 @@ pub(crate) async fn leave(State(server): State<Shared>, headers: HeaderMap) -> R
         previous: gone.previous,
         left: true,
     });
+    server.waits.end(gone.seq);
     inner.explain();
     server.persist(inner).await;
     StatusCode::NO_CONTENT.into_response()

@@ -169,6 +169,7 @@ fn client(server: &str, name: &str, profile: Profile) -> Client {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile,
+            secret: None,
         })
         .unwrap();
     client
@@ -388,6 +389,8 @@ jobs:
             cache: None,
             usage: None,
             toolchains: Vec::new(),
+            images: Vec::new(),
+            clean: false,
         };
         alive.finish(job.task, result).unwrap();
     }
@@ -420,6 +423,8 @@ jobs:
                 cache: None,
                 usage: None,
                 toolchains: Vec::new(),
+                images: Vec::new(),
+                clean: false,
             }
         ),
         Err(Error::Refused(409, _))
@@ -437,6 +442,7 @@ fn nothing_works_without_a_token() {
         organisations: Vec::new(),
         projects: Vec::new(),
         profile: profile("stranger", "linux", &[]),
+        secret: None,
     });
     assert!(
         matches!(refused, Err(Error::Refused(401, _))),
@@ -529,6 +535,7 @@ fn a_server_that_restarts_carries_on_where_it_was() {
             organisations: Vec::new(),
             projects: Vec::new(),
             profile: profile("builder", "linux", &["git"]),
+            secret: None,
         })
         .unwrap();
     let workflow = "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n  test:\n    runner: linux\n    needs: [build]\n    steps:\n      - run: make test\n";
@@ -572,6 +579,8 @@ fn a_server_that_restarts_carries_on_where_it_was() {
         cache: None,
         usage: None,
         toolchains: Vec::new(),
+        images: Vec::new(),
+        clean: false,
     };
     agent.finish(build.task, passed("build")).unwrap();
     let test = agent.next().unwrap().expect("the next job");

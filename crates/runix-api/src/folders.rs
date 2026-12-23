@@ -116,6 +116,9 @@ pub(crate) struct Kept {
     entries: Vec<Entry>,
 }
 
+/// The pieces looked at together when an archive is kept.
+const TOGETHER: usize = 16;
+
 /// The most bytes of a list of pieces.
 const LIST: u64 = 64 << 20;
 
@@ -189,6 +192,37 @@ impl Kept {
             files.extend(entry.pieces.as_ref()?.iter().map(|p| p.sha256.clone()));
         }
         Some(files)
+    }
+
+    /// The files of the archives kept, with their size when it is known; the pieces of
+    /// one whose list cannot be read now are left out.
+    pub(crate) fn each(&mut self) -> Vec<(String, Option<u64>)> {
+        self.read();
+        let mut files = Vec::new();
+        for entry in &self.entries {
+            files.push((entry.archive.sha256.clone(), None));
+            files.extend(
+                entry
+                    .each()
+                    .map(|(sha256, size)| (sha256.to_owned(), Some(size))),
+            );
+        }
+        files
+    }
+
+    /// Forgets the archives that need one of these files, which are lost; said.
+    pub(crate) fn without(&mut self, lost: &HashSet<String>) -> Vec<String> {
+        let (gone, stay): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|e| {
+                lost.contains(&e.archive.sha256)
+                    || e.each().any(|(sha256, _)| lost.contains(sha256))
+            });
+        self.entries = stay;
+        if !gone.is_empty() {
+            self.save();
+        }
+        gone.iter().map(Entry::to_string).collect()
     }
 
     fn of<'a>(
@@ -413,7 +447,20 @@ pub(crate) async fn file(
     let checked = tokio::task::spawn_blocking(move || store.checked(&sha256)).await;
     let local = match checked {
         Ok(Ok(local)) => local,
-        Ok(Err(e)) => return refuse(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Ok(Err(e)) => {
+            let status = match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => {
+                    // No copy can give it: the archives that need it are forgotten, and
+                    // the job that asked, which now does the work, sends it again.
+                    let _ =
+                        tokio::task::spawn_blocking(move || crate::upkeep::mourn(&server)).await;
+                    StatusCode::NOT_FOUND
+                }
+                // A place that may have it does not answer.
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            return refuse(status, e.to_string()).into_response();
+        }
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let opened = match tokio::fs::File::open(&local).await {
@@ -454,31 +501,63 @@ fn pieces_sent(
                 "the folders are kept in pieces: this file is not the list of them (an agent of an older version?)",
             )
         })?;
-    let mut seen = HashSet::new();
-    for piece in pieces.iter().filter(|p| seen.insert(p.sha256.as_str())) {
+    let look = |piece: &SealedPiece| {
         if store.size(&piece.sha256) != Some(piece.size) {
             return Err(not_sent(format!("a piece, {},", piece.sha256)));
         }
         if known.contains(&piece.sha256) {
-            continue;
+            return Ok(());
         }
-        let mut head = [0; MAGIC.len()];
-        let encrypted = store
+        let mut file = store
             .checked(&piece.sha256)
             .and_then(std::fs::File::open)
-            .and_then(|mut file| file.read_exact(&mut head))
-            .is_ok_and(|()| head == MAGIC);
-        if !encrypted {
-            return Err(refuse(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "the folders are kept encrypted with the key of their repository: the piece {} is not",
-                    piece.sha256
-                ),
-            ));
+            .map_err(|e| match e.kind() {
+                // Its copies, which it was not asked for, are all damaged.
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => {
+                    not_sent(format!("a piece, {},", piece.sha256))
+                }
+                _ => refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            })?;
+        let mut head = [0; MAGIC.len()];
+        if file.read_exact(&mut head).is_ok() && head == MAGIC {
+            return Ok(());
         }
+        Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "the folders are kept encrypted with the key of their repository: the piece {} is not",
+                piece.sha256
+            ),
+        ))
+    };
+    let mut seen = HashSet::new();
+    let each: Vec<&SealedPiece> = pieces
+        .iter()
+        .filter(|p| seen.insert(p.sha256.as_str()))
+        .collect();
+    // Every one looked at, whatever the first says: the agent is asked for all those that
+    // are damaged at once.
+    let refused = std::thread::scope(|scope| {
+        let look = &look;
+        let looks: Vec<_> = each
+            .chunks(each.len().div_ceil(TOGETHER).max(1))
+            .map(|some| {
+                scope.spawn(move || {
+                    let refused = some.iter().filter_map(|piece| look(piece).err());
+                    refused.collect::<Vec<Refusal>>().into_iter().next()
+                })
+            })
+            .collect();
+        let stopped = || refuse(StatusCode::INTERNAL_SERVER_ERROR, "the look stopped");
+        let refused = looks
+            .into_iter()
+            .filter_map(|l| l.join().unwrap_or_else(|_| Some(stopped())));
+        refused.collect::<Vec<Refusal>>().into_iter().next()
+    });
+    match refused {
+        Some(refusal) => Err(refusal),
+        None => Ok(pieces),
     }
-    Ok(pieces)
 }
 
 /// `POST /api/v1/agents/jobs/{pipeline}/{job}/folders`.

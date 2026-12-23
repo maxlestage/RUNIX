@@ -114,7 +114,8 @@ impl Lab {
             .post(format!("{}{}", self.server, protocol::PIPELINES))
             .header("Authorization", format!("Bearer {TOKEN}"))
             .send_json(Submit {
-                workflow: workflow.to_owned(),
+                workflow: workflow
+                    .replace("runner: here", &format!("runner: {}", std::env::consts::OS)),
                 source: self.source.clone(),
                 branch: Some(branch.to_owned()),
                 tag: None,
@@ -197,8 +198,8 @@ impl Drop for Lab {
     }
 }
 
-const PASS: &str = "jobs:\n  build:\n    runner: local\n    steps: [{ run: 'true' }]\n";
-const FAIL: &str = "jobs:\n  build:\n    runner: local\n    steps: [{ run: 'exit 3' }]\n";
+const PASS: &str = "jobs:\n  build:\n    runner: here\n    steps: [{ run: 'true' }]\n";
+const FAIL: &str = "jobs:\n  build:\n    runner: here\n    steps: [{ run: 'exit 3' }]\n";
 
 #[test]
 fn the_badge_of_a_branch_follows_its_last_pipeline_that_ended() {
@@ -239,7 +240,7 @@ fn the_badge_of_a_branch_follows_its_last_pipeline_that_ended() {
     // A pipeline still running does not change it; cancelled, it does.
     let long = lab.submit(
         "main",
-        "jobs:\n  build:\n    runner: local\n    steps: [{ run: 'sleep 30' }]\n",
+        "jobs:\n  build:\n    runner: here\n    steps: [{ run: 'sleep 30' }]\n",
     );
     let started = Instant::now();
     while lab.view(long).jobs[0].state != protocol::JobState::Running {
@@ -264,7 +265,7 @@ fn the_badge_of_a_branch_follows_its_last_pipeline_that_ended() {
     // The pipelines of one name only, and a label of its own.
     let docs = lab.submit(
         "main",
-        "name: docs\njobs:\n  site:\n    runner: local\n    steps: [{ run: 'true' }]\n",
+        "name: docs\njobs:\n  site:\n    runner: here\n    steps: [{ run: 'true' }]\n",
     );
     assert_eq!(lab.ended(docs).name, "docs");
     assert_eq!(lab.says("?branch=main"), "build: passing");

@@ -1,9 +1,9 @@
 //! The workflow `runix init` writes: for the kind of project its files say (a
 //! `Cargo.toml`, a `package.json`, a `go.mod`, a `pyproject.toml` or `requirements.txt`,
-//! a `pom.xml` or a `build.gradle`), with the commands of that language, and the version
-//! of the language the project pins (`rust-toolchain.toml`, `.nvmrc`, `go.mod`,
-//! `.python-version`, the release of a `pom.xml`) as its `toolchains:`. Nothing pinned:
-//! the tools of the machine.
+//! a `pom.xml` or a `build.gradle`, a `rythme.toml`), with the commands of that language,
+//! and the version of the language the project pins (`rust-toolchain.toml`, `.nvmrc`,
+//! `go.mod`, `.python-version`, the release of a `pom.xml`) as its `toolchains:`. Nothing
+//! pinned: the tools of the machine.
 
 use std::path::Path;
 
@@ -15,6 +15,7 @@ pub enum Template {
     Go,
     Python,
     Java,
+    Rythme,
     /// Any project: steps to fill in.
     Generic,
 }
@@ -27,6 +28,7 @@ impl Template {
             Template::Go => "go",
             Template::Python => "python",
             Template::Java => "java",
+            Template::Rythme => "rythme",
             Template::Generic => "generic",
         }
     }
@@ -35,7 +37,7 @@ impl Template {
 /// The kinds of project the files of `dir` say, the first one first, with the file that
 /// says it.
 pub fn detect(dir: &Path) -> Vec<(Template, &'static str)> {
-    const SIGNS: [(Template, &[&str]); 5] = [
+    const SIGNS: [(Template, &[&str]); 6] = [
         (Template::Rust, &["Cargo.toml"]),
         (Template::Node, &["package.json"]),
         (Template::Go, &["go.mod"]),
@@ -47,6 +49,7 @@ pub fn detect(dir: &Path) -> Vec<(Template, &'static str)> {
             Template::Java,
             &["pom.xml", "build.gradle", "build.gradle.kts"],
         ),
+        (Template::Rythme, &["rythme.toml"]),
     ];
     SIGNS
         .iter()
@@ -127,7 +130,8 @@ pub fn pinned(template: Template, dir: &Path) -> Option<String> {
                 version(&pom[start..end])
             })
         }
-        Template::Generic => None,
+        // A `rythme.toml` says no version of Rythme.
+        Template::Rythme | Template::Generic => None,
     }
 }
 
@@ -196,6 +200,12 @@ pub fn workflow(template: Template, dir: &Path) -> String {
         out
     };
     let main = Some("branch == \"main\"");
+    // What is built is what the lockfile says: a job that would change it fails.
+    let locked = if exists("Cargo.lock") {
+        " --locked"
+    } else {
+        ""
+    };
     let body = match template {
         Template::Rust => [
             job(
@@ -205,17 +215,19 @@ pub fn workflow(template: Template, dir: &Path) -> String {
                 "rust",
                 &[
                     run("cargo fmt --all --check"),
-                    run("cargo clippy --workspace --all-targets -- -D warnings"),
+                    run(&format!(
+                        "cargo clippy{locked} --workspace --all-targets -- -D warnings"
+                    )),
                 ],
             ),
-            job("tests", Some("lint"), None, "rust", &[run("cargo test --workspace")]),
+            job("tests", Some("lint"), None, "rust", &[run(&format!("cargo test{locked} --workspace"))]),
             job(
                 "release",
                 Some("tests"),
                 main,
                 "rust",
                 &[
-                    run("cargo build --release"),
+                    run(&format!("cargo build{locked} --release")),
                     "        - artifact:\n            upload: target/release\n            name: release-build\n".into(),
                 ],
             ),
@@ -302,6 +314,34 @@ pub fn workflow(template: Template, dir: &Path) -> String {
             ]
             .concat()
         }
+        Template::Rythme => {
+            let install = || run("rythme install");
+            let mut out = job(
+                "lint",
+                None,
+                None,
+                "rythme",
+                &[run("rythme fmt --check"), install(), run("rythme check")],
+            );
+            out += &job(
+                "tests",
+                Some("lint"),
+                None,
+                "rythme",
+                &[install(), run("rythme test")],
+            );
+            // A package that is only used by others has no program.
+            if exists("src/main.ry") {
+                out += &job(
+                    "build",
+                    Some("tests"),
+                    main,
+                    "rythme",
+                    &[install(), run("rythme build")],
+                );
+            }
+            out
+        }
         Template::Generic => [
             job(
                 "lint",
@@ -355,6 +395,7 @@ mod tests {
             Template::Go,
             Template::Python,
             Template::Java,
+            Template::Rythme,
             Template::Generic,
         ] {
             let text = workflow(template, &dir);
@@ -440,6 +481,23 @@ mod tests {
         );
         assert_eq!(pinned(Template::Java, &dir).as_deref(), Some("21"));
         assert!(workflow(Template::Java, &dir).contains("mvn -B verify"));
+
+        let dir = project(
+            "rythme",
+            &[("rythme.toml", "name = \"x\"\nversion = \"4.0.0\"\n")],
+        );
+        assert_eq!(detect(&dir), [(Template::Rythme, "rythme.toml")]);
+        // The version there is that of the project.
+        assert_eq!(pinned(Template::Rythme, &dir), None);
+        let text = workflow(Template::Rythme, &dir);
+        assert!(
+            text.contains("- run: rythme install\n        - run: rythme test\n"),
+            "{text}"
+        );
+        assert!(!text.contains("rythme build"), "{text}");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.ry"), "print(1)\n").unwrap();
+        assert!(workflow(Template::Rythme, &dir).contains("- run: rythme build\n"));
 
         // What would break the YAML is no version.
         assert_eq!(version("22\"; rm -rf /"), None);
