@@ -2301,7 +2301,7 @@ fn print(lines: &Mutex<Vec<Line>>, line: Line, held: usize) {
 }
 
 /// The most lines sent in one request.
-const BATCH: usize = 1000;
+const BATCH: usize = 10_000;
 
 /// How long the lines of one job are sent for before the agent sees to the rest: its other
 /// jobs, those to stop, the next one.

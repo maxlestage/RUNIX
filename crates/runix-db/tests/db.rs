@@ -1142,7 +1142,45 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         .await
         .unwrap();
     assert_eq!(stored[0].log(0).unwrap(), all);
-    assert_eq!(stored[0].packed, [Some(again)]);
+    assert_eq!(stored[0].packed, [Some(again.clone())]);
+
+    // Lines a server of before wrote one by one, then others, at once: read in order, and
+    // packed together.
+    postgres
+        .psql("INSERT INTO job_lines (pipeline, index, line, stream, text) VALUES (7, 0, 2003, 'stdout', 'of before'), (7, 0, 2004, 'stderr', 'too')")
+        .unwrap();
+    let mut all = all;
+    for (stream, text) in [(Stream::Stdout, "of before"), (Stream::Stderr, "too")] {
+        let text = text.to_owned();
+        all.push(Line {
+            stream,
+            text,
+            at: None,
+        });
+    }
+    all.extend((2005..2010).map(line));
+    db.add_lines(7, 0, 2005, &all[2005..2008]).await.unwrap();
+    // The answer was lost: written again, with what came since.
+    db.add_lines(7, 0, 2005, &all[2005..]).await.unwrap();
+    db.add_lines(7, 0, 2005, &all[2005..2008]).await.unwrap();
+    assert_eq!(db.pipelines().await.unwrap()[0].log(0).unwrap(), all);
+    let packed = db.pack_lines(7, 0).await.unwrap().unwrap();
+    assert_eq!((packed.lines, packed.open().unwrap()), (2010, all.clone()));
+
+    // Many at once: joined as they are, end to end, whatever is packed before them.
+    for (from, to) in [(2010, 5000), (5000, 9000)] {
+        all.extend((from..to).map(line));
+        db.add_lines(7, 0, from, &all[from..]).await.unwrap();
+    }
+    assert_eq!(db.pipelines().await.unwrap()[0].log(0).unwrap(), all);
+    let joined = db.pack_lines(7, 0).await.unwrap().unwrap();
+    assert!(joined.data.starts_with(&packed.data), "compressed again");
+    assert_eq!((joined.lines, joined.open().unwrap()), (9000, all.clone()));
+    // One line far after them: it waits for those before it.
+    db.add_lines(7, 0, 9500, &all[..1]).await.unwrap();
+    assert_eq!(db.pack_lines(7, 0).await.unwrap(), None);
+    let left = "SELECT (SELECT count(*) FROM job_lines), (SELECT count(*) FROM job_chunks)";
+    assert_eq!(postgres.psql(left).unwrap(), "0|1");
 }
 
 #[tokio::test]

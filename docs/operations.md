@@ -11,7 +11,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
 
 - **Database** (`--database`, or `RUNIX_DATABASE_URL`): PostgreSQL keeps the agents
   (and their secrets, as SHA-256), the pipelines, their jobs and logs (the log of a job
-  that ended is kept compressed, gzip, in one row: often a tenth of its size or less;
+  that ended is kept compressed, gzip, in one row: often a tenth of its size or less
+  (while it runs, a row for the lines that came at once);
   the lines of a later attempt join it), the secrets
   (encrypted), the releases, the environments and their journal, the nodes of a
   cluster and the audit trail. Its schema is brought up to date when the server starts
@@ -508,7 +509,9 @@ An agent starts a job once the server knows that it has it: one whose network is
 as it is given a job does not run it beside another agent. The lines of a job that prints
 faster than they are sent keep neither the other jobs of the agent nor its cancellation
 waiting; above 500,000 lines not sent yet (a server away for long, a command that prints
-without end), the job is slowed rather than its lines filling the memory of the machine.
+without end), the job is slowed rather than its lines filling the memory of the machine. They
+go up to 10,000 at a time, and the database keeps each lot as one compressed row: jobs that
+print 100,000 lines each neither wait long for them nor make the others wait.
 
 `--capacity` is the most jobs an agent runs at once. Within it, a job that asks for
 `resources` is given only what is free: what each running job asked for is held until it
