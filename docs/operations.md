@@ -490,8 +490,10 @@ once for a job on the machine that sets no `resources` itself.
 An agent with a free place has one request open on the server, which answers it as soon as
 there is a job for the agent, or after 20 seconds without one, and it asks again: a job
 does not wait for an agent that is idle. That is one more connection an agent on the
-server (count two, with that of its heartbeats, against its limit of open files,
-`LimitNOFILE` in a unit of systemd). A proxy in front of the server must let a request say
+server (count two, with that of its heartbeats, against its limit of open files: the
+server takes by itself all that the machine allows it, its hard limit, 524,288 at most;
+`ulimit -Hn` says it, `LimitNOFILE` in a unit of systemd or `--ulimit nofile` of Docker
+changes it). A proxy in front of the server must let a request say
 nothing for that long; when one cuts two in a row sooner, the agent says so and its
 requests wait half as long as they could for an hour. An agent or a server older than this
 asks, or is asked, every second.

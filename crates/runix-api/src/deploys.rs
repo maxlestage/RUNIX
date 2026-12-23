@@ -259,6 +259,53 @@ fn asked(d: &Deployment, how: &str) -> String {
     }
 }
 
+/// What the database has of the environments, their deployments and their incidents.
+#[derive(Default)]
+pub(crate) struct Written {
+    pub(crate) environments: Prints<String>,
+    pub(crate) deployments: Prints<u64>,
+    pub(crate) incidents: Prints<u64>,
+}
+
+impl Written {
+    /// Everything there is, as it is: just read from the database.
+    pub(crate) fn all(inner: &Inner) -> Written {
+        let mut written = Written::default();
+        for e in &inner.environments {
+            written.environments.wrote(&e.name, print(e));
+        }
+        for d in &inner.deployments {
+            written.deployments.wrote(&d.id, print(d));
+        }
+        for i in &inner.incidents {
+            written.incidents.wrote(&i.id, print(i));
+        }
+        written
+    }
+}
+
+/// Rows of the database, by key, each as the SHA-256 of what was written: told from what
+/// is there now, whoever changed it.
+#[derive(Default)]
+pub(crate) struct Prints<K>(std::collections::HashMap<K, [u8; 32]>);
+
+impl<K: Clone + Eq + std::hash::Hash> Prints<K> {
+    /// Its print now, unless it is the one written.
+    pub(crate) fn other<T: serde::Serialize>(&self, key: &K, row: &T) -> Option<[u8; 32]> {
+        let now = print(row);
+        (self.0.get(key) != Some(&now)).then_some(now)
+    }
+
+    pub(crate) fn wrote(&mut self, key: &K, print: [u8; 32]) {
+        self.0.insert(key.clone(), print);
+    }
+}
+
+fn print<T: serde::Serialize>(row: &T) -> [u8; 32] {
+    let text = serde_json::to_vec(row).unwrap_or_default();
+    <sha2::Sha256 as sha2::Digest>::digest(text).into()
+}
+
 /// Starts it, or says why it could not.
 fn start_or_fail(inner: &mut Inner, index: usize) {
     if let Err(reason) = start(inner, index) {

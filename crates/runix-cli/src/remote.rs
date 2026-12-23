@@ -166,6 +166,37 @@ fn log(
     set.map_err(|e| e.to_string())
 }
 
+/// The most files the server asks to open at once, connections included: what systemd
+/// allows a service that asks.
+#[cfg(unix)]
+const OPEN_FILES: u64 = 524_288;
+
+/// Lets this process open as many files as the machine allows it to: most give 1,024 to
+/// one that does not ask, which a few hundred agents take, each with a request open. The
+/// programs it starts may too.
+#[cfg(unix)]
+fn open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let Some(now) = limit.current else {
+        return;
+    };
+    let mut wanted = limit.maximum.unwrap_or(OPEN_FILES).min(OPEN_FILES);
+    // A Mac says there is no limit, then refuses more than it can.
+    while wanted > now {
+        let asked = Rlimit {
+            current: Some(wanted),
+            maximum: limit.maximum,
+        };
+        if setrlimit(Resource::Nofile, asked).is_ok() {
+            break;
+        }
+        wanted /= 2;
+    }
+    let now = getrlimit(Resource::Nofile).current;
+    tracing::debug!("open files, connections included: {now:?} at most");
+}
+
 pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
     let ServerOptions {
         listen,
@@ -230,6 +261,8 @@ pub fn server(options: ServerOptions, paint: &Paint) -> ExitCode {
         eprintln!("{} {e}", paint.err("✗"));
         return ExitCode::FAILURE;
     }
+    #[cfg(unix)]
+    open_files();
     let peers = match peers.as_deref().map(crate::read_peers).transpose() {
         Ok(peers) => peers.unwrap_or_default(),
         Err(e) => {

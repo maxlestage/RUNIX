@@ -2992,6 +2992,7 @@ dependencies = [
  "runix-tests",
  "runix-toolchains",
  "runix-workflow",
+ "rustix",
  "semver",
  "serde",
  "serde-saphyr",
