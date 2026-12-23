@@ -331,7 +331,8 @@ pub(crate) fn pinned(original: &Pipeline) -> runix_workflow::Plan {
     plan
 }
 
-/// `original` run again as `asked`: its id is to be given. Without its approvals.
+/// `original` run again as `asked`: its id is to be given, and it is to be settled.
+/// Without its approvals.
 pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
     let mut plan = pinned(original);
     // Built again, not taken from what an earlier run left.
@@ -352,7 +353,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
     if let Some(commit) = original.proven.as_ref().and_then(|p| p.commit()) {
         source.revision = commit.to_owned();
     }
-    let mut pipeline = Pipeline {
+    Pipeline {
         id: 0,
         source,
         branch: original.branch.clone(),
@@ -380,9 +381,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         attested: None,
         sealed: false,
         proven_saved: false,
-    };
-    settle(&mut pipeline);
-    pipeline
+    }
 }
 
 /// A new pipeline replaying `id` as `asked`, for `who`; its id. Its manual jobs keep the
@@ -479,8 +478,9 @@ pub(crate) async fn replay(
     let asked = if body.is_empty() {
         Replaying::default()
     } else {
-        match serde_json::from_slice(&body) {
-            Ok(asked) => asked,
+        // `null` is nothing too: what the `runix` before this word sends.
+        match serde_json::from_slice::<Option<Replaying>>(&body) {
+            Ok(asked) => asked.unwrap_or_default(),
             Err(e) => return refuse(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         }
     };

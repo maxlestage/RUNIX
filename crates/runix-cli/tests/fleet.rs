@@ -186,11 +186,20 @@ fn a_machine_that_dies_is_found_though_nobody_asks() {
     let mut agent = dir.agent(&address, &dir.0);
     let id = dir.submit(
         &address,
-        "jobs:\n  long:\n    runner: linux\n    steps: [{ run: 'sleep 60' }]\n",
+        "jobs:\n  long:\n    runner: linux\n    steps: [{ run: 'echo begun; sleep 60' }]\n",
     );
     let job = || get(&address, &format!("/api/v1/pipelines/{id}"))["jobs"][0].clone();
+    // It runs once its step says so: given to an agent that dies before it starts it, the
+    // job goes back to the queue instead.
     within(Duration::from_secs(20), "the job runs", || {
-        (job()["state"]["state"] == "running").then_some(())
+        let log = ureq::get(format!("{address}/api/v1/pipelines/{id}/jobs/0/log"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        log.lines().any(|l| l.ends_with("| begun")).then_some(())
     });
     // SIGKILL, and nothing is asked of the server from here on.
     agent.0.kill().unwrap();

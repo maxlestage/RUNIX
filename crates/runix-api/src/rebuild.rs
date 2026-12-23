@@ -91,6 +91,7 @@ pub(crate) fn queue(inner: &mut Inner, id: u64, job: usize) {
     let mut again = crate::replay::again(p, asked);
     // After what people wait for.
     again.plan.priority = Priority::Low;
+    crate::settle(&mut again);
     let new = inner.pipelines.last().map_or(1, |p| p.id + 1);
     again.id = new;
     if let Some(p) = inner.pipeline(id) {
