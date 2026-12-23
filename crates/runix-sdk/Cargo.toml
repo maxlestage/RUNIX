@@ -1,0 +1,25 @@
+[package]
+name = "runix-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "The RUNIX server from a Rust program: pipelines submitted and waited for, their logs, their artifacts fetched and checked, and the rest of its API."
+repository = "https://github.com/maxlestage/RUNIX"
+
+[dependencies]
+runix-artifacts = { path = "../runix-artifacts" }
+runix-deploy = { path = "../runix-deploy" }
+runix-executor = { path = "../runix-executor" }
+runix-runner = { path = "../runix-runner" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+ureq = { version = "3", features = ["json", "socks-proxy"] }
+
+[dev-dependencies]
+axum = "0.8"
+runix-api = { path = "../runix-api" }
+runix-notifications = { path = "../runix-notifications" }
+runix-runner-agent = { path = "../runix-runner-agent" }
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }

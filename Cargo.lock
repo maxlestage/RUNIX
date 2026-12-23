@@ -3173,6 +3173,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "runix-sdk"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "runix-api",
+ "runix-artifacts",
+ "runix-deploy",
+ "runix-executor",
+ "runix-notifications",
+ "runix-runner",
+ "runix-runner-agent",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "runix-secrets"
 version = "0.1.0"
 dependencies = [

@@ -75,6 +75,60 @@ authentications (429 with `Retry-After`); every action is written to the audit t
 (see [operations](operations.md)). In a cluster, a node on standby answers 503 to
 everything but `/api/v1/nodes`.
 
+## What does not change
+
+What starts with `/api/v1` is kept: a program written against it today works with the
+servers to come. A route there is not removed, nor asks for credentials of another kind;
+a field of an answer is not removed, nor takes another type. What may come at any time: a
+new route, a new field in an answer, a new optional field in a request, a new value where
+an answer names a state or a kind. So a client ignores the fields it does not know, and
+does not stop on a value it does not know. A change that cannot be made this way would be
+`/api/v2`, next to the first.
+
+[`api-v1.json`](api-v1.json) holds what is promised: the routes, and the shape of the
+answers of the `GET` that answer JSON (`any`: a value the server that wrote the file had
+none of, about which nothing is promised yet; `varies`: a value of more than one shape, as
+the detail of a state; a name that ends with `?`: a field that may
+be absent). A test asks a real server, that ran real pipelines, released and deployed, for
+each of them, and fails when one is gone or has another type. The routes the agents use
+are in it too: agents and server need not be updated together. The pages of the web
+interface, the metrics and the text of the messages are not part of it.
+
+## From a Rust program
+
+The crate [`runix-sdk`](../crates/runix-sdk) is a client of this API, with the types the
+server itself uses:
+
+```toml
+[dependencies]
+runix-sdk = { git = "https://github.com/maxlestage/RUNIX" }
+```
+
+```rust
+use std::time::Duration;
+
+let runix = runix_sdk::Client::new("https://ci.example.org", &token);
+let id = runix.submit(
+    &runix_sdk::Pipeline::of("https://git.example.org/acme/app.git", commit)
+        .workflow(std::fs::read_to_string(".runix/pipeline.yml")?)
+        .branch("main"),
+)?;
+let done = runix.wait(id, Duration::from_secs(3600))?;
+if done.outcome != Some(runix_sdk::Outcome::Passed) {
+    print!("{}", runix.pipeline_log(id)?);
+}
+runix.download(id, "build", "app", "out")?;
+```
+
+It submits, simulates, follows, cancels, pauses, replays, approves and retries; it reads
+the logs, and fetches artifacts, each file checked against its SHA-256 before it takes its
+name; it deploys a release and waits for it. `get` and `send` reach the rest of the routes
+below. A server that restarts is asked again for a minute (`patience`), and what changes
+something is sent with an `Idempotency-Key`: done once. It takes the authority of the
+server and the certificate of the client from `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` and
+`RUNIX_TLS_KEY`, as the command does. An example to run is in
+`crates/runix-sdk/examples/build.rs`.
+
 ## Routes
 
 | Method | Path | Who | What |

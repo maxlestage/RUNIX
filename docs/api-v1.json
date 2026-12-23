@@ -1,0 +1,1040 @@
+{
+  "routes": {
+    "DELETE /api/v1/agents/{agent}": "token",
+    "DELETE /api/v1/caches": "token",
+    "DELETE /api/v1/invitations/{id}": "token",
+    "DELETE /api/v1/lab/faults": "token",
+    "DELETE /api/v1/projects/{name}": "token",
+    "DELETE /api/v1/runner-groups/{name}": "token",
+    "DELETE /api/v1/secrets/{name}": "token",
+    "DELETE /api/v1/teams/{name}": "token",
+    "DELETE /api/v1/tokens/{name}": "token",
+    "GET /api/v1/advice": "token",
+    "GET /api/v1/agents": "token",
+    "GET /api/v1/agents/jobs/{pipeline}/{job}/folders": "agent",
+    "GET /api/v1/agents/jobs/{pipeline}/{job}/folders/{sha256}": "agent",
+    "GET /api/v1/agents/{agent}": "token",
+    "GET /api/v1/agents/{agent}/log": "token",
+    "GET /api/v1/alerts": "token",
+    "GET /api/v1/artifacts": "token",
+    "GET /api/v1/artifacts/check": "token",
+    "GET /api/v1/artifacts/latest/{name}": "token",
+    "GET /api/v1/artifacts/latest/{name}/{path}": "token",
+    "GET /api/v1/audit": "token",
+    "GET /api/v1/caches": "token",
+    "GET /api/v1/deployments/{id}": "token",
+    "GET /api/v1/environments": "token",
+    "GET /api/v1/environments/{name}": "token",
+    "GET /api/v1/events": "token",
+    "GET /api/v1/health": "token",
+    "GET /api/v1/incidents": "token",
+    "GET /api/v1/invitations": "token",
+    "GET /api/v1/lab/faults": "token",
+    "GET /api/v1/nodes": "token",
+    "GET /api/v1/notifications": "token",
+    "GET /api/v1/openapi.json": "anyone",
+    "GET /api/v1/organisations": "token",
+    "GET /api/v1/organisations/{name}/members": "token",
+    "GET /api/v1/pipelines": "token",
+    "GET /api/v1/pipelines/{pipeline}": "token",
+    "GET /api/v1/pipelines/{pipeline}/archive": "token",
+    "GET /api/v1/pipelines/{pipeline}/compare": "token",
+    "GET /api/v1/pipelines/{pipeline}/jobs/{job}/artifacts/{name}/{path}": "token",
+    "GET /api/v1/pipelines/{pipeline}/jobs/{job}/diagnosis": "token",
+    "GET /api/v1/pipelines/{pipeline}/jobs/{job}/history": "token",
+    "GET /api/v1/pipelines/{pipeline}/jobs/{job}/log": "token",
+    "GET /api/v1/pipelines/{pipeline}/log": "token",
+    "GET /api/v1/pipelines/{pipeline}/provenance": "token",
+    "GET /api/v1/policies": "token",
+    "GET /api/v1/previews": "token",
+    "GET /api/v1/projects": "token",
+    "GET /api/v1/releases": "token",
+    "GET /api/v1/releases/{version}": "token",
+    "GET /api/v1/releases/{version}/SHA256SUMS": "token",
+    "GET /api/v1/releases/{version}/compare/{other}": "token",
+    "GET /api/v1/releases/{version}/lineage": "token",
+    "GET /api/v1/runner-groups": "token",
+    "GET /api/v1/schedules": "token",
+    "GET /api/v1/secrets": "token",
+    "GET /api/v1/signing-key": "token",
+    "GET /api/v1/signing-key.pem": "anyone",
+    "GET /api/v1/signing-keys": "token",
+    "GET /api/v1/system/log": "token",
+    "GET /api/v1/teams": "token",
+    "GET /api/v1/tests": "token",
+    "GET /api/v1/tokens": "token",
+    "GET /api/v1/whoami": "token",
+    "POST /api/v1/agents/blobs/missing": "agent",
+    "POST /api/v1/agents/heartbeat": "agent",
+    "POST /api/v1/agents/jobs/next": "agent",
+    "POST /api/v1/agents/jobs/{pipeline}/{job}/finish": "agent",
+    "POST /api/v1/agents/jobs/{pipeline}/{job}/folders": "agent",
+    "POST /api/v1/agents/jobs/{pipeline}/{job}/input": "agent",
+    "POST /api/v1/agents/jobs/{pipeline}/{job}/lines": "agent",
+    "POST /api/v1/agents/leave": "agent",
+    "POST /api/v1/agents/register": "anyone",
+    "POST /api/v1/agents/renew": "agent",
+    "POST /api/v1/agents/{agent}/pause": "token",
+    "POST /api/v1/agents/{agent}/resume": "token",
+    "POST /api/v1/alerts/{id}/acknowledge": "token",
+    "POST /api/v1/artifacts/collect": "token",
+    "POST /api/v1/artifacts/repair": "token",
+    "POST /api/v1/deployments/{id}/{action}": "token",
+    "POST /api/v1/environments/{name}/deploy": "token",
+    "POST /api/v1/environments/{name}/{action}": "token",
+    "POST /api/v1/hooks/git": "anyone",
+    "POST /api/v1/incidents/{id}/{action}": "token",
+    "POST /api/v1/invitations": "token",
+    "POST /api/v1/invitations/accept": "anyone",
+    "POST /api/v1/lab/faults": "token",
+    "POST /api/v1/pipelines": "token",
+    "POST /api/v1/pipelines/simulate": "token",
+    "POST /api/v1/pipelines/{pipeline}/approve": "token",
+    "POST /api/v1/pipelines/{pipeline}/cancel": "token",
+    "POST /api/v1/pipelines/{pipeline}/jobs/{job}/approve": "token",
+    "POST /api/v1/pipelines/{pipeline}/jobs/{job}/cancel": "token",
+    "POST /api/v1/pipelines/{pipeline}/jobs/{job}/debug": "token",
+    "POST /api/v1/pipelines/{pipeline}/jobs/{job}/explain": "token",
+    "POST /api/v1/pipelines/{pipeline}/jobs/{job}/input": "token",
+    "POST /api/v1/pipelines/{pipeline}/jobs/{job}/retry": "token",
+    "POST /api/v1/pipelines/{pipeline}/pause": "token",
+    "POST /api/v1/pipelines/{pipeline}/replay": "token",
+    "POST /api/v1/pipelines/{pipeline}/resume": "token",
+    "POST /api/v1/projects": "token",
+    "POST /api/v1/releases": "token",
+    "POST /api/v1/releases/{version}/publish": "token",
+    "POST /api/v1/releases/{version}/unpublish": "token",
+    "POST /api/v1/runner-groups/{name}/pause": "token",
+    "POST /api/v1/runner-groups/{name}/resume": "token",
+    "POST /api/v1/tokens": "token",
+    "PUT /api/v1/agents/blobs/{sha256}": "agent",
+    "PUT /api/v1/agents/{agent}": "token",
+    "PUT /api/v1/environments/{name}": "token",
+    "PUT /api/v1/organisations/{name}/quota": "token",
+    "PUT /api/v1/policies": "token",
+    "PUT /api/v1/runner-groups/{name}": "token",
+    "PUT /api/v1/secrets/{name}": "token",
+    "PUT /api/v1/signing-keys/{key}": "token",
+    "PUT /api/v1/teams/{name}": "token"
+  },
+  "answers": {
+    "GET /api/v1/advice": [
+      "any"
+    ],
+    "GET /api/v1/agents": [
+      {
+        "architecture": "string",
+        "capabilities": [
+          {
+            "available": "boolean",
+            "detail": "string",
+            "name": "string"
+          }
+        ],
+        "capacity": "number",
+        "cpus": "number",
+        "execution": "string",
+        "gpus": "number",
+        "id": "string",
+        "last_seen": "number",
+        "machine": {
+          "disk_available": "number",
+          "disk_total": "number",
+          "load": [
+            "number"
+          ],
+          "memory_available": "number",
+          "memory_total": "number"
+        },
+        "memory": "number",
+        "name": "string",
+        "online": "boolean",
+        "organisations": [
+          "any"
+        ],
+        "paused": "boolean",
+        "platform": "string",
+        "pools": [
+          "string"
+        ],
+        "presence": [
+          [
+            "number"
+          ]
+        ],
+        "reserved": {
+          "cpus": "number",
+          "disk": "number",
+          "gpus": "number",
+          "memory": "number"
+        },
+        "running": "number"
+      }
+    ],
+    "GET /api/v1/agents/{agent}": {
+      "architecture": "string",
+      "capabilities": [
+        {
+          "available": "boolean",
+          "detail": "string",
+          "name": "string"
+        }
+      ],
+      "capacity": "number",
+      "cpus": "number",
+      "execution": "string",
+      "gpus": "number",
+      "id": "string",
+      "jobs": [
+        {
+          "attempts": "number",
+          "ended_at": "number",
+          "job": "number",
+          "job_id": "string",
+          "pipeline": "number",
+          "pipeline_name": "string",
+          "repository": "string",
+          "started_at": "number",
+          "state": {
+            "detail": "varies",
+            "state": "string"
+          }
+        }
+      ],
+      "last_seen": "number",
+      "machine": {
+        "disk_available": "number",
+        "disk_total": "number",
+        "load": [
+          "number"
+        ],
+        "memory_available": "number",
+        "memory_total": "number"
+      },
+      "memory": "number",
+      "name": "string",
+      "online": "boolean",
+      "organisations": [
+        "any"
+      ],
+      "paused": "boolean",
+      "platform": "string",
+      "pools": [
+        "string"
+      ],
+      "presence": [
+        [
+          "number"
+        ]
+      ],
+      "reserved": {
+        "cpus": "number",
+        "disk": "number",
+        "gpus": "number",
+        "memory": "number"
+      },
+      "running": "number",
+      "totals": {
+        "busy": "number",
+        "failed": "number",
+        "jobs": "number",
+        "other": "number",
+        "passed": "number",
+        "running": "number"
+      }
+    },
+    "GET /api/v1/alerts": [
+      "any"
+    ],
+    "GET /api/v1/artifacts": [
+      {
+        "artifact": {
+          "expires_at": "number",
+          "files": [
+            {
+              "executable": "boolean",
+              "path": "string",
+              "sha256": "string",
+              "size": "number"
+            }
+          ],
+          "kept_at": "number",
+          "name": "string",
+          "signature": "string"
+        },
+        "branch": "string",
+        "commit": "string",
+        "job": "number",
+        "job_id": "string",
+        "pipeline": "number",
+        "pipeline_name": "string",
+        "repository": "string"
+      }
+    ],
+    "GET /api/v1/artifacts/check": {
+      "files": "number",
+      "problems": [
+        "any"
+      ],
+      "sound": "number",
+      "unreferenced": "number",
+      "unreferenced_bytes": "number"
+    },
+    "GET /api/v1/artifacts/latest/{name}": {
+      "artifact": {
+        "expires_at": "number",
+        "files": [
+          {
+            "executable": "boolean",
+            "path": "string",
+            "sha256": "string",
+            "size": "number"
+          }
+        ],
+        "kept_at": "number",
+        "name": "string",
+        "signature": "string"
+      },
+      "branch": "string",
+      "commit": "string",
+      "job": "number",
+      "job_id": "string",
+      "pipeline": "number",
+      "pipeline_name": "string",
+      "repository": "string"
+    },
+    "GET /api/v1/audit": [
+      {
+        "action": "string",
+        "actor": "string",
+        "at": "number",
+        "ip": "string",
+        "method": "string",
+        "object": "string",
+        "origin": "string",
+        "path": "string",
+        "project?": "string",
+        "route": "string",
+        "status": "number"
+      }
+    ],
+    "GET /api/v1/caches": [
+      "any"
+    ],
+    "GET /api/v1/deployments/{id}": {
+      "changes": [
+        "string"
+      ],
+      "deployment": {
+        "created_at": "number",
+        "environment": "string",
+        "finished_at": "number",
+        "from": "any",
+        "id": "number",
+        "kind": "string",
+        "pipeline": "number",
+        "reason": "any",
+        "rolls_back": "any",
+        "slot": "any",
+        "state": "string",
+        "strategy": "string",
+        "version": "string"
+      }
+    },
+    "GET /api/v1/environments": [
+      {
+        "active": "string",
+        "approval": "boolean",
+        "auto_rollback": "boolean",
+        "check": "any",
+        "deploy": "string",
+        "instances": "number",
+        "locked": "boolean",
+        "name": "string",
+        "published_only": "boolean",
+        "runner": "string",
+        "slot": "any",
+        "stop": "any",
+        "strategy": "string",
+        "switch": "any"
+      }
+    ],
+    "GET /api/v1/environments/{name}": {
+      "environment": {
+        "active": "string",
+        "approval": "boolean",
+        "auto_rollback": "boolean",
+        "check": "any",
+        "deploy": "string",
+        "instances": "number",
+        "locked": "boolean",
+        "name": "string",
+        "published_only": "boolean",
+        "runner": "string",
+        "slot": "any",
+        "stop": "any",
+        "strategy": "string",
+        "switch": "any"
+      },
+      "journal": [
+        {
+          "created_at": "number",
+          "environment": "string",
+          "finished_at": "number",
+          "from": "any",
+          "id": "number",
+          "kind": "string",
+          "pipeline": "number",
+          "reason": "any",
+          "rolls_back": "any",
+          "slot": "any",
+          "state": "string",
+          "strategy": "string",
+          "version": "string"
+        }
+      ]
+    },
+    "GET /api/v1/health": {
+      "checks": [
+        {
+          "detail": "string",
+          "ok": "boolean",
+          "service": "string"
+        }
+      ],
+      "status": "string"
+    },
+    "GET /api/v1/incidents": [
+      {
+        "deployment": "number",
+        "environment": "string",
+        "id": "number",
+        "opened_at": "number",
+        "state": "string",
+        "timeline": [
+          {
+            "at": "number",
+            "what": "string"
+          }
+        ],
+        "version": "string"
+      }
+    ],
+    "GET /api/v1/invitations": [
+      {
+        "accepted_at": "any",
+        "accepted_by": "any",
+        "created_at": "number",
+        "created_by": "string",
+        "expires_at": "number",
+        "id": "string",
+        "revoked_at": "any",
+        "role": "string"
+      }
+    ],
+    "GET /api/v1/lab/faults": [
+      "any"
+    ],
+    "GET /api/v1/notifications": [
+      {
+        "at": "number",
+        "branch?": "string",
+        "environment?": "string",
+        "event": "string",
+        "path": "string",
+        "pipeline?": "string",
+        "text": "string",
+        "title": "string"
+      }
+    ],
+    "GET /api/v1/organisations": [
+      {
+        "agents": [
+          "any"
+        ],
+        "held": "number",
+        "name": "string",
+        "pipelines": "number",
+        "projects": [
+          "string"
+        ],
+        "quota": "number",
+        "running": "number"
+      }
+    ],
+    "GET /api/v1/organisations/{name}/members": [
+      {
+        "name": "string",
+        "role": "string"
+      }
+    ],
+    "GET /api/v1/pipelines": [
+      {
+        "branch?": "string",
+        "fork": "boolean",
+        "id": "number",
+        "jobs": [
+          {
+            "agent": "string",
+            "artifacts": [
+              {
+                "expires_at": "number",
+                "files": [
+                  {
+                    "executable": "boolean",
+                    "path": "string",
+                    "sha256": "string",
+                    "size": "number"
+                  }
+                ],
+                "kept_at": "number",
+                "name": "string",
+                "signature": "string"
+              }
+            ],
+            "attempts": "number",
+            "ended_at": "number",
+            "id": "string",
+            "queued_at": "number",
+            "ready_at": "number",
+            "runner": "string",
+            "started_at": "number",
+            "state": {
+              "detail": "varies",
+              "state": "string"
+            },
+            "tests": [
+              {
+                "duration": {
+                  "nanos": "number",
+                  "secs": "number"
+                },
+                "message": "any",
+                "name": "string",
+                "outcome": "string",
+                "suite": "string"
+              }
+            ],
+            "tools": [
+              {
+                "name": "string",
+                "version": "string"
+              }
+            ],
+            "usage?": {
+              "cpu_ms": "number",
+              "disk": "number",
+              "memory": "number"
+            },
+            "waiting": "any"
+          }
+        ],
+        "name": "string",
+        "outcome": "string",
+        "paused": "boolean",
+        "priority": "string",
+        "pull_request": "any",
+        "replay_of": "number",
+        "source": {
+          "repository": "string",
+          "revision": "string"
+        }
+      }
+    ],
+    "GET /api/v1/pipelines/{pipeline}": {
+      "branch": "string",
+      "fork": "boolean",
+      "id": "number",
+      "jobs": [
+        {
+          "agent": "string",
+          "artifacts": [
+            {
+              "expires_at": "number",
+              "files": [
+                {
+                  "executable": "boolean",
+                  "path": "string",
+                  "sha256": "string",
+                  "size": "number"
+                }
+              ],
+              "kept_at": "number",
+              "name": "string",
+              "signature": "string"
+            }
+          ],
+          "attempts": "number",
+          "ended_at": "number",
+          "id": "string",
+          "queued_at": "number",
+          "ready_at": "number",
+          "runner": "string",
+          "started_at": "number",
+          "state": {
+            "detail": "string",
+            "state": "string"
+          },
+          "tests": [
+            {
+              "duration": {
+                "nanos": "number",
+                "secs": "number"
+              },
+              "message": "any",
+              "name": "string",
+              "outcome": "string",
+              "suite": "string"
+            }
+          ],
+          "tools": [
+            {
+              "name": "string",
+              "version": "string"
+            }
+          ],
+          "usage?": {
+            "cpu_ms": "number",
+            "disk": "number",
+            "memory": "number"
+          },
+          "waiting": "any"
+        }
+      ],
+      "name": "string",
+      "outcome": "string",
+      "paused": "boolean",
+      "priority": "string",
+      "pull_request": "any",
+      "replay_of": "any",
+      "source": {
+        "repository": "string",
+        "revision": "string"
+      }
+    },
+    "GET /api/v1/pipelines/{pipeline}/compare": {
+      "jobs": [
+        {
+          "differences": [
+            "any"
+          ],
+          "id": "string",
+          "machines": [
+            "string"
+          ],
+          "verdict": "string"
+        }
+      ],
+      "original": "number",
+      "pipeline": "number",
+      "reproducible": "boolean"
+    },
+    "GET /api/v1/pipelines/{pipeline}/jobs/{job}/diagnosis": {
+      "code": "number",
+      "command": "string",
+      "hints": [
+        "any"
+      ],
+      "lines": [
+        {
+          "number": "number",
+          "text": "string"
+        }
+      ],
+      "step": "number",
+      "summary": "string"
+    },
+    "GET /api/v1/pipelines/{pipeline}/jobs/{job}/history": [
+      {
+        "agent": "string",
+        "attempts": "number",
+        "branch": "string",
+        "ended_at": "number",
+        "job": "number",
+        "pipeline": "number",
+        "started_at": "number",
+        "state": {
+          "detail": "string",
+          "state": "string"
+        }
+      }
+    ],
+    "GET /api/v1/pipelines/{pipeline}/provenance": {
+      "payload": "string",
+      "payloadType": "string",
+      "signatures": [
+        {
+          "sig": "string"
+        }
+      ]
+    },
+    "GET /api/v1/policies": {
+      "approve_forks": "boolean",
+      "block_leaks": "boolean",
+      "block_vulnerabilities": "any",
+      "isolate_forks": "boolean",
+      "public_badges": "boolean",
+      "require_sbom": "boolean",
+      "require_signed_artifacts": "boolean"
+    },
+    "GET /api/v1/previews": [
+      "any"
+    ],
+    "GET /api/v1/projects": [
+      {
+        "created_at": "number",
+        "created_by": "string",
+        "name": "string",
+        "pipelines": "number",
+        "repository": "string"
+      }
+    ],
+    "GET /api/v1/releases": [
+      {
+        "assets": [
+          {
+            "artifact": "string",
+            "job": "number",
+            "job_id": "string",
+            "path": "string",
+            "sha256": "string",
+            "size": "number"
+          }
+        ],
+        "created_at": "number",
+        "dependencies": {
+          "packages": "number",
+          "read": [
+            "any"
+          ],
+          "unpinned": "number"
+        },
+        "notes": "string",
+        "provenance": {
+          "branch": "string",
+          "commit": "string",
+          "jobs": [
+            {
+              "agent": "string",
+              "id": "string",
+              "result": "string",
+              "tests": {
+                "failed": "number",
+                "passed": "number",
+                "skipped": "number"
+              },
+              "tools": [
+                {
+                  "name": "string",
+                  "version": "string"
+                }
+              ]
+            }
+          ],
+          "outcome": "string",
+          "pipeline": "number",
+          "pipeline_name": "string",
+          "repository": "string"
+        },
+        "published_at": "number",
+        "signature": "string",
+        "signed_by": "string",
+        "simulated": "boolean",
+        "state": "string",
+        "version": "string"
+      }
+    ],
+    "GET /api/v1/releases/{version}": {
+      "assets": [
+        {
+          "artifact": "string",
+          "job": "number",
+          "job_id": "string",
+          "path": "string",
+          "sha256": "string",
+          "size": "number"
+        }
+      ],
+      "attested": {
+        "envelope": {
+          "payload": "string",
+          "payloadType": "string",
+          "signatures": [
+            {
+              "sig": "string"
+            }
+          ]
+        },
+        "key": "string"
+      },
+      "created_at": "number",
+      "dependencies": {
+        "packages": "number",
+        "read": [
+          "any"
+        ],
+        "unpinned": "number"
+      },
+      "notes": "string",
+      "provenance": {
+        "branch": "string",
+        "commit": "string",
+        "jobs": [
+          {
+            "agent": "string",
+            "id": "string",
+            "result": "string",
+            "tests": {
+              "failed": "number",
+              "passed": "number",
+              "skipped": "number"
+            },
+            "tools": [
+              {
+                "name": "string",
+                "version": "string"
+              }
+            ]
+          }
+        ],
+        "outcome": "string",
+        "pipeline": "number",
+        "pipeline_name": "string",
+        "repository": "string"
+      },
+      "published_at": "number",
+      "signature": "string",
+      "signed_by": "string",
+      "simulated": "boolean",
+      "state": "string",
+      "version": "string"
+    },
+    "GET /api/v1/releases/{version}/compare/{other}": {
+      "files": [
+        "any"
+      ],
+      "from": {
+        "branch": "string",
+        "commit": "string",
+        "environments": [
+          "string"
+        ],
+        "outcome": "string",
+        "packages": "any",
+        "pipeline": "number",
+        "repository": "string",
+        "state": "string",
+        "tests": {
+          "failed": "number",
+          "passed": "number",
+          "skipped": "number"
+        },
+        "version": "string"
+      },
+      "jobs": [
+        "any"
+      ],
+      "same_files": "number",
+      "to": {
+        "branch": "string",
+        "commit": "string",
+        "environments": [
+          "string"
+        ],
+        "outcome": "string",
+        "packages": "any",
+        "pipeline": "number",
+        "repository": "string",
+        "state": "string",
+        "tests": {
+          "failed": "number",
+          "passed": "number",
+          "skipped": "number"
+        },
+        "version": "string"
+      },
+      "tools": [
+        "any"
+      ]
+    },
+    "GET /api/v1/releases/{version}/lineage": {
+      "active_in": [
+        "string"
+      ],
+      "deployments": [
+        {
+          "at": "number",
+          "check": {
+            "state": "string"
+          },
+          "environment": "string",
+          "id": "number",
+          "kind": "string",
+          "pipeline": "number",
+          "state": "string"
+        }
+      ],
+      "holds": "boolean",
+      "links": [
+        {
+          "check": {
+            "state": "string",
+            "why?": "string"
+          },
+          "detail": "string",
+          "kind": "string",
+          "name": "string"
+        }
+      ],
+      "simulated": "boolean",
+      "state": "string",
+      "version": "string"
+    },
+    "GET /api/v1/runner-groups": [
+      {
+        "agents": [
+          "any"
+        ],
+        "capacity": "number",
+        "name": "string",
+        "online": "number",
+        "organisations": [
+          "string"
+        ],
+        "paused": "boolean",
+        "projects": [
+          "any"
+        ],
+        "running": "number"
+      }
+    ],
+    "GET /api/v1/schedules": [
+      "any"
+    ],
+    "GET /api/v1/secrets": [
+      {
+        "branches": [
+          "any"
+        ],
+        "name": "string",
+        "repository": "string",
+        "updated_at": "number"
+      }
+    ],
+    "GET /api/v1/signing-key": {
+      "algorithm": "string",
+      "public_key": "string"
+    },
+    "GET /api/v1/signing-keys": [
+      {
+        "public_key": "string",
+        "state": "string"
+      }
+    ],
+    "GET /api/v1/teams": [
+      {
+        "created_at": "number",
+        "created_by": "string",
+        "name": "string",
+        "projects": [
+          "string"
+        ],
+        "role": "string"
+      }
+    ],
+    "GET /api/v1/tests": {
+      "estimate": {
+        "high": {
+          "nanos": "number",
+          "secs": "number"
+        },
+        "low": {
+          "nanos": "number",
+          "secs": "number"
+        },
+        "new": "number",
+        "run": "number",
+        "runs": "number",
+        "tests": "number",
+        "total": {
+          "nanos": "number",
+          "secs": "number"
+        }
+      },
+      "failed": [
+        "any"
+      ],
+      "flaky": [
+        "any"
+      ],
+      "parallelism": {
+        "longest": {
+          "nanos": "number",
+          "secs": "number"
+        },
+        "options": [
+          [
+            "varies"
+          ]
+        ],
+        "run": "number",
+        "shards": "number",
+        "split": [
+          {
+            "duration": {
+              "nanos": "number",
+              "secs": "number"
+            },
+            "tests": [
+              "string"
+            ]
+          }
+        ],
+        "tests": "number",
+        "total": {
+          "nanos": "number",
+          "secs": "number"
+        }
+      },
+      "regressions": [
+        "any"
+      ],
+      "run": "number",
+      "runs": "number",
+      "slowest": [
+        {
+          "duration": {
+            "nanos": "number",
+            "secs": "number"
+          },
+          "message": "any",
+          "name": "string",
+          "outcome": "string",
+          "suite": "string"
+        }
+      ],
+      "summary": {
+        "failed": "number",
+        "passed": "number",
+        "skipped": "number"
+      }
+    },
+    "GET /api/v1/tokens": [
+      {
+        "created_at": "number",
+        "created_by": "string",
+        "expires_at": "any",
+        "name": "string",
+        "revoked_at": "any",
+        "role": "string"
+      }
+    ],
+    "GET /api/v1/whoami": {
+      "name": "string",
+      "permissions": [
+        "string"
+      ],
+      "role": "string"
+    }
+  }
+}

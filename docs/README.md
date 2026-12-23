@@ -11,7 +11,7 @@ route of the API table is asked of a real server.
 |---|---|
 | [Workflows](workflow.md) | The `.runix/pipeline.yml` format: jobs, dependencies, conditions, matrices, machines, containers, resources, retries, cache, secrets, artifacts, test reports, plugins, monorepo packages |
 | [Command line](cli.md) | Every `runix` command, with examples |
-| [API](api.md) | Every route of the server, who may call it |
+| [API](api.md) | Every route of the server, who may call it, what is promised not to change, and the client for Rust programs |
 | [Operations](operations.md) | Running a server: database, files, upgrades, agents, cluster, observability, Cargo, npm, Python, RubyGems, Maven, generic, release and container registries, limits and audit, recovery, RUNIX LAB |
 
 ## Quick start, on one computer
