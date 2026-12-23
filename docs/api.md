@@ -287,6 +287,8 @@ server and the certificate of the client from `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` a
 | `PUT` | `/v2/{*rest}` | token | `NAME/blobs/uploads/ID?digest=`: the upload ends, checked against its digest; `NAME/manifests/REFERENCE`: a manifest (an image or an index, Docker's or OCI's), refused if a blob it needs was never pushed |
 | `DELETE` | `/v2/{*rest}` | token | `NAME/manifests/TAG`: the tag; `NAME/manifests/DIGEST`: the manifest and its tags; `NAME/blobs/uploads/ID`: an upload given up |
 | `GET` | `/health` | none | `ok`, for a load balancer |
+| `GET` | `/install` | none | A script for `sh` that puts the `runix` command of this server on a Linux machine or a Mac, checked against its SHA-256, and makes it an agent when `RUNIX_TOKEN` is set ([operations](operations.md#a-machine-in-one-command)) |
+| `GET` | `/install/{program}` | none | The `runix` command for a system and a processor (`runix-linux-x86_64`, `runix-macos-aarch64`), with `X-Checksum-Sha256`: the one the server runs, and those put in the folder `programs` of its data; 404 for the others |
 | `GET` | `/badge.svg` | token, or `token=` in the query (none with `--public-badges`) | The badge of a branch (`?branch=`, `pipeline=`, `label=`): an SVG image of its last pipeline that ended, among those the token reaches |
 | `GET` | `/` | web session | The web interface: an overview (pipelines by state, success rate, mean time, agents, memory of their machines, alerts, latest deployments), the pipelines and the agents |
 | `GET` | `/ui.css` | none | Its style sheet |

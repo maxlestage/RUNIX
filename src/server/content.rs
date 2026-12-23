@@ -2772,7 +2772,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "RUNIX FLEET: gestión de las máquinas",
         ),
         priority: "P1",
-        started: false,
+        started: true,
         goal: Some(L(
             "Where RUNIX becomes a truly distributed platform.",
             "C'est ici que RUNIX devient réellement une plateforme distribuée.",
@@ -2854,7 +2854,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Builds reproducibles y cadena de suministro",
         ),
         priority: "P1",
-        started: false,
+        started: true,
         goal: Some(L(
             "Guarantee that the software produced is verifiable and trustworthy.",
             "Garantir que les logiciels produits sont vérifiables et fiables.",
@@ -2923,7 +2923,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Observabilidad y alta disponibilidad",
         ),
         priority: "P2",
-        started: false,
+        started: true,
         goal: None,
         items: &[
             L(
@@ -2998,7 +2998,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Inteligencia del motor de CI",
         ),
         priority: "P2",
-        started: false,
+        started: true,
         goal: Some(L(
             "Make RUNIX smarter than the usual CI platforms.",
             "Rendre RUNIX plus intelligent que les plateformes CI classiques.",
@@ -3069,7 +3069,7 @@ pub const ROADMAP_NEXT: [NextPhase; 8] = [
             "Ecosistema y experiencia del desarrollador",
         ),
         priority: "P3",
-        started: false,
+        started: true,
         goal: None,
         items: &[
             L("Rust SDK", "SDK Rust", "SDK de Rust"),

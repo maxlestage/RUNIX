@@ -46,6 +46,17 @@ fn serve(app: axum::Router) -> String {
     address
 }
 
+/// The pipelines of the server, as it tells them: why nothing comes.
+fn pipelines(server: &str) -> String {
+    ureq::get(format!("{server}{}", protocol::PIPELINES))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap()
+}
+
 /// The forge: the comments of pull request 1, and statuses accepted. And OSV, as it
 /// answers: minimist 1.2.0 has a critical flaw.
 fn forge() -> (String, Comments) {
@@ -280,8 +291,9 @@ fn a_pull_request_keeps_one_comment_with_its_last_result() {
             }
             assert!(
                 started.elapsed() < Duration::from_secs(60),
-                "{what}: {:?}",
-                comments.lock().unwrap()
+                "{what}: {:?}\n{}",
+                comments.lock().unwrap(),
+                pipelines(&server)
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -531,8 +543,9 @@ fn the_comment_says_whether_a_release_of_the_pipeline_would_be_published() {
             }
             assert!(
                 started.elapsed() < Duration::from_secs(60),
-                "{what}: {:?}",
-                comments.lock().unwrap()
+                "{what}: {:?}\n{}",
+                comments.lock().unwrap(),
+                pipelines(&server)
             );
             std::thread::sleep(Duration::from_millis(100));
         }

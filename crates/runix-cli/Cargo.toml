@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6.12"
 rpassword = "7.5.5"
+semver = "1"
 toml = "1.2.3"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 runix-api = { path = "../runix-api" }

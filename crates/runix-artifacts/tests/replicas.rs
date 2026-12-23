@@ -287,9 +287,12 @@ fn the_files_of_the_registries_have_their_copies_too() {
         examined.unrepaired.is_empty()
     };
     eventually("the replica has the new one", sound);
+    // It has it before the one that sent it knows: that sending ends first.
+    let nothing_to_send = || copies.places().iter().all(|p| p.behind == 0);
+    eventually("the sending ends", nothing_to_send);
     // Compared again: nothing to send.
     level(&copies, [object(new)]);
-    assert!(copies.places().iter().all(|p| p.behind == 0));
+    assert!(nothing_to_send());
 
     // Deleted while the replica is down: deleted there once it is back.
     second.stop();

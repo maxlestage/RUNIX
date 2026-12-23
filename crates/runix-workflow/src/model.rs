@@ -25,6 +25,9 @@ pub struct Document {
     pub pipeline: Option<PipelineSection>,
     #[serde(default)]
     pub jobs: Option<IndexMap<String, Job>>,
+    /// Jobs that do not run by themselves: what others take with `extends:`.
+    #[serde(default)]
+    pub templates: IndexMap<String, Job>,
     /// The pipeline ends once its jobs that must pass are done (with `jobs:` at the top).
     #[serde(default)]
     pub fast_finish: Option<bool>,
@@ -108,10 +111,31 @@ pub struct Concurrency {
     pub limit: u32,
 }
 
+/// `extends: rust`, or `extends: [rust, slow]`.
+fn one_or_more<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "extends: takes the name of a template, or a list of them"
+    )]
+    enum Names {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Names::deserialize(from)? {
+        Names::One(name) => vec![name],
+        Names::More(names) => names,
+    })
+}
+
 /// A job, as it is written.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
+    /// The templates it takes what it does not say from (a name, or a list whose last wins);
+    /// empty once the workflow is read.
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub extends: Vec<String>,
     #[serde(default)]
     pub runner: Option<Runner>,
     #[serde(default)]
@@ -127,18 +151,18 @@ pub struct Job {
     pub condition: Option<String>,
     /// Waits for an approval before it runs.
     #[serde(default)]
-    pub manual: bool,
+    pub manual: Option<bool>,
     /// One job per combination of the values of the axes.
     #[serde(default)]
     pub matrix: Option<Matrix>,
     /// Its failure does not fail the pipeline, nor stop the jobs that depend on it:
     /// it is shown, as allowed to fail.
     #[serde(default)]
-    pub allow_failure: bool,
+    pub allow_failure: Option<bool>,
     /// What it keeps is built twice, from nothing, on two machines when there are two,
     /// and compared: the same source gives the same files, or why not.
     #[serde(default)]
-    pub reproducible: bool,
+    pub reproducible: Option<bool>,
     #[serde(default)]
     pub steps: Vec<Step>,
     #[serde(default)]

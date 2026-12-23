@@ -267,22 +267,22 @@ fn from_npm_registry(source: Option<&str>) -> bool {
 }
 
 fn get(agent: &ureq::Agent, url: &str, accept: &str) -> Result<Option<String>, String> {
-    match agent
-        .get(url)
-        .header("Accept", accept)
-        .header(
-            "User-Agent",
-            "runix-outdated (https://github.com/maxlestage/RUNIX)",
-        )
-        .call()
-    {
-        Ok(mut response) => response
+    let answer = crate::again::patiently(|| {
+        agent
+            .get(url)
+            .header("Accept", accept)
+            .header(
+                "User-Agent",
+                "runix-outdated (https://github.com/maxlestage/RUNIX)",
+            )
+            .call()?
             .body_mut()
             .with_config()
             .limit(64 * 1024 * 1024)
             .read_to_string()
-            .map(Some)
-            .map_err(|e| format!("{url}: {e}")),
+    });
+    match answer {
+        Ok(body) => Ok(Some(body)),
         Err(ureq::Error::StatusCode(404)) => Ok(None),
         Err(e) => Err(format!("{url}: {e}")),
     }

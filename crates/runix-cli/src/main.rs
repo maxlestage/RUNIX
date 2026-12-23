@@ -39,6 +39,7 @@ mod host;
 mod kubernetes;
 mod lock;
 mod logfile;
+mod plugin;
 mod profile;
 mod remote;
 mod service;
@@ -2026,6 +2027,41 @@ enum PluginCommand {
     Check {
         /// The folder of the plugin, e.g. .runix/plugins/greet.
         dir: PathBuf,
+    },
+    /// Put a plugin on a server, for other projects to take: its folder in one file, the
+    /// version its manifest says, kept with its SHA-256 and never replaced.
+    Push {
+        /// The folder of the plugin, e.g. .runix/plugins/greet.
+        dir: PathBuf,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Put a plugin of a server in the project (.runix/plugins/NAME), to commit: the newest
+    /// version that is taken, checked against its SHA-256. The jobs run the one of their
+    /// commit: the server is not asked again.
+    Add {
+        /// The plugin, and the versions taken, as a step writes them: `greet`, `greet@1.2`,
+        /// `greet@=1.2.0`.
+        plugin: String,
+        /// Replace the one the project has, whatever was changed in it.
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// The plugins a server has, and their versions.
+    Available {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = profile::server(), required = profile::required())]
+        server: String,
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -4461,6 +4497,18 @@ fn plugins(command: PluginCommand, paint: &Paint) -> ExitCode {
         (m, inputs)
     }
     match command {
+        PluginCommand::Push { dir, server, token } => plugin::push(&dir, &server, token, paint),
+        PluginCommand::Add {
+            plugin,
+            force,
+            server,
+            token,
+        } => plugin::add(&plugin, force, &server, token, paint),
+        PluginCommand::Available {
+            json,
+            server,
+            token,
+        } => plugin::available(json, &server, token, paint),
         PluginCommand::Check { dir } => {
             match runix_plugin::load(&dir, runix_plugin::Origin::Project) {
                 Ok(plugin) => {

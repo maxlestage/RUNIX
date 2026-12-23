@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::again::{Fault, Haste, patiently};
 use crate::{
     Holds, How, MARK, Platform, Release, agent, here, install, installed, kept, matches, whole,
 };
@@ -66,9 +67,11 @@ pub(crate) fn ensure(releases: &str, dir: &Path, wanted: &str) -> Result<(String
         return Err("not a version of Rythme: a whole one (4.0.0), or latest".to_owned());
     }
     let newest = || kept(dir, wanted).into_iter().rfind(|v| whole(v));
-    let release = match published(releases, LATEST, here()?)
-        .and_then(|r| r.ok_or_else(|| format!("{releases}/latest/SHA256SUMS answers 404")))
-    {
+    let haste = Haste::when(newest().is_some());
+    let last = published(releases, LATEST, here()?)
+        .and_then(|r| r.ok_or_else(|| format!("{releases}/latest/SHA256SUMS answers 404")));
+    drop(haste);
+    let release = match last {
         Ok(release) => release,
         Err(e) => return newest().map(|v| (v, How::KeptOffline(e.clone()))).ok_or(e),
     };
@@ -153,13 +156,16 @@ pub(crate) fn published(
     let (os, arch) = platform.names("rythme");
     let file = format!("rythme-{os}-{arch}.tar.gz");
     let url = format!("{releases}/{tag}/SHA256SUMS");
-    let sums = match agent().get(&url).call() {
-        Ok(mut answer) => answer
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("{url}: {e}"))?,
-        Err(ureq::Error::StatusCode(404)) => return Ok(None),
-        Err(e) => return Err(format!("{url}: {e}")),
+    let sums = patiently(|| match agent().get(&url).call() {
+        Ok(mut answer) => {
+            let sums = answer.body_mut().read_to_string();
+            sums.map(Some).map_err(|e| Fault::cut(&url, &e))
+        }
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(e) => Err(Fault::asked(&url, &e)),
+    })?;
+    let Some(sums) = sums else {
+        return Ok(None);
     };
     let sha256 = sums
         .lines()

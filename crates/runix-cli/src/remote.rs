@@ -4272,8 +4272,8 @@ fn deployment_line(d: &runix_deploy::Deployment, paint: &Paint) -> String {
     )
 }
 
-struct Calls {
-    server: String,
+pub(crate) struct Calls {
+    pub(crate) server: String,
     auth: String,
 }
 
@@ -4292,7 +4292,7 @@ impl Calls {
         }
     }
 
-    fn get(&self, path: &str) -> Result<String, String> {
+    pub(crate) fn get(&self, path: &str) -> Result<String, String> {
         self.answer(
             http()
                 .get(format!("{}{path}", self.server))
@@ -4631,6 +4631,11 @@ pub fn invitations(command: crate::InviteCommand, paint: &Paint) -> ExitCode {
                     scope(&i.info.projects, i.info.team.as_ref()),
                     when(i.info.expires_at)
                 );
+                if i.info.role == runix_auth::Role::Runner {
+                    eprintln!(
+                        "  a Linux machine or a Mac becomes an agent with it: curl -fsSL {server}/install | RUNIX_TOKEN=… sh"
+                    );
+                }
                 println!("{}", i.code);
             })
         }
@@ -5705,7 +5710,7 @@ pub fn verify_artifact(
     done(result, paint)
 }
 
-fn calls(server: &str, token: Option<String>, paint: &Paint) -> Option<Calls> {
+pub(crate) fn calls(server: &str, token: Option<String>, paint: &Paint) -> Option<Calls> {
     let token = self::token(token, Some(server), paint)?;
     Some(Calls {
         server: server.trim_end_matches('/').to_owned(),
@@ -5725,7 +5730,7 @@ fn print_json(text: String) -> Result<(), String> {
     Ok(())
 }
 
-fn done(result: Result<(), String>, paint: &Paint) -> ExitCode {
+pub(crate) fn done(result: Result<(), String>, paint: &Paint) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -5875,7 +5880,7 @@ fn print_comparison(c: &protocol::ReleaseComparison, paint: &Paint) {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(text: String) -> Result<T, String> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(text: String) -> Result<T, String> {
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
@@ -6522,37 +6527,11 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
             files,
             ..
         } => files.iter().try_for_each(|path| {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("{}: not a file name", path.display()))?;
-            let url = format!("{base}/{package}/{version}/{name}");
-            // Asked first: a file already there is never sent again (the server refuses
-            // it before reading it, and the upload of a large one would be cut).
-            let there = transfers()
-                .head(&url)
-                .header("Authorization", &calls.auth)
-                .call()
-                .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
-            if there.status() == 200 {
-                return Err(format!(
-                    "{package} {version} already has {name}: a file is never replaced"
-                ));
-            }
-            let sha =
-                runix_artifacts::sha256_of(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let text = calls.answer(
-                transfers()
-                    .put(&url)
-                    .header("Authorization", &calls.auth)
-                    .header("X-Checksum-Sha256", &sha)
-                    .send(file),
-            )?;
-            let stored: runix_registry::generic::Stored = parse(text)?;
+            let stored = send_file(&calls, &package, &version, path)?;
             println!(
-                "{} {package} {version} {name} · {} bytes · sha256 {}",
+                "{} {package} {version} {} · {} bytes · sha256 {}",
                 paint.ok("✓"),
+                stored.file,
                 stored.size,
                 stored.sha256
             );
@@ -6617,9 +6596,48 @@ pub fn package(command: crate::PackageCommand, paint: &Paint) -> ExitCode {
     done(result, paint)
 }
 
+/// Puts the file `path` in a version of a generic package, under its own name.
+pub(crate) fn send_file(
+    calls: &Calls,
+    package: &str,
+    version: &str,
+    path: &Path,
+) -> Result<runix_registry::generic::Stored, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{}: not a file name", path.display()))?;
+    let url = format!(
+        "{}/registry/generic/{package}/{version}/{name}",
+        calls.server
+    );
+    // Asked first: a file already there is never sent again (the server refuses it before
+    // reading it, and the upload of a large one would be cut).
+    let there = transfers()
+        .head(&url)
+        .header("Authorization", &calls.auth)
+        .call()
+        .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+    if there.status() == 200 {
+        return Err(format!(
+            "{package} {version} already has {name}: a file is never replaced"
+        ));
+    }
+    let sha = runix_artifacts::sha256_of(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = calls.answer(
+        transfers()
+            .put(&url)
+            .header("Authorization", &calls.auth)
+            .header("X-Checksum-Sha256", &sha)
+            .send(file),
+    )?;
+    parse(text)
+}
+
 /// A file of the generic registry written to `target` only once its SHA-256 is the
 /// one the server keeps (beside it first); that SHA-256.
-fn fetch(calls: &Calls, url: &str, target: &Path) -> Result<String, String> {
+pub(crate) fn fetch(calls: &Calls, url: &str, target: &Path) -> Result<String, String> {
     let mut r = transfers()
         .get(url)
         .header("Authorization", &calls.auth)

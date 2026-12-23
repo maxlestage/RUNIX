@@ -2991,6 +2991,7 @@ dependencies = [
  "runix-tests",
  "runix-toolchains",
  "runix-workflow",
+ "semver",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -3090,10 +3091,12 @@ dependencies = [
 name = "runix-plugin"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "indexmap",
  "semver",
  "serde",
  "serde-saphyr",
+ "tar",
 ]
 
 [[package]]

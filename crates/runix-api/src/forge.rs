@@ -126,13 +126,33 @@ enum Outgoing {
 /// The end of a comment, made when it goes out.
 pub(crate) type Then = Box<dyn FnOnce() -> String + Send>;
 
-/// The statuses go out one after the other, in the order they were made: a commit
-/// never shows pending after its result.
-static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Outgoing>>> =
-    std::sync::OnceLock::new();
+/// How long a forge that does not answer is asked again, from the first time it did not:
+/// after that, what is made for it is tried once.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
-fn queue() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Outgoing>> {
-    QUEUE.get_or_init(|| {
+/// Why something was not taken by the forge, and whether it may be later: it did not
+/// answer, or said to come back (429, 5xx).
+struct Refused {
+    why: String,
+    later: bool,
+}
+
+/// What goes to one forge goes out one after the other, in the order it was made: a commit
+/// never shows pending after its result. The comments, which take time to make, are not
+/// waited for by the statuses, nor a forge that is down by the others.
+type Lanes = std::collections::HashMap<(bool, String), std::sync::mpsc::Sender<Outgoing>>;
+
+fn queue(out: Outgoing) {
+    static LANES: std::sync::LazyLock<std::sync::Mutex<Lanes>> =
+        std::sync::LazyLock::new(Default::default);
+    let (comment, url) = match &out {
+        Outgoing::Status { url, .. } => (false, url),
+        Outgoing::Comment { url, .. } => (true, url),
+    };
+    // `https://api.github.com` of `https://api.github.com/repos/…`.
+    let forge = url.split('/').take(3).collect::<Vec<_>>().join("/");
+    let mut lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
+    let lane = lanes.entry((comment, forge)).or_insert_with(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Outgoing>();
         std::thread::spawn(move || {
             let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -140,15 +160,65 @@ fn queue() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Outgoing>> {
                 .http_status_as_error(false)
                 .build()
                 .into();
+            let mut down = None;
             for out in rx {
-                deliver(&agent, out);
+                deliver(&agent, out, &mut down);
             }
         });
-        std::sync::Mutex::new(tx)
+        tx
+    });
+    let _ = lane.send(out);
+}
+
+/// Tries until it is taken, refused for good, or the forge has been down for too long
+/// (`down`: since when).
+fn until_taken(
+    down: &mut Option<std::time::Instant>,
+    mut attempt: impl FnMut() -> Result<(), Refused>,
+) -> Result<(), String> {
+    let mut apart = Duration::from_secs(1);
+    loop {
+        match attempt() {
+            Ok(()) => {
+                *down = None;
+                return Ok(());
+            }
+            Err(Refused { why, later: false }) => {
+                *down = None;
+                return Err(why);
+            }
+            Err(Refused { why, later: true }) => {
+                let since = *down.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() + apart > PATIENCE {
+                    return Err(why);
+                }
+            }
+        }
+        std::thread::sleep(apart);
+        apart = (apart * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// The answer of a forge: its JSON, or why it did not take it.
+fn answer(
+    answered: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<serde_json::Value, Refused> {
+    let mut answer = answered.map_err(|e| Refused {
+        why: e.to_string(),
+        later: true,
+    })?;
+    let status = answer.status();
+    let text = answer.body_mut().read_to_string().unwrap_or_default();
+    if status.is_success() {
+        return Ok(serde_json::from_str(&text).unwrap_or_default());
+    }
+    Err(Refused {
+        why: format!("{status}: {text}"),
+        later: status.as_u16() == 429 || status.is_server_error(),
     })
 }
 
-fn deliver(agent: &ureq::Agent, out: Outgoing) {
+fn deliver(agent: &ureq::Agent, out: Outgoing, down: &mut Option<std::time::Instant>) {
     let (url, token, status) = match out {
         Outgoing::Status { url, token, status } => (url, token, status),
         Outgoing::Comment {
@@ -158,10 +228,17 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
             mut body,
             then,
         } => {
+            // Whatever happens to its end, the comments after it go out.
             if let Some(then) = then {
-                body.push_str(&then());
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(then)) {
+                    Ok(end) => body.push_str(&end),
+                    Err(_) => tracing::error!("the end of the comment of {url} was not made"),
+                }
             }
-            if let Err(e) = deliver_comment(agent, &url, &token, &marker, &body) {
+            let taken = until_taken(down, || {
+                deliver_comment(agent, &url, &token, &marker, &body)
+            });
+            if let Err(e) = taken {
                 tracing::warn!("comment not written to {url}: {e}");
             }
             return;
@@ -201,19 +278,18 @@ fn deliver(agent: &ureq::Agent, out: Outgoing) {
     if let Some(target) = status.target {
         body[if bitbucket(&url) { "url" } else { "target_url" }] = target.into();
     }
-    match agent
-        .post(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/vnd.github+json")
-        .send_json(&body)
-    {
-        Ok(r) if r.status().is_success() => {}
-        Ok(mut r) => tracing::warn!(
-            "status not reported to {url}: {} {}",
-            r.status(),
-            r.body_mut().read_to_string().unwrap_or_default()
-        ),
-        Err(e) => tracing::warn!("status not reported to {url}: {e}"),
+    let taken = until_taken(down, || {
+        answer(
+            agent
+                .post(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/vnd.github+json")
+                .send_json(&body),
+        )
+        .map(|_| ())
+    });
+    if let Err(e) = taken {
+        tracing::warn!("status not reported to {url}: {e}");
     }
 }
 
@@ -222,13 +298,11 @@ pub(crate) fn send(forge: &Forge, url: &str, status: Status) {
     let Some(token) = forge.token.clone() else {
         return;
     };
-    if let Ok(tx) = queue().lock() {
-        let _ = tx.send(Outgoing::Status {
-            url: url.to_owned(),
-            token,
-            status,
-        });
-    }
+    queue(Outgoing::Status {
+        url: url.to_owned(),
+        token,
+        status,
+    });
 }
 
 /// The comment of a pipeline on its pull request, after those made before it.
@@ -247,15 +321,13 @@ pub(crate) fn comment_then(
     let Some(token) = forge.token.clone() else {
         return;
     };
-    if let Ok(tx) = queue().lock() {
-        let _ = tx.send(Outgoing::Comment {
-            url: url.to_owned(),
-            token,
-            marker: marker(pipeline),
-            body,
-            then,
-        });
-    }
+    queue(Outgoing::Comment {
+        url: url.to_owned(),
+        token,
+        marker: marker(pipeline),
+        body,
+        then,
+    });
 }
 
 /// What tells the comment of a pipeline from the others.
@@ -269,17 +341,8 @@ fn deliver_comment(
     token: &str,
     marker: &str,
     body: &str,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let auth = format!("Bearer {token}");
-    let answer = |r: Result<ureq::http::Response<ureq::Body>, ureq::Error>| -> Result<serde_json::Value, String> {
-        let mut r = r.map_err(|e| e.to_string())?;
-        let text = r.body_mut().read_to_string().unwrap_or_default();
-        if r.status().is_success() {
-            Ok(serde_json::from_str(&text).unwrap_or_default())
-        } else {
-            Err(format!("{}: {text}", r.status()))
-        }
-    };
     // The comment written before, if any: replaced, so a pull request keeps one.
     // Bitbucket lists them in pages (`values`), their text as `content.raw`.
     let existing = answer(
@@ -683,5 +746,89 @@ mod tests {
             status_url(None, Some("https://example.org/acme/app"), "abc"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod delivery {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Answers each request with the next of `codes`, and gives when it came.
+    fn forge(codes: &[u16]) -> (String, std::sync::mpsc::Receiver<std::time::Instant>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let codes = codes.to_vec();
+        std::thread::spawn(move || {
+            for code in codes {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut text = Vec::new();
+                let mut buffer = [0; 4096];
+                while !text.ends_with(b"}") {
+                    let n = stream.read(&mut buffer).unwrap();
+                    text.extend_from_slice(&buffer[..n]);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = tx.send(std::time::Instant::now());
+                write!(
+                    stream,
+                    "HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            }
+        });
+        (address, rx)
+    }
+
+    #[test]
+    fn a_forge_that_is_down_is_asked_again_and_holds_back_no_other() {
+        let settings = Forge {
+            token: Some("t".into()),
+            ..Forge::default()
+        };
+        let to = |address: &str| {
+            let status = Status {
+                state: "success",
+                description: "passed".into(),
+                context: "runix/main".into(),
+                target: None,
+            };
+            send(
+                &settings,
+                &format!("{address}/repos/a/b/statuses/1"),
+                status,
+            );
+        };
+        // Down for good, down twice, and one that answers.
+        to("http://127.0.0.1:1");
+        let (twice, asked) = forge(&[503, 429, 201]);
+        let (well, at_once) = forge(&[201]);
+        let started = std::time::Instant::now();
+        to(&twice);
+        to(&well);
+        let wait = Duration::from_secs(20);
+        assert!(at_once.recv_timeout(wait).unwrap() - started < Duration::from_secs(1));
+        let times: Vec<_> = (0..3).map(|_| asked.recv_timeout(wait).unwrap()).collect();
+        assert!(times[2] - times[0] >= Duration::from_secs(3));
+
+        // Refused for good: not asked again. Down for too long: tried once.
+        let refuse = |later| {
+            move || {
+                Err(Refused {
+                    why: "no".into(),
+                    later,
+                })
+            }
+        };
+        let started = std::time::Instant::now();
+        assert!(until_taken(&mut None, refuse(false)).is_err());
+        if let Some(long_ago) = started.checked_sub(PATIENCE) {
+            assert!(until_taken(&mut Some(long_ago), refuse(true)).is_err());
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

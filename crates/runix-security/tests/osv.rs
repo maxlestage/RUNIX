@@ -151,6 +151,8 @@ fn stand_in(flaws: usize, page: usize) -> (String, Arc<Mutex<Vec<Value>>>) {
         result
     };
     std::thread::spawn(move || {
+        // The first of each kind of request fails: it is asked again.
+        let mut failed = std::collections::HashSet::new();
         for stream in listener.incoming() {
             let mut stream = BufReader::new(stream.unwrap());
             let mut first = String::new();
@@ -170,6 +172,13 @@ fn stand_in(flaws: usize, page: usize) -> (String, Arc<Mutex<Vec<Value>>>) {
             let mut body = vec![0; length];
             stream.read_exact(&mut body).unwrap();
             let path = first.split(' ').nth(1).unwrap_or_default();
+            if failed.insert(path.starts_with("/v1/vulns/")) {
+                let _ = write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 504 Gateway Time-out\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                continue;
+            }
             let answer = match path.strip_prefix("/v1/vulns/") {
                 Some(id) => json!({ "id": id, "summary": "a flaw" }),
                 None => {

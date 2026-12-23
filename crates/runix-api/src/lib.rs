@@ -39,6 +39,7 @@ mod groups;
 mod guard;
 mod hooks;
 mod idempotency;
+mod install;
 mod invitations;
 mod keys;
 mod lab;
@@ -1607,6 +1608,8 @@ fn routes(server: Server) -> Router {
             get(artifacts::api_download),
         )
         .route("/health", get(|| async { "ok" }))
+        .route("/install", get(install::install))
+        .route("/install/{program}", get(install::program))
         .route("/badge.svg", get(badge::badge))
         .route(
             protocol::FAULTS,

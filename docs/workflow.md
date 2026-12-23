@@ -91,10 +91,47 @@ pipeline ends as soon as every job that must pass is done; its jobs allowed to f
 started yet are not started, and both are shown as cancelled by `fast_finish`, which
 does not change the outcome. On a server, the agent that runs one stops it.
 
+## Templates
+
+What several jobs share is written once, under `templates:` at the top of the file, in
+either layout. A template is written as a job, whole or not, and does not run; a job takes
+it with `extends:`, by its name, or several (`extends: [rust, slow]`).
+
+```yaml
+templates:
+  base:
+    runner: linux
+    timeout: 20m
+    env: { CI: "true" }
+  rust:
+    extends: base
+    toolchains: { rust: stable }
+    cache: cargo
+
+jobs:
+  lint:
+    extends: rust
+    steps: [checkout, { run: cargo clippy }]
+  test:
+    extends: rust
+    timeout: 40m
+    env: { RUST_LOG: debug }
+    steps: [checkout, { run: cargo test }]
+```
+
+What a job says takes the place of what its template says: its `steps`, whole, its
+`timeout`, its `resources`. Only `env`, `toolchains` and `services` are put together, name
+by name, the job's first. Of several templates, the last named wins over the ones before;
+a template may extend others. A job that says `machine` does not take the `runner` of its
+template, nor the other way round; a list left empty counts as not said. `runix pipeline
+inspect` shows the jobs as they will run; a name that is no template, or templates that
+extend each other in a circle, are refused by `runix validate`.
+
 ## Jobs
 
 | Key | What it does |
 |---|---|
+| `extends` | The [template](#templates) it takes what it does not say from, or a list of them |
 | `runner` | Where it runs: an operating system (`linux`, `macos`, `windows`), a tag its machine must have (`gpu`: any other word, so that a mistyped one waits and says so, and never runs elsewhere), or `{ os, arch, labels }`: `labels` are tags its machine must have, all of them (`labels: [gpu, eu-west]`, `${{ matrix.NAME }}` filled in), those its owner gave it with `runix agent run --tags`; a machine without them is never given the job, and says why (`gpu-less: no tag gpu (it has none)`). `arch` is `x86_64` (or `amd64`, `x64`) or `arm64` (or `aarch64`), and `linux-arm64`, `linux-amd64`, `macos-arm64`, `macos-x86_64` name both at once; without it, either (see [Architectures and pools](#architectures-and-pools)) |
 | `machine` | `{ os, execution, pool, architecture }`: `execution: simulated` for a machine that is not there (a Mac in RUNIX LAB); a simulated result is never presented as a real one; `pool` and `architecture`: see [Architectures and pools](#architectures-and-pools) |
 | `container` | An image (`rust:1`, or `{ image: rust:1 }`): the steps run in a new Linux container, destroyed afterwards; of the architecture the job names, if it names one |
@@ -448,7 +485,9 @@ them, with the names of its secrets (never their values).
 `python` (CPython), `java` and `rythme`. Before its first step, the machine that runs the
 job resolves each version from the official index of the language, downloads it for its
 system and processor (Linux or macOS, x86-64 or ARM64), and checks its SHA-256 against
-the one its source publishes: a mismatch fails the job and installs nothing.
+the one its source publishes: a mismatch fails the job and installs nothing. A site that
+fails, or cuts an archive in its middle, is asked again for some forty seconds before the
+job fails; when a version that matches is on the machine, the job uses it without waiting.
 
 | Language | Versions | From |
 |---|---|---|
@@ -621,7 +660,8 @@ process group).
 
 ### Network
 
-`network: none` cuts the network of a job but its loopback. `network: restricted` cuts
+`network: none` cuts the network of a job but its loopback (on a Linux machine, each step
+has its own: a server is started by the step that uses it). `network: restricted` cuts
 it the same way, and gives the job a way out to the hosts its `hosts` allow, and to no
 other:
 
@@ -942,6 +982,18 @@ input it does not declare or a required input not given fail the step before any
 runs. In a container (`container:`), only a plugin of the project is there. `runix
 plugin list` shows the plugins a job run here would find; `runix plugin check DIR`
 checks a manifest.
+
+#### Sharing a plugin
+
+`runix plugin push .runix/plugins/greet` puts a plugin on a server, in one file, at the
+version its manifest says: that version is never replaced, a change is a new version. It
+needs the `release` permission, as any package does (it is the generic package
+`plugin-greet` of the server). Another project takes it with `runix plugin add greet@1.2`:
+the newest version its requirement takes, checked against its SHA-256, in
+`.runix/plugins/greet`, to commit. The jobs then run the plugin of their commit: a new
+version changes nothing until it is added, reviewed and committed, and a server that is
+away stops no job. A plugin already in the project that differs is replaced only with
+`--force`. A plugin that is shared holds files and folders, no link.
 
 ### Federation
 

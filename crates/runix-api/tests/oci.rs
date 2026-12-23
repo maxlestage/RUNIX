@@ -473,3 +473,39 @@ fn chunks_tags_deletions_and_a_restart() {
     assert_eq!(r.status(), 404);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A blob nobody has is not there; one whose place does not answer may be.
+#[test]
+fn a_blob_whose_place_does_not_answer_is_not_said_to_be_missing() {
+    let digest = format!("sha256:{}", "0".repeat(64));
+    let ask = |bucket| {
+        let mut config = config(temp(if bucket { "away" } else { "none" }));
+        if bucket {
+            // Nobody listens there.
+            let url = "http://127.0.0.1:1/images";
+            config.bucket = Some(
+                runix_artifacts::Bucket::new(url, "us-east-1", "key", "secret")
+                    .unwrap()
+                    .into(),
+            );
+        }
+        let server = serve(move || runix_api::router(config));
+        let mut answer = http()
+            .get(format!("http://{server}/v2/acme/app/blobs/{digest}"))
+            .header("Authorization", format!("Bearer {OWNER}"))
+            .call()
+            .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.headers().contains_key("retry-after"),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let (status, _, said) = ask(false);
+    assert!(status == 404 && said.contains("BLOB_UNKNOWN"), "{said}");
+    let (status, again, said) = ask(true);
+    assert!(
+        status == 503 && again && said.contains("cannot be read now"),
+        "{said}"
+    );
+}
