@@ -1,6 +1,7 @@
 //! The URLs of the site: `/{lang}/`, `/{lang}/platform/`, `/{lang}/lab/`,
-//! `/{lang}/apple/`, `/{lang}/mac/`, `/{lang}/architecture/` and `/{lang}/roadmap/`, behind an optional base path (`/RUNIX`
-//! on GitHub Pages).
+//! `/{lang}/apple/`, `/{lang}/mac/`, `/{lang}/architecture/`,
+//! `/{lang}/roadmap/` and `/{lang}/legal/` (and `/{lang}/offline/`, shown without network),
+//! behind an optional base path (`/RUNIX` on GitHub Pages).
 
 use std::sync::OnceLock;
 
@@ -43,6 +44,9 @@ pub enum Page {
     Mac,
     Architecture,
     Roadmap,
+    Legal,
+    /// What the installed app shows without network, for a page never opened.
+    Offline,
     NotFound,
 }
 
@@ -67,6 +71,8 @@ impl Page {
             Page::Mac => "mac/",
             Page::Architecture => "architecture/",
             Page::Roadmap => "roadmap/",
+            Page::Legal => "legal/",
+            Page::Offline => "offline/",
             Page::NotFound => "404/",
         }
     }
@@ -96,6 +102,8 @@ impl Route {
             ["mac"] => Page::Mac,
             ["architecture"] => Page::Architecture,
             ["roadmap"] => Page::Roadmap,
+            ["legal"] => Page::Legal,
+            ["offline"] => Page::Offline,
             _ => Page::NotFound,
         };
         Some(Route { lang, page })
@@ -128,6 +136,7 @@ impl Route {
             .flat_map(|lang| {
                 Page::MAIN
                     .into_iter()
+                    .chain([Page::Legal])
                     .map(move |page| Route::new(lang, page))
             })
             .collect()
@@ -152,7 +161,9 @@ mod tests {
         assert_eq!(Route::parse("/fr/lab/").unwrap().page, Page::Lab);
         assert_eq!(Route::parse("/es/apple").unwrap().page, Page::Apple);
         assert_eq!(Route::parse("/en/mac/").unwrap().page, Page::Mac);
-        assert_eq!(Route::all().len(), 21);
+        assert_eq!(Route::parse("/fr/legal/").unwrap().page, Page::Legal);
+        assert_eq!(Route::parse("/es/offline/").unwrap().path(), "/es/offline/");
+        assert_eq!(Route::all().len(), 24);
     }
 
     #[test]

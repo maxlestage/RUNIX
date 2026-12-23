@@ -63,6 +63,9 @@ async fn exports_every_page_behind_the_base_path() {
         "fr/roadmap/index.html",
         "es/404/index.html",
         "fr/manifest.webmanifest",
+        "fr/legal/index.html",
+        "es/offline/index.html",
+        "screens/en-wide.webp",
     ] {
         assert!(out.join(file).is_file(), "{file} is missing");
     }
@@ -116,7 +119,28 @@ async fn exports_every_page_behind_the_base_path() {
         manifest.contains("\"/RUNIX/icons/icon-192.png\""),
         "{manifest}"
     );
+    assert!(manifest.contains("\"id\":\"/RUNIX/\""), "{manifest}");
+    assert!(manifest.contains("\"scope\":\"/RUNIX/\""), "{manifest}");
+    // The worker saves files that exist, all behind the base path.
+    let worker = std::fs::read_to_string(out.join("sw.js")).unwrap();
+    assert!(!worker.contains("__"), "every value is filled in");
+    let saved = worker.split("const PRECACHE = [").nth(1).unwrap();
+    let saved = saved.split("];").next().unwrap();
+    for url in saved.split(',') {
+        let url = url.trim_matches('"');
+        let path = url.strip_prefix("/RUNIX/").expect(url);
+        let path = path.split('?').next().unwrap();
+        let file = if path.is_empty() || path.ends_with('/') {
+            out.join(path).join("index.html")
+        } else {
+            out.join(path)
+        };
+        assert!(file.is_file(), "{url}");
+    }
     let root = std::fs::read_to_string(out.join("index.html")).unwrap();
+    // One viewport, that of the page.
+    assert_eq!(root.matches("name=\"viewport\"").count(), 1);
+    assert!(root.contains("viewport-fit=cover"));
     assert!(
         root.contains("location.replace"),
         "the root picks a language"

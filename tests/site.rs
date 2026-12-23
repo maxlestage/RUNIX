@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use paquets::test::TestClient;
 use runix_site::routes::{Lang, Route};
-use runix_site::server::{ICONS, Site, app};
+use runix_site::server::content::SAME_AUTHOR;
+use runix_site::server::pages::INSTALL;
+use runix_site::server::pwa::ICONS;
+use runix_site::server::{Site, app};
 
 async fn client() -> TestClient {
     app(Arc::new(Site::new(None))).test().await
@@ -15,7 +18,7 @@ async fn client() -> TestClient {
 async fn every_page_renders_in_every_language() {
     let client = client().await;
     let routes = Route::all();
-    assert_eq!(routes.len(), 21);
+    assert_eq!(routes.len(), 24);
     for route in routes {
         let path = route.path();
         let res = client.get(&path).header("host", "example.com").await;
@@ -49,7 +52,7 @@ async fn every_page_renders_in_every_language() {
             "{path}"
         );
         assert!(html.contains("/site.css?v="), "{path}");
-        assert!(html.contains("<footer class=\"foot\""), "{path}");
+        the_footer_is_complete(&html, route.lang, &path);
         assert!(html.contains("name=\"viewport\""), "{path}");
         // The installable app: the manifest of the language and the touch icon.
         assert!(
@@ -66,6 +69,113 @@ async fn every_page_renders_in_every_language() {
         assert!(csp.contains("'sha256-"), "{path}: {csp}");
         assert!(!html.contains("http://fonts."), "{path}");
         assert!(!html.contains("https://fonts."), "{path}");
+    }
+}
+
+/// What the footer says and links, on every page.
+fn the_footer_is_complete(html: &str, lang: Lang, path: &str) {
+    let footer = html.split_once("<footer class=\"foot\"").expect(path).1;
+    let (rights, notice, signature, top) = match lang {
+        Lang::En => (
+            "All rights reserved.",
+            "RUNIX is an independent project, not affiliated with GitHub, Docker or Apple.",
+            "Designed and developed by",
+            "Back to top",
+        ),
+        Lang::Fr => (
+            "Tous droits réservés.",
+            "RUNIX est un projet indépendant, sans lien avec GitHub, Docker ni Apple.",
+            "Conçu et développé par",
+            "Retour en haut de la page",
+        ),
+        Lang::Es => (
+            "Todos los derechos reservados.",
+            "RUNIX es un proyecto independiente, sin relación con GitHub, Docker ni Apple.",
+            "Diseñado y desarrollado por",
+            "Volver arriba",
+        ),
+    };
+    for text in [
+        format!("© 2026 Maxime Nathan Lestage. {rights}"),
+        notice.to_owned(),
+        format!("{signature} Maxime Nathan Lestage"),
+        format!("href=\"#top\" aria-label=\"{top}\""),
+    ] {
+        assert_eq!(footer.matches(&text).count(), 1, "{path}: {text}");
+    }
+    // The installation of the app, on each device.
+    assert_eq!(footer.matches("<details").count(), 1, "{path}");
+    for (device, how) in INSTALL {
+        for text in [device.get(lang), how.get(lang)] {
+            assert!(
+                footer.contains(&text.replace('\'', "&#x27;")),
+                "{path}: {text}"
+            );
+        }
+    }
+    let code = lang.code();
+    let repository = "https://github.com/maxlestage/RUNIX";
+    let mut links = vec![
+        repository.to_owned(),
+        format!("{repository}/issues"),
+        format!("{repository}/commits/master"),
+        format!("/{code}/legal/"),
+        format!("/{code}/legal/#privacy"),
+        format!("/{code}/legal/#licence"),
+        "/sitemap.xml".to_owned(),
+    ];
+    links.extend(SAME_AUTHOR.map(|(_, href)| href.to_owned()));
+    // The same page in each language.
+    links.extend(Lang::ALL.map(|l| path.replacen(code, l.code(), 1)));
+    for link in links {
+        assert!(
+            footer.contains(&format!("href=\"{link}\"")),
+            "{path}: {link}"
+        );
+    }
+}
+
+/// Every link to a section leads to one that exists, in every language.
+#[tokio::test]
+async fn the_anchors_of_the_footer_exist() {
+    let client = client().await;
+    for lang in Lang::ALL {
+        let html = client.get(&format!("/{}/", lang.code())).await.text();
+        let footer = html.split_once("<footer class=\"foot\"").unwrap().1;
+        let mut anchors = 0;
+        for link in footer.split("href=\"").skip(1) {
+            let link = link.split('"').next().unwrap();
+            let Some((page, id)) = link.split_once('#') else {
+                continue;
+            };
+            if page.is_empty() {
+                continue;
+            }
+            let target = client.get(page).await.text();
+            assert!(target.contains(&format!("id=\"{id}\"")), "{link}");
+            anchors += 1;
+        }
+        assert!(anchors > 25, "{lang:?}: {anchors}");
+    }
+}
+
+#[tokio::test]
+async fn the_legal_page_says_who_publishes_hosts_and_keeps_what() {
+    let client = client().await;
+    for lang in Lang::ALL {
+        let html = client.get(&format!("/{}/legal/", lang.code())).await.text();
+        for id in [
+            "publisher",
+            "hosting",
+            "privacy",
+            "device",
+            "licence",
+            "trademarks",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "{lang:?}: {id}");
+        }
+        assert!(html.contains("Maxime Nathan Lestage"), "{lang:?}");
+        assert!(html.contains("88 Colin P. Kelly Jr. Street"), "{lang:?}");
     }
 }
 
@@ -374,7 +484,8 @@ async fn the_stylesheet_the_sitemap_and_the_robots_file_are_served() {
         .await;
     assert_eq!(sitemap.status(), 200);
     let xml = sitemap.text();
-    assert_eq!(xml.matches("<url>").count(), 21);
+    assert_eq!(xml.matches("<url>").count(), 24);
+    assert!(!xml.contains("/offline/"));
     assert!(xml.contains("<loc>http://example.com/es/architecture/</loc>"));
 
     let robots = client
@@ -404,12 +515,50 @@ async fn the_site_is_an_installable_app() {
         );
         assert!(json.contains("\"display\":\"standalone\""), "{json}");
         assert!(json.contains("\"purpose\":\"maskable\""), "{json}");
+        // One app for the three languages, in the folder of the site.
+        assert!(json.contains("\"id\":\"/\""), "{json}");
+        assert!(json.contains("\"scope\":\"/\""), "{json}");
+        let code = lang.code();
+        assert!(json.contains(&format!("\"lang\":\"{code}\"")), "{json}");
+        for page in ["platform", "lab", "roadmap"] {
+            let url = format!("\"url\":\"/{code}/{page}/\"");
+            assert!(json.contains(&url), "{json}");
+        }
+        for form in ["narrow", "wide"] {
+            let picture = format!("/screens/{code}-{form}.webp");
+            assert!(json.contains(&picture), "{json}");
+            let file = std::fs::read(format!("public{picture}")).expect(&picture);
+            assert_eq!(&file[8..12], b"WEBP", "{picture}");
+            assert!(file.len() < 300_000, "{picture}");
+        }
+        // The offline page, in its language, out of search engines.
+        let path = format!("/{code}/offline/");
+        let res = client.get(&path).await;
+        assert_eq!(res.status(), 200, "{path}");
+        let html = res.text();
+        let title = match lang {
+            Lang::En => "You are offline",
+            Lang::Fr => "Vous êtes hors ligne",
+            Lang::Es => "Estás sin conexión",
+        };
+        assert!(html.contains(title), "{path}");
+        assert!(html.contains("noindex"), "{path}");
+        the_footer_is_complete(&html, lang, &path);
     }
+    assert_eq!(client.get("/de/manifest.webmanifest").await.status(), 404);
     let worker = client.get("/sw.js").await;
     assert_eq!(worker.status(), 200);
-    assert!(worker.text().contains("fetch"));
+    let script = worker.text();
+    assert!(script.contains("fetch"));
+    // The caches of the other sites of the same origin are left alone.
+    assert!(script.contains("const PREFIX = \"runix-\";"), "{script}");
+    assert!(script.contains("name.startsWith(PREFIX) && name !== CACHE"));
+    for lang in Lang::ALL {
+        assert!(script.contains(&format!("\"/{}/offline/\"", lang.code())));
+    }
     // The icons the manifest lists exist, and are PNG files.
-    for icon in ICONS {
+    let icons = ICONS.map(|(icon, ..)| icon);
+    for icon in icons.iter().chain(&["/icons/apple-touch-icon.png"]) {
         let file = std::fs::read(format!("public{icon}")).unwrap();
         assert_eq!(&file[1..4], b"PNG", "{icon}");
     }

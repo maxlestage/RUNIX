@@ -9,9 +9,11 @@ pub mod export;
 pub mod home;
 pub mod lab;
 pub mod lab_content;
+pub mod legal;
 pub mod mac;
 pub mod mac_content;
 pub mod pages;
+pub mod pwa;
 pub mod style;
 pub mod yaml;
 
@@ -29,6 +31,21 @@ pub struct Site {
     pub site_url: Option<String>,
     /// Short hash of the stylesheet, for `?v=` in its link.
     pub css_version: String,
+    /// The browser bundle (`pkg/`), at the addresses Paquets writes in the pages.
+    pub bundle: Option<(String, String)>,
+    /// The static export: a page at the root, instead of a redirection.
+    pub is_static: bool,
+}
+
+/// `pkg/runix_site.js` and its binary, as written by `wasm-bindgen --target web`.
+fn find_bundle() -> Option<(String, String)> {
+    let js = std::fs::read("pkg/runix_site.js").ok()?;
+    let wasm = std::fs::read("pkg/runix_site_bg.wasm").ok()?;
+    let v = paquets::active::pwa::version([js, wasm]);
+    Some((
+        format!("/pkg/runix_site.js?v={v}"),
+        format!("/pkg/runix_site_bg.wasm?v={v}"),
+    ))
 }
 
 /// FNV-1a, enough to tell versions of a file apart.
@@ -54,7 +71,14 @@ impl Site {
                     }
                 }),
             css_version: version(style::css().as_bytes()),
+            bundle: find_bundle(),
+            is_static: false,
         }
+    }
+
+    /// The link of the stylesheet, with its version.
+    pub fn stylesheet(&self) -> String {
+        format!("{}?v={}", link("/site.css"), self.css_version)
     }
 
     /// The public address of the site, with the base path.
@@ -179,6 +203,31 @@ fn robots(site: &Site, req: &Request) -> Response {
         ))
 }
 
+/// `/{lang}/manifest.webmanifest`: the installable app, in the language of the page.
+fn manifest(_: &Site, req: &Request) -> Response {
+    match Lang::parse(req.param("lang").unwrap_or("en")) {
+        Some(lang) => Response::new()
+            .header("content-type", "application/manifest+json")
+            .header("cache-control", "no-cache")
+            .send(pwa::manifest(lang)),
+        None => Response::new().status(404),
+    }
+}
+
+/// `/sw.js`: its version changes with the style, the manifests and the bundle (the
+/// static export counts every file).
+fn worker(site: &Site, _: &Request) -> Response {
+    let mut contents = vec![site.css_version.clone()];
+    contents.extend(Lang::ALL.map(pwa::manifest));
+    if let Some((js, wasm)) = &site.bundle {
+        contents.extend([js.clone(), wasm.clone()]);
+    }
+    Response::new()
+        .header("content-type", "text/javascript; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .send(pwa::worker(site, &contents))
+}
+
 /// Routes a handler that only needs the site and the request.
 fn route(app: &mut App, path: &str, site: &Arc<Site>, handler: fn(&Site, &Request) -> Response) {
     let site = site.clone();
@@ -187,14 +236,6 @@ fn route(app: &mut App, path: &str, site: &Arc<Site>, handler: fn(&Site, &Reques
         async move { handler(&site, &req) }
     });
 }
-
-/// The icons of the installable app, in `public/icons/`.
-pub const ICONS: [&str; 4] = [
-    "/icons/icon-192.png",
-    "/icons/icon-512.png",
-    "/icons/icon-maskable-512.png",
-    "/icons/apple-touch-icon.png",
-];
 
 /// The application, ready to run or to test.
 pub fn app(site: Arc<Site>) -> App {
@@ -208,19 +249,10 @@ pub fn app(site: Arc<Site>) -> App {
     }
     // Installable on phones and computers, readable offline; one manifest per
     // language, so the installed app opens in the language it was installed from.
-    app.pwa(
-        Pwa::new("RUNIX")
-            .short_name("RUNIX")
-            .description("BUILD. TEST. SHIP. The Rust-native CI/CD platform.")
-            .start_url("/{lang}/")
-            .theme_color("#06090b")
-            .background_color("#06090b")
-            .categories(["developer", "productivity"])
-            .icon(ICONS[0], "192x192", "image/png")
-            .icon(ICONS[1], "512x512", "image/png")
-            .maskable_icon(ICONS[2], "512x512", "image/png")
-            .icon(ICONS[3], "180x180", "image/png"),
-    );
+    for path in ["/manifest.webmanifest", "/:lang/manifest.webmanifest"] {
+        route(&mut app, path, &site, manifest);
+    }
+    route(&mut app, "/sw.js", &site, worker);
     let fallback = site.clone();
     app.fallback(move |req: Request| {
         let site = fallback.clone();
@@ -229,7 +261,7 @@ pub fn app(site: Arc<Site>) -> App {
     app
 }
 
-/// `cargo run`: the server, on `PORT` (Heroku) or 3000.
+/// `cargo run`: the server, on `PORT` or 3000.
 pub fn run() -> io::Result<()> {
     routes::set_base(&std::env::var("BASE_PATH").unwrap_or_default());
     let site = Arc::new(Site::new(std::env::var("SITE_URL").ok()));

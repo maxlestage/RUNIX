@@ -5,9 +5,10 @@ use paquets::prelude::*;
 
 use super::Site;
 use super::content::{
-    AUTHOR, CRATES, ECOSYSTEM, GROUPS, MULTI_NODE, PRINCIPLES, ROADMAP, SINGLE_NODE, STACK,
+    AUTHOR, BUILT_WITH, CRATES, GROUPS, MULTI_NODE, PRINCIPLES, ROADMAP, SAME_AUTHOR, SINGLE_NODE,
+    STACK,
 };
-use crate::i18n::{L, Lang};
+use crate::i18n::{L, Lang, same};
 use crate::icons::{icon, mark};
 use crate::islands::{self, REPO, page_label};
 use crate::routes::{Page as PageKind, Route, base, link};
@@ -186,7 +187,7 @@ pub fn layout(ctx: &Ctx<'_>, title: &str, description: &str, content: Element) -
         .og_type("website")
         .locale(lang.locale())
         .meta_name("author", AUTHOR);
-    if route.page == PageKind::NotFound {
+    if matches!(route.page, PageKind::NotFound | PageKind::Offline) {
         seo = seo.noindex(true);
     } else {
         seo = seo.canonical(route.path());
@@ -227,8 +228,9 @@ pub fn layout(ctx: &Ctx<'_>, title: &str, description: &str, content: Element) -
         .description(description)
         .seo(seo)
         .plain()
-        .stylesheet(format!("{}?v={}", link("/site.css"), ctx.site.css_version))
+        .stylesheet(ctx.site.stylesheet())
         .head(head)
+        .head(super::pwa::head(lang))
         .view_transitions()
         .prefetch(Prefetch::Hover)
         .body(root)
@@ -285,14 +287,87 @@ fn top(ctx: &Ctx<'_>) -> Element {
 
 // ----- Footer ---------------------------------------------------------------------------
 
+/// What RUNIX is, in one sentence.
+pub const PITCH: L = L(
+    "A complete CI/CD platform, 100% Rust: from the commit to the build, the tests, the security checks, the artifacts and the deployment.",
+    "Une plateforme CI/CD complète, 100 % Rust : du commit à la compilation, aux tests, à la sécurité, aux artefacts et au déploiement.",
+    "Una plataforma CI/CD completa, 100 % Rust: del commit a la compilación, los tests, la seguridad, los artefactos y el despliegue.",
+);
+
+/// How to install the site as an app: each device, and what to do.
+pub const INSTALL: [(L, L); 3] = [
+    (
+        L("iPhone and iPad", "iPhone et iPad", "iPhone y iPad"),
+        L(
+            "In Safari, tap Share, then “Add to Home Screen”.",
+            "Dans Safari, touchez Partager, puis « Sur l'écran d'accueil ».",
+            "En Safari, toca Compartir y luego «Añadir a pantalla de inicio».",
+        ),
+    ),
+    (
+        same("Android"),
+        L(
+            "In Chrome, open the ⋮ menu, then “Install app”.",
+            "Dans Chrome, ouvrez le menu ⋮, puis « Installer l'application ».",
+            "En Chrome, abre el menú ⋮ y luego «Instalar aplicación».",
+        ),
+    ),
+    (
+        L("Computer", "Ordinateur", "Ordenador"),
+        L(
+            "In Chrome or Edge, click the install icon in the address bar.",
+            "Dans Chrome ou Edge, cliquez sur l'icône d'installation dans la barre d'adresse.",
+            "En Chrome o Edge, haz clic en el icono de instalación de la barra de direcciones.",
+        ),
+    ),
+];
+
+/// The site as an app: the steps open without script. Hidden in the installed app.
+fn install_app(ctx: &Ctx<'_>) -> Element {
+    div()
+        .class("foot__app")
+        .attr("data-reveal", "")
+        .child(
+            h3().child(icon("phone"))
+                .child(span().text(ctx.t(L("Application", "Application", "Aplicación")))),
+        )
+        .child(p().text(ctx.t(L(
+            "Once installed, this site opens in its own window, like an app. It also works offline.",
+            "Une fois installé, ce site s'ouvre dans sa propre fenêtre, comme une application. Il fonctionne aussi hors ligne.",
+            "Una vez instalado, este sitio se abre en su propia ventana, como una aplicación. También funciona sin conexión.",
+        ))))
+        .child(
+            details()
+                .class("howto")
+                .child(
+                    summary()
+                        .child(span().text(ctx.t(L(
+                            "Install the app",
+                            "Installer l'application",
+                            "Instalar la aplicación",
+                        ))))
+                        .child(span().class("howto__sign").attr("aria-hidden", "true")),
+                )
+                .child(dl().children(INSTALL.map(|(device, how)| {
+                    div()
+                        .child(dt().text(ctx.t(device)))
+                        .child(dd().text(ctx.t(how)))
+                }))),
+        )
+}
+
+/// The sites of the author, this one included, share this origin.
+const SITES: &str = "https://maxlestage.github.io/";
+
 /// A column of the footer: a title and links (text, address).
 fn foot_column(title: &'static str, links: Vec<(String, String)>) -> Element {
-    div()
+    nav()
         .class("foot__col")
+        .attr("aria-label", title)
         .attr("data-reveal", "")
         .child(h3().text(title))
         .child(ul().children(links.into_iter().map(|(text, href)| {
-            let external = href.starts_with("http");
+            let external = href.starts_with("http") && !href.starts_with(SITES);
             let link = a().href(href).child(span().text(text));
             li().child(if external {
                 link.attr("rel", "noopener").child(icon("external"))
@@ -417,14 +492,22 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
         ),
         (t(page_label(PageKind::Roadmap)), roadmap.href()),
         (
+            same_text("Documentation"),
+            format!("{REPO}/blob/master/docs/README.md"),
+        ),
+        (
             t(L("Source code", "Code source", "Código fuente")),
             REPO.to_owned(),
         ),
         (
+            t(L("What's new", "Nouveautés", "Novedades")),
+            format!("{REPO}/commits/master"),
+        ),
+        (
             t(L(
-                "Issues & ideas",
-                "Tickets et idées",
-                "Incidencias e ideas",
+                "Report a problem",
+                "Signaler un problème",
+                "Informar de un problema",
             )),
             format!("{REPO}/issues"),
         ),
@@ -433,10 +516,34 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
             link("/sitemap.xml"),
         ),
     ];
-    let ecosystem = ECOSYSTEM
+    let author = SAME_AUTHOR
         .iter()
-        .map(|(name, what, href)| (format!("{name} · {}", ctx.t(*what)), (*href).to_owned()))
+        .map(|(name, href)| ((*name).to_owned(), (*href).to_owned()))
         .collect();
+    let legal = ctx.page(PageKind::Legal);
+    let legal_links = vec![
+        (t(page_label(PageKind::Legal)), legal.href()),
+        (
+            t(L("Hosting", "Hébergement", "Alojamiento")),
+            legal.anchor("hosting"),
+        ),
+        (
+            t(L("Privacy", "Confidentialité", "Privacidad")),
+            legal.anchor("privacy"),
+        ),
+        (
+            t(L(
+                "On your device",
+                "Sur votre appareil",
+                "En tu dispositivo",
+            )),
+            legal.anchor("device"),
+        ),
+        (
+            t(L("Licence", "Licence", "Licencia")),
+            legal.anchor("licence"),
+        ),
+    ];
 
     footer()
         .class("foot")
@@ -453,11 +560,7 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                                 .attr("data-reveal", "")
                                 .child(brand(ctx))
                                 .child(p().class("foot__tag").text("BUILD. TEST. SHIP."))
-                                .child(p().class("foot__text").text(ctx.t(L(
-                                    "A complete CI/CD platform, 100% Rust: from the commit to the build, the tests, the security checks, the artifacts and the deployment.",
-                                    "Une plateforme CI/CD complète, 100 % Rust : du commit à la compilation, aux tests, à la sécurité, aux artefacts et au déploiement.",
-                                    "Una plataforma CI/CD completa, 100 % Rust: del commit a la compilación, los tests, la seguridad, los artefactos y el despliegue.",
-                                ))))
+                                .child(p().class("foot__text").text(ctx.t(PITCH)))
                                 .child(
                                     p().class("badge")
                                         .child(span().class("badge__dot"))
@@ -470,22 +573,15 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                         )
                         .child(
                             div()
-                                .class("foot__app")
-                                .attr("data-reveal", "")
-                                .style("--d:90ms")
+                                .class("foot__side")
+                                .child(install_app(ctx))
                                 .child(
-                                    h3().child(icon("phone")).child(span().text(ctx.t(L(
-                                        "Install the app",
-                                        "Installer l'application",
-                                        "Instalar la aplicación",
-                                    )))),
-                                )
-                                .child(p().text(ctx.t(L(
-                                    "This site is an installable app that also works offline. On iPhone: Share, then “Add to Home Screen”. On Android: menu, then “Install app”.",
-                                    "Ce site est une application installable, qui fonctionne aussi hors ligne. Sur iPhone : Partager, puis « Sur l'écran d'accueil ». Sur Android : menu, puis « Installer l'application ».",
-                                    "Este sitio es una aplicación instalable que también funciona sin conexión. En iPhone: Compartir y luego «Añadir a pantalla de inicio». En Android: menú y luego «Instalar aplicación».",
-                                ))))
-                                .child(lang_switch(ctx, "langs--foot")),
+                                    div()
+                                        .class("foot__langs")
+                                        .attr("data-reveal", "")
+                                        .child(h3().text(ctx.t(L("Languages", "Langues", "Idiomas"))))
+                                        .child(lang_switch(ctx, "langs--foot")),
+                                ),
                         ),
                 )
                 .child(
@@ -494,10 +590,17 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                         .child(foot_column(ctx.t(L("Overview", "Présentation", "Presentación")), product))
                         .child(foot_column(ctx.t(L("Platform", "Plateforme", "Plataforma")), modules))
                         .child(foot_column("Lab · Apple · Mac", laboratory))
-                        .child(foot_column(ctx.t(L("Project", "Projet", "Proyecto")), project))
                         .child(foot_column(
-                            ctx.t(L("Same family", "Même famille", "Misma familia")),
-                            ecosystem,
+                            ctx.t(L("Resources", "Ressources", "Recursos")),
+                            project,
+                        ))
+                        .child(foot_column(
+                            ctx.t(L("By the same author", "Du même auteur", "Del mismo autor")),
+                            author,
+                        ))
+                        .child(foot_column(
+                            ctx.t(L("Legal", "Informations légales", "Información legal")),
+                            legal_links,
                         )),
                 )
                 .child(
@@ -505,10 +608,12 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
                         .class("foot__stack")
                         .attr("data-reveal", "")
                         .child(span().text(ctx.t(L("Built with", "Construit avec", "Hecho con"))))
-                        .child(chips(
-                            "chips--mono",
-                            ["Rust", "Paquets", "Active", "WebAssembly", "PWA", "Heroku", "GitHub Pages"],
-                        )),
+                        .child(chips("chips--mono", BUILT_WITH))
+                        .child(p().class("foot__zero").text(ctx.t(L(
+                            "This site: 100% Rust, zero tracker, zero cookie.",
+                            "Ce site : 100 % Rust, zéro traceur, zéro cookie.",
+                            "Este sitio: 100 % Rust, cero rastreadores, cero cookies.",
+                        )))),
                 ),
         )
         .child(
@@ -522,31 +627,40 @@ fn site_footer(ctx: &Ctx<'_>) -> Element {
         )
         .child(
             div()
-                .class("wrap foot__legal")
+                .class("wrap foot__end")
+                .child(p().class("foot__copy").text(format!(
+                    "© 2026 {AUTHOR}. {}",
+                    ctx.t(L(
+                        "All rights reserved.",
+                        "Tous droits réservés.",
+                        "Todos los derechos reservados.",
+                    ))
+                )))
+                .child(p().class("foot__notice").text(ctx.t(L(
+                    "RUNIX is an independent project, not affiliated with GitHub, Docker or Apple. The names and trademarks quoted belong to their owners.",
+                    "RUNIX est un projet indépendant, sans lien avec GitHub, Docker ni Apple. Les noms et marques cités appartiennent à leurs propriétaires.",
+                    "RUNIX es un proyecto independiente, sin relación con GitHub, Docker ni Apple. Los nombres y marcas citados pertenecen a sus propietarios.",
+                ))))
+                .child(p().class("foot__sign").text(format!(
+                    "{} {AUTHOR}",
+                    ctx.t(L(
+                        "Designed and developed by",
+                        "Conçu et développé par",
+                        "Diseñado y desarrollado por",
+                    ))
+                )))
                 .child(
-                    p().child(span().text(format!("© 2026 RUNIX · {AUTHOR}")))
-                        .child(span().text(ctx.t(L(
-                            "Licence to be defined: open source or hybrid model.",
-                            "Licence à définir : open source ou modèle hybride.",
-                            "Licencia por definir: open source o modelo híbrido.",
-                        )))),
-                )
-                .child(
-                    p().child(span().text(ctx.t(L(
-                        "This site: 100% Rust, zero tracker, zero cookie.",
-                        "Ce site : 100 % Rust, zéro traceur, zéro cookie.",
-                        "Este sitio: 100 % Rust, cero rastreadores, cero cookies.",
-                    ))))
-                    .child(
-                        a().class("foot__up")
-                            .href("#top")
-                            .child(span().text(ctx.t(L(
+                    a().class("foot__up")
+                        .href("#top")
+                        .attr(
+                            "aria-label",
+                            ctx.t(L(
                                 "Back to top",
-                                "Haut de page",
+                                "Retour en haut de la page",
                                 "Volver arriba",
-                            ))))
-                            .child(icon("up")),
-                    ),
+                            )),
+                        )
+                        .child(icon("up")),
                 ),
         )
 }
@@ -590,7 +704,9 @@ pub fn page_hero(
 /// The last section of every page: the motto and where to go next.
 pub fn cta(ctx: &Ctx<'_>) -> Element {
     let next = match ctx.route.page {
-        PageKind::Home | PageKind::NotFound => PageKind::Platform,
+        PageKind::Home | PageKind::Legal | PageKind::Offline | PageKind::NotFound => {
+            PageKind::Platform
+        }
         PageKind::Platform => PageKind::Lab,
         PageKind::Lab => PageKind::Apple,
         PageKind::Apple => PageKind::Mac,
@@ -1440,6 +1556,8 @@ pub fn render(ctx: &Ctx<'_>) -> Page {
         PageKind::Mac => super::mac::mac(ctx),
         PageKind::Architecture => architecture(ctx),
         PageKind::Roadmap => roadmap(ctx),
+        PageKind::Legal => super::legal::legal(ctx),
+        PageKind::Offline => super::legal::offline(ctx),
         PageKind::NotFound => not_found(ctx),
     }
 }

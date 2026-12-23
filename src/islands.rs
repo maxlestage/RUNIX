@@ -35,6 +35,12 @@ pub fn page_label(page: PageKind) -> L {
         PageKind::Mac => L("Mac", "Mac", "Mac"),
         PageKind::Architecture => L("Architecture", "Architecture", "Arquitectura"),
         PageKind::Roadmap => L("Roadmap", "Feuille de route", "Hoja de ruta"),
+        PageKind::Legal => L(
+            "Legal notice and privacy",
+            "Mentions légales et confidentialité",
+            "Aviso legal y privacidad",
+        ),
+        PageKind::Offline => L("Offline", "Hors ligne", "Sin conexión"),
         PageKind::NotFound => L("Not found", "Introuvable", "No encontrada"),
     }
 }
@@ -48,6 +54,8 @@ fn page_key(page: PageKind) -> &'static str {
         PageKind::Mac => "mac",
         PageKind::Architecture => "architecture",
         PageKind::Roadmap => "roadmap",
+        PageKind::Legal => "legal",
+        PageKind::Offline => "offline",
         PageKind::NotFound => "404",
     }
 }

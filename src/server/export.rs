@@ -10,9 +10,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{Site, app, pages, style};
+use super::{Site, app, pages, pwa, style};
 use crate::i18n::Lang;
-use crate::routes::{Route, base, set_base};
+use crate::routes::{Page as PageKind, Route, base, set_base};
 
 /// The address used for canonical and Open Graph URLs when `SITE_URL` is not set.
 fn default_site_url(base: &str) -> String {
@@ -35,7 +35,9 @@ pub async fn export(out: &Path, base_path: &str, site_url: Option<String>) -> io
     let site_url = site_url
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| default_site_url(base));
-    let site = Arc::new(Site::new(Some(site_url)));
+    let mut site = Site::new(Some(site_url));
+    site.is_static = true;
+    let site = Arc::new(site);
     let mut app = app(site.clone());
     // Static files have no server to protect, and the export asks for every page at
     // once (the rate limit would stop it).
@@ -43,6 +45,8 @@ pub async fn export(out: &Path, base_path: &str, site_url: Option<String>) -> io
     let client = app.test().await;
 
     let mut written = 0;
+    // Everything published: what the service worker counts in its version.
+    let mut contents: Vec<Vec<u8>> = Vec::new();
     let mut write = |path: &str, bytes: &[u8]| -> io::Result<()> {
         let file = out.join(path.trim_start_matches('/'));
         if let Some(parent) = file.parent() {
@@ -50,6 +54,7 @@ pub async fn export(out: &Path, base_path: &str, site_url: Option<String>) -> io
         }
         std::fs::write(file, bytes)?;
         written += 1;
+        contents.push(bytes.to_vec());
         Ok(())
     };
     let get = |path: String, expected: u16| {
@@ -80,23 +85,25 @@ pub async fn export(out: &Path, base_path: &str, site_url: Option<String>) -> io
         let html = pages::language_picker(&site, &origin, target).render();
         write(file, with_base(&html, base).as_bytes())?;
     }
+    // The offline page is not in the sitemap: the service worker shows it.
     for lang in Lang::ALL {
+        let page = Route::new(lang, PageKind::Offline).path();
+        let html = get(page.clone(), 200).await?;
+        write(
+            &format!("{page}index.html"),
+            with_base(&html, base).as_bytes(),
+        )?;
         let missing = get(format!("/{}/404/", lang.code()), 404).await?;
         write(
             &format!("/{}/404/index.html", lang.code()),
             with_base(&missing, base).as_bytes(),
         )?;
     }
-    // The PWA: the manifests and the service worker list absolute URLs.
-    let mut pwa_files = vec!["/manifest.webmanifest".to_owned(), "/sw.js".to_owned()];
-    pwa_files.extend(
-        Lang::ALL
-            .iter()
-            .map(|l| format!("/{}/manifest.webmanifest", l.code())),
-    );
-    for file in pwa_files {
-        let body = get(file.clone(), 200).await?;
-        write(&file, with_base_everywhere(&body, base).as_bytes())?;
+    // The installable app: a manifest per language.
+    let mut manifests = vec!["/manifest.webmanifest".to_owned()];
+    manifests.extend(Lang::ALL.map(|l| format!("/{}/manifest.webmanifest", l.code())));
+    for file in manifests {
+        write(&file, get(file.clone(), 200).await?.as_bytes())?;
     }
     for file in ["/sitemap.xml", "/robots.txt"] {
         write(file, get(file.to_owned(), 200).await?.as_bytes())?;
@@ -117,41 +124,21 @@ pub async fn export(out: &Path, base_path: &str, site_url: Option<String>) -> io
     }
     // Files are served as they are: no Jekyll processing on GitHub Pages.
     write(".nojekyll", b"")?;
-    Ok(written)
+    // Last, the service worker: its version is a hash of all the rest.
+    std::fs::write(out.join("sw.js"), pwa::worker(&site, &contents))?;
+    Ok(written + 1)
 }
 
-/// The URLs that Paquets writes itself (the islands loader, the manifest, the service
-/// worker, the touch icon) do not know the base path: they get it here. The links of
-/// the site already have it.
+/// The published page: the addresses that Paquets writes itself (the islands loader) do
+/// not know the base path and get it here; the links of the site already have it. The
+/// default viewport of Paquets goes: the page has its own (`pwa::head`).
 pub fn with_base(html: &str, base: &str) -> String {
-    if base.is_empty() {
-        return html.to_owned();
-    }
-    let mut html = html
+    html.replace(DEFAULT_VIEWPORT, "")
         .replace("\"/pkg/", &format!("\"{base}/pkg/"))
-        .replace("\"/icons/", &format!("\"{base}/icons/"))
-        .replace(
-            "\"/manifest.webmanifest\"",
-            &format!("\"{base}/manifest.webmanifest\""),
-        )
-        .replace("\"/sw.js\"", &format!("\"{base}/sw.js\""));
-    for lang in Lang::ALL {
-        let manifest = format!("\"/{}/manifest.webmanifest\"", lang.code());
-        html = html.replace(
-            &manifest,
-            &format!("\"{base}/{}/manifest.webmanifest\"", lang.code()),
-        );
-    }
-    html
 }
 
-/// Every absolute URL of a JSON or JavaScript file (`"/…"`) behind `base`.
-pub fn with_base_everywhere(text: &str, base: &str) -> String {
-    if base.is_empty() {
-        return text.to_owned();
-    }
-    text.replace("\"/", &format!("\"{base}/"))
-}
+const DEFAULT_VIEWPORT: &str =
+    r#"<meta name="viewport" content="width=device-width, initial-scale=1"/>"#;
 
 /// Every file under `dir`, recursively.
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -177,12 +164,9 @@ mod tests {
 
     #[test]
     fn prefixes_what_paquets_writes() {
-        let html = r#"<link rel="modulepreload" href="/pkg/a.js"/><link rel="manifest" href="/fr/manifest.webmanifest"/><link rel="apple-touch-icon" href="/icons/apple-touch-icon.png"/><script>navigator.serviceWorker.register("/sw.js")</script>"#;
+        let html = r#"<link rel="modulepreload" href="/pkg/a.js"/><script type="module">import init from "/pkg/a.js";init({module_or_path:"/pkg/a_bg.wasm"});</script>"#;
         let out = with_base(html, "/RUNIX");
-        assert!(out.contains("\"/RUNIX/pkg/a.js\""));
-        assert!(out.contains("\"/RUNIX/fr/manifest.webmanifest\""));
-        assert!(out.contains("\"/RUNIX/icons/apple-touch-icon.png\""));
-        assert!(out.contains("\"/RUNIX/sw.js\""));
+        assert_eq!(out.matches("\"/RUNIX/pkg/").count(), 3);
         assert_eq!(with_base(html, ""), html);
         assert_eq!(
             default_site_url("/RUNIX"),

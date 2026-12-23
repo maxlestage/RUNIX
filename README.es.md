@@ -184,6 +184,7 @@ Escrito únicamente en Rust, con [Paquets](https://github.com/maxlestage/Paquets
 | `/{lang}/mac/` | el Mac Native Runner: un agente nativo convierte tu Mac en una máquina de build real, con sus pools y su seguridad |
 | `/{lang}/architecture/` | servicios, stack, monorepo, principios |
 | `/{lang}/roadmap/` | las doce fases, luego RUNIX 2.0 (fases 13 a 20) y las pruebas antes de producción |
+| `/{lang}/legal/` | editor, alojamiento, privacidad, lo que se queda en el dispositivo, licencia |
 
 ## Ejecutarlo
 

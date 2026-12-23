@@ -2454,60 +2454,29 @@ pub const ROADMAP: [Phase; 12] = [
     },
 ];
 
-// ----- The family of Rust projects ------------------------------------------------------
+// ----- The footer -----------------------------------------------------------------------
 
-/// The other projects of the author: name, what it is, address.
-pub const ECOSYSTEM: [(&str, L, &str); 6] = [
-    (
-        "Paquets",
-        L(
-            "Full-stack framework",
-            "Framework full-stack",
-            "Framework full-stack",
-        ),
-        "https://paquets.onrender.com/",
-    ),
-    (
-        "Active",
-        L(
-            "Front-end and WebAssembly islands",
-            "Front-end et îlots WebAssembly",
-            "Front-end e islas WebAssembly",
-        ),
-        "https://active-w461.onrender.com/",
-    ),
-    (
-        "Vitesse",
-        L("HTTP server", "Serveur HTTP", "Servidor HTTP"),
-        "https://vitesse-6iu6.onrender.com/",
-    ),
-    (
-        "Securite",
-        L(
-            "Security middlewares",
-            "Middlewares de sécurité",
-            "Middlewares de seguridad",
-        ),
-        "https://securite-kzei.onrender.com/",
-    ),
-    (
-        "Memoire",
-        L(
-            "Typed async ORM",
-            "ORM asynchrone typé",
-            "ORM asíncrono tipado",
-        ),
-        "https://memoire-fxo6.onrender.com/",
-    ),
-    (
-        "Nuage DB",
-        L(
-            "Database in Rust",
-            "Base de données en Rust",
-            "Base de datos en Rust",
-        ),
-        "https://github.com/maxlestage/Nuage",
-    ),
+/// The other sites of the author.
+pub const SAME_AUTHOR: [(&str, &str); 6] = [
+    ("Rythme", "https://maxlestage.github.io/Rythme/"),
+    ("Facile", "https://maxlestage.github.io/Facile/"),
+    ("FERRO", "https://maxlestage.github.io/FERRO/"),
+    ("RYVEX", "https://maxlestage.github.io/RYVEX/"),
+    ("VYRON", "https://maxlestage.github.io/VYRON/"),
+    ("HOSTRIX", "https://maxlestage.github.io/HOSTRIX/"),
+];
+
+/// What this site is built with: the crates of the author first (their sites are not
+/// online).
+pub const BUILT_WITH: [&str; 8] = [
+    "Rust",
+    "Paquets",
+    "Active",
+    "Vitesse",
+    "Securite",
+    "Memoire",
+    "WebAssembly",
+    "GitHub Pages",
 ];
 
 // ----- RUNIX 2.0: the phases that make it ready for production ------------------------

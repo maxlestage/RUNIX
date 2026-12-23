@@ -185,6 +185,7 @@ Ce dépôt décrit son propre pipeline au format RUNIX, dans
 | `/{lang}/mac/` | le Mac Native Runner : un agent natif fait de votre Mac une vraie machine de build, avec ses pools et sa sécurité |
 | `/{lang}/architecture/` | services, stack, monorepo, principes |
 | `/{lang}/roadmap/` | les douze phases, puis RUNIX 2.0 (phases 13 à 20) et les tests avant la production |
+| `/{lang}/legal/` | éditeur, hébergement, confidentialité, ce qui reste sur l'appareil, licence |
 
 ## Le lancer
 
