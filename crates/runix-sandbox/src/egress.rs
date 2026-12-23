@@ -731,7 +731,7 @@ pub(crate) fn new_namespace() -> Result<(std::fs::File, TcpListener), String> {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use std::fs::File;
     use std::net::TcpListener;
     use std::os::fd::AsRawFd;
@@ -761,32 +761,28 @@ mod linux {
         result
     }
 
-    /// Brings the loopback of this thread's namespace up.
-    fn loopback_up() -> Result<(), String> {
-        let error = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    /// Brings the loopback of this thread's namespace up. Only system calls: a process that
+    /// has just been forked may do it too.
+    pub(crate) fn loopback_up() -> std::io::Result<()> {
         // SAFETY: a socket only to ask the kernel; `request` is a valid ifreq naming
         // `lo`, and the socket is closed on every path.
         unsafe {
             let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
             if fd < 0 {
-                return Err(error("no socket"));
+                return Err(std::io::Error::last_os_error());
             }
             let mut request: libc::ifreq = std::mem::zeroed();
             for (to, from) in request.ifr_name.iter_mut().zip(b"lo") {
                 *to = *from as libc::c_char;
             }
-            let result = if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut request) < 0 {
-                Err(error("cannot read the loopback"))
-            } else {
+            let mut done = libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut request);
+            if done >= 0 {
                 request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-                if libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &request) < 0 {
-                    Err(error("cannot bring the loopback up"))
-                } else {
-                    Ok(())
-                }
-            };
+                done = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &request);
+            }
+            let error = std::io::Error::last_os_error();
             libc::close(fd);
-            result
+            if done < 0 { Err(error) } else { Ok(()) }
         }
     }
 
@@ -800,7 +796,7 @@ mod linux {
             ));
         }
         let made = (|| {
-            loopback_up()?;
+            loopback_up().map_err(|e| format!("cannot bring the loopback up: {e}"))?;
             let namespace = File::open(NS).map_err(|e| format!("{NS}: {e}"))?;
             let listener = TcpListener::bind("127.0.0.1:0")
                 .map_err(|e| format!("cannot listen on its loopback: {e}"))?;

@@ -649,7 +649,15 @@ mod imp {
         command.split(ITEM).map(str::to_owned).collect()
     }
 
-    /// The command alone in a network namespace without any interface.
+    /// Brings up the loopback of the network namespace this process has just made. Where it
+    /// may not (a container with few capabilities), the command runs without.
+    fn loopback() {
+        if let Err(why) = crate::egress::linux::loopback_up() {
+            eprintln!("runix: the loopback of the job stays down: {why}");
+        }
+    }
+
+    /// The command alone in a network namespace with nothing but a loopback.
     fn without_network(command: &str) -> Result<i32, i32> {
         let command = words(command);
         // SAFETY: getuid and getgid cannot fail; one thread, which changes its own
@@ -659,6 +667,7 @@ mod imp {
         if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
             return Err(failed("no network"));
         }
+        loopback();
         same_user(uid, gid)?;
         let mut run = Command::new(&command[0]);
         run.args(&command[1..]).env_remove(crate::LAUNCH);
@@ -707,6 +716,9 @@ mod imp {
         // changes its namespaces alone.
         if unsafe { libc::unshare(namespaces) } != 0 {
             return Err(failed("namespaces of its own"));
+        }
+        if net {
+            loopback();
         }
         if !root {
             same_user(uid, gid)?;

@@ -446,12 +446,25 @@ async fn get_blob(server: &Shared, digest: &str, head: bool) -> Response {
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             return error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", e.to_string());
         }
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return error(
                 StatusCode::NOT_FOUND,
                 "BLOB_UNKNOWN",
                 format!("no blob {digest}"),
             );
+        }
+        // A place that may have it does not answer: whether there is one is not known, and
+        // a client told there is none would not ask again.
+        Err(e) => {
+            let mut response = error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                format!("the blob {digest} cannot be read now: {e}"),
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+            return response;
         }
     };
     let size = match file.metadata().await {

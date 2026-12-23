@@ -1495,6 +1495,8 @@ mod imp {
                 if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Where it may not (few capabilities), the command runs without.
+                let _ = super::egress::linux::loopback_up();
             }
             Some(Isolation::UserNamespace) => {
                 // An agent that hid itself ([`super::hide`]) may not write its own
@@ -1509,6 +1511,7 @@ mod imp {
                 put(&p.setgroups, b"deny")?;
                 put(&p.uid_map.0, &p.uid_map.1)?;
                 put(&p.gid_map.0, &p.gid_map.1)?;
+                let _ = super::egress::linux::loopback_up();
             }
         }
         Ok(())
@@ -1525,7 +1528,7 @@ mod imp {
         }
         let prepared = prepare(groups, network, namespace);
         // SAFETY: the closure only makes async-signal-safe calls (open, write, close,
-        // unshare, setns) on data prepared before the fork.
+        // unshare, setns, socket, ioctl) on data prepared before the fork.
         unsafe {
             command.pre_exec(move || enter(&prepared));
         }

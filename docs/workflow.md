@@ -658,7 +658,8 @@ process group).
 
 ### Network
 
-`network: none` cuts the network of a job but its loopback. `network: restricted` cuts
+`network: none` cuts the network of a job but its loopback (on a Linux machine, each step
+has its own: a server is started by the step that uses it). `network: restricted` cuts
 it the same way, and gives the job a way out to the hosts its `hosts` allow, and to no
 other:
 

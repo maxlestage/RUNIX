@@ -126,6 +126,7 @@ fn a_job_without_network_and_what_it_leaves_running() {
     steps:
       - run: |
           echo "interfaces $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\n' ' ')"
+          LC_ALL=C bash -c 'exec 3<>/dev/tcp/127.0.0.1/1' 2>&1 | grep -o 'Connection refused' || true
       - run: sleep 60 > /dev/null 2>&1 &
 "#,
     );
@@ -136,6 +137,11 @@ fn a_job_without_network_and_what_it_leaves_running() {
         ));
     } else {
         assert!(lines.contains(&"interfaces lo ".to_owned()), "{lines:#?}");
+        // Up: nobody listens there, where a loopback that is down reaches nothing.
+        assert!(
+            lines.contains(&"Connection refused".to_owned()),
+            "{lines:#?}"
+        );
     }
     assert!(
         lines.contains(&"runix: sandbox: 1 process left running, stopped".to_owned()),
