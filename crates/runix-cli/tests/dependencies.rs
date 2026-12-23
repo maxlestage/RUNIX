@@ -538,8 +538,14 @@ fn a_package_declared_malicious_later_is_told_and_not_deployed() {
     place.server.take();
     place.start(&options);
     refused(&place);
-    // What was known before the restart is not told again.
-    assert_eq!(told(&place), Vec::<Value>::new());
+    // What was known before the restart is still there, with its date, and not told again,
+    // though checked again since.
+    let at = checked(&place)["at"].as_u64().unwrap();
+    says(&known, &[("pkg:npm/chalk@5.6.1", "MAL-2025-46969")]);
+    until("checked again", || {
+        checked(&place)["at"].as_u64().unwrap() > at
+    });
+    assert_eq!(told(&place), all);
 
     // Gone back to: let through, and said.
     let (code, said) = place.post("/api/v1/environments/prod/rollback", &json!({}));
