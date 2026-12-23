@@ -108,6 +108,9 @@ runix risky
 runix risky --fail-on medium --json
 runix leaks
 runix leaks --history --json
+runix lock
+runix lock --update
+runix lock --check
 runix dast http://127.0.0.1:8080/
 runix dast https://pr-12.preview.example.org/ --max-pages 200 --fail-on medium --ignore version-disclosed --json
 runix iac
