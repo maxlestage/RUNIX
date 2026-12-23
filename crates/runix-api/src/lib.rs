@@ -54,6 +54,7 @@ mod github;
 pub use github::GitHubLogin;
 mod folders;
 mod openapi;
+mod organisations;
 mod pages;
 mod policies;
 pub use policies::parse_version;
@@ -1261,7 +1262,7 @@ async fn open_with(
     inner.refusing = rules.refusing();
     // The quotas changed while it ran win over those it starts with.
     for (organisation, jobs) in db.quotas().await? {
-        with_quota(
+        organisations::with_quota(
             &mut inner.quotas,
             &organisation,
             jobs.map(|j| usize::try_from(j).unwrap_or(usize::MAX)),
@@ -1685,6 +1686,14 @@ fn routes(server: Server) -> Router {
         .route("/analytics", get(ui::analytics))
         .route(protocol::ADVICE, get(advice::list))
         .route("/advice", get(advice::page))
+        .route("/organisations", get(organisations::page))
+        .route("/organisations/{name}", get(organisations::one))
+        .route("/organisations/{name}/quota", post(organisations::quota))
+        .route("/organisations/{name}/invite", post(organisations::invite))
+        .route(
+            "/organisations/{name}/members/{token}/revoke",
+            post(organisations::revoke),
+        )
         .route("/environments", get(ui::environments))
         .route("/deployments/{id}/{action}", post(ui::deployment_decide))
         .route("/releases", get(ui::releases))
@@ -1732,15 +1741,15 @@ fn routes(server: Server) -> Router {
             "/api/v1/projects/{*name}",
             axum::routing::delete(projects::remove),
         )
-        .route(protocol::ORGANISATIONS, get(organisations))
+        .route(protocol::ORGANISATIONS, get(organisations::list))
         .route(protocol::POLICIES, get(policies::list).put(policies::set))
         .route(
             "/api/v1/organisations/{name}/quota",
-            axum::routing::put(set_quota),
+            axum::routing::put(organisations::set_quota),
         )
         .route(
             "/api/v1/organisations/{name}/members",
-            get(teams::organisation_members),
+            get(organisations::members),
         )
         .route(
             "/api/v1/teams/{name}",
@@ -4597,157 +4606,6 @@ fn view(p: &Pipeline) -> PipelineView {
         pull_request: p.pull_request,
         fork: p.fork,
     }
-}
-
-/// `GET /api/v1/organisations`: the owners of the projects of the pipelines, their
-/// projects, their jobs running now, those waiting for their quota and the machines
-/// reserved to them. A token limited to some projects sees the organisations it reaches
-/// whole, and their machines when it manages runners.
-async fn organisations(State(server): State<Shared>, headers: HeaderMap) -> Response {
-    let who = match access::caller(&server, &headers) {
-        Ok(who) => who,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let machines = who.projects.is_empty() || who.role.can(runix_auth::Permission::Runners);
-    let mut inner = server.inner.lock().await;
-    inner.sweep(server.config.offline_after);
-    inner.explain();
-    let mut all: std::collections::BTreeMap<String, protocol::OrganisationView> =
-        std::collections::BTreeMap::new();
-    // Those with a quota, even without a pipeline yet.
-    for q in inner.quotas.iter().filter(|q| q.organisation != "*") {
-        all.entry(q.organisation.clone())
-            .or_insert_with(|| protocol::OrganisationView {
-                name: q.organisation.clone(),
-                projects: Vec::new(),
-                pipelines: 0,
-                running: 0,
-                held: 0,
-                quota: None,
-                agents: Vec::new(),
-            });
-    }
-    // Those of the projects made, even without a pipeline yet.
-    for project in projects::all(&server) {
-        let name = runix_auth::organisation_of(&project.repository);
-        let view = all
-            .entry(name.clone())
-            .or_insert_with(|| protocol::OrganisationView {
-                name,
-                projects: Vec::new(),
-                pipelines: 0,
-                running: 0,
-                held: 0,
-                quota: None,
-                agents: Vec::new(),
-            });
-        if !view.projects.contains(&project.name) {
-            view.projects.push(project.name);
-        }
-    }
-    for p in &inner.pipelines {
-        let name = runix_auth::organisation_of(&p.source.repository);
-        let view = all
-            .entry(name.clone())
-            .or_insert_with(|| protocol::OrganisationView {
-                name,
-                projects: Vec::new(),
-                pipelines: 0,
-                running: 0,
-                held: 0,
-                quota: None,
-                agents: Vec::new(),
-            });
-        let project = runix_auth::project_of(&p.source.repository);
-        if !view.projects.contains(&project) {
-            view.projects.push(project);
-        }
-        view.pipelines += 1;
-        view.held += p
-            .jobs
-            .iter()
-            .filter(|j| {
-                j.waiting
-                    .as_deref()
-                    .is_some_and(|w| w.starts_with("the quota of the organisation"))
-            })
-            .count();
-    }
-    // As they count for its quota.
-    let running = running_by_organisation(&inner.pipelines);
-    let views: Vec<protocol::OrganisationView> = all
-        .into_values()
-        .filter(|v| runix_auth::covers_organisation(&who.projects, &v.name))
-        .map(|mut v| {
-            if machines {
-                v.agents = inner
-                    .agents
-                    .iter()
-                    .filter(|a| a.reserved_to(&v.name) && a.managed_by(&who))
-                    .map(|a| a.name.clone())
-                    .collect();
-            }
-            v.running = running.get(&v.name).copied().unwrap_or(0);
-            v.projects.sort();
-            v.quota = quota_of(&inner.quotas, &v.name).map(|q| q.jobs);
-            v
-        })
-        .collect();
-    Json(views).into_response()
-}
-
-/// The quotas once `organisation` has `jobs` at once, or none.
-fn with_quota(quotas: &mut Vec<Quota>, organisation: &str, jobs: Option<usize>) {
-    quotas.retain(|q| q.organisation != organisation);
-    if let Some(jobs) = jobs {
-        quotas.push(Quota {
-            organisation: organisation.to_owned(),
-            jobs,
-        });
-    }
-    quotas.sort_by(|a, b| a.organisation.cmp(&b.organisation));
-}
-
-/// `PUT /api/v1/organisations/{name}/quota`: the most of its jobs that run at once (`*`
-/// for every organisation without one of its own), changed while the server runs and
-/// kept over a restart; `{"jobs": null}` removes it. The jobs waiting for it are placed
-/// at once if it rises.
-async fn set_quota(
-    State(server): State<Shared>,
-    Path(name): Path<String>,
-    Json(set): Json<protocol::SetQuota>,
-) -> Response {
-    let text = format!("{name}={}", set.jobs.unwrap_or(1));
-    let organisation = match Quota::parse(&text) {
-        Ok(q) => q.organisation,
-        Err(e) => return refuse(StatusCode::BAD_REQUEST, e).into_response(),
-    };
-    if set.jobs == Some(0) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "at least one job at once: no number for no quota",
-        )
-        .into_response();
-    }
-    if let Some(db) = &server.db
-        && let Err(e) = db
-            .save_quota(
-                &organisation,
-                set.jobs.map(|j| u32::try_from(j).unwrap_or(u32::MAX)),
-            )
-            .await
-    {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
-    let mut inner = server.inner.lock().await;
-    with_quota(&mut inner.quotas, &organisation, set.jobs);
-    inner.explain();
-    server.persist(&mut inner).await;
-    Json(protocol::QuotaView {
-        jobs: quota_of(&inner.quotas, &organisation).map(|q| q.jobs),
-        organisation,
-    })
-    .into_response()
 }
 
 /// Which events: `?event=failed`.

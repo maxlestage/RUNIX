@@ -2253,3 +2253,181 @@ fn the_server_shows_what_it_noticed_without_any_channel() {
     assert_eq!(code, 200);
     assert!(none.contains("Nothing noticed yet"), "{none}");
 }
+
+#[test]
+fn an_admin_manages_an_organisation_on_its_page_and_nobody_else() {
+    let server = start("organisations");
+    let api = |method: &str, path: &str, token: &str, body: Option<serde_json::Value>| {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {token}"));
+        let mut answer = match body {
+            Some(body) => browser().run(
+                request
+                    .header("Content-Type", "application/json")
+                    .body(body.to_string())
+                    .unwrap(),
+            ),
+            None => browser().run(request.body(String::new()).unwrap()),
+        }
+        .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let token = |body: serde_json::Value| -> String {
+        let (code, made) = api("POST", protocol::TOKENS, TOKEN, Some(body));
+        assert_eq!(code, 201, "{made}");
+        let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+        made["token"].as_str().unwrap().to_owned()
+    };
+    let session = |token: &str| -> String {
+        let (code, cookie) = sign_in(&server, token);
+        assert_eq!(code, 303);
+        cookie.unwrap().split(';').next().unwrap().to_owned()
+    };
+    let post = |path: &str, session: &str, form: &[(&str, &str)]| {
+        let mut answer = browser()
+            .post(format!("{server}{path}"))
+            .header("Cookie", session)
+            .send_form(form.iter().copied())
+            .unwrap();
+        (
+            answer.status().as_u16(),
+            answer.body_mut().read_to_string().unwrap(),
+        )
+    };
+    let submitted = Submit {
+        workflow: "jobs:\n  build:\n    runner: linux\n    steps: [{ run: 'true' }]\n".into(),
+        source: Source {
+            repository: "https://example.org/acme/app.git".into(),
+            revision: "abc123".into(),
+        },
+        branch: None,
+        tag: None,
+        event: None,
+        approve: Vec::new(),
+    };
+    let body = serde_json::to_value(&submitted).unwrap();
+    assert_eq!(api("POST", protocol::PIPELINES, TOKEN, Some(body)).0, 200);
+
+    let owner = session(TOKEN);
+    let (_, home, _) = get(&format!("{server}/"), Some(&owner));
+    assert!(home.contains("href=\"/organisations\""));
+    let (code, html, _) = get(&format!("{server}/organisations"), Some(&owner));
+    assert_eq!(code, 200);
+    assert!(
+        html.contains("href=\"/organisations/acme\"") && html.contains("0 jobs running"),
+        "{html}"
+    );
+
+    // Its quota, changed, then none.
+    let page = || get(&format!("{server}/organisations/acme"), Some(&owner)).1;
+    assert_eq!(
+        post("/organisations/acme/quota", &owner, &[("jobs", "3")]).0,
+        303
+    );
+    assert!(page().contains("0 of 3 jobs running"), "{}", page());
+    let (code, html) = post("/organisations/acme/quota", &owner, &[("jobs", "0")]);
+    assert!(
+        code == 400 && html.contains("at least one job at once"),
+        "{html}"
+    );
+    assert_eq!(
+        post("/organisations/acme/quota", &owner, &[("jobs", "")]).0,
+        303
+    );
+    assert!(page().contains("0 jobs running"));
+
+    // Someone invited, to its projects only; the code works, and is never shown again.
+    let invite = |projects: &str| {
+        let form = [("role", "developer"), ("projects", projects)];
+        post("/organisations/acme/invite", &owner, &form)
+    };
+    for wrong in ["", "other/app", "acme/app, other/app"] {
+        let (code, html) = invite(wrong);
+        assert!(
+            code == 400 && html.contains("the projects of acme only"),
+            "{html}"
+        );
+    }
+    let (code, html) = invite("acme/app");
+    assert_eq!(code, 201, "{html}");
+    let at = html.find("rnxi_").unwrap();
+    let invited: String = html[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    assert!(!page().contains("rnxi_"));
+    let taken = serde_json::json!({ "code": invited, "name": "alice" });
+    let (code, made) = api("POST", protocol::ACCEPT, TOKEN, Some(taken));
+    assert_eq!(code, 201, "{made}");
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    let alice = made["token"].as_str().unwrap().to_owned();
+    assert!(page().contains("/organisations/acme/members/alice/revoke"));
+    assert!(!page().contains("/members/server/revoke"));
+
+    // Whoever reads sees what runs, not who is there, and changes nothing.
+    let viewer = session(&token(
+        serde_json::json!({ "name": "eve", "role": "viewer" }),
+    ));
+    let (code, html, _) = get(&format!("{server}/organisations/acme"), Some(&viewer));
+    assert!(
+        code == 200 && !html.contains("alice") && !html.contains("<select"),
+        "{html}"
+    );
+    for (path, form) in [
+        ("/organisations/acme/quota", &[("jobs", "1")][..]),
+        (
+            "/organisations/acme/invite",
+            &[("role", "viewer"), ("projects", "acme/*")],
+        ),
+        ("/organisations/acme/members/alice/revoke", &[]),
+    ] {
+        assert_eq!(post(path, &viewer, form).0, 403, "{path}");
+    }
+    // Limited to one project, she does not see the whole; and one that is not there.
+    let limited = session(&alice);
+    let (code, html, _) = get(&format!("{server}/organisations"), Some(&limited));
+    assert!(
+        code == 200 && !html.contains("/organisations/acme"),
+        "{html}"
+    );
+    assert_eq!(
+        get(&format!("{server}/organisations/acme"), Some(&limited)).0,
+        404
+    );
+    assert_eq!(
+        get(&format!("{server}/organisations/nobody"), Some(&owner)).0,
+        404
+    );
+    // An admin does not revoke an owner, nor invite as more than they may give.
+    token(serde_json::json!({ "name": "boss", "role": "owner" }));
+    let admin = session(&token(
+        serde_json::json!({ "name": "root", "role": "admin" }),
+    ));
+    let revoke = |who: &str, session: &str| {
+        post(
+            &format!("/organisations/acme/members/{who}/revoke"),
+            session,
+            &[],
+        )
+        .0
+    };
+    assert_eq!(revoke("boss", &admin), 403);
+    assert_eq!(revoke("root", &admin), 404);
+    let form = [("role", "admin"), ("projects", "acme/*")];
+    assert_eq!(post("/organisations/acme/invite", &admin, &form).0, 403);
+
+    // Revoked: refused at once.
+    assert_eq!(revoke("alice", &owner), 303);
+    assert!(!page().contains("alice"));
+    assert_eq!(api("GET", protocol::PIPELINES, &alice, None).0, 401);
+    let (_, trail) = api("GET", protocol::AUDIT, TOKEN, None);
+    for done in ["organisation.quota", "invitation.create", "token.revoke"] {
+        assert!(trail.contains(done), "{trail}");
+    }
+    assert!(trail.contains("token alice") && !trail.contains("rnxi_"));
+}

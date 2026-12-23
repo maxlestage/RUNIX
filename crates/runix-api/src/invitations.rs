@@ -145,21 +145,27 @@ pub(crate) async fn create(
         Ok(w) => w,
         Err(r) => return r.into_response(),
     };
-    let role = match grant(&server, &who, new.role, &new.projects, new.team.as_deref()) {
-        Ok(role) => role,
-        Err(r) => return r.into_response(),
-    };
+    match invite(&server, &who, new).await {
+        Ok(invited) => (StatusCode::CREATED, Json(invited)).into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// An invitation of `who`: its code, shown this once.
+pub(crate) async fn invite(
+    server: &Shared,
+    who: &runix_auth::Identity,
+    new: NewInvitation,
+) -> Result<Invited, crate::Refusal> {
+    let role = grant(server, who, new.role, &new.projects, new.team.as_deref())?;
     if new.expires_in == Some(0) {
-        return refuse(
+        return Err(refuse(
             StatusCode::BAD_REQUEST,
             "it expires after at least a second",
-        )
-        .into_response();
+        ));
     }
-    let code = match runix_auth::generate_invitation() {
-        Ok(c) => c,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    };
+    let code = runix_auth::generate_invitation()
+        .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let hash = crate::hash(&code);
     let at = now();
     let info = InvitationInfo {
@@ -168,22 +174,22 @@ pub(crate) async fn create(
         projects: new.projects,
         team: new.team,
         created_at: at,
-        created_by: who.name,
+        created_by: who.name.clone(),
         expires_at: at.saturating_add(new.expires_in.unwrap_or(runix_auth::INVITATION_LIFETIME)),
         accepted_by: None,
         accepted_at: None,
         revoked_at: None,
     };
-    if let Err(e) = keep(&server, &info, &hash).await {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
-    }
+    keep(server, &info, &hash)
+        .await
+        .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if let Ok(mut all) = server.invitations.write() {
         all.push(Invitation {
             info: info.clone(),
             hash,
         });
     }
-    (StatusCode::CREATED, Json(Invited { code, info })).into_response()
+    Ok(Invited { code, info })
 }
 
 /// `GET /api/v1/invitations`: the invitations (never their codes).

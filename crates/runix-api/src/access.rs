@@ -379,6 +379,8 @@ async fn beyond(
         // The advice on their pipelines only.
         | protocol::ADVICE
         | "/advice"
+        | "/organisations"
+        | "/organisations/{name}"
         | "/notifications"
         | protocol::NOTIFICATIONS => method == Method::GET || method == Method::HEAD,
         _ => false,
@@ -599,43 +601,58 @@ pub(crate) async fn revoke(
         Ok(w) => w,
         Err(r) => return r.into_response(),
     };
+    match withdraw(&server, &who, &name).await {
+        Ok(info) => Json(info).into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// A named token revoked by `who`; its sessions end.
+pub(crate) async fn withdraw(
+    server: &Shared,
+    who: &Identity,
+    name: &str,
+) -> Result<TokenInfo, crate::Refusal> {
     let info = {
         let Ok(mut named) = server.named.write() else {
-            return refuse(
+            return Err(refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the tokens are unreadable",
-            )
-            .into_response();
+            ));
         };
         let Some(token) = named.iter_mut().find(|t| t.info.name == name) else {
-            return refuse(StatusCode::NOT_FOUND, format!("no token named {name}")).into_response();
+            return Err(refuse(
+                StatusCode::NOT_FOUND,
+                format!("no token named {name}"),
+            ));
         };
         // The role it holds now: that of its team, if it has one.
         let role = server.held(&token.info).map_or(token.info.role, |(r, _)| r);
         if !who.role.may_grant(role) {
-            return refuse(
+            return Err(refuse(
                 StatusCode::FORBIDDEN,
                 format!(
                     "the token `{}` ({}) may not revoke a token of the role {role}",
                     who.name, who.role
                 ),
-            )
-            .into_response();
+            ));
         }
         if token.info.revoked_at.is_some() {
-            return refuse(StatusCode::CONFLICT, format!("{name} is revoked already"))
-                .into_response();
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("{name} is revoked already"),
+            ));
         }
         token.info.revoked_at = Some(now());
         (token.info.clone(), token.hash)
     };
-    crate::ui::end_sessions(&mut *server.inner.lock().await, &name);
+    crate::ui::end_sessions(&mut *server.inner.lock().await, name);
     if let Some(db) = &server.db
         && let Err(e) = db.save_token(&info.0, &info.1).await
     {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
-    Json(info.0).into_response()
+    Ok(info.0)
 }
 
 /// Who registers an agent, as a refusal names it: a token, or the invitation whose code a

@@ -1584,6 +1584,13 @@ shared machines, are not there for it, and it can neither open a machine of its 
 others nor take it out of its reservation. `runix org list` tells it of its organisation
 alone, with its machines and its quota.
 
+The page `/organisations` of the web interface shows the organisations, what runs for each
+out of its quota, its projects and its machines. There an owner or an admin changes the
+quota, sees who reaches the projects of the organisation, with which role and until when,
+revokes a token (for every project it had, elsewhere too), and invites someone to some of
+its projects: the code is shown once. What each may give or revoke is what the command
+line lets them, and it is written in the audit trail the same way.
+
 A replay is held to the role of whoever asks for it: the manual jobs approved in the
 original run again when they may `approve`, and wait for an approval otherwise.
 

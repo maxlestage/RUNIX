@@ -1625,6 +1625,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
         }
         body.push_str("</ul>");
     }
+    body.push_str("<p class=\"sub\"><a href=\"/organisations\">The organisations</a></p>");
     // Its own log, for those who run it.
     if who.role.can(runix_auth::Permission::Admin) {
         body.push_str("<p class=\"sub\"><a href=\"/system\">The log of the server</a></p>");
@@ -1633,7 +1634,7 @@ pub(crate) async fn home(State(server): State<Shared>, headers: HeaderMap) -> Re
     page(StatusCode::OK, "Pipelines", running, true, &body)
 }
 
-fn not_found(what: &str) -> Response {
+pub(crate) fn not_found(what: &str) -> Response {
     page(
         StatusCode::NOT_FOUND,
         "Not found",

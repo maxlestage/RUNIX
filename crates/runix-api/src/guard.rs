@@ -211,9 +211,16 @@ pub(crate) fn describe(method: &Method, route: &str, path: &str) -> (String, Opt
             ("invitation.revoke".to_owned(), on("invitation"))
         }
         ("POST", protocol::ACCEPT) => ("invitation.accept".to_owned(), None),
-        ("PUT", "/api/v1/organisations/{name}/quota") => {
+        ("PUT", "/api/v1/organisations/{name}/quota") | ("POST", "/organisations/{name}/quota") => {
             ("organisation.quota".to_owned(), on("organisation"))
         }
+        ("POST", "/organisations/{name}/invite") => {
+            ("invitation.create".to_owned(), on("organisation"))
+        }
+        ("POST", "/organisations/{name}/members/{token}/revoke") => (
+            "token.revoke".to_owned(),
+            values.get(1).map(|t| format!("token {t}")),
+        ),
         ("DELETE", "/api/v1/tokens/{name}") => ("token.revoke".to_owned(), on("token")),
         ("POST", protocol::FAULTS) => ("lab.fault.inject".to_owned(), None),
         ("DELETE", protocol::FAULTS) => ("lab.fault.clear".to_owned(), None),
