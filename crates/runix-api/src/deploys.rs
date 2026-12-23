@@ -268,7 +268,7 @@ fn start_or_fail(inner: &mut Inner, index: usize) {
         d.finished_at = Some(now());
         if d.pull_request.is_some() {
             let id = d.id;
-            inner.preview_news.push(id);
+            inner.previews.owe(id);
         }
     }
 }
@@ -414,7 +414,7 @@ pub(crate) fn progress(inner: &mut Inner) {
         inner.deploys_changed = true;
         let preview = matches!(kind, Kind::Preview | Kind::Teardown);
         if preview {
-            inner.preview_news.push(id);
+            inner.previews.owe(id);
         }
         let env_index = inner
             .environments
@@ -614,7 +614,7 @@ pub(crate) fn previews_for(inner: &mut Inner, id: u64) {
             d.reason = Some(format!("{} is locked: no preview", env.name));
             d.finished_at = Some(now());
             let id = d.id;
-            inner.preview_news.push(id);
+            inner.previews.owe(id);
         } else if !env.approval {
             start_or_fail(inner, index);
         }
@@ -679,7 +679,7 @@ pub(crate) async fn previews_route(State(server): State<Shared>, headers: Header
 
 /// What a pull request is told of its preview: deployed (and where), destroyed, or why
 /// not.
-fn preview_comment(forge: &crate::Forge, d: &Deployment) -> String {
+pub(crate) fn preview_comment(forge: &crate::Forge, d: &Deployment) -> String {
     let number = d.pull_request.unwrap_or_default();
     let short: String = d.version.chars().take(12).collect();
     let mut out = crate::forge::marker(&format!("preview:{}", d.environment));
@@ -743,23 +743,6 @@ fn e2e_line(e: &E2e) -> String {
         }
     }
     out
-}
-
-/// Tells the pull requests what became of their previews.
-pub(crate) fn announce(forge: &crate::Forge, inner: &mut Inner) {
-    for id in std::mem::take(&mut inner.preview_news) {
-        let Some(d) = inner.deployments.iter().find(|d| d.id == id) else {
-            continue;
-        };
-        if let Some(url) = &d.comments_url {
-            crate::forge::comment(
-                forge,
-                url,
-                &format!("preview:{}", d.environment),
-                preview_comment(forge, d),
-            );
-        }
-    }
 }
 
 /// What changes between two releases: their files, by SHA-256.

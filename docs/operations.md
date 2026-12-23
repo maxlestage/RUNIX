@@ -218,7 +218,8 @@ runix server --listen 0.0.0.0:7878 --database postgres://runix@localhost/runix -
   five minutes, then every five minutes for a day; what another forge is sent meanwhile
   does not wait for it. With a database, the server keeps what the forge has not taken yet
   of the end of a pipeline, its status and its comment: stopped or killed meanwhile, it
-  tells it when it starts again, unless a later pipeline of the same name did.
+  tells it when it starts again, unless a later pipeline of the same name did. The comment
+  of a preview is kept the same way.
 - **Pull request comment**: with the same token, the pipeline of a pull request writes
   one comment on it when it ends, replaced (not repeated) when the pull request is
   updated: its result and how long it took, each job with its duration, its tests and

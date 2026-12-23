@@ -948,8 +948,8 @@ struct Inner {
     alerts: std::collections::VecDeque<protocol::AlertView>,
     /// Those not written to the database yet, by number.
     alerts_changed: std::collections::BTreeSet<u64>,
-    /// Previews deployed, destroyed or failed since their pull requests were told.
-    preview_news: Vec<u64>,
+    /// Previews deployed, destroyed or failed that their pull requests are not told of yet.
+    previews: forge::Previews,
     /// The faults of RUNIX LAB in force.
     faults: Vec<protocol::Fault>,
     /// The versions of the crates of the Cargo registry, in the order they were published.
@@ -1285,7 +1285,13 @@ async fn open_with(
     let projects = db.projects().await?;
     let idempotent = idempotency::loaded(db.idempotent_answers(idempotency::since()).await?);
     let schedules = cron::loaded(db.schedules().await?);
-    let states = db.states().await?;
+    let mut states = db.states().await?;
+    let previews = states.remove(forge::PREVIEWS);
+    inner.previews = forge::Previews::kept(
+        previews
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+    );
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
@@ -2165,7 +2171,9 @@ impl Server {
         for id in ended {
             deploys::previews_for(inner, id);
         }
-        deploys::announce(&self.config.forge, inner);
+        for id in inner.previews.news() {
+            forge::tell_preview(self, inner, id);
+        }
     }
 
     /// The security policies, as they are now.
@@ -2233,6 +2241,15 @@ impl Server {
                     Ok(()) => agent.stored = true,
                     Err(e) => failed = Some(e),
                 }
+            }
+        }
+        // Before the deployments: one that ended is never taken for one that was told.
+        if let Some(ids) = inner.previews.unsaved()
+            && !failed.as_ref().is_some_and(runix_db::away)
+        {
+            match db.save_state(forge::PREVIEWS, &ids.clone().into()).await {
+                Ok(()) => inner.previews.saved(ids),
+                Err(e) => failed = Some(e),
             }
         }
         // Before what they tell of: what the database has of an event is never news again.
