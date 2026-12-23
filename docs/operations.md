@@ -709,7 +709,10 @@ keeps what the cache of each job decided (reused, from which run and from which
 machine, or what invalidated it), which `runix cache` reports over a period. Then,
 a job goes to the machine where it passed the fastest: the server keeps the last 5
 times of each job (repository, pipeline, job) on each machine, in the database, and
-takes their median. It never waits for such a machine while it is busy; a job no
+takes their median. It never waits for such a machine while it is busy, nor once it
+asks for no job any more: stopped as it waited for one, it is passed over after 3 seconds,
+well before it is taken to be offline (`mac-mini: asks for no job any more (stopped, or
+cut off from the server)`). A job no
 machine has run yet goes to the one that runs the fewest jobs for its capacity. The log
 of the job says why:
 `placed on mac-mini, which holds its cache: its result may be reused`, or `placed on

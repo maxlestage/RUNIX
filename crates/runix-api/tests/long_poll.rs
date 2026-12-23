@@ -422,6 +422,24 @@ fn one_job_ends_the_wait_of_one_agent() {
     );
 }
 
+/// A request that waits, whose connection closes once dropped.
+fn request(server: &str, secret: &str) -> std::net::TcpStream {
+    let mut stream = std::net::TcpStream::connect(server.trim_start_matches("http://")).unwrap();
+    let body = r#"{"wait":20}"#;
+    write!(
+        stream,
+        "POST {} HTTP/1.1\r\nHost: runix\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        protocol::NEXT,
+        body.len()
+    )
+    .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!(stream.read(&mut [0; 1]).is_err(), "it waits");
+    stream
+}
+
 /// Its client gone, or its agent asking anew behind a proxy that kept it: a request that
 /// waits is given nothing, which would be lost.
 #[test]
@@ -443,25 +461,65 @@ fn a_request_nobody_listens_to_is_given_nothing() {
     let mut agent = client(&server, "two", 1);
     let secret = agent.renew().unwrap().secret;
     agent.use_secret(&secret);
-    let mut stream = std::net::TcpStream::connect(server.trim_start_matches("http://")).unwrap();
-    let body = r#"{"wait":20}"#;
-    write!(
-        stream,
-        "POST {} HTTP/1.1\r\nHost: runix\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        protocol::NEXT,
-        body.len()
-    )
-    .unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    assert!(stream.read(&mut [0; 1]).is_err(), "it waits");
-    drop(stream);
+    drop(request(&server, &secret));
     std::thread::sleep(Duration::from_millis(500));
     let id = submit(&server, &job("b", ""));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(view(&server, id).jobs[0].state, JobState::Queued);
     assert_eq!(one.next().unwrap().expect("a job").job.id, "b");
+}
+
+/// A machine stopped as it waited for a job, long before it is taken to be offline: the
+/// one it would go to, since it passed it there, asks for none any more, and another that
+/// waits has it.
+#[test]
+fn no_job_is_kept_for_a_machine_that_asks_for_none_any_more() {
+    let server = start("away", Duration::from_secs(120));
+    let mut warm = client(&server, "warm", 1);
+    submit(&server, &job("a", ""));
+    let a = warm.next_within(WAIT).unwrap().expect("a");
+    std::thread::sleep(Duration::from_millis(20));
+    finish(&warm, &a, Status::Passed);
+
+    // Both wait: it goes where it passed. Which asks anew as soon as it is answered.
+    let cold = client(&server, "cold", 1);
+    let waits = wait(&cold);
+    let there = wait(&warm);
+    submit(&server, &job("a", ""));
+    let a = there.job("where it passed");
+    finish(&warm, &a, Status::Passed);
+
+    let secret = warm.renew().unwrap().secret;
+    drop(request(&server, &secret));
+    let id = submit(&server, &job("a", ""));
+    let began = Instant::now();
+    let a = waits.job("the other stopped");
+    assert_eq!(a.task.pipeline, id);
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
+    finish(&cold, &a, Status::Passed);
+
+    // Alone, it is waited for: it says why, and the job is given to it once it is back.
+    warm.use_secret(&secret);
+    drop(request(&server, &secret));
+    submit(&server, &(job("b", "") + &job("c", "")));
+    let b = cold.next().unwrap().expect("a job");
+    let id = b.task.pipeline;
+    let began = Instant::now();
+    let other = 1 - b.task.job;
+    loop {
+        let waiting = view(&server, id).jobs[other].waiting.clone();
+        let said = "warm: asks for no job any more (stopped, or cut off from the server)";
+        if waiting.as_ref().is_some_and(|w| w.contains(said)) {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(20), "{waiting:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(wait(&warm).job("it is back").task.job, other);
 }
 
 #[test]

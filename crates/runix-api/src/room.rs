@@ -53,6 +53,7 @@ impl Agent {
         Slot {
             profile: &self.profile,
             online: self.online && !self.stopped && !sidelined,
+            away: self.asks.away(self.last_seen),
             running: self.running.len(),
             capacity: self.capacity,
             taken,

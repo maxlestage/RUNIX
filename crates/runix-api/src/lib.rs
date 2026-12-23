@@ -366,6 +366,8 @@ struct Agent {
     /// row: an orphan at [`ORPHAN_AFTER`].
     unseen: std::collections::HashMap<Task, u32>,
     last_seen: Instant,
+    /// Whether one of its requests for a job waits.
+    asks: Arc<waits::Asks>,
     /// It said it stops: no job is placed on it, nor waits for it, though it is not
     /// counted as lost before the usual delay (it may only restart).
     stopped: bool,
@@ -537,6 +539,7 @@ impl Agent {
             running: Vec::new(),
             unseen: Default::default(),
             last_seen: Instant::now(),
+            asks: waits::Asks::none_yet(),
             stopped: false,
             online: online_since.is_some(),
             stored: true,
@@ -3616,7 +3619,7 @@ async fn hand_out(
             inner.comply(&server.rules());
             // It asks for a job: it does not stop, whatever it said before.
             inner.news |= std::mem::take(&mut inner.agents[me].stopped);
-            *ask = Some(server.waits.ask(inner.agents[me].seq, waits));
+            *ask = Some(server.waits.ask(&inner.agents[me], waits));
             me
         }
         // Known by its request, not heard from again for it: it may be gone.

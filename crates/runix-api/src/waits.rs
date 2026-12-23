@@ -52,6 +52,35 @@ pub(crate) fn longest(asked: u64, offline_after: Duration) -> Duration {
         .min(offline_after / 2)
 }
 
+/// How long an agent whose requests wait may have none, and say nothing, before no job is
+/// kept for it: it asks anew as soon as one is answered. Its machine stopped, most often,
+/// long before it is taken to be offline.
+const AWAY: Duration = Duration::from_secs(3);
+
+/// Since when an agent has no request that waits, if it ever had one.
+#[derive(Default)]
+pub(crate) struct Asks(Mutex<Option<Instant>>);
+
+impl Asks {
+    /// Of an agent this server has not heard from yet: it is there once it asks.
+    pub(crate) fn none_yet() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some(Instant::now()))))
+    }
+
+    fn set(&self, none_since: Option<Instant>) {
+        if let Ok(mut since) = self.0.lock() {
+            *since = none_since;
+        }
+    }
+
+    /// Whether its agent, `last_seen` then, is not there to be given a job.
+    pub(crate) fn away(&self, last_seen: Instant) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|since| since.is_some_and(|t| t.max(last_seen).elapsed() > AWAY))
+    }
+}
+
 /// The requests that wait.
 #[derive(Default)]
 pub(crate) struct Waits {
@@ -86,6 +115,7 @@ pub(crate) struct Ask {
     pub(crate) agent: u64,
     request: u64,
     told: Arc<Told>,
+    asks: Arc<Asks>,
     /// How many times it was woken for nothing.
     nothing: u32,
 }
@@ -103,8 +133,11 @@ impl Waits {
     /// A request of `agent`, which may wait (`waits`). It takes the place of the one before
     /// it, answered now: its agent does not listen to that one any more (a connection cut
     /// between a proxy and it).
-    pub(crate) fn ask(self: &Arc<Self>, agent: u64, waits: bool) -> Ask {
+    pub(crate) fn ask(self: &Arc<Self>, agent: &Agent, waits: bool) -> Ask {
+        let asks = agent.asks.clone();
+        let agent = agent.seq;
         let ask = Ask {
+            asks,
             waits: self.clone(),
             agent,
             request: self.asked.fetch_add(1, Ordering::Relaxed),
@@ -112,6 +145,7 @@ impl Waits {
             nothing: 0,
         };
         self.end(agent);
+        ask.asks.set(None);
         if waits && let Ok(mut waiting) = self.waiting.lock() {
             waiting.insert(
                 agent,
@@ -211,6 +245,7 @@ impl Drop for Ask {
                 .is_some_and(|w| w.request == self.request)
         {
             waiting.remove(&self.agent);
+            self.asks.set(Some(Instant::now()));
         }
     }
 }

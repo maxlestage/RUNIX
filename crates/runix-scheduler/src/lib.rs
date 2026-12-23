@@ -531,6 +531,8 @@ pub fn fits(need: &Need, profile: &Profile) -> Result<(), String> {
 pub struct Slot<'a> {
     pub profile: &'a Profile,
     pub online: bool,
+    /// Online, it asks for no job any more: none is kept for it, it may be gone.
+    pub away: bool,
     /// Jobs running on it now.
     pub running: usize,
     /// Jobs it may run at the same time.
@@ -545,6 +547,8 @@ pub struct Slot<'a> {
 enum Full {
     /// It runs as many jobs as it may.
     Jobs,
+    /// It has room, and asks for no job any more.
+    Away,
     /// It may run one more, but not one that asks for so much: why.
     Short(String),
 }
@@ -555,6 +559,9 @@ impl Slot<'_> {
     fn room(&self, need: &Need) -> Result<(), Full> {
         if self.running >= self.capacity {
             return Err(Full::Jobs);
+        }
+        if self.away {
+            return Err(Full::Away);
         }
         if self.running == 0 {
             return Ok(());
@@ -703,10 +710,15 @@ pub fn place_known(need: &Need, slots: &[Slot], known: &Known) -> Placement {
     let mut free = Vec::new();
     let mut full = Vec::new();
     let mut short = Vec::new();
+    let mut away = Vec::new();
     for &i in &compatible {
         match slots[i].room(need) {
             Ok(()) => free.push((i, slots[i].strained(need).is_some())),
             Err(Full::Jobs) => full.push(i),
+            Err(Full::Away) => away.push(format!(
+                "{}: asks for no job any more (stopped, or cut off from the server)",
+                slots[i].profile.machine.name
+            )),
             Err(Full::Short(why)) => short.push(why),
         }
     }
@@ -732,6 +744,11 @@ pub fn place_known(need: &Need, slots: &[Slot], known: &Known) -> Placement {
     if let Some((i, _)) = best {
         return Placement::On(i);
     }
+    let busy = |i: usize| format!("{}: busy", slots[i].profile.machine.name);
+    if short.is_empty() && !away.is_empty() {
+        away.extend(full.into_iter().map(busy));
+        return Placement::Wait(away.join("; "));
+    }
     if short.is_empty() {
         return Placement::Wait(format!(
             "{} compatible, all busy",
@@ -742,10 +759,8 @@ pub fn place_known(need: &Need, slots: &[Slot], known: &Known) -> Placement {
             }
         ));
     }
-    short.extend(
-        full.into_iter()
-            .map(|i| format!("{}: busy", slots[i].profile.machine.name)),
-    );
+    short.extend(away);
+    short.extend(full.into_iter().map(busy));
     Placement::NoRoom(short.join("; "))
 }
 
@@ -756,7 +771,7 @@ pub fn to_empty(need: &Need, slots: &[Slot]) -> Option<usize> {
     slots
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.online && fits(need, s.profile).is_ok())
+        .filter(|(_, s)| s.online && !s.away && fits(need, s.profile).is_ok())
         .min_by_key(|(_, s)| s.running)
         .map(|(i, _)| i)
 }
@@ -843,6 +858,7 @@ mod tests {
         let slot = |profile| Slot {
             profile: Box::leak(Box::new(profile)),
             online: true,
+            away: false,
             running: 0,
             capacity: 2,
             taken: Taken::default(),
@@ -874,6 +890,26 @@ mod tests {
             disk: None,
             gpu: None,
         }
+    }
+
+    #[test]
+    fn no_job_is_kept_for_a_machine_that_asks_for_none() {
+        let mut fleet = fleet();
+        let any_linux = need(Some("linux"), None, None, false);
+        assert_eq!(place(&any_linux, &fleet), Placement::On(0));
+        fleet[0].away = true;
+        assert_eq!(place(&any_linux, &fleet), Placement::On(1));
+        // None other: it is waited for, and why is said.
+        fleet[1].running = fleet[1].capacity;
+        let Placement::Wait(why) = place(&any_linux, &fleet) else {
+            panic!("placed");
+        };
+        assert_eq!(
+            why,
+            "linux-01: asks for no job any more (stopped, or cut off from the server); linux-02: busy"
+        );
+        // Nor is it the one left to empty itself.
+        assert_eq!(to_empty(&any_linux, &fleet), Some(1));
     }
 
     #[test]
@@ -1162,6 +1198,7 @@ mod tests {
         fleet.push(Slot {
             profile: Box::leak(Box::new(gpu)),
             online: true,
+            away: false,
             running: 0,
             capacity: 2,
             taken: Taken::default(),
@@ -1203,6 +1240,7 @@ mod tests {
         let big = Slot {
             profile: Box::leak(Box::new(big)),
             online: true,
+            away: false,
             running: 0,
             capacity: 2,
             taken: Taken::default(),
@@ -1285,6 +1323,7 @@ mod tests {
         let gpu = Slot {
             profile: Box::leak(Box::new(gpu)),
             online: true,
+            away: false,
             running: 0,
             capacity: 2,
             taken: Taken::default(),
@@ -1314,6 +1353,7 @@ mod tests {
         Slot {
             profile: Box::leak(Box::new(profile)),
             online: true,
+            away: false,
             running,
             capacity: 4,
             taken,
