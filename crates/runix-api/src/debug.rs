@@ -101,6 +101,7 @@ pub(crate) async fn start(
         attested: None,
         sealed: false,
         proven_saved: false,
+        untold: Default::default(),
     };
     settle(&mut pipeline);
     inner.pipelines.push(pipeline);

@@ -139,6 +139,9 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         workflow: Some("ab".repeat(32)),
         proven: None,
         attested: None,
+        proposal: None,
+        untold_status: false,
+        untold_comment: false,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued), job(JobState::Queued)])
         .await
@@ -269,6 +272,89 @@ async fn everything_a_server_keeps_comes_back_as_it_was() {
         assert_eq!(kept.proven.as_ref(), Some(&proven));
         assert_eq!(kept.attested.as_ref(), signed);
     }
+
+    // What the forge has not taken of its end, then has.
+    for (status, comment) in [(true, true), (false, true), (false, false)] {
+        db.set_untold(pipeline.id, status, comment).await.unwrap();
+        let kept = &db.pipelines().await.unwrap()[0].pipeline;
+        assert_eq!((kept.untold_status, kept.untold_comment), (status, comment));
+    }
+}
+
+/// A backup is restored by later versions too, which have columns it does not: they get
+/// what the migration that added them gives to the rows already there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_of_an_earlier_version_is_restored() {
+    let (Some(old), Some(new)) = (database(), database()) else {
+        return;
+    };
+    let from = Db::connect(&old.url).await.unwrap();
+    let workflow = runix_workflow::parse(
+        "jobs:\n  build:\n    runner: linux\n    steps:\n      - run: make\n",
+    )
+    .unwrap();
+    let pipeline = PipelineRow {
+        id: 1,
+        source: Source {
+            repository: "https://example.org/app.git".into(),
+            revision: "0123abcd".into(),
+        },
+        plan: runix_workflow::plan(&workflow, &Context::default()),
+        approve: Vec::new(),
+        branch: Some("main".into()),
+        tag: None,
+        replay_of: None,
+        rebuild: None,
+        paused: false,
+        held: false,
+        pull_request: Some(3),
+        fork: true,
+        status_url: None,
+        comments_url: None,
+        workflow: None,
+        proven: None,
+        attested: None,
+        proposal: None,
+        untold_status: false,
+        untold_comment: false,
+    };
+    from.add_pipeline(&pipeline, &[job(JobState::Queued)])
+        .await
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("runix-db-earlier-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    from.backup(&dir).await.unwrap();
+
+    // As version 54 wrote it: the later columns of the pipelines are not there.
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(&read("manifest.json")).unwrap();
+    manifest["migrations"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m.as_i64().unwrap() <= 54);
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let mut row: serde_json::Value = serde_json::from_str(read("pipelines.jsonl").trim()).unwrap();
+    for later in [
+        "held",
+        "proven",
+        "attested",
+        "rebuild",
+        "proposal",
+        "untold_status",
+        "untold_comment",
+    ] {
+        assert!(row.as_object_mut().unwrap().remove(later).is_some());
+    }
+    std::fs::write(dir.join("pipelines.jsonl"), format!("{row}\n")).unwrap();
+
+    let into = Db::connect(&new.url).await.unwrap();
+    into.restore(&dir).await.unwrap();
+    assert_eq!(
+        into.pipelines().await.unwrap(),
+        from.pipelines().await.unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -994,6 +1080,9 @@ async fn the_log_of_a_job_that_ended_is_kept_compressed() {
         workflow: None,
         proven: None,
         attested: None,
+        proposal: None,
+        untold_status: false,
+        untold_comment: false,
     };
     db.add_pipeline(&pipeline, &[job(JobState::Queued)])
         .await

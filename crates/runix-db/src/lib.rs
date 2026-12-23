@@ -117,6 +117,12 @@ pub struct PipelineRow {
     /// JSON the server reads.
     pub proven: Option<serde_json::Value>,
     pub attested: Option<serde_json::Value>,
+    /// What the comment of its pull request says of it: the branch it targets and what it
+    /// changes, JSON the server reads.
+    pub proposal: Option<serde_json::Value>,
+    /// The forge has not taken yet the status of its end, nor its comment.
+    pub untold_status: bool,
+    pub untold_comment: bool,
 }
 
 /// A job of a pipeline, as it is kept.
@@ -440,8 +446,8 @@ impl Db {
     pub async fn add_pipeline(&self, pipeline: &PipelineRow, jobs: &[JobRow]) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+            "INSERT INTO pipelines (id, name, repository, revision, plan, approve, branch, replay_of, paused, pull_request, fork, status_url, comments_url, tag, workflow, held, proven, attested, rebuild, proposal, untold_status, untold_comment)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
         )
         .bind(int(pipeline.id))
         .bind(&pipeline.plan.name)
@@ -462,6 +468,9 @@ impl Db {
         .bind(pipeline.proven.as_ref().map(Json))
         .bind(pipeline.attested.as_ref().map(Json))
         .bind(pipeline.rebuild.as_ref().map(Json))
+        .bind(pipeline.proposal.as_ref().map(Json))
+        .bind(pipeline.untold_status)
+        .bind(pipeline.untold_comment)
         .execute(&mut *tx)
         .await?;
         for (index, job) in jobs.iter().enumerate() {
@@ -725,6 +734,22 @@ impl Db {
             .bind(int(pipeline))
             .bind(proven.map(Json))
             .bind(attested.map(Json))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// What the forge has not taken yet of the end of a pipeline: its status, its comment.
+    pub async fn set_untold(
+        &self,
+        pipeline: u64,
+        status: bool,
+        comment: bool,
+    ) -> Result<(), Error> {
+        sqlx::query("UPDATE pipelines SET untold_status = $2, untold_comment = $3 WHERE id = $1")
+            .bind(int(pipeline))
+            .bind(status)
+            .bind(comment)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1661,7 +1686,7 @@ impl Db {
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild, proposal, untold_status, untold_comment FROM pipelines ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1692,6 +1717,9 @@ impl Db {
                 workflow: row.try_get("workflow")?,
                 proven: row.try_get("proven")?,
                 attested: row.try_get("attested")?,
+                proposal: row.try_get("proposal")?,
+                untold_status: row.try_get("untold_status")?,
+                untold_comment: row.try_get("untold_comment")?,
                 rebuild: row
                     .try_get::<Option<serde_json::Value>, _>("rebuild")?
                     .map(|v| decode("rebuild", v))

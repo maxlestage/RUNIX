@@ -9,7 +9,7 @@ use std::path::Path;
 use runix_runner::credentials::GitCredential;
 
 /// The commits and files of a pull request, against the branch it targets.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Changes {
     /// The branch it targets.
     pub(crate) target: String,
@@ -19,7 +19,7 @@ pub(crate) struct Changes {
 }
 
 /// A file it changes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Changed {
     pub(crate) path: String,
     pub(crate) how: How,
@@ -27,7 +27,8 @@ pub(crate) struct Changed {
     pub(crate) lines: Option<(u64, u64)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum How {
     Added,
     Modified,

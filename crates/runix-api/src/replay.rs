@@ -381,6 +381,7 @@ pub(crate) fn again(original: &Pipeline, asked: Rebuild) -> Pipeline {
         attested: None,
         sealed: false,
         proven_saved: false,
+        untold: Default::default(),
     }
 }
 
