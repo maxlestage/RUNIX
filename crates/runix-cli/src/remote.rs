@@ -7942,6 +7942,84 @@ fn other_hashes(local: &Path, file: &runix_artifacts::StoredFile) -> Result<(), 
     Ok(())
 }
 
+/// The answer of the server for `url`: asked again when it has had too many requests,
+/// once it said to wait, for two minutes at most.
+fn asked(
+    agent: &ureq::Agent,
+    calls: &Calls,
+    url: &str,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut waited = Duration::ZERO;
+    loop {
+        let response = agent
+            .get(url)
+            .header("Authorization", &calls.auth)
+            .call()
+            .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+        if response.status().as_u16() != 429 || waited >= Duration::from_secs(120) {
+            return Ok(response);
+        }
+        let after = response.headers().get("retry-after");
+        let seconds = after.and_then(|v| v.to_str().ok()?.parse().ok());
+        let wait = Duration::from_secs(seconds.unwrap_or(1).clamp(1, 60));
+        std::thread::sleep(wait);
+        waited += wait;
+    }
+}
+
+/// Puts what `from` gives at `target`, once it is the file the server announced.
+fn place(
+    from: &mut dyn std::io::Read,
+    target: &Path,
+    artifact: &str,
+    file: &runix_artifacts::StoredFile,
+) -> Result<(), String> {
+    if let Some(folder) = target.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    }
+    // Beside it first: a file cut short or changed never takes its place.
+    let partial = target.with_file_name(format!(
+        ".{}.part",
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    let copied = std::fs::File::create(&partial).and_then(|mut out| std::io::copy(from, &mut out));
+    let checked = copied
+        .map_err(|e| format!("{}: {e}", target.display()))
+        .and_then(|_| {
+            runix_artifacts::sha256_of(&partial).map_err(|e| format!("{}: {e}", partial.display()))
+        })
+        .and_then(|sha| {
+            if sha == file.sha256 {
+                other_hashes(&partial, file).map_err(|e| format!("{artifact}/{}: {e}", file.path))
+            } else {
+                Err(format!(
+                    "{artifact}/{}: its SHA-256 is {}, not {} as kept by the server",
+                    file.path,
+                    &sha[..12],
+                    &file.sha256[..file.sha256.len().min(12)]
+                ))
+            }
+        })
+        .and_then(|()| {
+            // A program runs as it did where it was built.
+            #[cfg(unix)]
+            if file.executable == Some(true) {
+                use std::os::unix::fs::PermissionsExt;
+                let runs = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&partial, runs)
+                    .map_err(|e| format!("{}: {e}", partial.display()))?;
+            }
+            std::fs::rename(&partial, target).map_err(|e| format!("{}: {e}", target.display()))
+        });
+    if checked.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    checked
+}
+
 /// `runix artifacts download`.
 pub fn download_artifacts(
     server: &str,
@@ -8026,22 +8104,54 @@ pub fn download_artifacts(
         };
         let mut written = Vec::new();
         for artifact in artifacts {
+            // Every place is looked at before anything is written.
+            let mut targets = Vec::with_capacity(artifact.files.len());
             for file in &artifact.files {
-                let target = inside(&to, &artifact.name, &file.path)?;
-                if let Some(folder) = target.parent() {
-                    std::fs::create_dir_all(folder)
-                        .map_err(|e| format!("{}: {e}", folder.display()))?;
+                targets.push(inside(&to, &artifact.name, &file.path)?);
+            }
+            // Many small files come in one archive; what it could not give comes by itself,
+            // and says why it does not when it does not.
+            let mut here = std::collections::HashSet::new();
+            if runix_artifacts::bundle::worth(&artifact.files) {
+                let prefix = format!("{}/{}/", runix_executor::slug(&job), artifact.name);
+                let named: std::collections::HashMap<String, usize> = artifact
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(at, file)| (format!("{prefix}{}", file.path), at))
+                    .collect();
+                let url = format!(
+                    "{}{}/archive?format=tar.gz&job={}&name={}",
+                    calls.server,
+                    protocol::pipeline(pipeline),
+                    query_value(&job),
+                    query_value(&artifact.name)
+                );
+                if let Ok(mut response) = asked(&agent, &calls, &url)
+                    && response.status().as_u16() == 200
+                {
+                    let from = response.body_mut().as_reader();
+                    let _ = runix_artifacts::bundle::each(from, |name, from| {
+                        if let Some(at) = named.get(name) {
+                            place(from, &targets[*at], &artifact.name, &artifact.files[*at])
+                                .map_err(std::io::Error::other)?;
+                            here.insert(*at);
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            for (at, (file, target)) in artifact.files.iter().zip(targets).enumerate() {
+                if here.contains(&at) {
+                    written.push((artifact.name.clone(), file, target));
+                    continue;
                 }
                 let url = format!(
                     "{}{}",
                     calls.server,
                     protocol::artifact_file(task, &artifact.name, &file.path)
                 );
-                let mut response = agent
-                    .get(&url)
-                    .header("Authorization", &calls.auth)
-                    .call()
-                    .map_err(|e| format!("cannot reach {}: {e}", calls.server))?;
+                let mut response = asked(&agent, &calls, &url)?;
                 let code = response.status().as_u16();
                 if code != 200 {
                     let text = response.body_mut().read_to_string().unwrap_or_default();
@@ -8052,53 +8162,12 @@ pub fn download_artifacts(
                         text.trim()
                     ));
                 }
-                // Beside it first: a file cut short or changed never takes its place.
-                let partial = target.with_file_name(format!(
-                    ".{}.part",
-                    target
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                ));
-                let copied = std::fs::File::create(&partial).and_then(|mut out| {
-                    std::io::copy(&mut response.body_mut().as_reader(), &mut out)
-                });
-                let checked = copied
-                    .map_err(|e| format!("{}: {e}", target.display()))
-                    .and_then(|_| {
-                        runix_artifacts::sha256_of(&partial)
-                            .map_err(|e| format!("{}: {e}", partial.display()))
-                    })
-                    .and_then(|sha| {
-                        if sha == file.sha256 {
-                            other_hashes(&partial, file)
-                                .map_err(|e| format!("{}/{}: {e}", artifact.name, file.path))
-                        } else {
-                            Err(format!(
-                                "{}/{}: its SHA-256 is {}, not {} as kept by the server",
-                                artifact.name,
-                                file.path,
-                                &sha[..12],
-                                &file.sha256[..file.sha256.len().min(12)]
-                            ))
-                        }
-                    })
-                    .and_then(|()| {
-                        // A program runs as it did where it was built.
-                        #[cfg(unix)]
-                        if file.executable == Some(true) {
-                            use std::os::unix::fs::PermissionsExt;
-                            let runs = std::fs::Permissions::from_mode(0o755);
-                            std::fs::set_permissions(&partial, runs)
-                                .map_err(|e| format!("{}: {e}", partial.display()))?;
-                        }
-                        std::fs::rename(&partial, &target)
-                            .map_err(|e| format!("{}: {e}", target.display()))
-                    });
-                if let Err(e) = checked {
-                    let _ = std::fs::remove_file(&partial);
-                    return Err(e);
-                }
+                place(
+                    &mut response.body_mut().as_reader(),
+                    &target,
+                    &artifact.name,
+                    file,
+                )?;
                 written.push((artifact.name.clone(), file, target));
             }
             if !json {

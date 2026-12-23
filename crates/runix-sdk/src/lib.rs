@@ -30,6 +30,7 @@
 //! certificate of the client are read from `RUNIX_TLS_CA`, `RUNIX_TLS_CERT` and
 //! `RUNIX_TLS_KEY`, as the `runix` command does.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
@@ -462,26 +463,39 @@ impl Client {
             .iter()
             .map(|file| within(folder.as_ref(), &file.path))
             .collect::<Result<_, _>>()?;
-        for (file, place) in kept.files.iter().zip(&places) {
-            if let Some(parent) = place.parent() {
-                std::fs::create_dir_all(parent)?;
+        // Many small files come in one archive; what it could not give comes by itself.
+        let mut here = HashSet::new();
+        if runix_artifacts::bundle::worth(&kept.files) {
+            let prefix = format!("{}/{artifact}/", runix_executor::slug(job));
+            let named: HashMap<String, usize> = kept
+                .files
+                .iter()
+                .enumerate()
+                .map(|(at, file)| (format!("{prefix}{}", file.path), at))
+                .collect();
+            let path = format!(
+                "{}/archive?format=tar.gz&job={}&name={}",
+                protocol::pipeline(id),
+                protocol::encode(job),
+                protocol::encode(artifact)
+            );
+            if let Ok(mut answer) = self.fetch(&path) {
+                let from = answer.body_mut().as_reader();
+                let _ = runix_artifacts::bundle::each(from, |name, from| {
+                    if let Some(at) = named.get(name) {
+                        put(from, &places[*at], &kept.files[*at]).map_err(std::io::Error::other)?;
+                        here.insert(*at);
+                    }
+                    Ok(())
+                });
             }
-            let mut answer = self.fetch(&protocol::artifact_file(task, artifact, &file.path))?;
-            let part = place.with_file_name(format!(
-                ".{}.part",
-                place.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            let written = write(answer.body_mut().as_reader(), &part, file);
-            if let Err(e) = written {
-                let _ = std::fs::remove_file(&part);
-                return Err(e);
+        }
+        for (at, (file, place)) in kept.files.iter().zip(&places).enumerate() {
+            if !here.contains(&at) {
+                let mut answer =
+                    self.fetch(&protocol::artifact_file(task, artifact, &file.path))?;
+                put(answer.body_mut().as_reader(), place, file)?;
             }
-            #[cfg(unix)]
-            if file.executable == Some(true) {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
-            }
-            std::fs::rename(&part, place)?;
         }
         Ok(places)
     }
@@ -582,6 +596,28 @@ fn within(folder: &Path, path: &str) -> Result<PathBuf, Error> {
         )));
     }
     Ok(folder.join(inside))
+}
+
+/// Puts what comes in its place, once it is what was announced.
+fn put(from: impl Read, place: &Path, file: &runix_artifacts::StoredFile) -> Result<(), Error> {
+    if let Some(parent) = place.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let part = place.with_file_name(format!(
+        ".{}.part",
+        place.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if let Err(e) = write(from, &part, file) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if file.executable == Some(true) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&part, place)?;
+    Ok(())
 }
 
 /// Writes what comes, and holds it to what was announced.

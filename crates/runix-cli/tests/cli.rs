@@ -2073,6 +2073,68 @@ fn an_artifact_signed_by_the_server_is_verified() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("refused (500)"), "{out:?}");
     assert!(!dir.join("bad.zip").exists() && !dir.join(".bad.zip.part").exists());
+
+    // Many small files come together: more than an address may ask at once.
+    std::fs::write(
+        dir.join(".runix/pipeline.yml"),
+        format!(
+            "jobs:\n  many:\n    runner: {os}\n    matrix: {{ v: [1] }}\n    steps:\n      - run: mkdir -p out/sub && for i in $(seq 1 450); do echo \"file $i\" > out/sub/$i.txt; done && chmod +x out/sub/7.txt\n      - artifact: {{ upload: out, name: many files }}\n"
+        ),
+    )
+    .unwrap();
+    git(&["commit", "--quiet", "-am", "many files"]);
+    let out = run(&["pipeline", "submit", "--wait"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run(&["artifacts", "list", "--name", "many files", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let job = listed[0]["job_id"].as_str().unwrap().to_owned();
+    let download = |to: &str| {
+        run(&[
+            "artifacts",
+            "download",
+            "--pipeline",
+            "2",
+            "--job",
+            &job,
+            "--to",
+            to,
+        ])
+    };
+    let out = download("many");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stdout).starts_with("✓ many files · 450 files · "),
+        "{out:?}"
+    );
+    let sub = dir.join("many/many files/sub");
+    assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 450);
+    for n in [1, 7, 450] {
+        let file = std::fs::read_to_string(sub.join(format!("{n}.txt"))).unwrap();
+        assert_eq!(file, format!("file {n}\n"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |n: u32| {
+            let about = std::fs::metadata(sub.join(format!("{n}.txt"))).unwrap();
+            about.permissions().mode() & 0o111
+        };
+        assert!(mode(7) != 0 && mode(8) == 0);
+    }
+    // One is damaged on the server: no archive is made, and the file is named.
+    let mut stored = Vec::new();
+    files(&data, &mut stored);
+    let kept = stored
+        .iter()
+        .find(|p| std::fs::read(p).is_ok_and(|b| b == b"file 450\n"))
+        .unwrap_or_else(|| panic!("{stored:?}"));
+    std::fs::write(kept, "file 45O\n").unwrap();
+    let out = download("damaged");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("many files/sub/450.txt: refused (500)"),
+        "{out:?}"
+    );
 }
 
 /// `runix dast` against a small application that reflects its parameter: high, so the

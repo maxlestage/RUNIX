@@ -2046,6 +2046,11 @@ fn routes(server: Server) -> Router {
 
 /// Serves the API on `listener` until Ctrl-C.
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    // What is sent goes at once: a file or a log comes in several parts, and each answer
+    // would wait 40 ms for the network otherwise.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        let _ = stream.set_nodelay(true);
+    });
     // With the address of each client, for the limits and the audit trail.
     axum::serve(
         listener,

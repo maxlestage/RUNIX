@@ -48,7 +48,7 @@ fn start(data: PathBuf, hashes: Vec<runix_artifacts::Hash>) -> String {
             .unwrap()
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                axum::serve(listener, runix_api::router(config)).await
+                runix_api::serve(listener, runix_api::router(config)).await
             })
     });
     format!("http://{address}")
@@ -597,14 +597,11 @@ fn the_server_refuses_a_file_that_is_not_what_it_claims() {
     let _ = std::fs::remove_dir_all(data);
 }
 
-/// The files of a job are read by the server when it ends, for the credentials in them:
-/// large ones take seconds, during which the others are answered.
-#[test]
-fn the_server_answers_while_it_reads_the_files_of_a_job() {
-    let data = temp("reads");
-    let server = start(data.clone(), Vec::new());
-    let mut agent = runix_runner::Client::new(&server);
-    let mut profile = runix_runner_agent::detect(&data);
+/// A pipeline of one job, taken by an agent played by hand, whose result, with an artifact
+/// `out` of these files, is yet to be sent: the number of the pipeline, and what sends it.
+fn about_to_end(server: &str, files: Vec<(String, String)>) -> (u64, impl FnOnce() + Send + use<>) {
+    let mut agent = runix_runner::Client::new(server);
+    let mut profile = runix_runner_agent::detect(&std::env::temp_dir());
     profile.machine.platform = "linux".into();
     profile.pools = runix_runner_agent::pools("linux", |_| false);
     agent
@@ -638,19 +635,14 @@ fn the_server_answers_while_it_reads_the_files_of_a_job() {
         .read_json()
         .unwrap();
     let given = agent.next().unwrap().expect("its job");
-    // 16 MB of text, and a credential at the end of one file.
-    let files: Vec<protocol::StoredFile> = (0..4)
-        .map(|n| {
-            let mut text = format!("file {n}: a line of a long log, as there are so many\n");
-            text = text.repeat((4 << 20) / text.len());
-            if n == 2 {
-                text.push_str(&format!("key {}{}\n", "AKIA", "Z7QWERTYUIOPASDF"));
-            }
+    let files: Vec<protocol::StoredFile> = files
+        .into_iter()
+        .map(|(path, text)| {
             let sha256 = runix_artifacts::sha256_of_bytes(text.as_bytes());
             let size = text.len() as u64;
             agent.upload_bytes(&sha256, text.into_bytes()).unwrap();
             serde_json::from_value(serde_json::json!({
-                "path": format!("{n}.log"), "sha256": sha256, "size": size,
+                "path": path, "sha256": sha256, "size": size,
             }))
             .unwrap()
         })
@@ -672,21 +664,69 @@ fn the_server_answers_while_it_reads_the_files_of_a_job() {
         images: Vec::new(),
         clean: false,
     };
-    let sending = {
-        let task = given.task;
-        std::thread::spawn(move || {
-            let from = std::time::Instant::now();
-            agent
-                .report_cached(task, given.attempt, result, vec![artifact], None)
-                .unwrap();
-            from.elapsed()
-        })
+    let send = move || {
+        agent
+            .report_cached(given.task, given.attempt, result, vec![artifact], None)
+            .unwrap();
     };
+    (submitted.pipeline, send)
+}
+
+/// A file is answered in several parts, its headers first: none waits for the network to
+/// say it had the one before (40 ms each time).
+#[test]
+fn small_files_come_one_after_the_other_without_a_wait() {
+    let data = temp("nodelay");
+    let server = start(data.clone(), Vec::new());
+    let files = (0..100).map(|n| (format!("{n}.txt"), format!("file {n}\n")));
+    let (pipeline, send) = about_to_end(&server, files.collect());
+    send();
+    let agent = http();
+    let from = Instant::now();
+    for n in 0..100 {
+        let task = Task { pipeline, job: 0 };
+        let path = protocol::artifact_file(task, "out", &format!("{n}.txt"));
+        let text = agent
+            .get(format!("{server}{path}"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        assert_eq!(text, format!("file {n}\n"));
+    }
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(3), "100 small files in {took:?}");
+    let _ = std::fs::remove_dir_all(data);
+}
+
+/// The files of a job are read by the server when it ends, for the credentials in them:
+/// large ones take seconds, during which the others are answered.
+#[test]
+fn the_server_answers_while_it_reads_the_files_of_a_job() {
+    let data = temp("reads");
+    let server = start(data.clone(), Vec::new());
+    // 16 MB of text, and a credential at the end of one file.
+    let files = (0..4).map(|n| {
+        let mut text = format!("file {n}: a line of a long log, as there are so many\n");
+        text = text.repeat((4 << 20) / text.len());
+        if n == 2 {
+            text.push_str(&format!("key {}{}\n", "AKIA", "Z7QWERTYUIOPASDF"));
+        }
+        (format!("{n}.log"), text)
+    });
+    let (pipeline, send) = about_to_end(&server, files.collect());
+    let sending = std::thread::spawn(move || {
+        let from = Instant::now();
+        send();
+        from.elapsed()
+    });
     let mut longest = Duration::ZERO;
     let mut asked = 0;
     while !sending.is_finished() {
-        let from = std::time::Instant::now();
-        view(&server, submitted.pipeline);
+        let from = Instant::now();
+        view(&server, pipeline);
         longest = longest.max(from.elapsed());
         asked += 1;
         std::thread::sleep(Duration::from_millis(5));
@@ -697,7 +737,7 @@ fn the_server_answers_while_it_reads_the_files_of_a_job() {
         "{asked} answers, {longest:?} at the most, in {took:?}"
     );
     // Read all the same.
-    let build = &view(&server, submitted.pipeline).jobs[0];
+    let build = &view(&server, pipeline).jobs[0];
     assert_eq!(build.artifacts[0].files.len(), 4);
     let leaks = &build.artifacts[0].leaks;
     assert!(

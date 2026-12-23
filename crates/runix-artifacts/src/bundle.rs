@@ -174,6 +174,30 @@ fn tar_into<W: Write>(members: &[Member], out: W) -> std::io::Result<W> {
     tar.into_inner()
 }
 
+/// Whether the files of an artifact come faster in one archive than each by itself: many,
+/// and small.
+pub fn worth(files: &[crate::StoredFile]) -> bool {
+    let size: u64 = files.iter().map(|f| f.size).sum();
+    files.len() >= 16 && size <= (files.len() as u64) << 20
+}
+
+/// Gives `take` each file of the TAR.GZ `from`, as it comes, by its name in the archive;
+/// its manifests are left out. Stops at the first error.
+pub fn each(
+    from: impl Read,
+    mut take: impl FnMut(&str, &mut dyn Read) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(from));
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.to_string_lossy().into_owned();
+        if entry.header().entry_type().is_file() && !is_manifest(&name) {
+            take(&name, &mut entry)?;
+        }
+    }
+    Ok(())
+}
+
 /// What a checked archive holds, and the hashes it was checked against beside the
 /// SHA-256.
 #[derive(Debug, PartialEq, Eq)]
@@ -353,6 +377,31 @@ mod tests {
                 }
             );
         }
+        // Read as it comes too, without its manifests; cut short, it is said.
+        let whole = std::fs::read(d.join("a.tar.gz")).unwrap();
+        let read = |bytes: &[u8]| {
+            let mut got = Vec::new();
+            let done = each(bytes, |name, from| {
+                let mut text = String::new();
+                from.read_to_string(&mut text)?;
+                got.push((name.to_owned(), text));
+                Ok(())
+            });
+            (done, got)
+        };
+        let (done, got) = read(&whole);
+        done.unwrap();
+        assert_eq!(
+            got,
+            [
+                ("build/dist/app".to_owned(), "binary\n".to_owned()),
+                (
+                    "test/report/junit.xml".to_owned(),
+                    "<testsuite/>".to_owned()
+                )
+            ]
+        );
+        assert!(read(&whole[..whole.len() / 2]).0.is_err());
         // A hash one file lacks is not listed: SHA256SUMS still is.
         m[1].hashes.remove("blake3");
         let manifests: Vec<&str> = manifests(&m).into_iter().map(|(n, _)| n).collect();

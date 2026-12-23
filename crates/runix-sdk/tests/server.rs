@@ -99,7 +99,7 @@ fn a_program_submits_a_pipeline_follows_it_and_takes_what_it_built() {
 
     let runix = Client::new(&server, TOKEN);
     let whole = of(
-        "jobs:\n  build:\n    runner: OS\n    steps:\n      - run: mkdir -p out/share && echo program > out/app && echo text > out/share/help\n      - artifact: { upload: out, name: app }\n  ship:\n    runner: OS\n    needs: [build]\n    manual: true\n    steps: [{ run: echo shipped }]\n",
+        "jobs:\n  build:\n    runner: OS\n    steps:\n      - run: mkdir -p out/share && echo program > out/app && echo text > out/share/help\n      - run: mkdir -p many/sub && for i in $(seq 1 600); do echo \"file $i\" > many/sub/$i.txt; done\n      - artifact: { upload: out, name: app }\n      - artifact: { upload: many, name: many files }\n  ship:\n    runner: OS\n    needs: [build]\n    manual: true\n    steps: [{ run: echo shipped }]\n",
     );
     let simulated = runix.simulate(&whole).unwrap();
     assert_eq!(simulated.jobs.len(), 2);
@@ -127,6 +127,22 @@ fn a_program_submits_a_pipeline_follows_it_and_takes_what_it_built() {
         "program\n"
     );
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+    // Many small ones: more than an address may ask at once, they come together.
+    let many = temp("many");
+    let from = std::time::Instant::now();
+    let files = runix.download(id, "build", "many files", &many).unwrap();
+    assert_eq!(files.len(), 600);
+    for (at, file) in [(0, "sub/1.txt"), (599, "sub/600.txt")] {
+        let text = std::fs::read_to_string(many.join(file)).unwrap();
+        assert_eq!(text, format!("file {}\n", at + 1));
+    }
+    assert!(files.iter().all(|f| f.is_file()));
+    assert_eq!(std::fs::read_dir(many.join("sub")).unwrap().count(), 600);
+    assert!(
+        from.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        from.elapsed()
+    );
     for (job, artifact, what) in [
         (
             "build",
