@@ -1,5 +1,6 @@
-//! The end of a pipeline reaches the forge whatever happens: the binary, on PostgreSQL,
-//! killed (SIGKILL) while the forge is down, tells it once it runs again, and once only.
+//! The end of a pipeline reaches the forge and the channels whatever happens: the binary,
+//! on PostgreSQL, killed (SIGKILL) while they are down, tells them once it runs again, and
+//! once only. A weekly digest keeps its day.
 
 #![cfg(unix)]
 
@@ -49,11 +50,22 @@ struct Forge {
     statuses: Arc<Mutex<Vec<Value>>>,
     /// The comments written, one after the other: a comment changed is there again.
     comments: Arc<Mutex<Vec<String>>>,
+    /// What the channel got: its `webhook-id` and its title.
+    told: Arc<Mutex<Vec<(String, String)>>>,
+    /// The ids of what the channel was sent while it was down.
+    missed: Arc<Mutex<Vec<String>>>,
+}
+
+fn id(headers: &axum::http::HeaderMap) -> Option<String> {
+    Some(headers.get("webhook-id")?.to_str().ok()?.to_owned())
 }
 
 async fn may_be_down(State(forge): State<Forge>, request: Request, next: Next) -> Response {
     if forge.down.load(Ordering::SeqCst) {
-        forge.refused.fetch_add(1, Ordering::SeqCst);
+        match id(request.headers()) {
+            Some(id) => forge.missed.lock().unwrap().push(id),
+            None => _ = forge.refused.fetch_add(1, Ordering::SeqCst),
+        }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     next.run(request).await
@@ -97,6 +109,17 @@ fn forge() -> (String, Forge) {
                 },
             ),
         )
+        .route(
+            "/channel",
+            post(
+                |State(f): State<Forge>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let title = body["title"].as_str().unwrap().to_owned();
+                    f.told.lock().unwrap().push((id(&headers).unwrap(), title));
+                },
+            ),
+        )
         .layer(from_fn_with_state(forge.clone(), may_be_down))
         .with_state(forge.clone());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -116,11 +139,13 @@ fn forge() -> (String, Forge) {
 }
 
 /// The server on `listen`, on the database, answering.
-fn serve(listen: &str, database: &str, data: &Path) -> Child {
+fn serve(listen: &str, database: &str, dir: &Path) -> Child {
     let server = Child(
         Command::new(env!("CARGO_BIN_EXE_runix"))
             .args(["server", "--listen", listen, "--data"])
-            .arg(data)
+            .arg(dir.join("data"))
+            .arg("--notify")
+            .arg(dir.join("notify.yml"))
             .env("RUNIX_TOKEN", TOKEN)
             .env("RUNIX_DATABASE_URL", database)
             .env("RUNIX_WEBHOOK_SECRET", HOOK)
@@ -163,7 +188,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn a_forge_down_when_the_server_is_killed_is_told_later_and_once() {
+fn who_is_down_when_the_server_is_killed_is_told_later_and_once() {
     let postgres = match runix_db::scratch::Postgres::start() {
         Ok(p) => p,
         Err(e) => {
@@ -205,8 +230,14 @@ fn a_forge_down_when_the_server_is_killed_is_told_later_and_once() {
         .port();
     let listen = format!("127.0.0.1:{port}");
     let server = format!("http://{listen}");
-    let data = dir.join("data");
-    let first = serve(&listen, &postgres.url, &data);
+    std::fs::write(
+        dir.join("notify.yml"),
+        format!(
+            "stuck_after: 2s\nchannels:\n  - kind: webhook\n    url: {address}/channel\n    events: [passed]\n  - kind: webhook\n    url: {address}/channel\n    digest: weekly\n"
+        ),
+    )
+    .unwrap();
+    let first = serve(&listen, &postgres.url, dir);
     let repository = json!({
         "clone_url": app.display().to_string(),
         "full_name": "acme/app",
@@ -261,21 +292,28 @@ fn a_forge_down_when_the_server_is_killed_is_told_later_and_once() {
             .spawn()
             .unwrap(),
     );
-    // Its status and its comment, each on its own way.
+    // Its status, its comment and its notification, each on its own way.
     until("the pipeline never ended", || {
-        (forge.refused.load(Ordering::SeqCst) >= 3).then_some(())
+        let missed = !forge.missed.lock().unwrap().is_empty();
+        (missed && forge.refused.load(Ordering::SeqCst) >= 3).then_some(())
     });
     drop(first);
     forge.down.store(false, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(states(), ["pending"]);
     assert!(forge.comments.lock().unwrap().is_empty());
+    assert!(forge.told.lock().unwrap().is_empty());
 
-    // Started again, it tells both, the comment as it would have been.
-    let second = serve(&listen, &postgres.url, &data);
+    // Started again, it tells all, the comment as it would have been, the notification as
+    // the one already tried.
+    let second = serve(&listen, &postgres.url, dir);
     until("the forge was not told of the end", || {
-        (states().len() == 2 && !forge.comments.lock().unwrap().is_empty()).then_some(())
+        let told = !forge.told.lock().unwrap().is_empty();
+        (told && states().len() == 2 && !forge.comments.lock().unwrap().is_empty()).then_some(())
     });
+    let missed = forge.missed.lock().unwrap()[0].clone();
+    let passed = (missed, "app #1 passed".to_owned());
+    assert_eq!(*forge.told.lock().unwrap(), std::slice::from_ref(&passed));
     assert_eq!(states(), ["pending", "success"]);
     let comment = forge.comments.lock().unwrap()[0].clone();
     for said in [
@@ -286,11 +324,32 @@ fn a_forge_down_when_the_server_is_killed_is_told_later_and_once() {
         assert!(comment.contains(said), "{said}: {comment}");
     }
 
-    // And never again.
-    std::thread::sleep(Duration::from_secs(1));
-    drop(second);
-    let _third = serve(&listen, &postgres.url, &data);
+    // And never again. A week later, whatever starts in between, the digest goes.
     std::thread::sleep(Duration::from_secs(2));
+    drop(second);
+    postgres
+        .psql(
+            "UPDATE server_state SET value = (SELECT jsonb_object_agg(key, value::bigint - 8 * 86400000::bigint) FROM jsonb_each_text(value)) WHERE name = 'digests'",
+        )
+        .unwrap();
+    let _third = serve(&listen, &postgres.url, dir);
+    until("the digest never went", || {
+        (forge.told.lock().unwrap().len() > 1).then_some(())
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let told = forge.told.lock().unwrap().clone();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0], passed);
+    assert_eq!(told[1].1, "RUNIX weekly digest");
+    // The page of the last events still has it.
+    let noticed: Value = ureq::get(format!("{server}/api/v1/notifications"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert!(noticed.to_string().contains("app #1 passed"), "{noticed}");
     assert_eq!(states(), ["pending", "success"]);
     assert_eq!(forge.comments.lock().unwrap().len(), 1);
 }

@@ -464,7 +464,7 @@ pub(crate) fn seed(inner: &Inner, settings: &runix_notifications::Settings) -> H
 }
 
 /// An event the server noticed, for its web interface and its API.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Notice {
     /// Its number, from 1: each one noticed after the one before.
     pub(crate) seq: u64,
@@ -637,7 +637,7 @@ fn digests(server: &Server, inner: &Inner) {
     let Ok(mut last) = server.digests.lock() else {
         return;
     };
-    for (index, channel) in server.notifier.channels().enumerate() {
+    for (index, (key, channel)) in server.notifier.keys().enumerate() {
         let Some(period) = server
             .config
             .notify
@@ -647,11 +647,15 @@ fn digests(server: &Server, inner: &Inner) {
         else {
             continue;
         };
-        let since = *last.entry(index).or_insert(now);
+        let since = crate::from_millis(
+            *last
+                .entry(key.to_owned())
+                .or_insert(crate::epoch_millis(now)),
+        );
         if now.duration_since(since).unwrap_or_default() < period {
             continue;
         }
-        last.insert(index, now);
+        last.insert(key.to_owned(), crate::epoch_millis(now));
         let finished: Vec<&crate::Pipeline> = inner
             .pipelines
             .iter()
@@ -762,6 +766,135 @@ pub(crate) fn schedule(server: std::sync::Weak<Server>) {
             let mut inner = server.inner.blocking_lock();
             inner.explain();
             notify(&server, &inner);
+        }
+    });
+}
+
+/// What the database keeps of the notifications, by name.
+const WAITING: &str = "notifications";
+const NOTICED: &str = "noticed";
+const DIGESTS: &str = "digests";
+
+/// When each digest went last, or began, in milliseconds since 1970, by the key of its
+/// channel.
+pub(crate) type Digests = std::collections::HashMap<String, u64>;
+
+/// What the database has of the notifications.
+#[derive(Default)]
+pub(crate) struct Kept {
+    waiting: u64,
+    noticed: u64,
+    digests: Digests,
+}
+
+/// Something of [`Kept`] once it is written.
+pub(crate) enum Part {
+    Waiting(u64),
+    Noticed(u64),
+    Digests(Digests),
+}
+
+impl Kept {
+    pub(crate) fn has(&mut self, part: Part) {
+        match part {
+            Part::Waiting(n) => self.waiting = n,
+            Part::Noticed(n) => self.noticed = n,
+            Part::Digests(d) => self.digests = d,
+        }
+    }
+}
+
+/// Goes on where the server that stopped was: what was on its way goes, the last events
+/// are shown, and the digests keep their day.
+pub(crate) fn resume(
+    server: &Server,
+    mut states: std::collections::HashMap<String, serde_json::Value>,
+) {
+    fn read<T: serde::de::DeserializeOwned + Default>(value: Option<serde_json::Value>) -> T {
+        value
+            .and_then(|v| {
+                serde_json::from_value(v)
+                    .inspect_err(|e| tracing::error!("what was kept of the notifications: {e}"))
+                    .ok()
+            })
+            .unwrap_or_default()
+    }
+    let Ok(mut kept) = server.kept_notes.lock() else {
+        return;
+    };
+    kept.digests = read(states.remove(DIGESTS));
+    if let Ok(mut digests) = server.digests.lock() {
+        digests.clone_from(&kept.digests);
+    }
+    if let Ok(mut notices) = server.notices.lock() {
+        *notices = read(states.remove(NOTICED));
+        kept.noticed = notices.back().map_or(0, |n| n.seq);
+    }
+    server.notifier.resume(read(states.remove(WAITING)));
+}
+
+/// What changed since the database was written: its name, its value, and what [`Kept`] has
+/// once it is written.
+pub(crate) fn unsaved(server: &Server) -> Vec<(&'static str, serde_json::Value, Part)> {
+    let (Ok(kept), Ok(notices), Ok(digests)) = (
+        server.kept_notes.lock(),
+        server.notices.lock(),
+        server.digests.lock(),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut keep = |name, value: Result<serde_json::Value, serde_json::Error>, part| {
+        out.extend(value.ok().map(|value| (name, value, part)));
+    };
+    // Its number before what it numbers: what changes in between is written next time.
+    let waiting = server.notifier.changes();
+    if waiting != kept.waiting {
+        let value = serde_json::to_value(server.notifier.waiting());
+        keep(WAITING, value, Part::Waiting(waiting));
+    }
+    let noticed = notices.back().map_or(0, |n| n.seq);
+    if noticed != kept.noticed {
+        let value = serde_json::to_value(&*notices);
+        keep(NOTICED, value, Part::Noticed(noticed));
+    }
+    if *digests != kept.digests {
+        let value = serde_json::to_value(&*digests);
+        keep(DIGESTS, value, Part::Digests(digests.clone()));
+    }
+    out
+}
+
+/// How often what goes, or went, on its way to the channels is looked at.
+const TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Writes what was sent soon after it was, though nobody asks anything: were the server
+/// killed later, it would send it again.
+pub(crate) fn follow(server: std::sync::Weak<Server>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(TICK).await;
+            let Some(server) = crate::there(&server) else {
+                break;
+            };
+            if server.db.is_none() {
+                break;
+            }
+            if server
+                .kept_notes
+                .lock()
+                .is_ok_and(|kept| kept.waiting == server.notifier.changes())
+            {
+                continue;
+            }
+            let mut inner = server.inner.lock().await;
+            // The database is away: the next request finds out whether it is back.
+            if !inner.unwritten {
+                server.persist_quietly(&mut inner).await;
+            }
         }
     });
 }

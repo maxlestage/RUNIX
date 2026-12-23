@@ -1057,7 +1057,9 @@ struct Server {
     /// The latest events told, the oldest first, for the web interface and the API.
     notices: std::sync::Mutex<std::collections::VecDeque<notify::Notice>>,
     /// When each digest channel last got its digest.
-    digests: std::sync::Mutex<std::collections::HashMap<usize, SystemTime>>,
+    digests: std::sync::Mutex<notify::Digests>,
+    /// What the database has of the three above.
+    kept_notes: std::sync::Mutex<notify::Kept>,
     /// The named tokens (their SHA-256), with their roles.
     named: std::sync::RwLock<Vec<access::Named>>,
     /// The invitations (the SHA-256 of their codes).
@@ -1156,6 +1158,7 @@ pub fn router(config: Config) -> Router {
         notified: Default::default(),
         notices: Default::default(),
         digests: Default::default(),
+        kept_notes: Default::default(),
         told: Default::default(),
         inner: Mutex::new(inner),
         db: None,
@@ -1282,6 +1285,7 @@ async fn open_with(
     let projects = db.projects().await?;
     let idempotent = idempotency::loaded(db.idempotent_answers(idempotency::since()).await?);
     let schedules = cron::loaded(db.schedules().await?);
+    let states = db.states().await?;
     // The policies changed while it ran win over those it starts with.
     let mut rules = policies::Rules::of(&config.policy);
     policies::kept(&mut rules, db.policies().await?);
@@ -1442,7 +1446,7 @@ async fn open_with(
         settle(pipeline);
     }
     let (store, registry_files) = files(&config);
-    Ok(routes(Server {
+    let server = Server {
         checking: Arc::default(),
         upkeep: std::sync::Mutex::new(upkeep::known(&config.data)),
         layers: Default::default(),
@@ -1463,6 +1467,7 @@ async fn open_with(
         notified: std::sync::Mutex::new(notified),
         notices: Default::default(),
         digests: Default::default(),
+        kept_notes: Default::default(),
         told: Default::default(),
         config,
         inner: Mutex::new(inner),
@@ -1480,7 +1485,9 @@ async fn open_with(
         backups: Default::default(),
         retired,
         waits: Default::default(),
-    }))
+    };
+    notify::resume(&server, states);
+    Ok(routes(server))
 }
 
 /// How often the state is looked at only to see whether it can be ([`Inner::pulse`]).
@@ -1528,6 +1535,7 @@ fn routes(server: Server) -> Router {
     alerts::schedule(Arc::downgrade(&server));
     cron::schedule(Arc::downgrade(&server));
     forge::follow(Arc::downgrade(&server));
+    notify::follow(Arc::downgrade(&server));
     secrets::schedule(Arc::downgrade(&server));
     pulse(Arc::downgrade(&server));
     waits::schedule(Arc::downgrade(&server));
@@ -2225,6 +2233,20 @@ impl Server {
                     Ok(()) => agent.stored = true,
                     Err(e) => failed = Some(e),
                 }
+            }
+        }
+        // Before what they tell of: what the database has of an event is never news again.
+        for (name, value, part) in notify::unsaved(self) {
+            if self.retired() || failed.as_ref().is_some_and(runix_db::away) {
+                return failed;
+            }
+            match db.save_state(name, &value).await {
+                Ok(()) => {
+                    if let Ok(mut kept) = self.kept_notes.lock() {
+                        kept.has(part);
+                    }
+                }
+                Err(e) => failed = Some(e),
             }
         }
         for pipeline in &mut inner.pipelines {

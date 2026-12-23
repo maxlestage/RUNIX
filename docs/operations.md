@@ -1318,8 +1318,10 @@ be reached or is down (408, 429, a 5xx, a passing refusal of the mail server) is
 again, after a second, then two, a minute at the most (or what its `Retry-After` says),
 for an hour; what it refuses otherwise is lost, and written in the log of the server.
 `/metrics` counts them (`runix_notifications_total` by channel, `sent`, `lost` and
-`again`; `runix_notifications_waiting`). They wait in the memory of the server: those
-that still do when it stops are lost.
+`again`; `runix_notifications_waiting`). With a database, those on their way when the
+server stops, or is killed, go when it starts again, unless they are more than a day old
+(a webhook gets the same `webhook-id`: one that was taken just before may come twice);
+the digests keep their day, and the page its last events. Without one, they are lost.
 
 A webhook may send a document of its own, for a tool that expects its own words, with
 the headers it wants, signed:
