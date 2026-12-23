@@ -160,11 +160,53 @@ pub struct JobRow {
 /// How many pipelines are read from the database at once.
 const TOGETHER: usize = 200;
 
+/// How many times [`TOGETHER`] of them are read at the same time, at most: making them out
+/// is most of the work, and a machine has several processors.
+const AHEAD: usize = 4;
+
+/// The pipelines being read ([`Db::read_pipelines`]).
+pub struct Reading {
+    db: Db,
+    /// Those not asked for yet, from one to another.
+    left: std::collections::VecDeque<(i64, i64)>,
+    /// Those asked for, in their order.
+    coming: std::collections::VecDeque<tokio::task::JoinHandle<Result<Vec<Stored>, Error>>>,
+    ahead: usize,
+}
+
+impl Reading {
+    /// The next ones, in the order they were submitted; none after the last.
+    pub async fn next(&mut self) -> Result<Option<Vec<Stored>>, Error> {
+        while self.coming.len() < self.ahead
+            && let Some((from, to)) = self.left.pop_front()
+        {
+            let db = self.db.clone();
+            self.coming.push_back(tokio::spawn(
+                async move { db.pipelines_between(from, to).await },
+            ));
+        }
+        match self.coming.pop_front() {
+            None => Ok(None),
+            Some(some) => match some.await {
+                Ok(some) => some.map(Some),
+                Err(e) => Err(Error::Io(std::io::Error::other(e))),
+            },
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        for asked in &self.coming {
+            asked.abort();
+        }
+    }
+}
+
 /// Rows, by pipeline.
 type Rows = std::collections::HashMap<i64, Vec<sqlx::postgres::PgRow>>;
 
 /// What pipelines are made of beside themselves.
-#[derive(Default)]
 struct Parts {
     jobs: Rows,
     lines: Rows,
@@ -1849,21 +1891,46 @@ impl Db {
 
     /// Every pipeline, with its jobs and their logs, in the order they were submitted.
     pub async fn pipelines(&self) -> Result<Vec<Stored>, Error> {
+        let mut all = Vec::new();
+        let mut reading = self.read_pipelines().await?;
+        while let Some(some) = reading.next().await? {
+            all.extend(some);
+        }
+        Ok(all)
+    }
+
+    /// [`Db::pipelines`], some at a time: those of years take several times more memory as
+    /// they are read than once they are kept.
+    pub async fn read_pipelines(&self) -> Result<Reading, Error> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM pipelines ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(Reading {
+            db: self.clone(),
+            left: ids
+                .chunks(TOGETHER)
+                .map(|some| (some[0], some[some.len() - 1]))
+                .collect(),
+            coming: std::collections::VecDeque::new(),
+            ahead: std::thread::available_parallelism().map_or(1, |n| n.get().min(AHEAD)),
+        })
+    }
+
+    /// The pipelines `from` to `to`.
+    async fn pipelines_between(&self, from: i64, to: i64) -> Result<Vec<Stored>, Error> {
         let pipelines = sqlx::query(
-            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild, proposal, untold_status, untold_comment FROM pipelines ORDER BY id",
+            "SELECT id, repository, revision, plan, approve, branch, replay_of, paused, held, pull_request, fork, status_url, comments_url, tag, workflow, proven, attested, rebuild, proposal, untold_status, untold_comment FROM pipelines WHERE id BETWEEN $1 AND $2 ORDER BY id",
         )
+        .bind(from)
+        .bind(to)
         .fetch_all(&self.pool)
         .await?;
         let mut stored = Vec::with_capacity(pipelines.len());
         // What each needs is asked for many at once: a question for each, one after the
         // other, took the server of years most of its start.
-        let mut parts = Parts::default();
-        for (n, row) in pipelines.iter().enumerate() {
+        let mut parts = self.parts(from, to).await?;
+        for row in &pipelines {
             let id: i64 = row.try_get("id")?;
-            if n % TOGETHER == 0 {
-                let to = pipelines[(n + TOGETHER).min(pipelines.len()) - 1].try_get("id")?;
-                parts = self.parts(id, to).await?;
-            }
             let pipeline = PipelineRow {
                 id: u64::try_from(id).unwrap_or(0),
                 source: Source {

@@ -1455,143 +1455,146 @@ async fn open_with(
         }
     }
     let vault = runix_secrets::Vault::open(&config.data.join("secrets.key"));
-    for stored in db.pipelines().await? {
-        let id = stored.pipeline.id;
-        let mut jobs = Vec::with_capacity(stored.jobs.len());
-        for (index, (mut row, log)) in stored.jobs.into_iter().enumerate() {
-            let packed = stored.packed.get(index).cloned().flatten();
-            let packed_upto = packed.as_ref().map_or(0, |p| p.lines);
-            let log = joblog::Log::stored(packed, log);
-            // The values to mask in what a running job still sends.
-            let masks = if row.state == JobState::Running {
-                let (job, names, approved) = stored
-                    .pipeline
-                    .plan
-                    .jobs
-                    .get(index)
-                    .map(|j| {
-                        (
-                            j.id.clone(),
-                            j.secrets.clone(),
-                            approved(&stored.pipeline.approve, j),
-                        )
-                    })
-                    .unwrap_or_default();
-                secrets::given(
-                    vault.as_ref(),
-                    &inner.secrets,
-                    &secrets::Asking {
-                        repository: &stored.pipeline.source.repository,
-                        branch: stored.pipeline.branch.as_deref(),
-                        environment: deploys::deploying(&inner.deployments, id),
-                        pipeline: &stored.pipeline.plan.name,
-                        job: &job,
-                        approved,
-                    },
-                    &names,
-                )
-                .map(|(given, _)| given.into_iter().map(|(_, v)| v.0).collect())
-                .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if row.state == JobState::Running
-                && let Some(agent) = inner
-                    .agents
-                    .iter_mut()
-                    .find(|a| Some(&a.id) == row.agent_id.as_ref())
-            {
-                agent.running.push(Task {
-                    pipeline: id,
-                    job: index,
+    let mut reading = db.read_pipelines().await?;
+    while let Some(some) = reading.next().await? {
+        for stored in some {
+            let id = stored.pipeline.id;
+            let mut jobs = Vec::with_capacity(stored.jobs.len());
+            for (index, (mut row, log)) in stored.jobs.into_iter().enumerate() {
+                let packed = stored.packed.get(index).cloned().flatten();
+                let packed_upto = packed.as_ref().map_or(0, |p| p.lines);
+                let log = joblog::Log::stored(packed, log);
+                // The values to mask in what a running job still sends.
+                let masks = if row.state == JobState::Running {
+                    let (job, names, approved) = stored
+                        .pipeline
+                        .plan
+                        .jobs
+                        .get(index)
+                        .map(|j| {
+                            (
+                                j.id.clone(),
+                                j.secrets.clone(),
+                                approved(&stored.pipeline.approve, j),
+                            )
+                        })
+                        .unwrap_or_default();
+                    secrets::given(
+                        vault.as_ref(),
+                        &inner.secrets,
+                        &secrets::Asking {
+                            repository: &stored.pipeline.source.repository,
+                            branch: stored.pipeline.branch.as_deref(),
+                            environment: deploys::deploying(&inner.deployments, id),
+                            pipeline: &stored.pipeline.plan.name,
+                            job: &job,
+                            approved,
+                        },
+                        &names,
+                    )
+                    .map(|(given, _)| given.into_iter().map(|(_, v)| v.0).collect())
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if row.state == JobState::Running
+                    && let Some(agent) = inner
+                        .agents
+                        .iter_mut()
+                        .find(|a| Some(&a.id) == row.agent_id.as_ref())
+                {
+                    agent.running.push(Task {
+                        pipeline: id,
+                        job: index,
+                    });
+                    // Were it lost, its job would never be given back otherwise.
+                    agent.comes_back();
+                }
+                // One that ended is hardly ever touched again: what it was is not looked for.
+                let saved = (!matches!(row.state, JobState::Done(_)))
+                    .then(|| once::Digest::of(&row))
+                    .flatten();
+                let tools = inner.once.tools(std::mem::take(&mut row.tools));
+                jobs.push(Job {
+                    saved,
+                    tools,
+                    agent_id: row.agent_id,
+                    agent: row.agent,
+                    attempts: row.attempts,
+                    saved_lines: log.len(),
+                    packed_upto,
+                    log,
+                    waiting: row.waiting,
+                    masks,
+                    artifacts: row.artifacts,
+                    tests: row.tests,
+                    coverage: row.coverage,
+                    cache: row.cache,
+                    usage: row.usage,
+                    toolchains: row.toolchains,
+                    images: row.images,
+                    clean: row.clean,
+                    queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
+                    no_room_since: None,
+                    received: row.received,
+                    taken: false,
+                    confirms: false,
+                    queued: row.queued_at.map(from_millis),
+                    started: row.started_at.map(from_millis),
+                    ended: row.ended_at.map(from_millis),
+                    state: row.state,
+                    // What was typed and not taken is lost with the server.
+                    typed: Vec::new(),
+                    typed_end: false,
                 });
-                // Were it lost, its job would never be given back otherwise.
-                agent.comes_back();
             }
-            // One that ended is hardly ever touched again: what it was is not looked for.
-            let saved = (!matches!(row.state, JobState::Done(_)))
-                .then(|| once::Digest::of(&row))
-                .flatten();
-            let tools = inner.once.tools(std::mem::take(&mut row.tools));
-            jobs.push(Job {
-                saved,
-                tools,
-                agent_id: row.agent_id,
-                agent: row.agent,
-                attempts: row.attempts,
-                saved_lines: log.len(),
-                packed_upto,
-                log,
-                waiting: row.waiting,
-                masks,
-                artifacts: row.artifacts,
-                tests: row.tests,
-                coverage: row.coverage,
-                cache: row.cache,
-                usage: row.usage,
-                toolchains: row.toolchains,
-                images: row.images,
-                clean: row.clean,
-                queued_at: (row.state == JobState::Queued).then(std::time::Instant::now),
-                no_room_since: None,
-                received: row.received,
-                taken: false,
-                confirms: false,
-                queued: row.queued_at.map(from_millis),
-                started: row.started_at.map(from_millis),
-                ended: row.ended_at.map(from_millis),
-                state: row.state,
-                // What was typed and not taken is lost with the server.
-                typed: Vec::new(),
-                typed_end: false,
+            let proposal: Proposal = stored
+                .pipeline
+                .proposal
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            inner.pipelines.push(Pipeline {
+                id,
+                source: stored.pipeline.source,
+                branch: stored.pipeline.branch,
+                tag: stored.pipeline.tag,
+                replay_of: stored.pipeline.replay_of,
+                rebuild: stored.pipeline.rebuild,
+                plan: inner.once.plan(Arc::new(stored.pipeline.plan)),
+                approve: stored.pipeline.approve,
+                paused: stored.pipeline.paused,
+                held: stored.pipeline.held,
+                pull_request: stored.pipeline.pull_request,
+                base: proposal.base,
+                changes: proposal.changes,
+                untold: forge::Untold::kept(
+                    stored.pipeline.untold_status,
+                    stored.pipeline.untold_comment,
+                ),
+                fork: stored.pipeline.fork,
+                status_url: stored.pipeline.status_url,
+                comments_url: stored.pipeline.comments_url,
+                workflow: stored.pipeline.workflow,
+                // One that ended without a provenance has none: nothing is signed afterwards.
+                sealed: jobs.iter().all(|j| matches!(j.state, JobState::Done(_)))
+                    && (stored.pipeline.attested.is_some() || stored.pipeline.proven.is_none()),
+                proven_saved: true,
+                proven: stored
+                    .pipeline
+                    .proven
+                    .and_then(|v| serde_json::from_value::<provenance::Proven>(v).ok())
+                    .map(provenance::Proven::after_restart),
+                attested: stored
+                    .pipeline
+                    .attested
+                    .and_then(|v| serde_json::from_value(v).ok()),
+                done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
+                created: SystemTime::now(),
+                traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
+                jobs: jobs.into(),
+                stored: true,
             });
         }
-        let proposal: Proposal = stored
-            .pipeline
-            .proposal
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        inner.pipelines.push(Pipeline {
-            id,
-            source: stored.pipeline.source,
-            branch: stored.pipeline.branch,
-            tag: stored.pipeline.tag,
-            replay_of: stored.pipeline.replay_of,
-            rebuild: stored.pipeline.rebuild,
-            plan: inner.once.plan(Arc::new(stored.pipeline.plan)),
-            approve: stored.pipeline.approve,
-            paused: stored.pipeline.paused,
-            held: stored.pipeline.held,
-            pull_request: stored.pipeline.pull_request,
-            base: proposal.base,
-            changes: proposal.changes,
-            untold: forge::Untold::kept(
-                stored.pipeline.untold_status,
-                stored.pipeline.untold_comment,
-            ),
-            fork: stored.pipeline.fork,
-            status_url: stored.pipeline.status_url,
-            comments_url: stored.pipeline.comments_url,
-            workflow: stored.pipeline.workflow,
-            // One that ended without a provenance has none: nothing is signed afterwards.
-            sealed: jobs.iter().all(|j| matches!(j.state, JobState::Done(_)))
-                && (stored.pipeline.attested.is_some() || stored.pipeline.proven.is_none()),
-            proven_saved: true,
-            proven: stored
-                .pipeline
-                .proven
-                .and_then(|v| serde_json::from_value::<provenance::Proven>(v).ok())
-                .map(provenance::Proven::after_restart),
-            attested: stored
-                .pipeline
-                .attested
-                .and_then(|v| serde_json::from_value(v).ok()),
-            done: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
-            created: SystemTime::now(),
-            traced: jobs.iter().all(|j| matches!(j.state, JobState::Done(_))),
-            jobs: jobs.into(),
-            stored: true,
-        });
     }
     read_logs(&inner.pipelines);
     // Before what follows: an end decided there is news.
