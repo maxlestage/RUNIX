@@ -538,6 +538,38 @@ fn a_job_given_to_a_machine_that_died_as_it_waited_goes_to_another() {
     );
 }
 
+/// The answer that gave a job was lost on the way: the agent, which asks again, says that
+/// it does not have it, and is given it at once. Not when it said it has it, nor when it
+/// says nothing of what it has.
+#[test]
+fn a_job_that_never_reached_its_agent_is_given_again_as_soon_as_it_asks() {
+    let server = start("reached", Duration::from_secs(120));
+    let agent = client(&server, "box", 2);
+    let id = submit(&server, &(job("a", "") + &job("b", "    needs: [a]\n")));
+    let lost = agent.next_within(WAIT).unwrap().expect("a");
+    // An agent of before: nothing is known, for as long as heartbeats do not tell.
+    assert!(agent.next().unwrap().is_none());
+    let began = Instant::now();
+    let given = agent.next_having(WAIT, Some(Vec::new())).unwrap().unwrap();
+    assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+    assert_eq!((given.task, given.attempt), (lost.task, 2));
+    let log = call(
+        &server,
+        "GET",
+        &format!("/api/v1/pipelines/{id}/jobs/0/log"),
+        serde_json::json!({}),
+    );
+    assert!(log.contains("never received it"), "{log}");
+    // It has it now, and said so: whatever a request says that left before.
+    agent.heartbeat(vec![given.task], None).unwrap();
+    for has in [Some(vec![given.task]), Some(Vec::new()), None] {
+        assert!(agent.next_having(Duration::ZERO, has).unwrap().is_none());
+    }
+    finish(&agent, &given, Status::Passed);
+    let b = agent.next_having(WAIT, Some(Vec::new())).unwrap().unwrap();
+    assert_eq!((b.job.id.as_str(), b.attempt), ("b", 1));
+}
+
 /// The same, once the agent said that it has the job: it may have run some of it, and it
 /// is not run a second time unless its `retry` says so.
 #[test]

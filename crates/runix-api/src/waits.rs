@@ -417,6 +417,29 @@ impl Inner {
         wanted
     }
 
+    /// Agent `me` asks for a job and says all those it has: one given to it that is not
+    /// among them, and of which it never said a word, is in an answer it did not get (the
+    /// server was killed as it answered). It goes back to the queue now, not when enough
+    /// heartbeats left it out.
+    pub(crate) fn never_reached(&mut self, me: usize, has: &[Task]) {
+        let agent = &self.agents[me];
+        let name = agent.name.clone();
+        let lost: Vec<Task> = agent
+            .running
+            .iter()
+            .filter(|t| !has.contains(t))
+            .copied()
+            .collect();
+        for task in lost {
+            let why = format!("agent {name} never received it: the job goes back to the queue");
+            if self.never_started(task, why) {
+                self.agents[me].running.retain(|t| *t != task);
+                self.agents[me].unseen.remove(&task);
+                self.news = true;
+            }
+        }
+    }
+
     /// A job its agent never said a word of: neither a line nor a heartbeat of this attempt
     /// was ever received, the answer that gave it was lost on the way (a server killed as
     /// it answered, a machine that died as it waited). Not the fault of the job, which goes

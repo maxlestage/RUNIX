@@ -3574,7 +3574,8 @@ async fn next(
     let mut ask = None;
     let mut response = loop {
         // Without the lock of the server from here on, until it is woken.
-        if let Some(response) = hand_out(&server, &headers, &mut ask, !wait.is_zero()).await {
+        if let Some(response) = hand_out(&server, &headers, &asked, &mut ask, !wait.is_zero()).await
+        {
             break response;
         }
         let Some(ask) = ask.as_ref().filter(|_| began.elapsed() < wait) else {
@@ -3595,6 +3596,7 @@ async fn next(
 async fn hand_out(
     server: &Shared,
     headers: &HeaderMap,
+    asked: &protocol::Ask,
     ask: &mut Option<waits::Ask>,
     waits: bool,
 ) -> Option<Response> {
@@ -3608,6 +3610,9 @@ async fn hand_out(
                 Ok(i) => i,
                 Err(refusal) => return Some(refusal.into_response()),
             };
+            if let Some(has) = &asked.has {
+                inner.never_reached(me, has);
+            }
             inner.comply(&server.rules());
             // It asks for a job: it does not stop, whatever it said before.
             inner.news |= std::mem::take(&mut inner.agents[me].stopped);
