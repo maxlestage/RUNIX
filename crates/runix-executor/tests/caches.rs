@@ -135,6 +135,13 @@ fn downloads(
         std::thread::sleep(std::time::Duration::from_secs(wait));
         first = project.run(&job(cache, more, env, script, false));
     }
+    // Maven Central says now and then that it does not have a file it has.
+    for _ in 0..2 {
+        if first.0 || !first.1.contains("Could not find ") {
+            break;
+        }
+        first = project.run(&job(cache, more, env, script, false));
+    }
     if !first.0 && busy(&first.1) {
         eprintln!("skipped: the registry has too much to do:\n{}", first.1);
         return None;
