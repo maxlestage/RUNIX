@@ -2,7 +2,8 @@
 //! authentications, an audit trail of every action, and security headers.
 //!
 //! - Every address has a bucket of requests (`Limits::per_second`, `Limits::burst`):
-//!   beyond, 429 with `Retry-After`.
+//!   beyond, 429 with `Retry-After`. An agent that proved who it is has one of its own:
+//!   the machines of an office or of a cloud often share one address.
 //! - An address whose authentications fail `Limits::auth_failures` times within a
 //!   minute gets 429 for every request until the minute ends: tokens, agent secrets and
 //!   the secret of the webhooks cannot be guessed at speed, wherever they are given. The
@@ -57,6 +58,11 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// The most requests at once.
+    fn capacity(self) -> f64 {
+        f64::from(self.burst.max(self.per_second))
+    }
+
     /// No limit at all (benchmarks).
     pub const NONE: Limits = Limits {
         per_second: 0,
@@ -343,8 +349,8 @@ pub(crate) async fn expire(server: &crate::Server, keep: Option<Duration>) -> u6
 
 /// What an address did lately.
 struct Client {
-    tokens: f64,
-    refilled: Instant,
+    /// Its requests, but those of the agents that proved who they are.
+    asked: Bucket,
     /// Failed authentications since `window`, each credential once.
     failures: u32,
     /// Those credentials: the start of their SHA-256.
@@ -352,9 +358,49 @@ struct Client {
     window: Instant,
 }
 
+/// What may still be asked: refilled as time goes.
+struct Bucket {
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl Bucket {
+    fn full(limits: Limits, now: Instant) -> Bucket {
+        Bucket {
+            tokens: limits.capacity(),
+            refilled: now,
+        }
+    }
+
+    /// Takes one request of it; false when there is none left.
+    fn take(&mut self, limits: Limits, now: Instant) -> bool {
+        if limits.per_second == 0 {
+            return true;
+        }
+        let elapsed = now.duration_since(self.refilled).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * f64::from(limits.per_second)).min(limits.capacity());
+        self.refilled = now;
+        let left = self.tokens >= 1.0;
+        if left {
+            self.tokens -= 1.0;
+        }
+        left
+    }
+
+    /// Whether nothing was asked of it for long: full again, it says nothing.
+    fn idle(&self, now: Instant) -> bool {
+        now.duration_since(self.refilled) >= Duration::from_secs(600)
+    }
+}
+
+/// The most addresses, and the most agents, remembered before those idle are forgotten.
+const REMEMBERED: usize = 100_000;
+
 #[derive(Default)]
 pub(crate) struct Guard {
     clients: HashMap<String, Client>,
+    /// The agents that proved who they are, by the SHA-256 of what they send for it.
+    agents: HashMap<[u8; 32], Bucket>,
     /// The audit trail, when there is no database: the last actions.
     trail: VecDeque<AuditEntry>,
 }
@@ -443,15 +489,19 @@ pub(crate) async fn limited(
 ) -> Response {
     let ip = address(&request);
     let now = Instant::now();
+    let secret = crate::bearer(request.headers()).map(|s| crate::hash(&s));
+    // Only an agent is answered well there.
+    let proves = request.method() == Method::POST
+        && matches!(request.uri().path(), protocol::HEARTBEAT | protocol::NEXT);
     if let Ok(mut guard) = counts.lock() {
-        if guard.clients.len() > 100_000 {
-            guard
-                .clients
-                .retain(|_, c| now.duration_since(c.refilled) < Duration::from_secs(600));
+        let Guard {
+            clients, agents, ..
+        } = &mut *guard;
+        if clients.len() > REMEMBERED {
+            clients.retain(|_, c| !c.asked.idle(now));
         }
-        let client = guard.clients.entry(ip.clone()).or_insert(Client {
-            tokens: f64::from(limits.burst.max(limits.per_second)),
-            refilled: now,
+        let client = clients.entry(ip.clone()).or_insert_with(|| Client {
+            asked: Bucket::full(limits, now),
             failures: 0,
             refused: Vec::new(),
             window: now,
@@ -468,20 +518,36 @@ pub(crate) async fn limited(
                 "too many failed authentications from this address: wait",
             );
         }
-        if limits.per_second > 0 {
-            let capacity = f64::from(limits.burst.max(limits.per_second));
-            let elapsed = now.duration_since(client.refilled).as_secs_f64();
-            client.tokens = (client.tokens + elapsed * f64::from(limits.per_second)).min(capacity);
-            client.refilled = now;
-            if client.tokens < 1.0 {
-                return too_many(1, "too many requests from this address: slow down");
-            }
-            client.tokens -= 1.0;
+        let (budget, whose) = match secret.and_then(|s| agents.get_mut(&s)) {
+            Some(own) => (own, "too many requests from this agent: slow down"),
+            None => (
+                &mut client.asked,
+                "too many requests from this address: slow down",
+            ),
+        };
+        if !budget.take(limits, now) {
+            return too_many(1, whose);
         }
     }
     let tried = tries(&request);
     let (given, in_body) = (given(&request).filter(|_| tried), in_body(&request));
     let mut response = next.run(request).await;
+    if limits.per_second > 0
+        && let Some(secret) = secret
+    {
+        let status = response.status();
+        let refused = [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status);
+        if let Ok(mut guard) = counts.lock() {
+            if refused {
+                guard.agents.remove(&secret);
+            } else if proves && status.is_success() && !guard.agents.contains_key(&secret) {
+                if guard.agents.len() > REMEMBERED {
+                    guard.agents.retain(|_, own| !own.idle(now));
+                }
+                guard.agents.insert(secret, Bucket::full(limits, now));
+            }
+        }
+    }
     // Nothing to remember when nothing locks out.
     if tried
         && limits.auth_failures > 0
