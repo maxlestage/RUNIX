@@ -420,7 +420,9 @@ fn a_plugin_step_names_a_plugin_and_its_inputs() {
         "{found:#?}"
     );
     assert!(
-        found[2].contains("step 3: `plugin`, `shell` is not a step"),
+        found[2].contains(
+            "step 3: `plugin`, `shell` is not a step: `plugin` is written `plugin: NAME@VERSION`, with"
+        ),
         "{found:#?}"
     );
     assert_eq!(found.len(), 3, "{found:#?}");
@@ -759,4 +761,22 @@ fn a_restricted_network_names_the_hosts_it_may_reach() {
         "jobs:\n  a:\n    runner: linux\n    resources:\n      network: restricted\n      hosts:\n        allowed: [github.com]\n    steps:\n      - run: \"true\"\n",
     );
     assert!(found.iter().any(|p| p.contains("allowed")), "{found:#?}");
+}
+
+#[test]
+fn a_step_that_lacks_a_key_is_told_how_it_is_written() {
+    let found = problems(
+        "jobs:\n  a:\n    runner: linux\n    steps:\n      - artifact: { upload: out }\n      - tests: { path: junit.xml }\n",
+    );
+    assert!(
+        found[0].contains(
+            "step 1: `artifact` is not a step: `artifact` is written `artifact: { upload: FILE_OR_FOLDER, name: NAME }`"
+        ),
+        "{found:#?}"
+    );
+    assert!(
+        found[1].contains("step 2: `tests` is not a step: `tests` is written `tests: REPORT`"),
+        "{found:#?}"
+    );
+    assert_eq!(found.len(), 2, "{found:#?}");
 }

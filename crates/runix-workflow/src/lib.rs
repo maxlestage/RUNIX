@@ -278,6 +278,32 @@ pub(crate) fn job_texts(job: &Job) -> Vec<&str> {
     texts
 }
 
+/// How each step that is not an action is written: what to say of one that has a key too
+/// many, or lacks one.
+const WRITTEN: [(&str, &str); 6] = [
+    (
+        "run",
+        "`run: COMMAND`, with `name`, `with` and `when` when needed",
+    ),
+    (
+        "artifact",
+        "`artifact: { upload: FILE_OR_FOLDER, name: NAME }`, with `expire_in` and `when` when needed",
+    ),
+    (
+        "tests",
+        "`tests: REPORT`, with `artifact: NAME` when needed",
+    ),
+    ("coverage", "`coverage: REPORT`"),
+    (
+        "plugin",
+        "`plugin: NAME@VERSION`, with `name` and `with` when needed",
+    ),
+    (
+        "federate",
+        "`federate: { peer: NAME }`, with `workflow`, `branch`, `event` and `artifacts` when needed",
+    ),
+];
+
 /// The built-in actions a step can name.
 pub const ACTIONS: [&str; 1] = ["checkout"];
 
@@ -686,7 +712,15 @@ fn check(workflow: &Workflow, problems: &mut Vec<String>) {
                     }
                 }
                 Step::Unknown(keys) => {
+                    let written = WRITTEN.iter().find(|(name, _)| keys.contains_key(*name));
                     let keys: Vec<String> = keys.keys().map(|k| format!("`{k}`")).collect();
+                    if let Some((name, how)) = written {
+                        say(format!(
+                            "step {n}: {} is not a step: `{name}` is written {how}",
+                            keys.join(", ")
+                        ));
+                        continue;
+                    }
                     say(format!(
                         "step {n}: {} is not a step (use an action such as `checkout`, `run`, `artifact`, `tests`, `plugin` or `federate`)",
                         keys.join(", ")
