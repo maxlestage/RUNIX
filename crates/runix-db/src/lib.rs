@@ -568,6 +568,21 @@ impl Db {
     /// meanwhile leaves neither a job that ended without its last lines, nor one that
     /// waits for ever for a job that failed.
     pub async fn save_jobs(&self, pipeline: u64, changes: &[JobChange<'_>]) -> Result<(), Error> {
+        // One thing to write, as most often: it is all of it or nothing by itself.
+        match changes {
+            [] => return Ok(()),
+            [change] if change.lines.is_empty() => {
+                let Some(row) = &change.row else {
+                    return Ok(());
+                };
+                return upsert_job(&self.pool, pipeline, change.index, change.id, row).await;
+            }
+            [change] if change.row.is_none() => {
+                let (first, lines) = (change.first, change.lines);
+                return insert_lines(&self.pool, pipeline, change.index, first, lines).await;
+            }
+            _ => {}
+        }
         let mut tx = self.pool.begin().await?;
         for change in changes {
             if let Some(row) = &change.row {
@@ -1139,9 +1154,14 @@ impl Db {
     /// A job passed on a machine: how long it took. Only the last
     /// [`DURATIONS_KEPT`] runs of the job on the machine stay.
     pub async fn save_duration(&self, run: &DurationRow) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
+        // The one written is not among those looked at: one less of them stays.
         sqlx::query(
-            "INSERT INTO job_durations (repository, pipeline, job, machine, millis)
+            "WITH old AS (
+               DELETE FROM job_durations WHERE id IN (
+                 SELECT id FROM job_durations
+                 WHERE repository = $1 AND pipeline = $2 AND job = $3 AND machine = $4
+                 ORDER BY id DESC OFFSET $6))
+             INSERT INTO job_durations (repository, pipeline, job, machine, millis)
              VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(&run.repository)
@@ -1149,54 +1169,30 @@ impl Db {
         .bind(&run.job)
         .bind(&run.machine)
         .bind(i64::try_from(run.millis).unwrap_or(i64::MAX))
-        .execute(&mut *tx)
+        .bind(DURATIONS_KEPT - 1)
+        .execute(&self.pool)
         .await?;
-        sqlx::query(
-            "DELETE FROM job_durations
-             WHERE repository = $1 AND pipeline = $2 AND job = $3 AND machine = $4
-               AND id NOT IN (
-                 SELECT id FROM job_durations
-                 WHERE repository = $1 AND pipeline = $2 AND job = $3 AND machine = $4
-                 ORDER BY id DESC LIMIT $5)",
-        )
-        .bind(&run.repository)
-        .bind(&run.pipeline)
-        .bind(&run.job)
-        .bind(&run.machine)
-        .bind(DURATIONS_KEPT)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
         Ok(())
     }
 
     /// A job ended: passed or not. Only its last [`OUTCOMES_KEPT`] results stay.
     pub async fn save_outcome(&self, row: &OutcomeRow) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO job_outcomes (repository, pipeline, job, passed) VALUES ($1, $2, $3, $4)",
+            "WITH old AS (
+               DELETE FROM job_outcomes WHERE id IN (
+                 SELECT id FROM job_outcomes
+                 WHERE repository = $1 AND pipeline = $2 AND job = $3
+                 ORDER BY id DESC OFFSET $5))
+             INSERT INTO job_outcomes (repository, pipeline, job, passed)
+             VALUES ($1, $2, $3, $4)",
         )
         .bind(&row.repository)
         .bind(&row.pipeline)
         .bind(&row.job)
         .bind(row.passed)
-        .execute(&mut *tx)
+        .bind(OUTCOMES_KEPT - 1)
+        .execute(&self.pool)
         .await?;
-        sqlx::query(
-            "DELETE FROM job_outcomes
-             WHERE repository = $1 AND pipeline = $2 AND job = $3
-               AND id NOT IN (
-                 SELECT id FROM job_outcomes
-                 WHERE repository = $1 AND pipeline = $2 AND job = $3
-                 ORDER BY id DESC LIMIT $4)",
-        )
-        .bind(&row.repository)
-        .bind(&row.pipeline)
-        .bind(&row.job)
-        .bind(OUTCOMES_KEPT)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
         Ok(())
     }
 

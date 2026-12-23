@@ -57,6 +57,7 @@ pub use github::GitHubLogin;
 mod folders;
 mod openapi;
 mod organisations;
+mod packing;
 mod pages;
 mod policies;
 pub use policies::parse_version;
@@ -678,7 +679,8 @@ struct Job {
     saved: Option<JobRow>,
     /// Lines of the log written to the database.
     saved_lines: usize,
-    /// Up to which line of its log the database was asked to pack it (a job that ended is).
+    /// Up to which line of its log the database was asked to pack it (a job that ended is:
+    /// see [`packing`]).
     packed_upto: usize,
     /// Since when it waits in the queue (to measure the wait).
     queued_at: Option<std::time::Instant>,
@@ -725,13 +727,22 @@ impl Job {
         }
     }
 
+    /// Whether it ended, its lines all written, and some are not packed yet.
+    fn to_pack(&self) -> bool {
+        matches!(self.state, JobState::Done(_))
+            && self.saved_lines == self.log.len()
+            && self.packed_upto < self.log.len()
+    }
+
     fn row(&self) -> JobRow {
         JobRow {
             state: self.state.clone(),
             agent_id: self.agent_id.clone(),
             agent: self.agent.clone(),
             attempts: self.attempts,
-            waiting: self.waiting.clone(),
+            // Said again when the server starts, and to whoever reads: it changes each time
+            // a machine is taken or freed, for every job that waits for one.
+            waiting: None,
             artifacts: self.artifacts.clone(),
             tools: self.tools.clone(),
             tests: self.tests.clone(),
@@ -1153,6 +1164,8 @@ struct Server {
     retired: Arc<std::sync::atomic::AtomicBool>,
     /// The agents that wait for a job.
     waits: Arc<waits::Waits>,
+    /// The logs to pack.
+    packing: packing::Packing,
 }
 
 type Shared = Arc<Server>;
@@ -1246,6 +1259,7 @@ pub fn router(config: Config) -> Router {
         backups: Default::default(),
         retired: Default::default(),
         waits: Default::default(),
+        packing: Default::default(),
         config,
     })
 }
@@ -1565,7 +1579,10 @@ async fn open_with(
         backups: Default::default(),
         retired,
         waits: Default::default(),
+        packing: Default::default(),
     };
+    // Why the jobs wait is not written down: known before anyone is told of one that does.
+    server.inner.lock().await.explain();
     notify::resume(&server, states);
     Ok(routes(server))
 }
@@ -1639,6 +1656,7 @@ fn routes(server: Server) -> Router {
     secrets::schedule(Arc::downgrade(&server));
     pulse(Arc::downgrade(&server));
     waits::schedule(Arc::downgrade(&server));
+    packing::schedule(Arc::downgrade(&server));
     Router::new()
         .route(protocol::REGISTER, post(register))
         .route(protocol::RENEW, post(renew))
@@ -2473,23 +2491,13 @@ impl Server {
                 job.saved = row.or(job.saved.take());
                 job.saved_lines = job.log.len();
             }
-            for (index, job) in pipeline.jobs.list.iter_mut().enumerate() {
-                // A job that ended, its lines all written: its log is kept compressed.
-                if matches!(job.state, JobState::Done(_))
-                    && job.saved_lines == job.log.len()
-                    && job.packed_upto < job.log.len()
-                {
-                    match db.pack_lines(pipeline.id, index).await {
-                        Ok(packed) => {
-                            if let Some(packed) = packed {
-                                job.log.pack(packed, job.ended.map(epoch_millis));
-                            }
-                            job.packed_upto = job.log.len();
-                        }
-                        Err(e) => (failed, whole) = (Some(e), false),
-                    }
-                }
-            }
+            // The log of a job that ended, its lines all written, is kept compressed.
+            self.packing.ask((0..pipeline.jobs.len()).filter_map(|job| {
+                pipeline.jobs[job].to_pack().then_some(Task {
+                    pipeline: pipeline.id,
+                    job,
+                })
+            }));
             // What failed is looked for, and tried again.
             pipeline.jobs.touched = !whole;
         }
@@ -4225,6 +4233,7 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
     let agent = inner.agents[me].name.clone();
     // What the audit trail keeps of it: its end, and the artifacts it published.
     let mut actions = Vec::new();
+    let mut learnt = Learnt::default();
     if let Some(p) = inner.pipeline(pipeline) {
         let status = match result.status {
             Status::Passed if simulated => Status::Simulated,
@@ -4421,17 +4430,12 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
         rebuild::ended(&mut inner, pipeline);
         if let Some(passed) = outcome {
             inner.history.record_outcome(key.clone(), passed);
-            if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
-                let row = runix_db::OutcomeRow {
-                    repository: key.repository.clone(),
-                    pipeline: key.pipeline.clone(),
-                    job: key.job.clone(),
-                    passed,
-                };
-                if let Err(e) = db.save_outcome(&row).await {
-                    tracing::error!("database: the result of a job is not kept: {e}");
-                }
-            }
+            learnt.outcome = Some(runix_db::OutcomeRow {
+                repository: key.repository.clone(),
+                pipeline: key.pipeline.clone(),
+                job: key.job.clone(),
+                passed,
+            });
         }
         if let (Some(entry), Some(key)) = (shared, shared_key) {
             if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
@@ -4465,44 +4469,68 @@ async fn receive(server: Shared, headers: HeaderMap, task: Task, finish: Finish)
             let machine = inner.agents[me].name.clone();
             let now = SystemTime::now();
             inner.history.record_cache(key.clone(), &machine, now);
-            if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
-                let row = runix_db::CacheRow {
-                    repository: key.repository.clone(),
-                    pipeline: key.pipeline.clone(),
-                    job: key.job.clone(),
-                    machine,
-                    kept_at: now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-                };
-                if let Err(e) = db.save_cache(&row).await {
-                    tracing::error!("database: the cache of a job is not kept: {e}");
-                }
-            }
+            learnt.cache = Some(runix_db::CacheRow {
+                repository: key.repository.clone(),
+                pipeline: key.pipeline.clone(),
+                job: key.job.clone(),
+                machine,
+                kept_at: now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            });
         }
         if let Some(took) = took {
             let machine = inner.agents[me].name.clone();
             inner.history.record(key.clone(), &machine, took);
-            if let Some(db) = server.db.as_ref().filter(|_| !inner.unwritten) {
-                let run = runix_db::DurationRow {
-                    repository: key.repository,
-                    pipeline: key.pipeline,
-                    job: key.job,
-                    machine,
-                    millis: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-                };
-                if let Err(e) = db.save_duration(&run).await {
-                    tracing::error!("database: the duration of a job is not kept: {e}");
-                }
-            }
+            learnt.duration = Some(runix_db::DurationRow {
+                repository: key.repository,
+                pipeline: key.pipeline,
+                job: key.job,
+                machine,
+                millis: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            });
         }
     }
     // A deployment whose pipeline ended: succeeded, or failed (and rolled back).
     deploys::progress(&mut inner);
     server.persist(&mut inner).await;
     let mut response = received(&server, &inner, task);
+    let away = inner.unwritten;
+    drop(inner);
+    if let Some(db) = server.db.as_ref().filter(|_| !away) {
+        learnt.keep(db).await;
+    }
     response
         .extensions_mut()
         .insert(guard::AgentActions { agent, actions });
     response
+}
+
+/// What a job that ended teaches of the next runs, to be written to the database: nobody
+/// waits for it but the agent that ran it.
+#[derive(Default)]
+struct Learnt {
+    outcome: Option<runix_db::OutcomeRow>,
+    cache: Option<runix_db::CacheRow>,
+    duration: Option<runix_db::DurationRow>,
+}
+
+impl Learnt {
+    async fn keep(self, db: &Db) {
+        if let Some(row) = self.outcome
+            && let Err(e) = db.save_outcome(&row).await
+        {
+            tracing::error!("database: the result of a job is not kept: {e}");
+        }
+        if let Some(row) = self.cache
+            && let Err(e) = db.save_cache(&row).await
+        {
+            tracing::error!("database: the cache of a job is not kept: {e}");
+        }
+        if let Some(run) = self.duration
+            && let Err(e) = db.save_duration(&run).await
+        {
+            tracing::error!("database: the duration of a job is not kept: {e}");
+        }
+    }
 }
 
 async fn submit(
